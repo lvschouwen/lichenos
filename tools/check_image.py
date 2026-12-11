@@ -350,13 +350,31 @@ def check_kcold_calls(d: bytes) -> list[str]:
     raw = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
     names = raw[shstrndx][4]
     scan, errs = _scan_module().scan, []
+    named = _cold_functions(d, raw)
     for sh_name, typ, flags, addr, off, size, *_ in raw:
         name = d[names + sh_name:d.index(b"\0", names + sh_name)]
         if typ != 1 or not flags & 4 or not size or name == b".text.kcold":  # PROGBITS, EXECINSTR, not the cold section itself
             continue
-        for pc, what in scan(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN):
+        for pc, what in scan(d[off:off + size], addr, KCOLD_BASE, KCOLD_BASE + KCOLD_LEN, named):
             errs.append(f"kcold: {name.decode()} at {pc:#x}: {what}: a direct call into cold code (use the call table)")
     return errs
+
+
+def _cold_functions(d: bytes, raw) -> frozenset:
+    """#852: the start of every function symbol (STT_FUNC) inside KCOLD, but KCOLD's base: the install builds the region's
+    base as data (the copy, the lock), and the first function there is a `.kcold.entry`, named only by its keep-alive
+    pointer. A name glob that pulls a shared generic (a `core::fmt` impl instantiated in a cold crate) into KCOLD leaves
+    resident formatting code building its address: refused (the fault would come at the first log line before the
+    install, or in any boot that refused it)."""
+    out = set()
+    for typ, off, size, link in ((r[1], r[4], r[5], r[6]) for r in raw):
+        if typ != 2:
+            continue
+        for i in range(size // 16):
+            _n, value, _sz, info, _oth, _x = struct.unpack_from("<IIIBBH", d, off + 16 * i)
+            if info & 0xF == 2 and KCOLD_BASE < value < KCOLD_BASE + KCOLD_LEN:
+                out.add(value & ~1)
+    return frozenset(out)
 
 
 def check_prod_bytes(d: bytes) -> list[str]:
@@ -392,6 +410,44 @@ def bin_load_bytes(d: bytes) -> int:
         total += size
         off += 8 + size
     return total
+
+
+def bin_end_bytes(d: bytes) -> int:
+    """The highest end of the image's segments."""
+    if len(d) < 24 or d[0] != 0xE9:
+        raise ValueError("not an esptool image")
+    end, off = 0, 24
+    for _ in range(d[1]):
+        if off + 8 > len(d):
+            raise ValueError("truncated image")
+        addr, size = struct.unpack_from("<II", d, off)
+        end = max(end, addr + size)
+        off += 8 + size
+    return end
+
+
+# #852: headroom below these warns (a line, not a finding), so a lane sees the window closing before a link fails. A
+# flash-only image is bound by LOAD_LIMIT and can move code to KCOLD; a load-ram one is bound by the RAM download.
+WARN_FLASH = 16 * 1024
+WARN_RAM = 4 * 1024
+
+
+def headroom(end: int, ram_run: bool, flash_only: bool) -> tuple:
+    """(bytes left, the bound, its name, warn threshold) for an image ending at `end` in its class."""
+    if flash_only:
+        return LOAD_LIMIT - end, LOAD_LIMIT, "the flash-boot limit", WARN_FLASH
+    if ram_run:
+        return LOAD_RAM_INTACT_END - end, LOAD_RAM_INTACT_END, "the RAM-download intact limit", WARN_RAM
+    return LOAD_RAM_END - end, LOAD_RAM_END, "the load-ram limit", WARN_RAM
+
+
+def check_flash_only_kcold(end: int, flash_only: bool, kcold: bool) -> list[str]:
+    """#852: an image that outgrew the RAM download is slot-booted, so it has a slot blob to put cold code in: it must
+    be a kcold profile, or its next resident addition breaks the window it alone is bound by."""
+    if flash_only and not kcold and end > LOAD_RAM_INTACT_END:
+        return [f"a flash-only image ending at {end:#x}, past the RAM-download bound {LOAD_RAM_INTACT_END:#x}, is not a "
+                "kcold profile: build it with `kcold` (build.sh `kernel ... kcold`) and give it --kcold (#852)"]
+    return []
 
 
 def check_bin_bytes(d: bytes, ram_run: bool = False, flash_only: bool = False) -> list[str]:
@@ -471,6 +527,9 @@ def main(argv: list[str]) -> int:
             errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e) + check_kcold_data(e)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
+            end = bin_end_bytes(b)
+            left, bound, name, warn = headroom(end, ram_run, flash_only)
+            errs += check_flash_only_kcold(end, flash_only, kcold)
     except (OSError, ValueError, struct.error) as e:
         print(f"check_image: {e}", file=sys.stderr)
         return 2
@@ -478,6 +537,10 @@ def main(argv: list[str]) -> int:
         print(f"check_image: {e}")
     if not errs:
         print(f"check_image: RAM-only, inside the limits and the memory map, loads {load} bytes")
+    print(f"check_image: LOAD headroom {left} B to {name} {bound:#x}")
+    if left < warn:
+        print(f"check_image: WARNING: LOAD headroom {left} B is under {warn} B: move cold code to KCOLD (a module named "
+              "`cold`, docs/v3-memory-map.md) before the next resident addition (#852)")
     return 1 if errs else 0
 
 

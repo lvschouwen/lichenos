@@ -91,6 +91,17 @@ class ScanTests(unittest.TestCase):
         # and a jalr through a register loaded from memory (the table's trampoline)
         self.assertEqual(run(w(0x00042503) + jalr(1, 10, 0)), [])
 
+    def test_building_a_cold_function_address_is_found(self):
+        # #852: resident code that builds a cold function's start (a fmt formatter for fmt::Arguments) will call it
+        # through a register: found, unlike the region's other addresses (the install's data)
+        f = LO + 0x40
+        code = lui(10, LO >> 12) + addi(10, 10, 0x40) + w(0x00052583)
+        self.assertEqual(run(code), [], "without the function set: data, as before")
+        self.assertEqual(len(ks.scan(code, PC, LO, HI, frozenset({f}))), 1)
+        self.assertEqual(ks.scan(code, PC, LO, HI, frozenset({f + 2})), [], "another address is still data")
+        pc = LO - 0x1000
+        self.assertEqual(len(ks.scan(auipc(11, 1) + addi(11, 11, 0x40), pc, LO, HI, frozenset({f}))), 1)
+
     def test_a_block_boundary_or_an_overwritten_register_drops_the_value(self):
         self.assertEqual(run(lui(5, LO >> 12) + jal(0, 8) + c_jr(5)), [])
         self.assertEqual(run(lui(5, LO >> 12) + w(0x00042283) + jalr(1, 5, 0)), [], "lw t0 overwrote it")

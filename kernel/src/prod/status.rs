@@ -138,61 +138,37 @@ pub(super) fn splash_failed(name: &str) {
     }
 }
 
-/// The failed step's mark over the status screen, when the splash named one.
-#[cfg(not(feature = "blk"))]
-fn mark_failed(_: &mut impl lichen_gfx::Target) {}
-#[cfg(feature = "blk")]
-fn mark_failed(f: &mut impl lichen_gfx::Target) {
-    let s = state();
-    if s.fail_n != 0 {
-        lichen_gfx::render_failed(f, core::str::from_utf8(&s.fail[..s.fail_n as usize]).unwrap_or("?"));
-    }
-}
-
-fn status(s: &State) -> Status<'static> {
-    let m = crate::reaper::mem();
-    Status {
-        build: super::BUILD_ID,
-        boot: s.boot,
-        cpu_mhz: s.cpu_mhz,
-        psram_bytes: s.psram_bytes,
-        app_mem: s.psram_bytes.map(|_| (m.blocks as u32, m.bytes as u32)),
-        apps: Some((crate::reaper::running() as u32, s.started)),
-        fps_x100: super::display::boot_fps_x100(),
-        // No runtime frame counter on the trunk (no IRQ; the progress register is bench-owed).
-        frames: None,
-        // review-696-d1 L1: the stage's RWDT record keeps an older epc word, so its core and pc are reported as 0
-        crash: s.crash.map(|r| Crash {
-            kind: r.kind_name(),
-            core: if r.by_stage() { 0 } else { r.core },
-            code: r.code,
-            epc: if r.by_stage() { 0 } else { r.epc },
-            count: r.count,
-        }),
-        uptime_ms: now_ms(),
-    }
-}
-
 /// The status screen drawn whole into `fb` and written back (the diagnostics frame when gfx failed for good, #790);
 /// false when it could not be drawn. Leaves the live screen's own state alone.
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
 pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
-    let s = state();
-    let st = status(s);
-    let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
-    lichen_gfx::render_screen(&mut f, &st);
-    mark_failed(&mut f);
-    if !f.commit() {
-        return false;
-    }
-    // the cells now match what is drawn, so the live screen goes on from this frame
-    *shown() = lichen_gfx::fields(&st);
-    if s.phase != Phase::Off {
-        s.phase = Phase::Live;
-        let _ = s.refresh.due(now_ms());
-    }
-    true
+    draw(WHOLE, fb).unwrap_or_else(|_| {
+        unavailable();
+        false
+    })
 }
+
+/// The cold code is not there (the boot's `kcold:` line says why): say once that the screen is lost with it. The
+/// display keeps its last frame and the console goes on.
+fn unavailable() {
+    let s = state();
+    if s.phase != Phase::Off {
+        s.phase = Phase::Off;
+        kprintln!("kernel: status screen unavailable (no cold code); the display keeps its last frame");
+    }
+}
+
+/// The drawing is cold code (#852): before gfx takes the display, a few cells a second; after gfx failed, one whole
+/// frame. Without the cold blob (a refused install) there is no status screen (`unavailable`).
+const ROUND: u32 = 0;
+const WHOLE: u32 = 1;
+crate::kcold_fn!(14, __kcold_entry_14, draw(op: u32, fb: &mut hw::dma::ScanoutBuf) -> bool {
+    if op == ROUND {
+        cold::step(state(), fb);
+        return true;
+    }
+    cold::whole(fb)
+});
 
 /// From `serve`, every round.
 pub(super) fn poll() {
@@ -209,54 +185,119 @@ pub(super) fn poll() {
     // gfx owns the display once it asked for a back buffer; the kernel draws again, into the buffer on the glass, after
     // gfx failed (#790)
     if let Some(front) = crate::ipc::serve::kernel_screen() {
-        super::display::with_front(front, |fb| step(s, fb));
+        super::display::with_front(front, |fb| {
+            if draw(ROUND, fb).is_err() {
+                unavailable();
+            }
+        });
     }
 }
 
-/// One round with the display running.
-fn step(s: &mut State, fb: &mut hw::dma::ScanoutBuf) {
-    let now = now_ms();
-    if s.phase == Phase::Wait {
-        if s.show_ms != 0 && now >= s.show_ms {
-            full(s, fb, now);
+/// The drawing and its formatting: KCOLD in a kcold image (kernel/build.rs, a module named `cold`), reached only
+/// through `draw`.
+mod cold {
+    use super::*;
+
+    /// The failed step's mark over the status screen, when the splash named one.
+    #[cfg(not(feature = "blk"))]
+    fn mark_failed(_: &mut impl lichen_gfx::Target) {}
+    #[cfg(feature = "blk")]
+    fn mark_failed(f: &mut impl lichen_gfx::Target) {
+        let s = state();
+        if s.fail_n != 0 {
+            lichen_gfx::render_failed(f, core::str::from_utf8(&s.fail[..s.fail_n as usize]).unwrap_or("?"));
         }
-        return;
     }
-    if s.refresh.due(now) {
-        let f = lichen_gfx::fields(&status(s));
-        s.refresh.changed(shown(), &f);
-        *shown() = f;
-    }
-    if let Some(i) = s.refresh.next_cell() {
-        cell(s, fb, i);
-    }
-}
 
-fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
-    let t0 = crate::timebase::now_us();
-    let st = status(s);
-    let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
-    lichen_gfx::render_screen(&mut f, &st);
-    mark_failed(&mut f);
-    if !f.commit() {
-        return off(s, "write-back failed");
+    fn status(s: &State) -> Status<'static> {
+        let m = crate::reaper::mem();
+        Status {
+            build: crate::prod::BUILD_ID,
+            boot: s.boot,
+            cpu_mhz: s.cpu_mhz,
+            psram_bytes: s.psram_bytes,
+            app_mem: s.psram_bytes.map(|_| (m.blocks as u32, m.bytes as u32)),
+            apps: Some((crate::reaper::running() as u32, s.started)),
+            fps_x100: crate::prod::display::boot_fps_x100(),
+            // No runtime frame counter on the trunk (no IRQ; the progress register is bench-owed).
+            frames: None,
+            // review-696-d1 L1: the stage's RWDT record keeps an older epc word, so its core and pc are reported as 0
+            crash: s.crash.map(|r| Crash {
+                kind: r.kind_name(),
+                core: if r.by_stage() { 0 } else { r.core },
+                code: r.code,
+                epc: if r.by_stage() { 0 } else { r.epc },
+                count: r.count,
+            }),
+            uptime_ms: now_ms(),
+        }
     }
-    *shown() = lichen_gfx::fields(&st);
-    s.phase = Phase::Live;
-    let _ = s.refresh.due(now);
-    kprintln!("kernel: status screen up, drawn and written back in {} us", crate::timebase::now_us() - t0);
-}
 
-/// Draw cell `i`; the guard writes its rows back.
-fn cell(s: &mut State, fb: &mut hw::dma::ScanoutBuf, i: usize) {
-    let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
-    lichen_gfx::render_field(&mut f, i, &shown()[i]);
-    if !f.commit() {
-        off(s, "write-back failed");
+    /// One round with the display running.
+    pub(super) fn step(s: &mut State, fb: &mut hw::dma::ScanoutBuf) {
+        let now = now_ms();
+        if s.phase == Phase::Wait {
+            if s.show_ms != 0 && now >= s.show_ms {
+                full(s, fb, now);
+            }
+            return;
+        }
+        if s.refresh.due(now) {
+            let f = lichen_gfx::fields(&status(s));
+            s.refresh.changed(shown(), &f);
+            *shown() = f;
+        }
+        if let Some(i) = s.refresh.next_cell() {
+            cell(s, fb, i);
+        }
     }
-}
 
-fn off(s: &mut State, why: &str) {
-    s.phase = Phase::Off;
-    kprintln!("kernel: status screen stopped ({why}); the display keeps its last frame");
+    fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
+        let t0 = crate::timebase::now_us();
+        let st = status(s);
+        let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
+        lichen_gfx::render_screen(&mut f, &st);
+        mark_failed(&mut f);
+        if !f.commit() {
+            return off(s, "write-back failed");
+        }
+        *shown() = lichen_gfx::fields(&st);
+        s.phase = Phase::Live;
+        let _ = s.refresh.due(now);
+        kprintln!("kernel: status screen up, drawn and written back in {} us", crate::timebase::now_us() - t0);
+    }
+
+    /// Draw cell `i`; the guard writes its rows back.
+    fn cell(s: &mut State, fb: &mut hw::dma::ScanoutBuf, i: usize) {
+        let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
+        lichen_gfx::render_field(&mut f, i, &shown()[i]);
+        if !f.commit() {
+            off(s, "write-back failed");
+        }
+    }
+
+    fn off(s: &mut State, why: &str) {
+        s.phase = Phase::Off;
+        kprintln!("kernel: status screen stopped ({why}); the display keeps its last frame");
+    }
+
+    /// The status screen drawn whole into `fb` and written back (the diagnostics frame when gfx failed for good, #790);
+    /// false when it could not be drawn. Leaves the live screen's own state alone.
+    pub(super) fn whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
+        let s = state();
+        let st = status(s);
+        let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
+        lichen_gfx::render_screen(&mut f, &st);
+        mark_failed(&mut f);
+        if !f.commit() {
+            return false;
+        }
+        // the cells now match what is drawn, so the live screen goes on from this frame
+        *shown() = lichen_gfx::fields(&st);
+        if s.phase != Phase::Off {
+            s.phase = Phase::Live;
+            let _ = s.refresh.due(now_ms());
+        }
+        true
+    }
 }

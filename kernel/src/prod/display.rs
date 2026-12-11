@@ -125,148 +125,382 @@ pub(super) fn boot_fps_x100() -> Option<u32> {
     unsafe { *BOOT_FPS.get() }
 }
 
-/// A word in the region's slack after the frame (never scanned out): written, written back and read through the
-/// uncached alias, it shows the write-back reaches PSRAM.
-const FB_MARK: u32 = 0x4C49_4348;
-
-/// Claim both framebuffers (PSRAM must be up: with it down the window may be unmapped and a store would fault).
-fn claim() -> Option<[ScanoutBuf; 2]> {
-    if !crate::psram::is_up() {
-        kcheck!("disp.fb", Fail, "PSRAM is not up: no framebuffer");
-        return None;
-    }
-    match crate::dma::scanout() {
-        Some(Ok(fb)) => Some(fb),
-        Some(Err(e)) => {
-            kcheck!("disp.fb", Fail, "the map refused the framebuffer: {e:?}");
-            None
-        }
-        None => {
-            kcheck!("disp.fb", Fail, "framebuffer already claimed or not on core 0");
-            None
-        }
-    }
-}
-
-/// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the
-/// slack and write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be
-/// drawn.
-fn paint(fb: &mut ScanoutBuf) -> Result<(), &'static str> {
-    {
-        // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), PSRAM is up (`claim`), and
-        // no DMA reads it yet; the whole region is written back below.
-        let w = unsafe { fb.region_words() };
-        w.fill(0);
-        if let Some(last) = w.last_mut() {
-            *last = FB_MARK;
-        }
-    }
-    // SAFETY: as above; the word view is gone. Written back below, before the DMA starts.
-    let (px, _) = unsafe { fb.draw_parts() };
-    lichen_gfx::render_first_light(px).ok_or("lichen-gfx refused the frame (Frame::new None)")?;
-    crate::dma::fb_writeback(fb, 0, fb.region_len()).map_err(|_| "write-back failed")
-}
-
-/// The pixels the read-back checks (lichen-gfx's, host-tested against its renderer).
-const PROBES: [(usize, usize, u32); 6] = lichen_gfx::FIRST_LIGHT_PROBES;
-
-/// The uncached read-back: the slack marker and `PROBES`; true when all match.
-fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
-    // SAFETY: PSRAM is up (`claim`); reads of the uncached alias inside the region (checked by the callee).
-    let rd = |off: usize| unsafe { fb.uncached_word(off as u32) }.unwrap_or(0);
-    let mark = rd(fb.region_len() as usize - 4);
-    let mut got = [0u32; PROBES.len()];
-    let mut ok = mark == FB_MARK;
-    for (i, (x, y, word)) in PROBES.iter().enumerate() {
-        got[i] = rd((y * lichen_gfx::WIDTH as usize + x) * 2);
-        ok &= got[i] == *word;
-    }
-    (ok, mark, got)
-}
-
-/// Claim, draw and check the framebuffer; the scan-out source if all of it held.
-fn framebuffer() -> Option<video::Source> {
-    let [mut fb, fb1] = claim()?;
-    if let Err(why) = paint(&mut fb) {
-        kcheck!("disp.fb", Fail, "{why}");
-        return None;
-    }
-    let (ok, mark, got) = verify(&fb);
-    kcheck!(
-        "disp.fb",
-        if ok { Pass } else { Fail },
-        "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 0000ffff)",
-        fb.addr(),
-        fb.phys(),
-        fb.len(),
-        fb.region_len(),
-        mark,
-        got
-    );
-    if !ok {
-        return None;
-    }
-    let src = ring(&mut fb)?;
-    // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
-    unsafe {
-        *FB.get() = Some(fb);
-        *FB1.get() = Some(fb1);
-    }
-    Some(src)
-}
-
-/// The double-buffer ring (#632, compositor image): FB0's slack holds the ring, every item on FB0; scan-out starts in
-/// list mode from it. The compositor flips by rewriting the ring (`ScanoutBuf::write_ring`).
-fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
-    let a = fb.addr();
-    // SAFETY: PSRAM is up (`claim`), the slack holds nothing but the ring, and no DMA reads the region yet.
-    unsafe { fb.write_ring(a) };
-    if crate::dma::fb_writeback(fb, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_err() {
-        kcheck!("disp.fb", Fail, "the scan-out ring was not written back");
-        return None;
-    }
-    Some(video::Source::ring(fb))
-}
-
-/// Bring the display path up as far as this stage goes. Never stops the kernel.
+/// Bring the display path up as far as this stage goes. Never stops the kernel. The bring-up, the first-light frame and
+/// its drawing are cold code (#852): boot calls this after the KCOLD install. Without it (a refused install) the
+/// display stays off and the console carries on, as after any bring-up failure.
 pub fn up() {
     crate::c6::boot_release();
-    let Some(src) = framebuffer() else {
-        kcheck!("disp.state", Fail, "off (fb), DSI untouched");
-        kprintln!("kernel: display off (fb), console only");
+    if up_cold().is_err() {
+        kcheck!("disp.state", Fail, "off (no cold code), DSI untouched");
+        kprintln!("kernel: display off (no cold code), console only");
         platform::flush();
-        return;
-    };
-    let r = hw::dsi::up(&mut Board, src, &mut |e| {
-        row(&e);
-        platform::flush();
-    });
-    match r {
-        Ok(up) => {
-            // Running either way (the display stays up for the owner's eyes); FAIL when the tier-2 reading is not
-            // healthy, so the bench sees it in the verdict too.
-            // SAFETY: core 0 at boot, before the serve loop polls it.
-            unsafe { *WATCH.get() = Some((watch::Watch::new(up.saved_ldo), crate::timebase::now_us())) };
-            // SAFETY: as WATCH.
-            // No frame counted (BLOCK_TFR_DONE or a progress drop): no rate to show.
-            unsafe { *BOOT_FPS.get() = (up.scan.counted() > 0).then_some(up.scan.fps_x100() as u32) };
-            let v = if up.scan.healthy() { Pass } else { Fail };
-            let how = if up.scan.healthy() { "healthy" } else { "scan unhealthy, see disp.scan" };
-            kcheck!(
-                "disp.state",
-                v,
-                "scan-out running, display on, orientation + bars ({how}), stage 5, bring-up {} us",
-                up.took_us
-            );
-            #[cfg(feature = "display-bench")]
-            stop_bench(up.saved_ldo);
+    }
+}
+
+crate::kcold_fn!(15, __kcold_entry_15, up_cold() -> () { cold::up() });
+
+/// The bring-up (KCOLD in a kcold image: kernel/build.rs, a module named `cold`), reached only through `up_cold`.
+mod cold {
+    use super::*;
+
+    /// A word in the region's slack after the frame (never scanned out): written, written back and read through the
+    /// uncached alias, it shows the write-back reaches PSRAM.
+    const FB_MARK: u32 = 0x4C49_4348;
+
+    /// Claim both framebuffers (PSRAM must be up: with it down the window may be unmapped and a store would fault).
+    fn claim() -> Option<[ScanoutBuf; 2]> {
+        if !crate::psram::is_up() {
+            kcheck!("disp.fb", Fail, "PSRAM is not up: no framebuffer");
+            return None;
         }
-        Err(f) => {
-            kcheck!("disp.state", Fail, "off ({}) value={:#010x} waited={} us", f.step.name(), f.value, f.waited_us);
-            kprintln!("kernel: display off ({}), console only", f.step.name());
+        match crate::dma::scanout() {
+            Some(Ok(fb)) => Some(fb),
+            Some(Err(e)) => {
+                kcheck!("disp.fb", Fail, "the map refused the framebuffer: {e:?}");
+                None
+            }
+            None => {
+                kcheck!("disp.fb", Fail, "framebuffer already claimed or not on core 0");
+                None
+            }
         }
     }
-    platform::flush();
+
+    /// Clear the region, draw the orientation pattern with the colour-bar band across it (`render_first_light`), mark the
+    /// slack and write it all back before any DMA reads it (display-spec 6a, step 6). Err: why the frame could not be
+    /// drawn.
+    fn paint(fb: &mut ScanoutBuf) -> Result<(), &'static str> {
+        {
+            // SAFETY: the ScanoutBuf is the kernel's reserved PSRAM region (#684 DISPLAY_FB), PSRAM is up (`claim`), and
+            // no DMA reads it yet; the whole region is written back below.
+            let w = unsafe { fb.region_words() };
+            w.fill(0);
+            if let Some(last) = w.last_mut() {
+                *last = FB_MARK;
+            }
+        }
+        // SAFETY: as above; the word view is gone. Written back below, before the DMA starts.
+        let (px, _) = unsafe { fb.draw_parts() };
+        lichen_gfx::render_first_light(px).ok_or("lichen-gfx refused the frame (Frame::new None)")?;
+        crate::dma::fb_writeback(fb, 0, fb.region_len()).map_err(|_| "write-back failed")
+    }
+
+    /// The pixels the read-back checks (lichen-gfx's, host-tested against its renderer).
+    const PROBES: [(usize, usize, u32); 6] = lichen_gfx::FIRST_LIGHT_PROBES;
+
+    /// The uncached read-back: the slack marker and `PROBES`; true when all match.
+    fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
+        // SAFETY: PSRAM is up (`claim`); reads of the uncached alias inside the region (checked by the callee).
+        let rd = |off: usize| unsafe { fb.uncached_word(off as u32) }.unwrap_or(0);
+        let mark = rd(fb.region_len() as usize - 4);
+        let mut got = [0u32; PROBES.len()];
+        let mut ok = mark == FB_MARK;
+        for (i, (x, y, word)) in PROBES.iter().enumerate() {
+            got[i] = rd((y * lichen_gfx::WIDTH as usize + x) * 2);
+            ok &= got[i] == *word;
+        }
+        (ok, mark, got)
+    }
+
+    /// Claim, draw and check the framebuffer; the scan-out source if all of it held.
+    fn framebuffer() -> Option<video::Source> {
+        let [mut fb, fb1] = claim()?;
+        if let Err(why) = paint(&mut fb) {
+            kcheck!("disp.fb", Fail, "{why}");
+            return None;
+        }
+        let (ok, mark, got) = verify(&fb);
+        kcheck!(
+            "disp.fb",
+            if ok { Pass } else { Fail },
+            "addr={:#010x} phys={:#x} frame={} region={} orientation + bars, uncached mark={:#010x} probes={:08x?} (want f800f800 ffe0ffe0 ffffffff f800f800 00000000 0000ffff)",
+            fb.addr(),
+            fb.phys(),
+            fb.len(),
+            fb.region_len(),
+            mark,
+            got
+        );
+        if !ok {
+            return None;
+        }
+        let src = ring(&mut fb)?;
+        // SAFETY: core 0 at boot, the only access to FB and FB1 so far.
+        unsafe {
+            *FB.get() = Some(fb);
+            *FB1.get() = Some(fb1);
+        }
+        Some(src)
+    }
+
+    /// The double-buffer ring (#632, compositor image): FB0's slack holds the ring, every item on FB0; scan-out starts in
+    /// list mode from it. The compositor flips by rewriting the ring (`ScanoutBuf::write_ring`).
+    fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
+        let a = fb.addr();
+        // SAFETY: PSRAM is up (`claim`), the slack holds nothing but the ring, and no DMA reads the region yet.
+        unsafe { fb.write_ring(a) };
+        if crate::dma::fb_writeback(fb, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_err() {
+            kcheck!("disp.fb", Fail, "the scan-out ring was not written back");
+            return None;
+        }
+        Some(video::Source::ring(fb))
+    }
+
+    /// Bring the display path up as far as this stage goes. Never stops the kernel.
+    pub(super) fn up() {
+        let Some(src) = framebuffer() else {
+            kcheck!("disp.state", Fail, "off (fb), DSI untouched");
+            kprintln!("kernel: display off (fb), console only");
+            platform::flush();
+            return;
+        };
+        let r = hw::dsi::up(&mut Board, src, &mut |e| {
+            row(&e);
+            platform::flush();
+        });
+        match r {
+            Ok(up) => {
+                // Running either way (the display stays up for the owner's eyes); FAIL when the tier-2 reading is not
+                // healthy, so the bench sees it in the verdict too.
+                // SAFETY: core 0 at boot, before the serve loop polls it.
+                unsafe { *WATCH.get() = Some((watch::Watch::new(up.saved_ldo), crate::timebase::now_us())) };
+                // SAFETY: as WATCH.
+                // No frame counted (BLOCK_TFR_DONE or a progress drop): no rate to show.
+                unsafe { *BOOT_FPS.get() = (up.scan.counted() > 0).then_some(up.scan.fps_x100() as u32) };
+                let v = if up.scan.healthy() { Pass } else { Fail };
+                let how = if up.scan.healthy() { "healthy" } else { "scan unhealthy, see disp.scan" };
+                kcheck!(
+                    "disp.state",
+                    v,
+                    "scan-out running, display on, orientation + bars ({how}), stage 5, bring-up {} us",
+                    up.took_us
+                );
+                #[cfg(feature = "display-bench")]
+                stop_bench(up.saved_ldo);
+            }
+            Err(f) => {
+                kcheck!(
+                    "disp.state",
+                    Fail,
+                    "off ({}) value={:#010x} waited={} us",
+                    f.step.name(),
+                    f.value,
+                    f.waited_us
+                );
+                kprintln!("kernel: display off ({}), console only", f.step.name());
+            }
+        }
+        platform::flush();
+    }
+
+    /// Row ids for the panel commands stage 2 sends.
+    fn cmd_id(cmd: u8, write: bool) -> &'static str {
+        match (cmd, write) {
+            (0x04, false) => "disp.id.rddid",
+            (0xDA, false) => "disp.id.rdid1",
+            (0xDB, false) => "disp.id.rdid2",
+            (0xDC, false) => "disp.id.rdid3",
+            (0x0A, false) => "disp.pm",
+            (0x0C, false) => "disp.rb.colmod",
+            (0x0B, false) => "disp.rb.madctl",
+            (0x3A, true) => "disp.wr.colmod",
+            (0x36, true) => "disp.wr.madctl",
+            (0x2A, true) => "disp.wr.caset",
+            (_, false) => "disp.rd",
+            (_, true) => "disp.wr",
+        }
+    }
+
+    /// A read is evidence, never a failure (display-spec 4): INFO, except a readback that shows its write took.
+    fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
+        let id = cmd_id(cmd, false);
+        match r {
+            Ok(r) => {
+                // RDDCOLMOD: bits 6:4 the DPI format, 101 = 16 bpp; the ST7703 answers 0x50 to COLMOD 0x55 (bench
+                // 2026-12-03: it keeps no DBI format over DSI video), so only the DPI field is judged.
+                let first = r.bytes[..r.n].first().copied();
+                let ok = match cmd {
+                    0x0C => first.is_some_and(hw::dsi::dcs::colmod_is_rgb565),
+                    0x0B => first == Some(0x00),
+                    _ => false,
+                };
+                let v = if ok { Pass } else { Info };
+                kcheck!(
+                    id,
+                    v,
+                    "{:#04x} -> {:02x?} in {} us st0={:#x} st1={:#x} stale={} extra={}",
+                    cmd,
+                    &r.bytes[..r.n],
+                    r.us,
+                    r.errs.st0,
+                    r.errs.st1,
+                    r.stale,
+                    r.extra
+                )
+            }
+            Err(f) => kcheck!(
+                id,
+                Info,
+                "{:#04x} no answer ({}) in {} us status={:#x} st0={:#x} st1={:#x} stale={}",
+                cmd,
+                if f.fifo {
+                    "fifo full"
+                } else if f.lp_rx_timeout {
+                    "lp rx timeout"
+                } else {
+                    "timebox"
+                },
+                f.us,
+                f.status,
+                f.errs.st0,
+                f.errs.st1,
+                f.stale
+            ),
+        }
+    }
+
+    fn row(e: &Event) {
+        match *e {
+            Event::Ldo(l) => kcheck!(
+                "disp.ldo",
+                Pass,
+                "vo3 2500 mV blk={} k={:#04x} vos={:#04x} c={:#04x} dref={} mul={} ldo={:#010x}->{:#010x} ana={:#010x}->{:#010x}",
+                l.efuse.blk_version,
+                l.efuse.k,
+                l.efuse.vos,
+                l.efuse.c,
+                l.dref,
+                l.mul,
+                l.before.0,
+                l.after.0,
+                l.before.1,
+                l.after.1
+            ),
+            Event::Spll => kcheck!("disp.spll", Info, "imm_hp_ck_power <- 0x11000000, 0x00040000 (write-trigger; lock is the proof)"),
+            Event::Clk(c) => kcheck!(
+                "disp.clk",
+                Pass,
+                "ref1={:#010x} ref2={:#010x} peri02={:#010x} peri03={:#010x} (240m on, 20m on div 23, dphy src f20m, dpi f240m/5 on)",
+                c.ref_clk_ctrl1,
+                c.ref_clk_ctrl2,
+                c.peri_clk_ctrl02,
+                c.peri_clk_ctrl03
+            ),
+            Event::Id(i) => {
+                let known = hw::dsi::regs::VERSIONS_KNOWN.contains(&i.version)
+                    && i.brg_dma_req_cfg & hw::dsi::regs::BRG_BURST_LEN == hw::dsi::regs::BRG_BURST_LEN_RESET;
+                let v = if known { Pass } else { Info };
+                kcheck!("disp.dsi.id", v, "version={:#010x} brg_dma_req_cfg={:#010x}", i.version, i.brg_dma_req_cfg)
+            }
+            Event::Phy(p) => kcheck!(
+                "disp.phy",
+                Pass,
+                "pll m={} n={} hsfreq={:#04x} 1000 Mbps x2 phy_rstz={:#x} lock {} us stop {} us status={:#010x}",
+                p.pll.m,
+                p.pll.n,
+                p.pll.hsfreq,
+                p.phy_rstz,
+                p.lock_us,
+                p.stop_us,
+                p.status
+            ),
+            Event::Reset { released, took_us } => {
+                let v = if released { Pass } else { Fail };
+                kcheck!("disp.rst", v, "gpio17 pulse 5/10/120 ms, reads {} after, {} us", if released { 0 } else { 1 }, took_us)
+            }
+            Event::Host(w) => kcheck!(
+                "disp.host",
+                Pass,
+                "mode={:#x} lpclk={:#x} tmr={:#010x} tmr_lpclk={:#010x} pckhdl={:#x} clkmgr={:#06x} to_cnt={:#x} rd_time={} if={:#06x} cmd_mode={:#010x}",
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                w[4],
+                w[5],
+                w[6],
+                w[7],
+                w[8],
+                w[9]
+            ),
+            Event::Read(cmd, ref r) => read_row(cmd, r),
+            Event::Write(cmd, n, s) => {
+                let v = if s.errs.st0 == 0 && s.errs.st1 == 0 { Pass } else { Info };
+                kcheck!(cmd_id(cmd, true), v, "{:#04x} {} params in {} us st0={:#x} st1={:#x}", cmd, n, s.us, s.errs.st0, s.errs.st1)
+            }
+            Event::Init(r) => {
+                let v = if r.errs.st0 == 0 && r.errs.st1 == 0 { Pass } else { Info };
+                kcheck!(
+                    "disp.init",
+                    v,
+                    "madctl 00, colmod 55, bono table to sleep out (display on waits for video): {} cmds in {} us (slowest {} us) st0={:#x} st1={:#x}",
+                    r.cmds,
+                    r.us,
+                    r.max_us,
+                    r.errs.st0,
+                    r.errs.st1
+                )
+            }
+            Event::PowerMode(ref r) => match r {
+                Ok(r) => {
+                    let pm = r.bytes[..r.n].first().copied();
+                    let v = if pm == Some(hw::dsi::panel::PM_AFTER_INIT) { Pass } else { Info };
+                    kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 98) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
+                }
+                Err(f) => kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout),
+            },
+            Event::Video(v) => kcheck!(
+                "disp.dma",
+                if v.sar_ok { Pass } else { Fail },
+                "{} sar={:#010x} dar={:#010x} block_ts={} ctl={:#010x}/{:#010x} cfg={:#x}/{:#010x} chen={:#x} mode={} dpi_misc={:#x}",
+                // List mode (#632) loads SAR, DAR, BLOCK_TS and CTL from the ring at the enable: zero here is expected.
+                if v.cfg.0 & 0xF == video::CFG0_LIST { "list (registers from the ring)" } else { "reload" },
+                v.sar,
+                v.dar,
+                v.block_ts,
+                v.ctl.0,
+                v.ctl.1,
+                v.cfg.0,
+                v.cfg.1,
+                v.chen,
+                v.mode_cfg,
+                v.dpi_misc
+            ),
+            Event::DisplayOn(r) => {
+                let v = if r.errs.st0 == 0 && r.errs.st1 == 0 { Pass } else { Info };
+                kcheck!("disp.on", v, "0x29 in video mode in {} us st0={:#x} st1={:#x}", r.us, r.errs.st0, r.errs.st1)
+            }
+            Event::Scan(s) => {
+                let fps = s.fps_x100();
+                kcheck!(
+                    "disp.scan",
+                    if s.healthy() { Pass } else { Fail },
+                    "fps={}.{:02} blocks={} wraps={} in {} us changes={} last={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
+                    fps / 100,
+                    fps % 100,
+                    s.blocks,
+                    s.frames,
+                    s.window_us,
+                    s.changes,
+                    s.last,
+                    s.fifo_changes,
+                    s.max_gap_us,
+                    s.underrun as u8,
+                    s.start_underrun as u8,
+                    s.dsi_st1,
+                    s.start_dsi_st1,
+                    s.dma_st,
+                    s.dma_common,
+                    s.fifo_depth
+                )
+            }
+            Event::Unwound(s, stop) => match stop {
+                Some(st) if !st.stopped() => kcheck!("disp.unwind", Fail, "{}: {}", s.name(), StopText(&st)),
+                Some(st) => kcheck!("disp.unwind", Info, "{} and everything before it undone, {}", s.name(), StopText(&st)),
+                None => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
+            },
+        }
+    }
 }
 
 /// From core 0's serve loop (and the gfx-bench hammer pass at boot, #701): every `watch::PERIOD_US`, sample the
@@ -327,215 +561,6 @@ pub fn poll() {
 
 /// The watch sample after which a healthy display prints its one `disp.health` row (20 x 500 ms = 10 s).
 const HEALTH_ROW_AT: u32 = 20;
-
-/// Row ids for the panel commands stage 2 sends.
-fn cmd_id(cmd: u8, write: bool) -> &'static str {
-    match (cmd, write) {
-        (0x04, false) => "disp.id.rddid",
-        (0xDA, false) => "disp.id.rdid1",
-        (0xDB, false) => "disp.id.rdid2",
-        (0xDC, false) => "disp.id.rdid3",
-        (0x0A, false) => "disp.pm",
-        (0x0C, false) => "disp.rb.colmod",
-        (0x0B, false) => "disp.rb.madctl",
-        (0x3A, true) => "disp.wr.colmod",
-        (0x36, true) => "disp.wr.madctl",
-        (0x2A, true) => "disp.wr.caset",
-        (_, false) => "disp.rd",
-        (_, true) => "disp.wr",
-    }
-}
-
-/// A read is evidence, never a failure (display-spec 4): INFO, except a readback that shows its write took.
-fn read_row(cmd: u8, r: &Result<hw::dsi::dcs::Read, hw::dsi::dcs::ReadFail>) {
-    let id = cmd_id(cmd, false);
-    match r {
-        Ok(r) => {
-            // RDDCOLMOD: bits 6:4 the DPI format, 101 = 16 bpp; the ST7703 answers 0x50 to COLMOD 0x55 (bench
-            // 2026-12-03: it keeps no DBI format over DSI video), so only the DPI field is judged.
-            let first = r.bytes[..r.n].first().copied();
-            let ok = match cmd {
-                0x0C => first.is_some_and(hw::dsi::dcs::colmod_is_rgb565),
-                0x0B => first == Some(0x00),
-                _ => false,
-            };
-            let v = if ok { Pass } else { Info };
-            kcheck!(
-                id,
-                v,
-                "{:#04x} -> {:02x?} in {} us st0={:#x} st1={:#x} stale={} extra={}",
-                cmd,
-                &r.bytes[..r.n],
-                r.us,
-                r.errs.st0,
-                r.errs.st1,
-                r.stale,
-                r.extra
-            )
-        }
-        Err(f) => kcheck!(
-            id,
-            Info,
-            "{:#04x} no answer ({}) in {} us status={:#x} st0={:#x} st1={:#x} stale={}",
-            cmd,
-            if f.fifo {
-                "fifo full"
-            } else if f.lp_rx_timeout {
-                "lp rx timeout"
-            } else {
-                "timebox"
-            },
-            f.us,
-            f.status,
-            f.errs.st0,
-            f.errs.st1,
-            f.stale
-        ),
-    }
-}
-
-fn row(e: &Event) {
-    match *e {
-        Event::Ldo(l) => kcheck!(
-            "disp.ldo",
-            Pass,
-            "vo3 2500 mV blk={} k={:#04x} vos={:#04x} c={:#04x} dref={} mul={} ldo={:#010x}->{:#010x} ana={:#010x}->{:#010x}",
-            l.efuse.blk_version,
-            l.efuse.k,
-            l.efuse.vos,
-            l.efuse.c,
-            l.dref,
-            l.mul,
-            l.before.0,
-            l.after.0,
-            l.before.1,
-            l.after.1
-        ),
-        Event::Spll => kcheck!("disp.spll", Info, "imm_hp_ck_power <- 0x11000000, 0x00040000 (write-trigger; lock is the proof)"),
-        Event::Clk(c) => kcheck!(
-            "disp.clk",
-            Pass,
-            "ref1={:#010x} ref2={:#010x} peri02={:#010x} peri03={:#010x} (240m on, 20m on div 23, dphy src f20m, dpi f240m/5 on)",
-            c.ref_clk_ctrl1,
-            c.ref_clk_ctrl2,
-            c.peri_clk_ctrl02,
-            c.peri_clk_ctrl03
-        ),
-        Event::Id(i) => {
-            let known = hw::dsi::regs::VERSIONS_KNOWN.contains(&i.version)
-                && i.brg_dma_req_cfg & hw::dsi::regs::BRG_BURST_LEN == hw::dsi::regs::BRG_BURST_LEN_RESET;
-            let v = if known { Pass } else { Info };
-            kcheck!("disp.dsi.id", v, "version={:#010x} brg_dma_req_cfg={:#010x}", i.version, i.brg_dma_req_cfg)
-        }
-        Event::Phy(p) => kcheck!(
-            "disp.phy",
-            Pass,
-            "pll m={} n={} hsfreq={:#04x} 1000 Mbps x2 phy_rstz={:#x} lock {} us stop {} us status={:#010x}",
-            p.pll.m,
-            p.pll.n,
-            p.pll.hsfreq,
-            p.phy_rstz,
-            p.lock_us,
-            p.stop_us,
-            p.status
-        ),
-        Event::Reset { released, took_us } => {
-            let v = if released { Pass } else { Fail };
-            kcheck!("disp.rst", v, "gpio17 pulse 5/10/120 ms, reads {} after, {} us", if released { 0 } else { 1 }, took_us)
-        }
-        Event::Host(w) => kcheck!(
-            "disp.host",
-            Pass,
-            "mode={:#x} lpclk={:#x} tmr={:#010x} tmr_lpclk={:#010x} pckhdl={:#x} clkmgr={:#06x} to_cnt={:#x} rd_time={} if={:#06x} cmd_mode={:#010x}",
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            w[4],
-            w[5],
-            w[6],
-            w[7],
-            w[8],
-            w[9]
-        ),
-        Event::Read(cmd, ref r) => read_row(cmd, r),
-        Event::Write(cmd, n, s) => {
-            let v = if s.errs.st0 == 0 && s.errs.st1 == 0 { Pass } else { Info };
-            kcheck!(cmd_id(cmd, true), v, "{:#04x} {} params in {} us st0={:#x} st1={:#x}", cmd, n, s.us, s.errs.st0, s.errs.st1)
-        }
-        Event::Init(r) => {
-            let v = if r.errs.st0 == 0 && r.errs.st1 == 0 { Pass } else { Info };
-            kcheck!(
-                "disp.init",
-                v,
-                "madctl 00, colmod 55, bono table to sleep out (display on waits for video): {} cmds in {} us (slowest {} us) st0={:#x} st1={:#x}",
-                r.cmds,
-                r.us,
-                r.max_us,
-                r.errs.st0,
-                r.errs.st1
-            )
-        }
-        Event::PowerMode(ref r) => match r {
-            Ok(r) => {
-                let pm = r.bytes[..r.n].first().copied();
-                let v = if pm == Some(hw::dsi::panel::PM_AFTER_INIT) { Pass } else { Info };
-                kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 98) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
-            }
-            Err(f) => kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout),
-        },
-        Event::Video(v) => kcheck!(
-            "disp.dma",
-            if v.sar_ok { Pass } else { Fail },
-            "{} sar={:#010x} dar={:#010x} block_ts={} ctl={:#010x}/{:#010x} cfg={:#x}/{:#010x} chen={:#x} mode={} dpi_misc={:#x}",
-            // List mode (#632) loads SAR, DAR, BLOCK_TS and CTL from the ring at the enable: zero here is expected.
-            if v.cfg.0 & 0xF == video::CFG0_LIST { "list (registers from the ring)" } else { "reload" },
-            v.sar,
-            v.dar,
-            v.block_ts,
-            v.ctl.0,
-            v.ctl.1,
-            v.cfg.0,
-            v.cfg.1,
-            v.chen,
-            v.mode_cfg,
-            v.dpi_misc
-        ),
-        Event::DisplayOn(r) => {
-            let v = if r.errs.st0 == 0 && r.errs.st1 == 0 { Pass } else { Info };
-            kcheck!("disp.on", v, "0x29 in video mode in {} us st0={:#x} st1={:#x}", r.us, r.errs.st0, r.errs.st1)
-        }
-        Event::Scan(s) => {
-            let fps = s.fps_x100();
-            kcheck!(
-                "disp.scan",
-                if s.healthy() { Pass } else { Fail },
-                "fps={}.{:02} blocks={} wraps={} in {} us changes={} last={} fifo_changes={} max_gap={} us underrun={} (start {}) dsi_st1={:#x} (start {:#x}) dma_st={:#x} common={:#x} fifo={}",
-                fps / 100,
-                fps % 100,
-                s.blocks,
-                s.frames,
-                s.window_us,
-                s.changes,
-                s.last,
-                s.fifo_changes,
-                s.max_gap_us,
-                s.underrun as u8,
-                s.start_underrun as u8,
-                s.dsi_st1,
-                s.start_dsi_st1,
-                s.dma_st,
-                s.dma_common,
-                s.fifo_depth
-            )
-        }
-        Event::Unwound(s, stop) => match stop {
-            Some(st) if !st.stopped() => kcheck!("disp.unwind", Fail, "{}: {}", s.name(), StopText(&st)),
-            Some(st) => kcheck!("disp.unwind", Info, "{} and everything before it undone, {}", s.name(), StopText(&st)),
-            None => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
-        },
-    }
-}
 
 /// A channel stop for a row: how it stopped, `chen0` after it, and what each escalation step took.
 struct StopText<'a>(&'a video::Stop);

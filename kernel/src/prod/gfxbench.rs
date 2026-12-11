@@ -7,7 +7,8 @@
 //!
 //! - PSRAM bandwidth (`bw`): #648's loops (4 MB sequential read, write with its write-back, copy) over a kernel-owned
 //!   8 MB data block, at three points: `idle` (before the display: no scan-out, core 1 not started), `scan` (scan-out
-//!   running, core 1 not started) and `apps` (scan-out plus prod's resident apps on core 1, from the serve loop).
+//!   running; since #852 core 1 is up and idle in its mailbox loop, as the display comes up after the KCOLD install)
+//!   and `apps` (scan-out plus prod's resident apps on core 1, from the serve loop).
 //!   The resident workers spin on a small canary block (cache-resident, little PSRAM traffic), so `apps` is not "under
 //!   app load"; the PSRAM-heavy core 1 load review-689 L6 asked for is `gfxhammer`'s pass (#701 A).
 //! - Rendering (`poll`, from core 0's serve loop in place of the status screen until it is done): `N` frames of each

@@ -1,34 +1,18 @@
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let plat = if std::env::var("CARGO_FEATURE_ESP32P4").is_ok() { "esp32p4" } else { "qemu-virt" };
-    // #630: prod (the `blk` feature) links the SD card driver and the service as cold code. The base link
-    // script is used as it is, except that these input-section globs are added to the cold section's rule: every function
-    // whose path names the SD host (`sdmmc`), the card (`sdcard`), the service (`blksvc`) or the kernel's glue module
-    // (`prod::blkdrv`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
-    // in prod/blk.rs (tools/check_image.py refuses any other call into KCOLD). #794: the C6 link the same way, and its 1 KiB
-    // CRC table, which only that cold code reads. #734: the C6 manager (`c6::mgr`), its ROM session (`c6::link`,
-    // kcore `c6rom`, `c6mgr`) and the boot-core parts only it uses (`c6img`, `md5`, `c6man`, `c6sel`). #841: the proc service (`kcore::procsvc`) is
-    // cold the same way, through prod/plaunch.rs.
-    let cold_blk = plat == "esp32p4"
-        && std::env::var("CARGO_FEATURE_BLK").is_ok()
-        && ["TEST_APPS", "C6_DEV", "C6_LINK_BENCH", "COMPOSITOR_BENCH"]
-            .iter()
-            .all(|f| std::env::var(format!("CARGO_FEATURE_{f}")).is_err());
-    let script = if cold_blk {
+    // KCOLD (#793): the base link script is used as it is, except that `cold_globs`' input-section globs are added to the
+    // cold section's rule.
+    let globs = cold_globs(plat);
+    let script = if globs.is_empty() {
+        format!("{dir}/link-{plat}.ld")
+    } else {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let mut globs = String::from("*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*4prod6jobcmd* .text.*12lichen_kcore3elf4load* .text.*12lichen_kcore3elf5loads* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd* .text.*6sdhost* .text.*2c64wire* .text.*2c68prodlink* .text.*2c63mgr* .text.*2c64link* .text.*c6rom* .text.*c6mgr* .text.*9boot_core5c6img* .text.*9boot_core3md5* .text.*9boot_core5c6man* .text.*9boot_core5c6sel* .text.*9boot_core9bootstate9slot_good* .text.*esp32p44uart2u1* .text.*16lichen_link_host* .text.*11lichen_link* .text.*esp32p44sdio* .rodata.*11lichen_link*9CRC_TABLE*)");
-        // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
-        // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
-        if std::env::var("CARGO_FEATURE_SYS_DEV").is_ok() {
-            globs.push_str(" *(.text.*3msg6decode*3svc6system5Reply* .text.*3msg6encode*3svc6system7Request* .text.*3svc6system8get_time*)");
-        }
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
-        std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
+        std::fs::write(&out, base.replace(anchor, &format!("{anchor} *({})", globs.join(" ")))).unwrap();
         out.display().to_string()
-    } else {
-        format!("{dir}/link-{plat}.ld")
     };
     println!("cargo:rustc-link-arg=-T{script}");
     // #792: SHM objects are palloc blocks asked of core 0 on the P4. The health-bench, gfx-bench and c6-dev images (test apps
@@ -125,4 +109,68 @@ fn main() {
         println!("cargo:rerun-if-changed={p}");
         println!("cargo:rustc-env={v}={p}");
     }
+}
+
+/// The input-section globs the link script's cold rule takes, one group per tenant (#852: a table, so a lane adding
+/// a tenant edits its own lines). Empty: the base script is used as it is. A glob only places code; resident code
+/// reaches a cold function solely through a `kcold_fn!` entry (tools/check_image.py refuses a direct call into KCOLD),
+/// so a glob that catches a function some resident path calls fails the gate instead of the boot.
+fn cold_globs(plat: &str) -> Vec<&'static str> {
+    let has = |f: &str| std::env::var(format!("CARGO_FEATURE_{f}")).is_ok();
+    // Images whose own dev or bench code calls into what the groups below make cold (the C6 dev words, the link bench,
+    // the compositor bench, the test apps' harness): they keep it resident.
+    let direct = ["TEST_APPS", "C6_DEV", "C6_LINK_BENCH", "COMPOSITOR_BENCH"].iter().any(|f| has(f));
+    let mut g = Vec::new();
+    if plat != "esp32p4" || !has("KCOLD") {
+        return g;
+    }
+    // #852, the default home of new non-hot kernel code: every module named `cold`, at any depth (v0 mangling:
+    // `13lichen_kernel...4cold<len>...`), with what the kernel instantiates there. Its functions are called only from
+    // its file's `kcold_fn!` entry, so no image has a direct caller: the status screen's drawing (prod/status.rs,
+    // entry 14) and the display bring-up (prod/display.rs, entry 15, after the install).
+    g.push(".text.*13lichen_kernel*4cold[1-9]*");
+    // What those draw with, and the splash's drawing (entry 8): lichen-gfx `status`, `splash`, `patterns` (the
+    // first-light frame), `frame`, `text`, embedded-graphics, and the platform's DSI bring-up. The graphics benches
+    // draw with these from resident code. Inherent functions where a module also has trait impls (`NvNtCs<hash>_..`,
+    // v0): an impl's vtable sits in resident .rodata (`Field`'s `fmt::Write`), which check_image refuses (#829).
+    if !has("GFX_BENCH") && !has("COMPOSITOR_BENCH") {
+        g.extend([".text.*NvNtCs*_10lichen_gfx6status*", ".text.*NvNtCs*_10lichen_gfx6splash*"]);
+        g.extend([".text.*NvNtCs*_10lichen_gfx8patterns*", ".text.*10lichen_gfx5frame*", ".text.*10lichen_gfx4text*"]);
+        // By module path, never a bare crate name: a shared generic (`<&str as Display>::fmt`) carries the crate that
+        // instantiated it as a suffix, and resident formatting uses it (check_image refuses that, #852).
+        // `mono_font::mapping` stays: the fonts' statics hold its `GlyphMapping` vtable.
+        g.extend([".text.*17embedded_graphics10primitives*", ".text.*17embedded_graphics5image*"]);
+        g.extend([".text.*NvMNtCs*_17embedded_graphics9mono_font*", ".text.*NtCs*_22embedded_graphics_core*"]);
+        g.push(".text.*23lichen_platform_esp32p43dsi2up*");
+    }
+    if has("BLK") && !direct {
+        // #630: the SD host (`sdmmc`, `sdhost`), the card (`sdcard`), the service (`blksvc`, `svc::blk`) and the glue
+        // (`prod::blkdrv`), whoever instantiates them; entries in prod/blk.rs. #773: the entropy service and its driver.
+        g.extend([".text.*sdmmc*", ".text.*sdcard*", ".text.*blksvc*", ".text.*4prod6blkdrv*", ".text.*3svc3blk*"]);
+        g.extend([".text.*entropysvc*", ".text.*4prod10entropydrv*", ".text.*3svc7entropy*", ".text.*esp32p43rng*"]);
+        g.extend([".text.*lichen_abi4wipe*", ".text.*6sdhost*"]);
+        // #841: the proc service (`kcore::procsvc`), the launch and ELF load paths, the jobs; entry in prod/plaunch.rs.
+        g.extend([".text.*7procsvc*", ".text.*12lichen_kcore6launch*", ".text.*10lichen_abi3svc4proc*"]);
+        g.extend([".text.*4prod4jobs*", ".text.*4prod6jobcmd*", ".text.*12lichen_kcore3elf4load*"]);
+        g.extend([
+            ".text.*12lichen_kcore3elf5loads*",
+            ".text.*12lichen_kcore7ingress*",
+            ".text.*12lichen_kcore5fscmd*",
+        ]);
+        // #794: the C6 link, and its 1 KiB CRC table, which only that cold code reads; entry in c6/prodlink.rs.
+        g.extend([".text.*2c64wire*", ".text.*2c68prodlink*", ".text.*16lichen_link_host*", ".text.*11lichen_link*"]);
+        g.extend([".text.*esp32p44sdio*", ".rodata.*11lichen_link*9CRC_TABLE*"]);
+        // #734: the C6 manager (`c6::mgr`), its ROM session (`c6::link`, kcore `c6rom`, `c6mgr`) and the boot-core parts
+        // only it uses (`c6img`, `md5`, `c6man`, `c6sel`, `bootstate::slot_good`), and its UART.
+        g.extend([".text.*2c63mgr*", ".text.*2c64link*", ".text.*c6rom*", ".text.*c6mgr*", ".text.*9boot_core5c6img*"]);
+        g.extend([".text.*9boot_core3md5*", ".text.*9boot_core5c6man*", ".text.*9boot_core5c6sel*"]);
+        g.extend([".text.*9boot_core9bootstate9slot_good*", ".text.*esp32p44uart2u1*"]);
+        // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
+        // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
+        if has("SYS_DEV") {
+            g.extend([".text.*3msg6decode*3svc6system5Reply*", ".text.*3msg6encode*3svc6system7Request*"]);
+            g.push(".text.*3svc6system8get_time*");
+        }
+    }
+    g
 }

@@ -29,7 +29,11 @@ macro_rules! kcold_fn {
             #[used]
             static KEEP: extern "C" fn($($t),*) -> $r = $sym;
         };
+        // #852: out of line under a fixed name, so tools/stack_depth.py charges entry $id's stack only on the paths
+        // that call this trampoline (not the deepest entry on every path).
         #[cfg(feature = "kcold")]
+        #[inline(never)]
+        #[export_name = concat!("__kcold_tramp_", stringify!($id))]
         pub fn $tramp($($a: $t),*) -> Result<$r, $crate::kcold::NotReady> {
             let at = $crate::kcold::entry($id)?;
             // SAFETY: `entry` only returns an address from an installed, hash-verified and locked blob, whose entry

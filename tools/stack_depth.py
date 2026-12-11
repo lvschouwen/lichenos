@@ -13,8 +13,12 @@ behind one is covered; a deep one still is not. A `sub sp, sp, rX` whose rX the 
 li) fails the root that reaches it (#731): its frame would otherwise count as 0.
 
 KCOLD entries (#793): the resident trampoline reaches `__kcold_entry_<n>` through a table, an indirect `jalr` this tool does
-not follow. Cold code runs on core 0's kernel stack under whatever called its trampoline, so the deepest `__kcold_entry_*`
-in the ELF is added once to every root that starts at `kmain`, and named in the output; a cold entry that grows is caught.
+not follow. Cold code runs on the kernel stack under whatever called its trampoline. #852: the trampoline of entry n is the
+out-of-line symbol `__kcold_tramp_<n>` (kernel/src/kcold.rs `kcold_fn!`), so the tool adds entry n as a direct callee of
+trampoline n and charges a cold entry only on the paths that reach it. An entry with no such trampoline (a renamed or
+inlined one) falls back to the old bound, fail closed: the deepest of them is added once to every root that starts at
+`kmain`, and named in the output. So does an entry whose trampoline's address is taken (built in a register by
+`auipc`/`lui` + `addi`, or a word in a data section): it may be called through a pointer the tool does not follow.
 
 Usage: stack_depth.py OBJDUMP ELF [?]ROOT[+ROOT...]=LIMIT ...: the depths of `+`-joined roots add up (a trap handler
 runs on the kernel stack below the frames of whatever entered U mode, so `kmain+trap_handler` bounds core 0's stack);
@@ -118,22 +122,100 @@ def depth(funcs, root):
 
 
 COLD_ENTRY = "__kcold_entry_"
+COLD_TRAMP = "__kcold_tramp_"
 
 
-def cold_depth(funcs):
-    """(depth, name) of the deepest KCOLD entry in the ELF, (0, None) with none."""
+def link_trampolines(funcs, taken=frozenset()):
+    """#852: make `__kcold_entry_<n>` a direct callee of `__kcold_tramp_<n>` (the table call the tool cannot follow).
+    Returns the entries charged the old, global way (`cold_depth`): those with no trampoline, and those whose trampoline
+    is in `taken` (its address is taken, so an indirect call may reach it)."""
+    unlinked = set()
+    for n in funcs:
+        if not n.startswith(COLD_ENTRY):
+            continue
+        t = COLD_TRAMP + n[len(COLD_ENTRY):]
+        if t in funcs and t not in taken:
+            funcs[t][1].add(n)
+        else:
+            unlinked.add(n)
+    return unlinked
+
+
+def addresses(lines):
+    """{function name: start address} from the disassembly."""
+    return {m.group(2): int(m.group(1), 16) for m in map(FUNC.match, lines) if m}
+
+
+def materialised(lines):
+    """Every value the code builds as an address: `auipc` (pc-relative) or `lui`, optionally plus an `addi` on the same
+    register (#852: a trampoline's address in a register means a call through a pointer may reach it)."""
+    vals, regs = set(), {}
+    for line in lines:
+        if FUNC.match(line):
+            regs = {}
+            continue
+        m = INSN.match(line)
+        if not m:
+            continue
+        pc = int(line.split(":")[0], 16)
+        op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
+        try:
+            if op == "auipc" and len(args) == 2:
+                regs[args[0]] = (pc + (imm(args[1]) << 12)) & 0xFFFFFFFF
+            elif op == "lui" and len(args) == 2:
+                regs[args[0]] = (imm(args[1]) << 12) & 0xFFFFFFFF
+            elif op in ("addi", "c.addi") and len(args) == 3 and args[1] in regs:
+                regs[args[0]] = (regs[args[1]] + imm(args[2])) & 0xFFFFFFFF
+            elif args:
+                regs.pop(args[0], None)
+                continue
+            else:
+                continue
+        except ValueError:
+            regs.pop(args[0], None)
+            continue
+        vals.add(regs[args[0]])
+    return vals
+
+
+def data_words(path):
+    """Every aligned 32-bit word of the ELF's allocated, non-executable PROGBITS sections (function pointers, vtables)."""
+    import struct
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:4] != b"\x7fELF" or d[4] != 1:
+        return set()
+    shoff, shentsize, shnum = struct.unpack_from("<I", d, 32)[0], *struct.unpack_from("<HH", d, 46)
+    words = set()
+    for i in range(shnum):
+        _, typ, flags, _, off, size = struct.unpack_from("<IIIIII", d, shoff + i * shentsize)
+        if typ == 1 and flags & 2 and not flags & 4:
+            words.update(struct.unpack_from(f"<{size // 4}I", d, off))
+    return words
+
+
+def taken_trampolines(lines, words=frozenset()):
+    """The `__kcold_tramp_<n>` whose address the code builds or a data word holds."""
+    seen = materialised(lines) | set(words)
+    return {n for n, a in addresses(lines).items() if n.startswith(COLD_TRAMP) and a in seen}
+
+
+def cold_depth(funcs, only=None):
+    """(depth, name) of the deepest KCOLD entry in the ELF (of `only`, when given), (0, None) with none."""
     best = (0, None)
     for n in sorted(funcs):
-        if n.startswith(COLD_ENTRY):
+        if n.startswith(COLD_ENTRY) and (only is None or n in only):
             d = depth(funcs, n)[0]
             if d > best[0]:
                 best = (d, n)
     return best
 
 
-def check(funcs, elf, roots):
-    """Judge each spec; returns the exit code (see the module doc) and prints one line per spec."""
+def check(funcs, elf, roots, taken=frozenset()):
+    """Judge each spec; returns the exit code (see the module doc) and prints one line per spec. `taken`: trampolines
+    whose address is taken (`taken_trampolines`)."""
     missing, bad = False, False
+    unlinked = link_trampolines(funcs, taken)
     for r in roots:
         spec, limit = r.split("=")
         optional = spec.startswith("?")
@@ -145,7 +227,7 @@ def check(funcs, elf, roots):
             continue
         parts = [depth(funcs, n) for n in names if n in funcs]
         allowance = sum(INDIRECT_ALLOWANCE for p in parts if p[3])
-        cold, cold_name = cold_depth(funcs) if names[0] == "kmain" else (0, None)
+        cold, cold_name = cold_depth(funcs, unlinked) if names[0] == "kmain" else (0, None)
         d = sum(p[0] for p in parts) + allowance + cold
         rec, ind = sum(p[2] for p in parts), sum(p[3] for p in parts)
         untracked = [f for p in parts for f in p[4]]
@@ -153,7 +235,7 @@ def check(funcs, elf, roots):
         bad |= not ok
         print(f"stack_depth: {elf} {spec}: {d} of {int(limit, 0)} bytes ({'ok' if ok else 'FAIL'}; {allowance} of "
               f"it for {ind} indirect calls not followed, {rec} recursive edges not followed"
-              f"{f'; {cold} for {cold_name}, reached through the KCOLD table' if cold else ''})")
+              f"{f'; {cold} for {cold_name}, reached through the KCOLD table, no trampoline or its address taken' if cold else ''})")
         for f in untracked:
             print(f"  untracked frame: {f} subtracts {', '.join(funcs[f][3])} from sp, a value the tool did not see")
         if d > int(limit, 0):
@@ -169,7 +251,8 @@ def main(argv):
         return 2
     objdump, elf, roots = argv[1], argv[2], argv[3:]
     out = subprocess.run([objdump, "-d", "--no-show-raw-insn", elf], check=True, capture_output=True, text=True)
-    return check(parse(out.stdout.splitlines()), elf.split("/")[-1], roots)
+    lines = out.stdout.splitlines()
+    return check(parse(lines), elf.split("/")[-1], roots, taken_trampolines(lines, data_words(elf)))
 
 
 if __name__ == "__main__":

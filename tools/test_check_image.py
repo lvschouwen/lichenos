@@ -223,6 +223,46 @@ class LoadBytesTests(unittest.TestCase):
         self.assertEqual(ci.bin_load_bytes(self.img(0x1000, 0x200)), 0x1200)
 
 
+class HeadroomTests(unittest.TestCase):
+    """#852: the headroom line is measured against the image's own class bound, and warns early."""
+
+    def test_the_end_is_the_highest_segment_end(self):
+        self.assertEqual(ci.bin_end_bytes(binimg(0x4FF01000, [(0x4FF20000, 0x10), (0x4FF01000, 0x100)])), 0x4FF20010)
+
+    def test_each_class_has_its_bound_and_threshold(self):
+        end = 0x4FF38000
+        self.assertEqual(ci.headroom(end, False, True)[:2], (ci.LOAD_LIMIT - end, ci.LOAD_LIMIT))
+        self.assertEqual(ci.headroom(end, True, False)[:2], (ci.LOAD_RAM_INTACT_END - end, ci.LOAD_RAM_INTACT_END))
+        self.assertEqual(ci.headroom(end, False, False)[:2], (ci.LOAD_RAM_END - end, ci.LOAD_RAM_END))
+        self.assertEqual(ci.headroom(end, False, True)[3], 16 * 1024)
+        self.assertEqual(ci.headroom(end, True, False)[3], 4 * 1024)
+
+    def test_a_flash_only_image_past_the_ram_bound_must_be_kcold(self):
+        past = ci.LOAD_RAM_INTACT_END + 4
+        self.assertTrue(ci.check_flash_only_kcold(past, True, False))
+        self.assertEqual(ci.check_flash_only_kcold(past, True, True), [])
+        self.assertEqual(ci.check_flash_only_kcold(ci.LOAD_RAM_INTACT_END, True, False), [], "at the bound: still loadable")
+        self.assertEqual(ci.check_flash_only_kcold(past, False, False), [], "a load-ram image fails its own bound instead")
+
+    def test_main_warns_under_the_threshold_and_still_passes(self):
+        import contextlib
+        import io
+        import tempfile
+        # a check image ELF is not needed for the line: the bin alone decides the headroom, so a bad ELF still prints it
+        with tempfile.TemporaryDirectory() as d:
+            b = os.path.join(d, "k.bin")
+            with open(b, "wb") as f:
+                f.write(binimg(0x4FF01000, [(0x4FF01000, ci.LOAD_LIMIT - 0x1000 - 0x4FF01000)]))
+            e = os.path.join(d, "k.elf")
+            with open(e, "wb") as f:
+                f.write(mapped_elf())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ci.main(["check_image.py", "--prod", "--flash-only", e, b])
+        self.assertIn("LOAD headroom 4096 B to the flash-boot limit", out.getvalue())
+        self.assertIn("WARNING", out.getvalue())
+
+
 def mapped_elf(segs=None, sections=None, syms=None, drop=()):
     """A kernel-like ELF32: program headers `segs` (paddr, filesz, memsz), allocated sections (name, nobits, addr,
     size), and a symbol table with the link script's __map_* symbols and edge markers (overridden by `syms`, minus

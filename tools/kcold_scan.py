@@ -27,8 +27,11 @@ def _cj_imm(h: int) -> int:
     return _sx(b(12) << 11 | b(8) << 10 | ((h >> 9) & 3) << 8 | b(6) << 7 | b(7) << 6 | b(2) << 5 | b(11) << 4 | ((h >> 3) & 7) << 1, 12)
 
 
-def scan(code: bytes, base: int, lo: int, hi: int) -> list:
-    """[(address, text)] of every call into [lo, hi) found in `code` (linked at `base`)."""
+def scan(code: bytes, base: int, lo: int, hi: int, named: frozenset = frozenset()) -> list:
+    """[(address, text)] of every call into [lo, hi) found in `code` (linked at `base`), and (#852) every address in
+    `named` (the cold functions' starts) that the code builds in a register: a function pointer to cold code (a
+    `core::fmt` formatter handed to `fmt::Arguments`, a callback) is called through a register this scan cannot follow,
+    without the table, so building one is refused as such a call would be."""
     found = []
     val = {}  # register -> known value in this basic block
     i = 0
@@ -36,6 +39,10 @@ def scan(code: bytes, base: int, lo: int, hi: int) -> list:
     def hit(pc, what, target):
         if lo <= target < hi:
             found.append((pc, f"{what} to {target:#x}"))
+
+    def built(pc, rd):
+        if val.get(rd) in named:
+            found.append((pc, f"builds the address {val[rd]:#x} of a cold function"))
 
     while i + 2 <= len(code):
         pc = base + i
@@ -48,6 +55,7 @@ def scan(code: bytes, base: int, lo: int, hi: int) -> list:
                 val[rd] = (val[rd] + _sx(((h >> 12) & 1) << 5 | (h >> 2) & 31, 6)) & M32 if rd in val else None
                 if val[rd] is None:
                     del val[rd]
+                built(pc, rd)
             elif q == 1 and f3 == 2 and rd:  # c.li
                 val[rd] = _sx(((h >> 12) & 1) << 5 | (h >> 2) & 31, 6) & M32
             elif q == 1 and f3 == 3 and rd not in (0, 2):  # c.lui
@@ -88,12 +96,15 @@ def scan(code: bytes, base: int, lo: int, hi: int) -> list:
         op, rd, rs1 = w & 0x7F, (w >> 7) & 31, (w >> 15) & 31
         if op == 0x37:  # lui
             val[rd] = w & 0xFFFFF000
+            built(pc, rd)
         elif op == 0x17:  # auipc
             val[rd] = (pc + (w & 0xFFFFF000)) & M32
+            built(pc, rd)
         elif op == 0x13 and (w >> 12) & 7 == 0:  # addi
             val[rd] = (val[rs1] + _sx(w >> 20, 12)) & M32 if rs1 in val else None
             if val[rd] is None:
                 del val[rd]
+            built(pc, rd)
         elif op == 0x6F:  # jal
             hit(pc, "jal", (pc + _jal_imm(w)) & M32)
             val.clear()

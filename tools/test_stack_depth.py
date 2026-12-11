@@ -104,6 +104,72 @@ class ColdEntries(unittest.TestCase):
         funcs = sd.parse(DIS_COLD.splitlines()[:5])
         self.assertEqual(sd.cold_depth(funcs), (0, None))
 
+    def test_a_trampolined_entry_is_charged_only_where_its_trampoline_is_called(self) -> None:
+        # #852: entry 1 (0x7d0) has trampoline 1, called from `rare` only; kmain's worst path is `hot` (0x100).
+        dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tjal\t0x80000300 <hot>\n"
+                               "80000008:      \tjal\t0x80000400 <rare>") + """
+80000300 <hot>:
+80000300:      \taddi\tsp, sp, -0x100
+80000304:      \tret
+
+80000400 <rare>:
+80000400:      \taddi\tsp, sp, -0x10
+80000404:      \tjal\t0x80000500 <__kcold_tramp_1>
+
+80000500 <__kcold_tramp_1>:
+80000500:      \taddi\tsp, sp, -0x10
+80000504:      \tjalr\ta5
+"""
+        funcs = sd.parse(dis.splitlines())
+        # entry 2 has no trampoline: still charged globally (fail closed), 0x40
+        self.assertEqual(sd.link_trampolines(funcs), {"__kcold_entry_2"})
+        # kmain 0x80 + max(hot 0x100, rare 0x10 + tramp 0x10 + entry 0x7d0) + the tramp's indirect jalr + entry 2
+        want = 0x80 + 0x10 + 0x10 + 0x7D0 + sd.INDIRECT_ALLOWANCE + 0x40
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want}"]), 0, out.getvalue())
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want - 1}"]), 1, out.getvalue())
+        self.assertIn("__kcold_entry_2", out.getvalue())
+
+    def test_a_trampoline_whose_address_is_taken_is_charged_globally(self) -> None:
+        # #852, fail closed: `hot` builds trampoline 1's address (auipc + addi) and calls through it; the tool follows
+        # no indirect call, so entry 1 is added to kmain as before trampolines (the old bound), not only under `rare`.
+        dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tjal\t0x80000300 <hot>") + """
+80000300 <hot>:
+80000300:      \taddi\tsp, sp, -0x100
+80000304:      \tauipc\ta5, 0x0
+80000308:      \taddi\ta5, a5, 0x1fc
+8000030c:      \tjalr\ta5
+
+80000500 <__kcold_tramp_1>:
+80000500:      \taddi\tsp, sp, -0x10
+80000504:      \tjalr\ta5
+"""
+        lines = dis.splitlines()
+        self.assertEqual(sd.taken_trampolines(lines), {"__kcold_tramp_1"})
+        funcs = sd.parse(lines)
+        want = 0x80 + 0x100 + sd.INDIRECT_ALLOWANCE + 0x7D0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want}"], sd.taken_trampolines(lines)), 0)
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want - 1}"], sd.taken_trampolines(lines)), 1)
+        # the same trampoline named by a data word (a function pointer in .data) is taken too
+        self.assertEqual(sd.taken_trampolines(DIS_COLD.splitlines() + lines[-3:], {0x80000500}), {"__kcold_tramp_1"})
+        # and with neither, nothing is taken
+        self.assertEqual(sd.taken_trampolines(DIS_COLD.splitlines() + lines[-3:]), set())
+
+    def test_an_entry_charged_once_not_twice_when_its_trampoline_is_on_the_worst_path(self) -> None:
+        # entry 1's only trampoline is called directly by kmain: it is on the path, not added again globally
+        dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tjal\t0x80000500 <__kcold_tramp_1>")
+        dis = dis.replace("80000200 <__kcold_entry_2>:\n80000200:      \taddi\tsp, sp, -0x40\n80000204:      \tret\n", "")
+        dis += "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n80000504:      \tjalr\ta5\n"
+        funcs = sd.parse(dis.splitlines())
+        want = 0x80 + 0x10 + 0x7D0 + sd.INDIRECT_ALLOWANCE
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want}"]), 0, out.getvalue())
+            self.assertEqual(sd.check(funcs, "k.elf", [f"kmain={want - 1}"]), 1, out.getvalue())
+
 
 class Gate(unittest.TestCase):
     """main() end to end, with a fake objdump that prints the synthetic disassembly (the ELF argument is its file)."""

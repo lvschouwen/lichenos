@@ -326,11 +326,12 @@ else
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
     health-bench) kernel health-bench esp32p4,health-bench kernel-health-bench ;;
-    crash-test) kernel crash-test esp32p4,crash-test kernel-crash-test ;;
-    crash-test-late) kernel crash-test-late esp32p4,crash-test-late kernel-crash-test-late ;;
-    display-bench) kernel display-bench esp32p4,display-bench kernel-display-bench ;;
-    gfx-bench) kernel gfx-bench esp32p4,gfx-bench kernel-gfx-bench
-      kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64 kernel-gfx-bench-l2-64 ;;
+    # #852: the flash-only bench images are slot images with their cold code in the slot blob, as prod (flash the .slot.bin)
+    crash-test) kernel crash-test esp32p4,crash-test,kcold kernel-crash-test kcold ;;
+    crash-test-late) kernel crash-test-late esp32p4,crash-test-late,kcold kernel-crash-test-late kcold ;;
+    display-bench) kernel display-bench esp32p4,display-bench,kcold kernel-display-bench kcold ;;
+    gfx-bench) kernel gfx-bench esp32p4,gfx-bench,kcold kernel-gfx-bench kcold
+      kernel gfx-bench-l2-64 esp32p4,gfx-bench-l2-64,kcold kernel-gfx-bench-l2-64 kcold ;;
     c6-dev)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core lichen-platform-esp32p4 sha2) \
         kernel c6-dev esp32p4,c6-dev,kcold kernel-c6-dev kcold ;;

@@ -163,9 +163,9 @@ The kernel never runs from flash, and nothing maps flash at runtime. So a flash 
 mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and the timebase.
 
 Image growth is measured rather than planned. The only load limit is the load window (236496 B since #740, the linker's
-`LOAD_LIMIT`, checked by `check_image.py`); the prod `kernel.bin` is about 140 KB. If the window is reached, cold kernel
-code moves to an M-only PSRAM segment
-(#616 design, 2026-11-28).
+`LOAD_LIMIT`, checked by `check_image.py`, which prints each image's headroom and warns under 16 KiB). Cold kernel code
+lives in KCOLD, an M-only PSRAM segment (#793); since #852 every slot-booted image is a kcold profile and new non-hot
+code goes in a `cold` module (docs/psram-architecture.md, "The tier rule").
 
 ## Fixed, and verified at boot
 
