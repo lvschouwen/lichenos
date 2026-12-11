@@ -34,6 +34,7 @@ implicitly or destroys user data (#832, #836).
 ## Where to look
 - `docs/v3-engineering-policy.md` (priorities, build vs reuse, dependency checks, v2 lessons), `docs/v3-memory-map.md`, `docs/psram-architecture.md`, `docs/abi.md`, `docs/sdk.md`, `docs/ui-standard.md` (12 UI rules; cite numbers in reviews), `docs/bono-provenance.md`, `perf/targets.toml` (beat v2, measured).
 - Code questions: LSP and grep first; for a genuinely complex cross-crate question, `graphify query "<q>"` on the local AST graph `graphify-out/` (main only; `graphify update .` after merges). Recipe: `.claude/docs/graphify.md`.
+- Research pipeline (permanent, budgeted to <=10% of effort): `.claude/docs/research-pipeline.md`.
 - The issue is the spec: `gh issue view N --json body,comments --jq '.body, .comments[].body'`; the latest decision wins. Labels, scoring, bench checks: `.claude/docs/issues.md`.
 
 ## Agents (standard: `~/.claude/rules/common/agent-runs.md`)
