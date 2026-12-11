@@ -109,6 +109,16 @@ if [ -n "$agent_id" ]; then
   if printf '%s' "$cmd" | grep -qE 'badge-logs|bench\.lock|bench\.l[*?[]'; then
     deny "the bench lock (badge-logs/bench.lock) is main's bench claim; agents never create, remove or touch it (#614)"
   fi
+  # the review records the pre-push gate trusts (#690, L3): an implementer agent never writes one, whatever reviewer name it
+  # types. Only a reviewer agent type (`*-reviewer`) runs review.py verdict, resolve, extend, normalize or also; main has no
+  # agent_id and is not judged here. A text match like the rules around it: a guard against mistakes.
+  agent_type=$(printf '%s' "$input" | jq -r '.agent_type // empty' 2>/dev/null || true)
+  if printf '%s' "$cmd" | grep -qE '(^|[^[:alnum:]_-])review\.py[[:space:]]+(verdict|resolve|extend|normalize|also)([^[:alnum:]_-]|$)'; then
+    case $agent_type in
+      *-reviewer) ;;
+      *) deny "review records are written by reviewers and main only (review.py verdict, resolve, extend, normalize, also); an implementer reports a finding instead (#690)" ;;
+    esac
+  fi
   cw="(^|[;&|(\`'\"{]|\\b(then|do|else|exec|command|env|sudo|time|xargs|nohup|bash|sh|source|timeout[[:space:]]+[0-9.]+[smh]?))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:];&|'\"]*/)?"
   # the agents' lichen-bench is main's install (#726): agents never run the installer or write into its bin dir (a
   # grep or a commit message naming them passes)

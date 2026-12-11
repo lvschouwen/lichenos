@@ -24,10 +24,10 @@ git init -q "$evil" && mkdir -p "$evil/tools"
 W=$main/tools/v3-load-ram.sh
 B=$main/tools/agent-bench.sh
 fail=0
-decision() { # $1 = command, $2 = agent id (empty for main), $3 = cwd; prints deny, ask or pass
+decision() { # $1 = command, $2 = agent id (empty for main), $3 = cwd, $AT = the agent type (optional); prints deny, ask or pass
   local out
-  out=$(jq -cn --arg c "$1" --arg a "$2" --arg d "$3" \
-    '{tool_input:{command:$c},cwd:$d} + (if $a == "" then {} else {agent_id:$a} end)' |
+  out=$(jq -cn --arg c "$1" --arg a "$2" --arg d "$3" --arg t "${AT:-}" \
+    '{tool_input:{command:$c},cwd:$d} + (if $a == "" then {} else {agent_id:$a} end) + (if $t == "" then {} else {agent_type:$t} end)' |
     ONAIR_ALLOW_FILE="$tmp/allow" bash "$hook")
   [ -n "$out" ] || { echo pass; return; }
   jq -r '.hookSpecificOutput.permissionDecision' <<<"$out"
@@ -37,6 +37,18 @@ expect() { # $1 = expected, $2 = command, $3 = agent id (default: an agent), $4 
   got=$(decision "$2" "${3-agent-1}" "${4-$slot}")
   [ "$got" = "$1" ] || { echo "FAIL: '$2' (agent '${3-agent-1}'): $got, expected $1" >&2; fail=1; }
 }
+# #690 L3: review records are not an implementer's to write
+R=$main/orchestration/tools/review.py
+for v in verdict resolve extend normalize also; do
+  expect deny "python3 $R $v 690 ok"
+  expect deny "cd x && python3 $R $v 690"
+  AT=lichen-implementer expect deny "python3 $R $v 690"
+  AT=code-reviewer expect pass "python3 $R $v 690 ok"
+  expect pass "python3 $R $v 690 ok" ""
+done
+expect pass "python3 $R show 690"
+expect pass "python3 $R coverage 690"
+expect pass "grep -n verdict orchestration/tools/review.py"
 # Agents (#807): v3-load-ram.sh is main's; an agent's RAM load goes through agent-bench.sh <issue> load-ram under its
 # claim, so every physical badge access holds the bench ownership
 expect deny "$W $slot/kernel.elf"
