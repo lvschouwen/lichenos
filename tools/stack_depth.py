@@ -148,10 +148,20 @@ def addresses(lines):
     return {m.group(2): int(m.group(1), 16) for m in map(FUNC.match, lines) if m}
 
 
+def far_jump(op, args, reg):
+    """Whether the instruction after an `auipc`/`lui` into `reg` is the second half of a far call (base ra, link ra) or
+    of a tail call (link x0), after which `reg` holds the address for nobody. Any other jump through `reg` keeps it:
+    `auipc s0; jalr ra, 0(s0)` leaves the pointer in s0 (review-852 L6)."""
+    if op not in ("jalr", "jr", "c.jalr", "c.jr") or args[-1].split("(")[-1].rstrip(")") != reg:
+        return False
+    link = "zero" if op in ("jr", "c.jr") else args[0] if len(args) > 1 else "ra"
+    return link in ("zero", "x0") or (link == "ra" and reg == "ra")
+
+
 def materialised(lines):
     """Every value the code builds as an address: `auipc` (pc-relative) or `lui`, optionally plus an `addi` on the same
     register (#852: a trampoline's address in a register means a call through a pointer may reach it). A bare
-    `auipc`/`lui` that the next instruction jumps through (`auipc ra` + `jalr 0(ra)`, a far direct call, which `parse`
+    `auipc`/`lui` that the next instruction jumps through as a far direct call or tail call (`far_jump`, which `parse`
     already follows) is a call, not a pointer."""
     vals, regs, pending = set(), {}, None
     for line in lines:
@@ -164,8 +174,7 @@ def materialised(lines):
         pc = int(line.split(":")[0], 16)
         op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
         if pending is not None:
-            base = args[-1].split("(")[-1].rstrip(")") if args else None
-            if not (op in ("jalr", "jr", "c.jalr", "c.jr") and base == pending[1]):
+            if not far_jump(op, args, pending[1]):
                 vals.add(pending[0])
             pending = None
         try:

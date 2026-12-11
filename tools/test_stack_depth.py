@@ -180,6 +180,21 @@ class ColdEntries(unittest.TestCase):
         self.assertNotIn(0x80000600, words, "an unallocated section is not data the kernel reads")
         self.assertEqual(words, {1, 0x80000500}, "the code word is not data")
 
+    def test_only_a_far_call_or_a_tail_call_drops_the_address(self):
+        def taken(first, jump):
+            dis = (f"7ffff500 <far>:\n7ffff500:      \t{first}\n7ffff504:      \t{jump} <__kcold_tramp_1>\n"
+                   "\n80000500 <__kcold_tramp_1>:\n80000500:      \taddi\tsp, sp, -0x10\n")
+            return sd.taken_trampolines(dis.splitlines())
+
+        # review-852 L6: s0 keeps the trampoline's address after the call, so another path may call through it
+        self.assertEqual(taken("auipc\ts0, 0x1", "jalr\tra, 0x0(s0)"), {"__kcold_tramp_1"})
+        self.assertEqual(taken("auipc\ts0, 0x1", "jalr\t0x0(s0)"), {"__kcold_tramp_1"})
+        self.assertEqual(taken("auipc\tt0, 0x1", "jalr\tt0, 0x0(t0)"), {"__kcold_tramp_1"})
+        # far call and tail calls
+        self.assertEqual(taken("auipc\tra, 0x1", "jalr\tra, 0x0(ra)"), set())
+        self.assertEqual(taken("auipc\tt1, 0x1", "jr\t0x0(t1)"), set())
+        self.assertEqual(taken("auipc\tt1, 0x1", "jalr\tzero, 0x0(t1)"), set())
+
     def test_a_far_direct_call_is_not_a_taken_address(self):
         # `auipc ra, 0x0` + `jalr 0x100(ra)` or `jalr 0(ra)` to trampoline 1 is a call (parse follows it), not a pointer
         dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tauipc\tra, 0x0\n"
