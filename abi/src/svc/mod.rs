@@ -153,7 +153,7 @@ mod tests {
     /// merge. Reserved numbers are listed with their holder; 14 is the secret service (#866), 12 the audio service.
     #[test]
     fn the_id_registry_is_unique_and_the_reserved_numbers_hold() {
-        let table: [(u16, &str); 14] = [
+        let table: [(u16, &str); 15] = [
             (id::SYSTEM, "system"),
             (id::PROC, "proc"),
             (id::FS, "fs"),
@@ -166,6 +166,7 @@ mod tests {
             (id::RNG, "rng"),
             (id::NET, "net"),
             (id::NETLINK, "netlink"),
+            (id::SECRET, "secret"),
             (id::SENSOR, "sensor"),
             (id::LORA, "lora"),
         ];
@@ -178,7 +179,7 @@ mod tests {
         assert_eq!(held(11), Some("net"));
         assert_eq!(held(12), None, "12 is reserved for audio");
         assert_eq!(held(13), Some("netlink"));
-        assert_eq!(held(14), None, "14 is reserved for the secret service");
+        assert_eq!(held(14), Some("secret"));
         assert_eq!(held(15), Some("sensor"));
         assert_eq!(held(16), Some("lora"));
         assert_eq!(held(31), None, "31 is the bench-only TEST id");
