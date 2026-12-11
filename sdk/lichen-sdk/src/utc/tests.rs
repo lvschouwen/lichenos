@@ -289,7 +289,7 @@ mod alarms {
         assert_eq!(a.next_after(&z, before), Some((1_792_890_000 - 1800) as u64 * US));
         // and just after that first one, the next 02:30 is the following day's
         let after_first = (1_792_890_000 - 1800) as u64 * US;
-        assert!(a.next_after(&z, after_first).unwrap() > 1_792_890_000 as u64 * US + 3600 * US);
+        assert!(a.next_after(&z, after_first).unwrap() > 1_792_890_000_u64 * US + 3600 * US);
     }
 
     #[test]
