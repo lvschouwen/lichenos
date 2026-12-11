@@ -422,3 +422,23 @@ fn a_clockless_sdio_pll_falls_back_to_40_and_slot_0_works() {
     assert_eq!(r, Err(sdmmc::Error::CmdTimeout));
     assert_eq!(h.bus().cmds.last().map(|c| (c.0, c.1)), Some((0, 13)));
 }
+
+#[test]
+fn the_stepped_probe_waits_between_steps_and_never_in_place() {
+    let mut h = host(C6 { busy: 3, ready_after: 0, ..C6::new() });
+    let mut p = Probe::new();
+    let mut waits = Vec::new();
+    let card = loop {
+        let before = h.bus().delays;
+        let s = p.step(&mut h, &DEFAULT, &mut |_| {});
+        // the clock settling of a divider change is the only wait inside a step
+        assert!(h.bus().delays - before < 1_000, "{s:?}");
+        match s {
+            Step::Wait(us) => waits.push(us),
+            Step::Ready(c) => break c,
+            Step::Failed(e) => panic!("{e:?}"),
+        }
+    };
+    assert_eq!(card.width, Width::Four);
+    assert_eq!(waits, [GO_IDLE_PAUSE_US, OP_COND_PAUSE_US, OP_COND_PAUSE_US, OP_COND_PAUSE_US]);
+}
