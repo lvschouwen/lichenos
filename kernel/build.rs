@@ -16,7 +16,7 @@ fn main() {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd*)";
+        let globs = "*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd* .text.*10lichen_gfx6status6fields* .text.*10lichen_gfx6status12render_field* .text.*10lichen_gfx6status13render_screen* .text.*10lichen_gfx6splash*)";
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("link-cold-blk.ld");
         std::fs::write(&out, base.replace(anchor, &format!("{anchor} {globs}"))).unwrap();
         out.display().to_string()
@@ -42,13 +42,6 @@ fn main() {
     let c6_dev = std::env::var("CARGO_FEATURE_C6_DEV").is_ok();
     if p4 && (!test_apps || check) && !check_b_only && !c6_dev {
         println!("cargo:rustc-cfg=shm_palloc");
-    }
-    // #631: the thermal watch is in the slot-boot images (the cold blob), except sys-dev-prod (`sys-dev` with `blk`):
-    // prod plus every dev word has no resident room left for it.
-    println!("cargo:rustc-check-cfg=cfg(thermal_watch)");
-    let has = |f: &str| std::env::var(format!("CARGO_FEATURE_{f}")).is_ok();
-    if has("KCOLD") && !(has("SYS_DEV") && has("BLK")) {
-        println!("cargo:rustc-cfg=thermal_watch");
     }
     println!("cargo:rerun-if-changed=link-{plat}.ld");
     // The P4 link script keeps the L2MEM app slots (the U data page) for the check images only (#662b): prod's apps

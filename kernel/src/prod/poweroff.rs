@@ -36,7 +36,7 @@ const SYNC_BIT: u8 = 1 << 2;
 static THERMAL: AtomicBool = AtomicBool::new(false);
 
 /// The booked power-off is a thermal one: arm the backstop.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 pub(super) fn set_thermal() {
     THERMAL.store(true, Ordering::Relaxed);
 }

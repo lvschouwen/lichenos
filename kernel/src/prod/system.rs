@@ -233,7 +233,7 @@ pub(super) fn note_end(end: &End) {
 
 /// The thermal watch's power-off: booked by the kernel itself, due at once (there is no reply to wait for) and with
 /// the sequencer's thermal backstop.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn thermal_off() {
     // EBUSY: a power-off is booked already.

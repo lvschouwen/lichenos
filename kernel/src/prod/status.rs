@@ -142,6 +142,7 @@ pub(super) fn splash_failed(name: &str) {
 #[cfg(not(feature = "blk"))]
 fn mark_failed(_: &mut impl lichen_gfx::Target) {}
 #[cfg(feature = "blk")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn mark_failed(f: &mut impl lichen_gfx::Target) {
     let s = state();
     if s.fail_n != 0 {
@@ -149,6 +150,7 @@ fn mark_failed(f: &mut impl lichen_gfx::Target) {
     }
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn status(s: &State) -> Status<'static> {
     let m = crate::reaper::mem();
     Status {
@@ -177,6 +179,23 @@ fn status(s: &State) -> Status<'static> {
 /// false when it could not be drawn. Leaves the live screen's own state alone.
 #[cfg_attr(any(feature = "compositor-bench", feature = "gfx-bench"), allow(dead_code))]
 pub(super) fn draw_whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
+    draw(WHOLE, fb).unwrap_or(false)
+}
+
+/// The drawing is cold code (#852): a few cells a second at most, and one whole frame after a gfx failure. An image
+/// with a refused cold blob has no status screen; it has no services either.
+const ROUND: u32 = 0;
+const WHOLE: u32 = 1;
+crate::kcold_fn!(12, __kcold_entry_12, draw(op: u32, fb: &mut hw::dma::ScanoutBuf) -> bool {
+    if op == ROUND {
+        step(state(), fb);
+        return true;
+    }
+    whole(fb)
+});
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn whole(fb: &mut hw::dma::ScanoutBuf) -> bool {
     let s = state();
     let st = status(s);
     let Some(mut f) = crate::dma::frame_mut(fb) else { return false };
@@ -209,11 +228,14 @@ pub(super) fn poll() {
     // gfx owns the display once it asked for a back buffer; the kernel draws again, into the buffer on the glass, after
     // gfx failed (#790)
     if let Some(front) = crate::ipc::serve::kernel_screen() {
-        super::display::with_front(front, |fb| step(s, fb));
+        super::display::with_front(front, |fb| {
+            let _ = draw(ROUND, fb);
+        });
     }
 }
 
 /// One round with the display running.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn step(s: &mut State, fb: &mut hw::dma::ScanoutBuf) {
     let now = now_ms();
     if s.phase == Phase::Wait {
@@ -232,6 +254,7 @@ fn step(s: &mut State, fb: &mut hw::dma::ScanoutBuf) {
     }
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
     let t0 = crate::timebase::now_us();
     let st = status(s);
@@ -248,6 +271,7 @@ fn full(s: &mut State, fb: &mut hw::dma::ScanoutBuf, now: u64) {
 }
 
 /// Draw cell `i`; the guard writes its rows back.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn cell(s: &mut State, fb: &mut hw::dma::ScanoutBuf, i: usize) {
     let Some(mut f) = crate::dma::frame_mut(fb) else { return off(s, "frame refused") };
     lichen_gfx::render_field(&mut f, i, &shown()[i]);
@@ -256,6 +280,7 @@ fn cell(s: &mut State, fb: &mut hw::dma::ScanoutBuf, i: usize) {
     }
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn off(s: &mut State, why: &str) {
     s.phase = Phase::Off;
     kprintln!("kernel: status screen stopped ({why}); the display keeps its last frame");

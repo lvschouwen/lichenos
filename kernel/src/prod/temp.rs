@@ -54,16 +54,16 @@ pub(super) fn millicelsius() -> i32 {
     0
 }
 
-/// The bench images without the watch (kernel/build.rs says which; never a product).
-#[cfg(not(thermal_watch))]
+/// The images without the cold blob are bench images (no services, never a product): no thermal watch.
+#[cfg(not(feature = "kcold"))]
 pub(super) fn watch() {}
 
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 pub(super) use thermal::watch;
 
 /// The thermal watch (#631): the die and the BME690 beside the cells, each with its own limits. Either one alone
 /// powers the badge off; a sensor that stops answering is reported and the other goes on.
-#[cfg(thermal_watch)]
+#[cfg(feature = "kcold")]
 mod thermal {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
