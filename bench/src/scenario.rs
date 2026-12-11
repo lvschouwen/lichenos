@@ -126,8 +126,20 @@ pub fn send_allowed(w: &str) -> bool {
         ["key", k] => key_ok(k),
         ["key", k, "down" | "up" | "tap"] => key_ok(k),
         ["keys", rest @ ..] => (1..=8).contains(&rest.len()) && rest.iter().all(|k| key_ok(k)),
+        // #764: the clock words of the sys-dev image
+        ["time", "get"] => true,
+        ["time", "get", c] => caps_ok(c),
+        ["time", "set", s, "manual" | "net" | "netauth"] => num(s, 10),
+        ["time", "set", s, "manual" | "net" | "netauth", c] => num(s, 10) && caps_ok(c),
         _ => false,
     }
+}
+
+/// The optional `caps=<hex>` of a dev word.
+fn caps_ok(c: &str) -> bool {
+    c.strip_prefix("caps=")
+        .map(|v| v.strip_prefix("0x").unwrap_or(v))
+        .is_some_and(|v| (1..=8).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A key token of the dev words (`kcore::keycmd`): a name, one `[a-z0-9]` character, or `k<1..=80>` (the chip's number).
@@ -361,6 +373,9 @@ mod tests {
             "key k61 tap",
             "keys left left enter",
             "keys a b c d e f g h",
+            "time get",
+            "time set 1797000000 manual",
+            "time set 1797000000 netauth caps=200",
         ] {
             assert!(send_allowed(ok), "{ok}");
         }
@@ -396,6 +411,11 @@ mod tests {
             "keys",
             "keys a b c d e f g h i",
             "keys a  b",
+            "time",
+            "time set now manual",
+            "time set 1797000000 ntp",
+            "time get caps=",
+            "time set 1797000000 net caps=0x123456789",
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }
