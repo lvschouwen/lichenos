@@ -1,0 +1,235 @@
+//! Vectors printed by the MeshCore C++ code itself (meshcore-fw `Utils::encryptThenMAC`, `Packet::writeTo`,
+//! `calculatePacketHash`, built unmodified against the firmware's Crypto library for fixed inputs; `vectors.txt`), and the
+//! properties the codec must keep for any input.
+use meshcore_proto::advert::{Advert, AdvertError};
+use meshcore_proto::group::{Channel, GroupError};
+use meshcore_proto::packet::*;
+use meshcore_proto::seen::SeenTable;
+use meshcore_proto::{MAX_ADVERT_DATA_SIZE, MAX_GROUP_DATA_LENGTH};
+use proptest::prelude::*;
+
+const VECTORS: &str = include_str!("vectors.txt");
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+fn v(name: &str) -> Vec<u8> {
+    let line =
+        VECTORS.lines().find(|l| l.starts_with(&format!("{name}="))).unwrap_or_else(|| panic!("no vector {name}"));
+    hex(&line[name.len() + 1..])
+}
+
+fn chan16() -> Channel {
+    Channel::from_key16(v("secret16")[..16].try_into().unwrap())
+}
+fn chan32() -> Channel {
+    Channel::from_key32(&v("secret32").try_into().unwrap())
+}
+
+/// (vector name, channel, data type, blob)
+fn cases() -> Vec<(&'static str, Channel, u16, Vec<u8>)> {
+    vec![
+        ("a16", chan16(), 0x0001, vec![]),
+        ("b16", chan16(), 0x1234, vec![1, 2, 3, 4, 5]),
+        ("c32", chan32(), 0xBEEF, vec![0x77; 13]),
+        ("d32", chan32(), 0x0102, vec![0x5A; MAX_GROUP_DATA_LENGTH]),
+    ]
+}
+
+#[test]
+fn channel_hashes_are_the_firmwares() {
+    assert_eq!(chan16().hash(), v("hash16")[0]);
+    assert_eq!(chan32().hash(), v("hash32")[0]);
+}
+
+#[test]
+fn grp_data_payloads_equal_what_the_firmware_encrypted() {
+    for (name, ch, ty, blob) in cases() {
+        let mut payload = [0u8; 184];
+        let n = ch.seal_data(&mut payload, ty, &blob).unwrap();
+        assert_eq!(&payload[..n], &v(&format!("{name}_payload"))[..], "{name}");
+    }
+}
+
+#[test]
+fn grp_data_the_firmware_sealed_opens_to_its_data() {
+    for (name, ch, ty, blob) in cases() {
+        let raw = v(&format!("{name}_raw"));
+        let p = Packet::read_from(&raw).unwrap();
+        assert_eq!((p.payload_type(), p.route_type(), p.path()), (TYPE_GRP_DATA, ROUTE_FLOOD, &[0xAA, 0xBB][..]));
+        let mut buf = [0u8; 184];
+        let (t, b) = ch.open_data(&mut buf, p.payload()).unwrap();
+        assert_eq!((t, b), (ty, &blob[..]), "{name}");
+        // and the packet we write is the firmware's byte for byte
+        let mut out = [0u8; 255];
+        let n = p.write_to(&mut out).unwrap();
+        assert_eq!(&out[..n], &raw[..]);
+    }
+}
+
+#[test]
+fn another_channel_or_a_damaged_payload_never_opens() {
+    let (_, ch, _, _) = cases().remove(1);
+    let payload = v("b16_payload");
+    let mut buf = [0u8; 184];
+    assert_eq!(chan32().open(&mut buf, &payload), Err(GroupError::OtherChannel));
+    for i in 1..payload.len() {
+        let mut bad = payload.clone();
+        bad[i] ^= 1;
+        assert_eq!(ch.open(&mut buf, &bad), Err(GroupError::BadMac), "byte {i}");
+    }
+    // the right hash byte under a key that is not the channel's: the MAC says no
+    let other = Channel::from_key16(&[9; 16]);
+    let mut forged = payload.clone();
+    forged[0] = other.hash();
+    assert_eq!(other.open(&mut buf, &forged), Err(GroupError::BadMac));
+    assert_eq!(ch.open(&mut buf, &[]), Err(GroupError::BadMac));
+    assert_eq!(ch.open(&mut buf, &payload[..payload.len() - 1]), Err(GroupError::BadMac));
+    let mut small = [0u8; 4];
+    assert_eq!(ch.open(&mut small, &payload), Err(GroupError::NoRoom));
+}
+
+#[test]
+fn a_data_header_that_overruns_its_plaintext_is_malformed() {
+    let ch = chan16();
+    let mut payload = [0u8; 184];
+    // type 1, claims 200 bytes of blob, holds none
+    let n = ch.seal(&mut payload, &[1, 0, 200]).unwrap();
+    let mut buf = [0u8; 184];
+    assert_eq!(ch.open_data(&mut buf, &payload[..n]), Err(GroupError::Malformed));
+    let n = ch.seal(&mut payload, &[1, 0]).unwrap();
+    // a block holding two bytes and zeros reads as a header whose length is 0: shorter than the header only below 3
+    assert_eq!(ch.open_data(&mut buf, &payload[..n]).map(|(t, b)| (t, b.len())), Ok((1, 0)));
+    assert_eq!(ch.seal_data(&mut payload, 1, &[0; MAX_GROUP_DATA_LENGTH + 1]), Err(GroupError::NoRoom));
+}
+
+#[test]
+fn transport_and_direct_packets_equal_the_firmwares_bytes_and_hashes() {
+    let raw = v("transport_raw");
+    let p = Packet::read_from(&raw).unwrap();
+    assert!(p.has_transport_codes() && p.is_flood());
+    assert_eq!(
+        (p.transport_codes, p.path_len, p.path(), p.payload()),
+        ([0x1234, 0xABCD], 0x42, &[0, 0x80, 1, 0x81][..], &[9, 8, 7, 6][..])
+    );
+    assert_eq!(p.hash().to_vec(), v("transport_hash"));
+    let mut out = [0u8; 255];
+    let n = p.write_to(&mut out).unwrap();
+    assert_eq!(&out[..n], &raw[..]);
+
+    let raw = v("direct_raw");
+    let p = Packet::read_from(&raw).unwrap();
+    assert!(p.is_direct() && !p.has_transport_codes());
+    assert_eq!((p.payload_type(), p.path(), p.payload()), (TYPE_TXT_MSG, &[1, 2, 3][..], &[0xDE, 0xAD][..]));
+    assert_eq!(p.hash().to_vec(), v("direct_hash"));
+}
+
+#[test]
+fn the_parser_refuses_what_the_firmware_refuses() {
+    for bad in [&[][..], &[0x0d], &[0x0c], &[0x0c, 0, 0, 0], &[0x0c, 0, 0, 0, 0], &[0x0d, 0x01]] {
+        assert_eq!(Packet::read_from(bad), Err(PacketError::Truncated), "{bad:02x?}");
+    }
+    assert_eq!(Packet::read_from(&[0x3e, 0xc0]), Err(PacketError::BadPathLen));
+    // 63 hashes of 2 bytes is 126 > 64
+    assert_eq!(Packet::read_from(&[0x0d, 0x7f]), Err(PacketError::BadPathLen));
+    // payload version and contents are opaque
+    let p = Packet::read_from(&[0xfe, 0x00, 0xaa, 0xbb, 0xcc]).unwrap();
+    assert_eq!((p.payload_ver(), p.payload()), (3, &[0xaa, 0xbb, 0xcc][..]));
+    // a payload over 184 bytes, and a frame over the MTU
+    let mut big = vec![0x0d, 0x00];
+    big.extend(vec![0u8; 185]);
+    assert_eq!(Packet::read_from(&big), Err(PacketError::PayloadTooLong));
+    big.extend(vec![0u8; 100]);
+    assert_eq!(Packet::read_from(&big), Err(PacketError::Truncated));
+    let p = Packet::new(0x0d, 0, &[], &[1, 2]).unwrap();
+    assert_eq!(p.write_to(&mut [0u8; 3]), Err(PacketError::NoRoom));
+}
+
+#[test]
+fn a_trace_hash_covers_the_path_length_and_others_do_not() {
+    let a = Packet::new(TYPE_TRACE << 2 | ROUTE_DIRECT, 0, &[], &[1, 2, 3]).unwrap();
+    let b = Packet::new(TYPE_TRACE << 2 | ROUTE_DIRECT, 1, &[7], &[1, 2, 3]).unwrap();
+    assert_ne!(a.hash(), b.hash());
+    let c = Packet::new(TYPE_ACK << 2 | ROUTE_FLOOD, 0, &[], &[1, 2, 3]).unwrap();
+    let d = Packet::new(TYPE_ACK << 2 | ROUTE_DIRECT, 1, &[7], &[1, 2, 3]).unwrap();
+    assert_eq!(c.hash(), d.hash(), "the same ACK by another route is the same packet");
+}
+
+#[test]
+fn the_seen_table_remembers_n_packets_and_counts_duplicates() {
+    let mk = |b: u8| Packet::new(TYPE_ACK << 2 | ROUTE_FLOOD, 0, &[], &[b, 1, 2, 3]).unwrap();
+    let mut t = SeenTable::<4>::new();
+    assert!(!t.was_seen(&mk(0)));
+    t.mark_seen(&mk(0));
+    assert!(t.was_seen(&mk(0)) && t.duplicates() == 1);
+    for b in 1..=4 {
+        t.mark_seen(&mk(b));
+    }
+    assert!(!t.was_seen(&mk(0)), "the oldest of five fell out of a table of four");
+    assert!(t.was_seen(&mk(4)));
+    t.clear(&mk(4));
+    assert!(!t.was_seen(&mk(4)));
+}
+
+#[test]
+fn an_advert_verifies_only_as_signed() {
+    use ed25519_compact::{KeyPair, Seed};
+    let kp = KeyPair::from_seed(Seed::new([5; 32]));
+    let app = b"node name";
+    let ts = 1_700_000_000u32;
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&*kp.pk);
+    msg.extend_from_slice(&ts.to_le_bytes());
+    msg.extend_from_slice(app);
+    let sig = kp.sk.sign(&msg, None);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&*kp.pk);
+    payload.extend_from_slice(&ts.to_le_bytes());
+    payload.extend_from_slice(&*sig);
+    payload.extend_from_slice(app);
+    let a = Advert::parse(&payload).unwrap();
+    assert_eq!((a.timestamp, a.app_data), (ts, &app[..]));
+    assert_eq!(a.verify(), Ok(()));
+    for i in 0..payload.len() {
+        let mut bad = payload.clone();
+        bad[i] ^= 1;
+        assert!(Advert::parse(&bad).map_or(true, |a| a.verify().is_err()), "byte {i}");
+    }
+    assert_eq!(Advert::parse(&payload[..99]), Err(AdvertError::Short));
+    // app data past 32 bytes is cut, and what is signed is the cut data
+    let mut long = payload.clone();
+    long.extend_from_slice(&[0xEE; 40]);
+    assert_eq!(Advert::parse(&long).unwrap().app_data.len(), MAX_ADVERT_DATA_SIZE);
+}
+
+proptest! {
+    #[test]
+    fn any_bytes_parse_or_refuse_and_what_parses_writes_back_as_given(raw in proptest::collection::vec(any::<u8>(), 0..300)) {
+        if let Ok(p) = Packet::read_from(&raw) {
+            let mut out = [0u8; 300];
+            let n = p.write_to(&mut out).unwrap();
+            prop_assert_eq!(&out[..n], &raw[..]);
+        }
+    }
+
+    #[test]
+    fn a_sealed_group_datagram_opens_to_what_was_sealed(
+        key in any::<[u8; 16]>(), ty in any::<u16>(), blob in proptest::collection::vec(any::<u8>(), 0..=MAX_GROUP_DATA_LENGTH)) {
+        let ch = Channel::from_key16(&key);
+        let mut payload = [0u8; 184];
+        let n = ch.seal_data(&mut payload, ty, &blob).unwrap();
+        prop_assert!(n <= 184);
+        let mut buf = [0u8; 184];
+        let (t, b) = ch.open_data(&mut buf, &payload[..n]).unwrap();
+        prop_assert_eq!((t, b), (ty, &blob[..]));
+    }
+
+    #[test]
+    fn arbitrary_payloads_never_panic_a_channel(key in any::<[u8; 32]>(), payload in proptest::collection::vec(any::<u8>(), 0..200)) {
+        let ch = Channel::from_key32(&key);
+        let mut buf = [0u8; 200];
+        let _ = ch.open_data(&mut buf, &payload);
+        let _ = Advert::parse(&payload).map(|a| a.verify());
+    }
+}

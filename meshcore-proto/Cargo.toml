@@ -1,0 +1,16 @@
+[package]
+name = "meshcore-proto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "MeshCore packet codec, group datagram crypto and advert check (no_std, host-tested against vectors from meshcore-fw, #878)."
+
+[dependencies]
+aes = { version = "0.9", default-features = false }
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+# ADVERT signatures: the same gate-clean Ed25519 as the update trust model (#866)
+ed25519-compact = { version = "2.6", default-features = false, features = ["opt_size"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
