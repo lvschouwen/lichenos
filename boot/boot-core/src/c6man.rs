@@ -102,9 +102,120 @@ impl Manifest {
     }
 }
 
+/// The manifest another P4 slot carries (#734: an install into the C6 slot it pairs with must be exactly its image),
+/// found by scanning that slot's image, which holds it as 64 plain bytes somewhere in its read-only data: no other
+/// locator exists. The caller scans only an image whose SHA-256 verified, fed in order, in chunks of any size. A
+/// candidate counts only when it decodes (magic, version and CRC over 60 bytes), each position once; the result is the
+/// one manifest found, `None` for none and `Ambiguous` for two or more (even equal ones: no guess which one the
+/// kernel reads).
+#[derive(Debug, Clone)]
+pub struct Scan {
+    tail: [u8; LEN - 1],
+    tail_len: usize,
+    found: Option<Manifest>,
+    count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    None,
+    One(Manifest),
+    Ambiguous,
+}
+
+impl Scan {
+    pub const fn new() -> Scan {
+        Scan { tail: [0; LEN - 1], tail_len: 0, found: None, count: 0 }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) {
+        // a manifest across the chunk boundary: the last 63 bytes before it with the first 63 of this one
+        let mut seam = [0u8; 2 * (LEN - 1)];
+        let head = chunk.len().min(LEN - 1);
+        seam[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+        seam[self.tail_len..self.tail_len + head].copy_from_slice(&chunk[..head]);
+        // only candidates that start in the old tail: one wholly in this chunk is the chunk's own
+        self.look(&seam[..self.tail_len + head], self.tail_len);
+        self.look(chunk, chunk.len());
+        // the new tail: the last 63 bytes of the seam and the chunk together
+        let keep = (self.tail_len + chunk.len()).min(LEN - 1);
+        let mut t = [0u8; LEN - 1];
+        let from_chunk = keep.min(chunk.len());
+        let from_tail = keep - from_chunk;
+        t[..from_tail].copy_from_slice(&self.tail[self.tail_len - from_tail..self.tail_len]);
+        t[from_tail..keep].copy_from_slice(&chunk[chunk.len() - from_chunk..]);
+        (self.tail, self.tail_len) = (t, keep);
+    }
+
+    /// The candidates of `b` that start before `starts`.
+    fn look(&mut self, b: &[u8], starts: usize) {
+        let magic = MAGIC.to_le_bytes();
+        for i in 0..b.len().saturating_sub(LEN - 1).min(starts) {
+            if b[i..i + 4] != magic {
+                continue;
+            }
+            if let Ok(m) = Manifest::decode(&b[i..i + LEN]) {
+                self.found = Some(m);
+                self.count = self.count.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn result(&self) -> Found {
+        match (self.count, self.found) {
+            (1, Some(m)) => Found::One(m),
+            (0, _) | (_, None) => Found::None,
+            _ => Found::Ambiguous,
+        }
+    }
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan(image: &[u8], chunk: usize) -> Found {
+        let mut s = Scan::new();
+        for c in image.chunks(chunk) {
+            s.feed(c);
+        }
+        s.result()
+    }
+
+    /// #734 (a gate that must not fail open): exactly one CRC-valid manifest, counted once whatever the chunking,
+    /// even across a chunk boundary; none, or two (equal or not), is no manifest to install against.
+    #[test]
+    fn a_scan_finds_exactly_one_manifest_in_any_chunking_and_refuses_zero_or_two() {
+        extern crate std;
+        let m = sample().encode();
+        let mut image = std::vec![0xA5u8; 20_000];
+        image[7_000..7_064].copy_from_slice(&m);
+        // a stray magic with nothing valid after it, and a corrupt copy: not candidates
+        image[100..104].copy_from_slice(&MAGIC.to_le_bytes());
+        let mut bad = m;
+        bad[30] ^= 1;
+        image[11_000..11_064].copy_from_slice(&bad);
+        for chunk in [1, 7, 63, 64, 65, 1000, 7_001, 7_030, 20_000] {
+            assert_eq!(scan(&image, chunk), Found::One(sample()), "chunk {chunk}");
+        }
+        let mut two = image.clone();
+        two[15_001..15_065].copy_from_slice(&m);
+        let mut other = sample();
+        other.fw_id ^= 1;
+        let mut differ = image.clone();
+        differ[12_000..12_064].copy_from_slice(&other.encode());
+        for chunk in [1, 63, 64, 4096, 20_000] {
+            assert_eq!(scan(&two, chunk), Found::Ambiguous, "an equal copy, chunk {chunk}");
+            assert_eq!(scan(&differ, chunk), Found::Ambiguous, "another manifest, chunk {chunk}");
+        }
+        assert_eq!(scan(&[0xA5; 5000], 512), Found::None);
+    }
 
     fn sample() -> Manifest {
         Manifest {

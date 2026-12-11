@@ -14,7 +14,11 @@
 //! - **Report-only** (`LICHEN_C6_MGR_REPORT` set at build time, the first bench image): every check runs, the first
 //!   action that would write or hold the C6 is printed instead and the C6 is released onto its own flash.
 //!
+//! - **Full-image install** (`cold`, #734): a C6 bundle from the card or a USB upload into the C6 slot the other P4
+//!   slot pairs with (`Manager::install`), started by the `c6up` dev words.
+//!
 //! Hold keeps the C6 in its ROM loader, not in reset: EN low would hold the keyboard controller (same net) in reset too.
+pub(super) mod cold;
 mod ops;
 
 use super::link::Link;
@@ -77,6 +81,8 @@ pub(super) struct State {
     stopped: bool,
     /// The boot check's first action, begun on the pass after `start`.
     first: Option<Action>,
+    /// The full-image install's source and stream (`cold`).
+    inst: cold::Inst,
 }
 
 /// The block's cached address once started; `FAILED` when it could not be.
@@ -112,6 +118,8 @@ pub(super) fn step() {
     if !w.s.in_rom {
         ops::capture(w);
     }
+    // the install's window before the ROM write reads from it
+    cold::poll(w, now);
     if let Some(ev) = ops::poll(w, now) {
         let a = w.s.mgr.next(ev);
         begin(w, a, now);
@@ -185,6 +193,7 @@ fn start() -> Result<&'static mut Work, NoWork> {
         shown: None,
         stopped: false,
         first: None,
+        inst: cold::Inst::new(),
     };
     // SAFETY: `p` is the start of a fresh, page-aligned kernel block of at least `req` bytes, mapped while PSRAM is
     // up; nothing else holds it. Both fields are written, field by field so the link is never built on the core 0
@@ -335,6 +344,7 @@ fn name(a: &Action) -> &'static str {
         Action::WriteRecord { .. } => "record",
         Action::WritePart(_) => "c6rec-write",
         Action::WriteSelector { .. } => "sel-write",
+        Action::Stream(_) => "stream",
         Action::Hold => "hold",
         Action::Idle => "idle",
     }

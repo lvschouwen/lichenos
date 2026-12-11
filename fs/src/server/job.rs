@@ -5,7 +5,7 @@ use crate::blkclient::{Shared, Transport};
 use crate::Backend;
 use core::fmt::Write;
 use lichen_abi::err;
-use lichen_abi::svc::blk::{Job, JOB_PATH_MAX, JOB_TEXT_MAX};
+use lichen_abi::svc::blk::{Job, JOB_PATH_MAX, JOB_TEXT_MAX, JOB_WINDOW};
 use lichen_abi::svc::fs::Volume;
 use lichen_abi::wire::WireEnum;
 
@@ -73,6 +73,21 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             Job::Load => {
                 let mut sink = |at: u32, data: &[u8]| kernel.borrow_mut().job_write(at, data);
                 let s = self.load(path, &mut sink)?;
+                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                Ok(())
+            }
+            Job::Window => {
+                let mut sink = |at: u32, data: &[u8]| kernel.borrow_mut().job_write(at, data);
+                let s = self.load_window(path, u64::from(arg), JOB_WINDOW, &mut sink)?;
+                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                Ok(())
+            }
+            Job::Append => {
+                let mut source = |at: u64, buf: &mut [u8]| {
+                    let at = u32::try_from(at).map_err(|_| err::EINVAL)?;
+                    kernel.borrow_mut().job_read(at, buf)
+                };
+                let s = self.append(path, u64::from(arg), &mut source)?;
                 let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
                 Ok(())
             }

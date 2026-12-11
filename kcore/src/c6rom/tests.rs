@@ -970,3 +970,105 @@ fn a_late_reply_after_the_timeout_is_never_taken() {
     let fresh = md5(&[9, 9, 9, 9]);
     assert_eq!(run(&mut s, &mut rom, Job::Md5 { addr: 0, len: 4 }), Poll::Done(Outcome::Md5(fresh)));
 }
+
+/// A streamed source (#734): the part's bytes arrive in windows; `ready` says no past what has arrived.
+struct Windowed {
+    part: Vec<u8>,
+    avail: usize,
+    /// `ready` answers that said no.
+    waits: usize,
+}
+
+impl Io for Windowed {
+    fn part(&mut self, offset: u32, buf: &mut [u8]) -> bool {
+        let end = offset as usize + buf.len();
+        if end > self.avail {
+            return false;
+        }
+        buf.copy_from_slice(&self.part[offset as usize..end]);
+        true
+    }
+    fn ready(&mut self, offset: u32, len: u32) -> bool {
+        let ok = (offset + len) as usize <= self.avail;
+        self.waits += usize::from(!ok);
+        ok
+    }
+}
+
+fn streamed(offset: u32, data: &[u8], md5: [u8; 16]) -> Job {
+    Job::Stream(Streamed::new(Part { offset, len: data.len() as u32, crc32: crc32(0, data), md5 }).unwrap())
+}
+
+/// #734: a part streamed in windows waits, with nothing in flight and no deadline running, while its source has no
+/// bytes, then goes on where it stopped; the same requests as a checked write.
+#[test]
+fn a_streamed_write_waits_for_its_source_and_resumes() {
+    let mut rom = Fake::new();
+    let part: Vec<u8> = (0..9000u32).map(|i| (i * 7) as u8).collect();
+    let want = md5(&part);
+    let mut s = Session::new(115_200);
+    info(&mut s, &mut rom);
+    let mut io = Windowed { part: part.clone(), avail: 3000, waits: 0 };
+    s.start(streamed(0x40_0000, &part, want)).unwrap();
+    let mut now = 0;
+    // until the source runs dry: the first two blocks (2 KB) are sent, the third (bytes 2048..3072) is not there
+    for _ in 0..200_000 {
+        let p = drive_once(&mut s, &mut rom, &mut now, &mut io);
+        assert!(matches!(p, Poll::Progress { .. }), "{p:?}");
+        if s.starved() {
+            break;
+        }
+    }
+    assert!(s.starved() && s.waiting().is_none());
+    // a long stall is no timeout: no deadline runs while nothing is in flight
+    now += 600_000_000;
+    assert!(matches!(s.poll(now, &mut io), Poll::Progress { done: 2048, .. }));
+    io.avail = part.len();
+    assert_eq!(drive(&mut s, &mut rom, &mut now, &mut io), Poll::Done(Outcome::Written));
+    assert_eq!(&rom.flash[0x40_0000..0x40_0000 + part.len()], &part[..]);
+    assert!(io.waits > 0);
+    let blocks = rom.ops.iter().filter(|&&o| o == 0x03).count();
+    assert_eq!(blocks, part.len().div_ceil(1024));
+}
+
+/// #734: streamed bytes that do not match the part's CRC never complete the write: the last block is withheld
+/// (`PartCrc`), and a part the ROM's MD5 disagrees with fails as a checked one does.
+#[test]
+fn a_streamed_part_with_the_wrong_bytes_is_never_finished() {
+    let mut rom = Fake::new();
+    let part = vec![0x5A; 5000];
+    let mut s = Session::new(115_200);
+    info(&mut s, &mut rom);
+    let mut bad = part.clone();
+    bad[4999] = 0;
+    let job = streamed(0x1_0000, &part, md5(&part));
+    let mut io = Windowed { part: bad, avail: 5000, waits: 0 };
+    assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Failed(RomError::PartCrc));
+    assert_eq!(rom.ops.iter().filter(|&&o| o == 0x03).count(), 4, "the last of five blocks never went out");
+    let mut io = Windowed { part: part.clone(), avail: 5000, waits: 0 };
+    let job = streamed(0x1_0000, &part, [0; 16]);
+    assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Failed(RomError::Md5Mismatch));
+    // the geometry is checked before anything is sent
+    let p = |offset, len| Part { offset, len, crc32: 0, md5: [0; 16] };
+    for bad in [p(0x800, 16), p(0x1000, 6), p(0x1000, 0), p(FLASH_SIZE - SECTOR, SECTOR + 4)] {
+        assert_eq!(Streamed::new(bad), Err(RomError::BadArg));
+    }
+}
+
+/// One round of `drive`: a poll, the request bytes to the fake, its replies back.
+fn drive_once(s: &mut Session, rom: &mut Fake, now: &mut u64, io: &mut dyn Io) -> Poll {
+    let p = s.poll(*now, io);
+    let mut buf = [0u8; 61];
+    loop {
+        let n = s.next_tx(&mut buf);
+        if n == 0 {
+            break;
+        }
+        rom.feed(&buf[..n]);
+    }
+    for piece in std::mem::take(&mut rom.out).chunks(7) {
+        s.feed_rx(piece);
+    }
+    *now += 1000;
+    p
+}

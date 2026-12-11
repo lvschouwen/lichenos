@@ -1,0 +1,201 @@
+//! The full-image install (#734, #640): a C6 image from a source (SD, a USB upload, the future updater) streamed into
+//! the C6 slot the selector does not name, while the C6's own pair is at rest. Below every transport: the kernel turns
+//! its source into the bytes `Action::Stream` sends, and the manager decides only what is written where and when.
+//!
+//! The rules:
+//! - Only from rest (`Phase::Running`), only into the other slot than the booted P4 slot's (the slot the working pair
+//!   does not use), and only an image that is exactly the manifest of the P4 slot it pairs with (`Target`; the caller
+//!   checked the source against it before asking, `plan::matches`).
+//! - Never the stage (one copy, the working pair boots through it) and never the selector: the C6's stage keeps
+//!   booting the working slot whatever this writes. The paired P4 slot's trial boot moves the selector there, and only
+//!   after its own ROM check found the slot's MD5 right (`on_md5_kernel`); a rollback moves it back the same way.
+//! - So a cut, refused or failed install leaves nothing to repair: no install record is set, the release rule is not
+//!   touched (`erased` and `verified` speak for the booted slot), and the C6 is released onto the working pair.
+//! - One ROM entry; a refused one is tried once more at the ROM's own rate. The write is not retried: a stream may not
+//!   be read again, the source starts over.
+//!
+//! The repair (#734 recovery without SD, then the full image back): when the C6 runs the recovery image (`c6rec`) in
+//! the working pair's own slot, `install` of exactly that pair's image writes that slot. It is then a session like the
+//! boot's: the install record is set before anything is erased and counts against the bounds, the selector must name
+//! the slot, and the release rule holds: verified, the record is cleared and the C6 released onto the full image;
+//! failed after the erase, the C6 is held in its ROM loader and the next boot's check reinstalls c6rec; failed before
+//! it, the record is cleared and the C6 runs c6rec again.
+use super::{next_sector, Action, Event, Install, Manager, Phase, Record, Up, KERNEL, SEL, STAGE};
+use crate::c6mgr::plan::Target;
+use crate::c6mgr::{FAST_BAUD, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
+
+impl Manager {
+    /// Begin writing `t`'s kernel into its C6 slot (#734): the first action, or why not now (`busy` while the manager
+    /// is not at rest, `no_target` without a pair of its own, `active_slot` for the working pair's slot unless the C6
+    /// runs c6rec there, `not_paired` for another image than the pair's in that case, `exhausted` past the bounds).
+    pub fn install(&mut self, t: Target) -> Result<Action, &'static str> {
+        if self.phase != Phase::Running {
+            return Err("busy");
+        }
+        let Some(own) = self.target else { return Err("no_target") };
+        let repair = t.slot == own.slot;
+        if repair && !self.diag.rescue {
+            return Err("active_slot");
+        }
+        if repair && t != own {
+            return Err("not_paired");
+        }
+        self.up = Some((t, 1));
+        self.up_repair = repair;
+        (self.diag.up, self.diag.up_slot, self.diag.up_fw, self.diag.up_reason) = (Up::Writing, t.slot, t.fw_id, None);
+        if repair {
+            return self.up_record(t);
+        }
+        self.diag.link_up = false;
+        Ok(self.up_rom(FAST_BAUD))
+    }
+
+    /// The repair's install record, before anything is erased, counted as the boot's sessions are.
+    fn up_record(&mut self, t: Target) -> Result<Action, &'static str> {
+        let (used, total) = match self.rec {
+            Some((_, r)) if r.installing() => (if r.fw_id == t.fw_id { r.sessions } else { 0 }, r.total),
+            _ => (0, 0),
+        };
+        if used >= SESSIONS_PER_FW || total >= SESSIONS_TOTAL {
+            self.up = None;
+            self.diag.up = Up::None;
+            return Err("exhausted");
+        }
+        let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
+        let good_pending = self.rec.is_some_and(|(_, r)| r.good_pending);
+        let record = Record {
+            seq,
+            install: Install::Installing,
+            fw_id: t.fw_id,
+            sessions: used + 1,
+            total: total + 1,
+            good_pending,
+        };
+        self.diag.link_up = false;
+        Ok(self.go(Phase::UpRecord, Action::WriteRecord { sector: next_sector(self.rec), record }))
+    }
+
+    pub(super) fn on_up_record(&mut self, ok: bool) -> Action {
+        let Action::WriteRecord { sector, record } = self.pending else { return self.up_end(Err("record")) };
+        if !ok {
+            // nothing erased: the C6 goes back to c6rec as it was
+            self.up_repair = false;
+            return self.up_end(Err("record"));
+        }
+        self.rec = Some((sector, record));
+        self.diag.sessions = record.sessions;
+        self.up_rom(FAST_BAUD)
+    }
+
+    /// The repair's selector must name the slot it writes, as the release rule wants it verified.
+    pub(super) fn on_up_sel(&mut self, r: Result<super::Sel, &'static str>) -> Action {
+        let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
+        match r {
+            Ok(sel) if sel.is_some_and(|(s, _)| s == t.slot) => {
+                self.sel = sel;
+                self.verified |= SEL;
+                self.go(Phase::UpStage, Action::Md5(t.stage))
+            }
+            Ok(_) => self.up_end(Err("not_selected")),
+            Err(e) => self.up_end(Err(e)),
+        }
+    }
+
+    /// The install source gave up (an upload abandoned, an SD window that failed): answers the pending action with
+    /// the failure. None when no install is running.
+    pub fn install_abort(&mut self, why: &'static str) -> Option<Action> {
+        let ev = match self.phase {
+            Phase::UpRecord => Event::Record(false),
+            Phase::UpRom => Event::Rom(Err(why)),
+            Phase::UpSel => Event::Selector(Err(why)),
+            Phase::UpStage | Phase::UpStageRescue => Event::Md5(Err(why)),
+            Phase::UpWrite => Event::Done(Err(why)),
+            _ => return None,
+        };
+        self.up = self.up.map(|(t, _)| (t, TRIES_PER_BOOT));
+        Some(self.next(ev))
+    }
+
+    /// The install's image while one runs (the kernel's stream source reads its kernel part).
+    pub fn installing(&self) -> Option<&Target> {
+        match self.phase {
+            Phase::UpRecord | Phase::UpRom | Phase::UpSel | Phase::UpStage | Phase::UpStageRescue | Phase::UpWrite => {
+                self.up.as_ref().map(|(t, _)| t)
+            }
+            _ => None,
+        }
+    }
+
+    fn up_rom(&mut self, baud: u32) -> Action {
+        self.diag.rom_entries = self.diag.rom_entries.saturating_add(1);
+        self.go(Phase::UpRom, Action::Rom { reset: true, baud })
+    }
+
+    pub(super) fn on_up_rom(&mut self, r: Result<(), &'static str>) -> Action {
+        let Some((t, tries)) = self.up else { return self.up_end(Err("no_install")) };
+        match r {
+            Ok(()) if self.up_repair => self.go(Phase::UpSel, Action::ReadSelector),
+            Ok(()) => self.go(Phase::UpStage, Action::Md5(t.stage)),
+            Err(_) if tries < TRIES_PER_BOOT => {
+                self.up = Some((t, tries + 1));
+                self.up_rom(ROM_BAUD)
+            }
+            Err(e) => self.up_end(Err(e)),
+        }
+    }
+
+    /// The stage on the C6 must be one the new pair accepts, as its trial boot will judge it (`on_md5_stage`): the
+    /// manifest's, or the recovery bundle's. Anything else is refused here: this path never writes the stage.
+    pub(super) fn on_up_stage(&mut self, r: Result<[u8; 16], &'static str>, rescue_pass: bool) -> Action {
+        let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
+        let m = match r {
+            Ok(m) => m,
+            Err(e) => return self.up_end(Err(e)),
+        };
+        let same_len = self.rescue.is_none_or(|x| x.stage.len == t.stage.len);
+        let rescue_md5 = self.rescue.map(|x| x.stage.md5);
+        let ok =
+            if rescue_pass { rescue_md5 == Some(m) } else { m == t.stage.md5 || (same_len && rescue_md5 == Some(m)) };
+        match (ok, rescue_pass, self.rescue) {
+            (true, _, _) => {
+                if self.up_repair {
+                    // from here the working slot is erased: only a verified write releases the C6 again
+                    (self.erased, self.verified) = (true, (self.verified | STAGE) & !KERNEL);
+                }
+                self.go(Phase::UpWrite, Action::Stream(t.kernel))
+            }
+            (false, false, Some(x)) if !same_len => self.go(Phase::UpStageRescue, Action::Md5(x.stage)),
+            _ => self.up_end(Err("stage_differs")),
+        }
+    }
+
+    /// The install is over: reported, and the C6 released onto the pair it was running (nothing it boots was
+    /// touched), then asked who it is.
+    pub(super) fn up_end(&mut self, r: Result<(), &'static str>) -> Action {
+        self.up = None;
+        let repair = core::mem::take(&mut self.up_repair);
+        match r {
+            Ok(()) => {
+                self.diag.up = Up::Done;
+                self.diag.installs_ok = self.diag.installs_ok.saturating_add(1);
+            }
+            Err(e) => {
+                (self.diag.up, self.diag.up_reason) = (Up::Failed, Some(e));
+                self.diag.installs_failed = self.diag.installs_failed.saturating_add(1);
+            }
+        }
+        match (repair, r) {
+            // the full image is back in the working slot: the record cleared, then the release rule's confirm
+            (true, Ok(())) => {
+                self.verified |= KERNEL;
+                (self.rescue_in_slot, self.diag.written) = (false, self.diag.written.saturating_add(1));
+                self.clear()
+            }
+            // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back
+            (true, Err(e)) if self.erased => self.refused(e),
+            // before the erase: the record cleared again and the C6 back on c6rec
+            (true, Err(_)) => self.clear(),
+            (false, _) => self.go(Phase::UpRelease, Action::Release),
+        }
+    }
+}

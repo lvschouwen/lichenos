@@ -6,6 +6,8 @@ use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_T
 use crate::c6gate::{Closed, Gate};
 use crate::c6rom::Part;
 
+mod install;
+
 /// What a running C6 said about itself: its link HELLO (fw_id and major only) or its UART ID line (boot-core
 /// `c6::IdLine`: fw_id, major, whether it came up from a watchdog reset, its slot and selector state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,9 @@ pub enum Action {
     /// A selector record naming `slot` (TRIAL or GOOD), into the sector not in use with the next seq
     /// (`c6sel::next_write` over this session's `ReadSelector`), its ROM MD5 checked. Answer `Event::Done`.
     WriteSelector { slot: u8, trial: bool },
+    /// Write a full image's kernel part in one pass from the install source (`c6rom::Job::Stream`, #734): into a C6
+    /// slot the selector does not name, its ROM MD5 checked. Answer `Event::Done`.
+    Stream(Part),
     /// Keep the C6 in its ROM loader or reset (dark, no TX); reported. Nothing more this boot.
     Hold,
     /// Nothing to do: the C6 runs. `pair_good`, `c6_reset` and `tick` may start more.
@@ -58,7 +63,14 @@ pub enum Action {
 impl Action {
     /// Writes either flash, or keeps the C6 dark: where a report-only manager stops (#734 first bench image).
     pub const fn mutates(&self) -> bool {
-        matches!(self, Action::WriteRecord { .. } | Action::WritePart(_) | Action::WriteSelector { .. } | Action::Hold)
+        matches!(
+            self,
+            Action::WriteRecord { .. }
+                | Action::WritePart(_)
+                | Action::WriteSelector { .. }
+                | Action::Stream(_)
+                | Action::Hold
+        )
     }
 }
 
@@ -90,6 +102,27 @@ impl State {
             State::Installing => "installing",
             State::Running => "running",
             State::Held => "held",
+        }
+    }
+}
+
+/// A full-image install into the other C6 slot (#734, `Manager::install`), as the diag reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Up {
+    None,
+    Writing,
+    /// The slot holds the image and the ROM's MD5 matched: the paired P4 slot's trial boot selects it.
+    Done,
+    Failed,
+}
+
+impl Up {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Up::None => "none",
+            Up::Writing => "writing",
+            Up::Done => "done",
+            Up::Failed => "failed",
         }
     }
 }
@@ -148,6 +181,11 @@ pub struct Diag {
     pub resets: u16,
     pub rehandshakes: u16,
     pub suppressed: u16,
+    /// The last full-image install this boot: its state, the C6 slot, the fw_id and why it failed.
+    pub up: Up,
+    pub up_slot: u8,
+    pub up_fw: u32,
+    pub up_reason: Option<&'static str>,
 }
 
 impl core::fmt::Display for Diag {
@@ -182,7 +220,18 @@ impl core::fmt::Display for Diag {
             self.rehandshakes,
             self.suppressed,
             self.reason.unwrap_or("-")
-        )
+        )?;
+        if self.up != Up::None {
+            write!(
+                f,
+                " up={} up_slot={} up_fw=0x{:08x} up_reason={}",
+                self.up.name(),
+                if self.up_slot == 0 { "a" } else { "b" },
+                self.up_fw,
+                self.up_reason.unwrap_or("-")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -221,6 +270,13 @@ enum Phase {
     GoodRecord,
     GoodRelease,
     Held,
+    UpRecord,
+    UpRom,
+    UpSel,
+    UpStage,
+    UpStageRescue,
+    UpWrite,
+    UpRelease,
 }
 
 pub struct Manager {
@@ -252,6 +308,10 @@ pub struct Manager {
     tries: u8,
     last_rehs: Option<u64>,
     rehs_due: bool,
+    /// The full-image install in progress (`install`): the image the slot is to hold, and its ROM tries.
+    up: Option<(Target, u8)>,
+    /// The install repairs the working pair's own slot (the C6 runs c6rec there): record first, hold on failure.
+    up_repair: bool,
     diag: Diag,
 }
 
@@ -278,6 +338,10 @@ impl Manager {
             resets: 0,
             rehandshakes: 0,
             suppressed: 0,
+            up: Up::None,
+            up_slot: 0,
+            up_fw: 0,
+            up_reason: None,
         };
         Manager {
             phase: Phase::Start,
@@ -299,6 +363,8 @@ impl Manager {
             tries: 0,
             last_rehs: None,
             rehs_due: false,
+            up: None,
+            up_repair: false,
             diag,
         }
     }
@@ -387,6 +453,13 @@ impl Manager {
             (Phase::GoodWrite, Event::Done(r)) => self.on_good_write(r),
             (Phase::GoodRecord, Event::Record(ok)) => self.on_good_record(ok),
             (Phase::GoodRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
+            (Phase::UpRecord, Event::Record(ok)) => self.on_up_record(ok),
+            (Phase::UpRom, Event::Rom(r)) => self.on_up_rom(r),
+            (Phase::UpSel, Event::Selector(r)) => self.on_up_sel(r),
+            (Phase::UpStage, Event::Md5(r)) => self.on_up_stage(r, false),
+            (Phase::UpStageRescue, Event::Md5(r)) => self.on_up_stage(r, true),
+            (Phase::UpWrite, Event::Done(r)) => self.up_end(r),
+            (Phase::UpRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
                 return self.pending;
@@ -950,6 +1023,7 @@ pub trait Edges {
     fn write_record(&mut self, sector: u8, record: &Record) -> bool;
     fn write_part(&mut self, part: Part) -> Result<(), &'static str>;
     fn write_selector(&mut self, slot: u8, trial: bool) -> Result<(), &'static str>;
+    fn stream(&mut self, part: Part) -> Result<(), &'static str>;
     fn hold(&mut self);
 }
 
@@ -969,6 +1043,7 @@ pub fn exec(e: &mut impl Edges, a: Action) -> Option<Event> {
         Action::WriteRecord { sector, record } => Event::Record(e.write_record(sector, &record)),
         Action::WritePart(p) => Event::Done(e.write_part(p)),
         Action::WriteSelector { slot, trial } => Event::Done(e.write_selector(slot, trial)),
+        Action::Stream(p) => Event::Done(e.stream(p)),
         Action::Hold => {
             e.hold();
             return None;

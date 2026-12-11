@@ -69,3 +69,25 @@ impl PartCheck {
         Ok(Verified(p))
     }
 }
+
+/// A part written in one pass from a source that cannot be read twice (#734: a C6 image streamed from SD or a USB
+/// upload into the C6 slot the selector does not name). Only its geometry is known before FLASH_BEGIN erases the
+/// range: the bytes are CRC-checked as they are sent (the last block is withheld on a mismatch) and the ROM's MD5 of
+/// the range is checked against the part's afterwards. That is safe only where an erased or half-written range is
+/// never booted: the caller's rule (the manager streams only into a C6 slot the selector does not name, and the
+/// selector moves there only after the ROM's MD5 matched the paired P4 slot's manifest). `new` is the only maker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Streamed(Part);
+
+impl Streamed {
+    pub fn new(p: Part) -> Result<Streamed, RomError> {
+        if !p.offset.is_multiple_of(SECTOR) || p.len == 0 || !p.len.is_multiple_of(4) || !in_flash(p.offset, p.len) {
+            return Err(RomError::BadArg);
+        }
+        Ok(Streamed(p))
+    }
+
+    pub fn part(&self) -> Part {
+        self.0
+    }
+}

@@ -307,7 +307,7 @@ else
     SYSTABLE=$empty
   }
   # The #841 launch row's image (#844): the prod slot bundle (gfx, fs, rng, Home, Settings, Status) with the sys-dev console words
-  # (key injection, setting, power) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
+  # (key injection, setting, power, the #734 C6 install) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
   sys_dev_prod() {
     local empty=$SYSTABLE
     slink gfx-svc 1
@@ -320,7 +320,7 @@ else
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
-      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev kernel-sys-dev-prod kcold
+      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr kernel-sys-dev-prod kcold # #734: the c6up install words
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
     SYSTABLE=$empty

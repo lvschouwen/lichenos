@@ -14,6 +14,8 @@ pub const MAJOR: u8 = 1;
 pub const T: u32 = 0xA0A0;
 pub const R: u32 = 0xEC0E;
 pub const O: u32 = 0xB0B0;
+/// A new pair, installed into the other slot by a full-image install (#734).
+pub const N: u32 = 0xC0C0;
 /// The stage generations: the one the manifest names (= the recovery bundle's), and an old or foreign one.
 pub const STAGE_OK: u8 = 1;
 pub const STAGE_OLD: u8 = 9;
@@ -89,9 +91,14 @@ fn len_of(v: u32) -> u32 {
 }
 
 pub fn target(slot: u8) -> Target {
+    target_fw(slot, T)
+}
+
+/// The pair `fw` in C6 slot `slot`, as a P4 slot's manifest names it (the stage the manifest's).
+pub fn target_fw(slot: u8, fw: u32) -> Target {
     let at = SLOT_AT[usize::from(slot)];
     let stage = part(0, Cell::Whole(u32::from(STAGE_OK)), STAGE_LEN_T);
-    Target::new(slot, T, MAJOR, stage, part(at, Cell::Whole(T), KERNEL_LEN_T)).unwrap()
+    Target::new(slot, fw, MAJOR, stage, part(at, Cell::Whole(fw), KERNEL_LEN_T)).unwrap()
 }
 
 pub fn rescue(slot: u8) -> Rescue {
@@ -110,6 +117,8 @@ pub struct Sim {
     /// The booted P4 slot (= the target's C6 slot) and whether the P4 boots on trial.
     pub slot: u8,
     pub p4_trial: bool,
+    /// The pair the booted P4 slot's manifest names (T unless a test installed another).
+    pub pair: u32,
     // behaviour
     pub hello_ok: bool,
     pub uart_ok: bool,
@@ -145,6 +154,7 @@ impl Sim {
             sectors: [[0xFF; LEN]; 2],
             slot: p4_slot,
             p4_trial: false,
+            pair: T,
             hello_ok: true,
             uart_ok: true,
             hung: false,
@@ -213,7 +223,7 @@ impl Sim {
         let t = match (self.no_manifest, self.no_target) {
             (true, _) => Err("no_manifest"),
             (_, Some(why)) => Err(why),
-            _ => Ok(target(self.slot)),
+            _ => Ok(target_fw(self.slot, self.pair)),
         };
         let r = (!self.no_rescue).then(|| rescue(self.slot));
         m.start(t, r, self.p4_trial)
@@ -248,6 +258,10 @@ impl Sim {
             Action::WriteSelector { .. } => {
                 let (sector, _) = self.next_write();
                 self.sel[sector] = SelRec::Corrupt;
+            }
+            Action::Stream(p) => {
+                let i = SLOT_AT.iter().position(|&a| a == p.offset).unwrap();
+                self.slots[i] = Cell::Torn;
             }
             Action::Rom { reset: true, .. } => self.mode = Mode::Rom,
             _ => {}
@@ -405,6 +419,30 @@ impl Edges for Sim {
         self.sel[sector] = SelRec::Valid { slot, trial, seq };
         self.read = Some(self.sel);
         self.verified[2] = true;
+        Ok(())
+    }
+
+    /// A full-image install (#734): only ever into the slot the booted P4 slot does not pair with, in the ROM, and
+    /// never counted against the release rule (the oracles' `written` is the booted slot's).
+    fn stream(&mut self, p: Part) -> Result<(), &'static str> {
+        assert_eq!(self.mode, Mode::Rom, "an install outside the ROM loader");
+        let i = SLOT_AT.iter().position(|&a| a == p.offset).unwrap();
+        // the working pair's slot only as a repair (it holds c6rec): a session like the boot's, its record durable
+        let own = i == usize::from(self.slot);
+        if own {
+            self.assert_durable();
+            self.written = true;
+            self.verified[1] = false;
+        }
+        self.boot_writes.push(p.offset);
+        if self.write_fail_left > 0 {
+            self.write_fail_left -= 1;
+            self.slots[i] = Cell::Torn;
+            return Err("md5");
+        }
+        let fw = u32::from_le_bytes([p.md5[0], p.md5[1], p.md5[2], p.md5[3]]);
+        self.slots[i] = Cell::Whole(fw);
+        self.verified[1] |= own;
         Ok(())
     }
 

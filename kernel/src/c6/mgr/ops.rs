@@ -8,7 +8,7 @@ use boot_core::bootstate_write::FlashWrite;
 use boot_core::flash::FlashRead;
 use boot_core::{bootstate as bs, c6, c6sel, layout, md5::Md5};
 use lichen_kcore::c6mgr::{record, Action, Event};
-use lichen_kcore::c6rom::{Io, Job, Outcome, Part, PartCheck, Poll, RomError};
+use lichen_kcore::c6rom::{Io, Job, Outcome, Part, PartCheck, Poll, RomError, Streamed};
 use lichen_kcore::sysdata;
 
 /// ROM work per serve pass (`c6::jobs` keeps the same): the console answers and the RWDT is fed every pass.
@@ -45,6 +45,8 @@ pub(super) enum Op {
         pos: u32,
         chk: Option<PartCheck>,
     },
+    /// A full image's kernel part streamed from the install's window (`Action::Stream`, `cold`).
+    Stream,
     /// A part checked from its source, then sent (`sent`).
     Write {
         part: Part,
@@ -112,6 +114,14 @@ pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
             w.s.op = Op::Write { part, src: Src::Rec, pos: 0, chk: None, sent: false };
             None
         }
+        Action::Stream(p) => {
+            let s = match Streamed::new(p) {
+                Ok(s) => s,
+                Err(e) => return Some(Event::Done(Err(reason(e)))),
+            };
+            w.s.inst.need = None;
+            start_job(w, Job::Stream(s), Op::Stream)
+        }
         Action::Hold => {
             hold(w);
             None
@@ -134,6 +144,13 @@ pub(super) fn poll(w: &mut Work, now: u64) -> Option<Event> {
             p => settled(w, p).map(|e| Event::Md5(Err(e))),
         },
         Op::Check { .. } => check_poll(w),
+        Op::Stream => {
+            let io = &mut RomIo::Stream { staging: crate::prod::jobs::staging(), inst: &mut w.s.inst };
+            match w.link.pump(io, BUDGET_US) {
+                Poll::Done(Outcome::Written) => Some(Event::Done(Ok(()))),
+                p => settled(w, p).map(|e| Event::Done(Err(e))),
+            }
+        }
         Op::Write { .. } => write_poll(w),
     };
     if ev.is_some() {
@@ -499,6 +516,9 @@ enum RomIo<'a> {
     Flash(u32),
     /// A write's bytes from RAM (a selector record).
     Ram(&'a [u8]),
+    /// A streamed write's bytes from the install's window in the staging memory (#734); a block it does not hold
+    /// names the window to fetch (`Inst::need`) and waits.
+    Stream { staging: &'a [u8], inst: &'a mut super::cold::Inst },
 }
 
 impl Io for RomIo<'_> {
@@ -512,7 +532,30 @@ impl Io for RomIo<'_> {
                 }
                 None => false,
             },
+            RomIo::Stream { staging, inst } => match inst.feed.range(offset, buf.len() as u32) {
+                Ok(r) => match staging.get(r) {
+                    Some(b) if b.len() == buf.len() => {
+                        buf.copy_from_slice(b);
+                        true
+                    }
+                    _ => false,
+                },
+                Err(_) => false,
+            },
             _ => false,
+        }
+    }
+
+    fn ready(&mut self, offset: u32, len: u32) -> bool {
+        match self {
+            RomIo::Stream { inst, .. } => match inst.feed.range(offset, len) {
+                Ok(_) => true,
+                Err(at) => {
+                    inst.need = Some(at);
+                    false
+                }
+            },
+            _ => true,
         }
     }
 

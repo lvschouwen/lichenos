@@ -30,11 +30,12 @@ blk = ["kcold", "c6-link"]
 # #794, #825: the C6 link in prod (SDMMC slot 1 beside the card's slot 0), cold code like the card driver. Comes with
 # `blk`, whose host it shares.
 c6-link = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
-# #734: the C6 manager in prod (cold code, KCOLD): the boot check of the C6 against this slot's manifest, the selector
+# #734: the C6 manager in prod (`boot-core/loader`: the verify of the other slot's image before a full C6 install trusts its
+# manifest) (cold code, KCOLD): the boot check of the C6 against this slot's manifest, the selector
 # flip and the c6rec recovery image through the C6's ROM loader on UART1, the GOOD record after the P4's own GOOD.
-# The prod image only (`./build.sh esp32p4 prod` adds it to `blk`): the bench images built like prod have no room in
-# their load window and no use for it. No console command reaches it (owner Q1: prod has no C6-write command).
-c6-mgr = ["c6-link", "boot-core/c6img"]
+# Prod, wifi-bench and sys-dev-prod (all cold code since #852). Prod has no console word for it (owner Q1); the
+# sys-dev-prod image's `c6up` words start the full-image install (#734), the updater (#640) will in prod.
+c6-mgr = ["blk", "c6-link", "boot-core/c6img", "boot-core/loader"]
 # The #831 SD fault injection (bench images only, never prod; one per image): the card driver fakes a missing card, a card
 # that never answers during init, or one that stops answering after the mount, so the real boot, block service, fs service
 # and health window run over it. check.sh keeps the marker text out of every other image.

@@ -44,12 +44,13 @@
 //! most `SESSIONS_PER_FW` sessions per fw_id and `SESSIONS_TOTAL` across fw_ids, counted across boots since the C6 last
 //! verified. Then the C6 is held in its ROM loader (dark, no TX) and reported. A runtime C6 reset gets a re-handshake (a
 //! HELLO), never a ROM entry or a write, at most once per `REHANDSHAKE_GAP_MS`.
+pub mod feed;
 mod machine;
 mod plan;
 pub mod record;
 
-pub use machine::{drive, exec, Action, Diag, Edges, Event, Ident, Manager, Sel, State, Via};
-pub use plan::{PlanError, Rescue, Target, NO_MANIFEST, SLOT_AT, SLOT_LEN, STAGE_LEN};
+pub use machine::{drive, exec, Action, Diag, Edges, Event, Ident, Manager, Sel, State, Up, Via};
+pub use plan::{matches, PlanError, Rescue, Target, NO_MANIFEST, SLOT_AT, SLOT_LEN, STAGE_LEN};
 pub use record::{Install, Record};
 
 /// Install tries per P4 boot (plan decision e).
@@ -73,3 +74,5 @@ mod sim;
 mod tests;
 #[cfg(test)]
 mod tests_cut;
+#[cfg(test)]
+mod tests_install;

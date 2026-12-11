@@ -74,9 +74,19 @@ FS_PATH_RE = re.compile(FS_PATH)
 FS_WORD = re.compile(r"fs (check( deep)?|format (blank|foreign|corrupt|ok)|wipe (blank|foreign|corrupt)|abort|(sum|upload|rm) [^ ]+)")
 # `fs upload <path>` is the helper's own word: the file lichen-bench put at UPLOAD goes out as these console lines.
 UPLOAD = os.path.expanduser("~/badge/v3/upload.bin")
-UPLOAD_MAX = 512 * 1024  # the kernel's staging block (remote.rs UPLOAD_MAX)
+UPLOAD_MAX = 5 * 1024 * 1024  # a whole C6 bundle (#734; remote.rs UPLOAD_MAX)
+# the kernel's staging block: a larger file goes as one `fs put` piece, then `fs append` pieces (#734)
+UPLOAD_PIECE = 512 * 1024
 UPLOAD_CHUNK = 66  # kcore fscmd DATA_MAX: a full data line is the console's 96 bytes
-UPLOAD_LINE = re.compile(r"fs (abort|put [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,88}={0,2}|commit [0-9a-f]{64})")
+UPLOAD_LINE = re.compile(r"fs (abort|(put|append) [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,88}={0,2}|commit [0-9a-f]{64})"
+                         r"|c6up usb [0-9]{1,8}")
+# The C6 install words (#734, remote.rs c6up_word_ok: keep both equal). `c6up upload` is the helper's own: it sends
+# `c6up usb <len>` for the UPLOAD file and answers each `c6up want off=<n> len=<m>` with that window's data and commit.
+C6UP_WORD = re.compile(r"c6up (status|abort|upload|sd [^ ]+)")
+C6UP_WANT = re.compile(r"c6up want off=([0-9]{1,8}) len=([0-9]{1,7})")
+# how long the helper waits for a piece's write, a window's request or the install's end: a ROM entry, the clearing of the
+# slot and the stream of a window come between (remote.rs fs_secs for the words)
+C6UP_WAIT = 300
 # The settings words and the clock words with caps (#850, remote.rs setting_word_ok and time_caps_ok: keep equal): keys
 # are dotted and caps carry '=', which WORD does not allow. The console line is at most 96 bytes (kcore LINE_MAX).
 SETTING_WORD = re.compile(r"(?=.{1,96}$)setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})"
@@ -93,6 +103,10 @@ def word_ok(w):
         return SETTING_WORD.fullmatch(w) is not None
     if first == "time" and "=" in w:
         return TIME_CAPS_WORD.fullmatch(w) is not None
+    if first == "c6up":
+        if C6UP_WORD.fullmatch(w) is None:
+            return False
+        return not w.startswith("c6up sd ") or FS_PATH_RE.fullmatch(w.split(" ", 2)[2]) is not None
     if first != "fs":
         return WORD.fullmatch(w) is not None
     m = FS_WORD.fullmatch(w)
@@ -102,16 +116,32 @@ def word_ok(w):
 
 
 def fs_secs(word):
+    if word.startswith(("c6up sd ", "c6up upload")):
+        return 3 * FS_SECS  # a whole install: the window reads or the upload, the slot write and the stream
     return FS_SECS if word.startswith(("fs format ", "fs upload ", "fs check deep")) else 0
 
 
+def window_steps(piece):
+    """The data lines and the commit of one staged piece."""
+    steps = []
+    for at in range(0, len(piece), UPLOAD_CHUNK):
+        part = piece[at:at + UPLOAD_CHUNK]
+        steps.append(("fs data " + base64.b64encode(part).decode("ascii"), f"fs data ok off={at + len(part)}", False, 0))
+    steps.append(("fs commit " + hashlib.sha256(piece).hexdigest(), f"fs commit ok len={len(piece)}", False, 0))
+    return steps
+
+
 def upload_steps(data, path):
-    """[(console line, the one reply that lets the next go)] of one upload of `data` to `path`."""
-    steps = [("fs abort", "fs abort ok"), (f"fs put {len(data)} {path}", f"fs put ready len={len(data)}")]
-    for at in range(0, len(data), UPLOAD_CHUNK):
-        part = data[at:at + UPLOAD_CHUNK]
-        steps.append(("fs data " + base64.b64encode(part).decode("ascii"), f"fs data ok off={at + len(part)}"))
-    steps.append(("fs commit " + hashlib.sha256(data).hexdigest(), f"fs commit ok len={len(data)}"))
+    """[(console line or None, the reply that lets the next go, whether that is a prefix, its own wait or 0)] of one
+    upload of `data` to `path`: one `fs put` of the first UPLOAD_PIECE bytes, then `fs append` pieces (#734), each
+    after the card has the one before it (a None line: only its reply is waited for)."""
+    steps = [("fs abort", "fs abort ok", False, 0)]
+    for i, base in enumerate(range(0, len(data), UPLOAD_PIECE)):
+        piece, verb = data[base:base + UPLOAD_PIECE], "put" if i == 0 else "append"
+        steps.append((f"fs {verb} {len(piece)} {path}", f"fs {verb} ready len={len(piece)}", False, 0))
+        steps += window_steps(piece)
+        if base + len(piece) < len(data):
+            steps.append((None, f"fs {verb} ok ", True, C6UP_WAIT))
     return steps
 
 
@@ -281,6 +311,10 @@ class Reply:
             self.line_prefixes = (f"fs {parts[1] if len(parts) > 1 else ''} ", "fs err ", "err reason=")
         elif parts[0] in SYSDEV_PREFIX:
             self.line_prefixes = (SYSDEV_PREFIX[parts[0]], "err reason=")
+        elif parts[0] == "c6up":
+            # an install's reply is its result line; `status` answers at once (#734)
+            done = ("c6up status ",) if parts[1:2] == ["status"] else ("c6up ok", "c6up err ")
+            self.line_prefixes = done + ("c6up err ",)
         elif parts[0] == "svckill":
             self.line_prefixes = ("svckill service=",)
         elif parts[0] == "c6link":
@@ -350,6 +384,7 @@ class Sender:
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
         self.all, self.chunk_from, self.pace, self.sent = bytearray(), 0, None, False  # pacing (#816)
         self.upload, self.upload_at = None, 0  # an `fs upload` word's lines and where they are (#836)
+        self.c6up = None  # a `c6up upload` word's file: windows are cut from it as the badge asks (#734)
 
     @property
     def done(self):
@@ -359,7 +394,7 @@ class Sender:
         self.out(("\n--- " + text + "\n").encode())
 
     def write(self, word, how):
-        if not word_ok(word) or word.startswith("fs upload "):  # checked at parse time too: nothing else ever goes out
+        if not word_ok(word) or word.startswith(("fs upload ", "c6up upload")):  # checked at parse time too: nothing else ever goes out
             raise ValueError("not a send word")
         self.note(f"{how} {word}")
         # the deadline first, then the write: a SIGTERM landing between them must find hold() already set (#733)
@@ -381,7 +416,7 @@ class Sender:
             self.start_pace(word)
             return
         self.cur, self.tries, self.sent = word, 1, True
-        if word.startswith("fs upload "):
+        if word.startswith(("fs upload ", "c6up upload")):
             self.start_upload(word)
         else:
             self.write(word, "send")
@@ -395,36 +430,58 @@ class Sender:
             self.finish("err")
             return
         self.note(f"upload {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()}")
-        self.upload, self.upload_at = upload_steps(data, word.split(" ", 2)[2]), 0
+        if word.startswith("c6up upload"):
+            self.c6up = data
+            self.upload, self.upload_at = [(f"c6up usb {len(data)}", "c6up begin slot=", True, 0)], 0
+        else:
+            self.upload, self.upload_at = upload_steps(data, word.split(" ", 2)[2]), 0
         self.write_step()
 
     def write_step(self):
-        line = self.upload[self.upload_at][0]
+        if self.upload_at == len(self.upload):  # a c6up upload between windows: the badge asks for the next
+            self.deadline = self.clock() + C6UP_WAIT
+            return
+        line, _, _, wait = self.upload[self.upload_at]
+        self.deadline = self.clock() + max(self.reply_secs, wait)
+        if line is None:
+            return
         if not UPLOAD_LINE.fullmatch(line):
             raise ValueError("not an upload line")
-        self.deadline = self.clock() + self.reply_secs
         self.ser.write(line.encode("ascii") + b"\r\n")
 
     def step_upload(self, lines):
-        """The upload's replies: the next line on the expected one, an end on a refusal or on silence."""
+        """The upload's replies: the next line on the expected one, an end on a refusal or on silence. A c6up upload
+        also takes the badge's window requests and ends on its result line."""
         for text in lines:
-            if text == self.upload[self.upload_at][1]:
-                self.upload_at += 1
-                if self.upload_at == len(self.upload):
-                    return self.end_upload(text, "ok")
-                if self.upload_at % 256 == 0:
-                    self.note(f"upload line {self.upload_at} of {len(self.upload)}")
-                return self.write_step()
-            # the console said no (an abort with a job running too): the upload ends here
-            if text.startswith(("fs err ", "fs put err ")):
-                return self.end_upload(text, "err")
+            if self.c6up is not None and text.startswith(("c6up ok", "c6up err ")):
+                return self.end_upload(text, "ok" if text.startswith("c6up ok") else "err")
+            if self.upload_at < len(self.upload):
+                _, expect, prefix, _ = self.upload[self.upload_at]
+                if text == expect or (prefix and text.startswith(expect)):
+                    self.upload_at += 1
+                    if self.upload_at == len(self.upload) and self.c6up is None:
+                        return self.end_upload(text, "ok")
+                    if self.upload_at % 256 == 0:
+                        self.note(f"upload line {self.upload_at} of {len(self.upload)}")
+                    self.write_step()
+                    continue
+                # the console said no (an abort with a job running too): the upload ends here
+                if text.startswith(("fs err ", "fs put err ", "fs append err ")):
+                    return self.end_upload(text, "err")
+            elif self.c6up is not None and (m := C6UP_WANT.fullmatch(text)):
+                at, n = int(m.group(1)), int(m.group(2))
+                if n == 0 or at + n > len(self.c6up):
+                    return self.end_upload(text, "err")
+                self.note(f"c6up window off={at} len={n}")
+                self.upload += window_steps(self.c6up[at:at + n])
+                self.write_step()
         if self.clock() >= self.deadline:
             self.note(f"upload stopped at line {self.upload_at} of {len(self.upload)}")
-            self.upload = None
+            self.upload, self.c6up = None, None
             self.finish("no_reply")
 
     def end_upload(self, text, how):
-        self.upload = None
+        self.upload, self.c6up = None, None
         self.reply.lines.append(text)
         self.finish(how)
 

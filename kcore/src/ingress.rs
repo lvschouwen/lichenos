@@ -8,9 +8,14 @@
 //! The other direction (#634): a `Load` job asks fs for an app image, which fs writes into the same staging memory
 //! (`write`). A finished load keeps the slot until the kernel has taken the image out (`release`).
 //!
+//! Windows (#734): a `Window` job asks fs for one piece of a file larger than the staging memory (a C6 image from SD),
+//! and a window upload is a source's piece of such a file for the kernel itself (a C6 image over USB), digest-checked
+//! as a Put is. Either ends held (`window`) until the kernel has used it, never as a `Load`: what `held` reports is
+//! an app image to start.
+//!
 //! One job at a time. A job fs has taken is its own until `done` or until that fs life ends (`consumer_gone`).
 use lichen_abi::err;
-use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX};
+use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX, JOB_WINDOW};
 
 /// Why the source's request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +64,15 @@ pub struct Ingress {
     arg: u32,
     /// Bytes staged so far.
     got: u32,
+    /// The announced length of an upload: a Put's is `arg`, a window upload's (whose `arg` is its offset) is here.
+    got_max: u32,
     path: [u8; JOB_PATH_MAX],
     path_len: u8,
 }
 
 impl Ingress {
     pub const fn new() -> Self {
-        Self { phase: Phase::Idle, job: Job::None, arg: 0, got: 0, path: [0; JOB_PATH_MAX], path_len: 0 }
+        Self { phase: Phase::Idle, job: Job::None, arg: 0, got: 0, got_max: 0, path: [0; JOB_PATH_MAX], path_len: 0 }
     }
 
     fn open(&mut self, job: Job, arg: u32, path: &str, phase: Phase) -> Result<(), Refusal> {
@@ -75,7 +82,7 @@ impl Ingress {
         let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
         slot.copy_from_slice(path.as_bytes());
         self.path_len = path.len() as u8;
-        (self.job, self.arg, self.got, self.phase) = (job, arg, 0, phase);
+        (self.job, self.arg, self.got, self.got_max, self.phase) = (job, arg, 0, arg, phase);
         Ok(())
     }
 
@@ -86,13 +93,22 @@ impl Ingress {
 
     /// An upload of `len` bytes to `path` begins, into staging memory of `room` bytes.
     pub fn begin_put(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
+        self.begin_upload(Job::Put, len, room, path)
+    }
+
+    /// An upload of `len` bytes to be appended to `path` (#734: a file larger than the staging memory, in pieces).
+    pub fn begin_append(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
+        self.begin_upload(Job::Append, len, room, path)
+    }
+
+    fn begin_upload(&mut self, job: Job, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
         if len == 0 || len as usize > room {
             return Err(Refusal::Size);
         }
         if path.is_empty() {
             return Err(Refusal::Path);
         }
-        self.open(Job::Put, len, path, Phase::Receiving)
+        self.open(job, len, path, Phase::Receiving)
     }
 
     /// A `Load` job: fs will write the file at `path` into the staging memory.
@@ -100,10 +116,35 @@ impl Ingress {
         self.open(Job::Load, 0, path, Phase::Pending)
     }
 
+    /// A `Window` job: fs will write the file at `path` from byte `at` (at most `JOB_WINDOW` bytes) into the staging
+    /// memory.
+    pub fn request_window(&mut self, path: &str, at: u32) -> Result<(), Refusal> {
+        self.open(Job::Window, at, path, Phase::Pending)
+    }
+
+    /// A source's window of `len` bytes from byte `at` of a file for the kernel itself, into staging memory of `room`
+    /// bytes: pushed and committed as a Put, but held for the kernel (`window`) instead of given to fs.
+    pub fn begin_window_put(&mut self, at: u32, len: u32, room: usize) -> Result<(), Refusal> {
+        if len == 0 || len as usize > room {
+            return Err(Refusal::Size);
+        }
+        self.open(Job::Window, at, "", Phase::Receiving)?;
+        self.got_max = len;
+        Ok(())
+    }
+
+    /// The held window: the file offset its bytes start at and how many there are (None when there is none).
+    pub fn window(&self) -> Option<(u32, u32)> {
+        (self.phase == Phase::Held && self.job == Job::Window).then_some((self.arg, self.got))
+    }
+
     /// The next piece of a taken `Load`, where the last one ended: ENOSPC past the staging memory.
     pub fn write(&mut self, staging: &mut [u8], offset: u32, data: &[u8]) -> Result<(), isize> {
-        if self.phase != Phase::Taken || self.job != Job::Load {
+        if self.phase != Phase::Taken || !matches!(self.job, Job::Load | Job::Window) {
             return Err(err::ENOENT);
+        }
+        if self.job == Job::Window && self.got as usize + data.len() > JOB_WINDOW as usize {
+            return Err(err::ENOSPC);
         }
         if offset != self.got {
             return Err(err::EINVAL);
@@ -115,12 +156,12 @@ impl Ingress {
         Ok(())
     }
 
-    /// The bytes of a finished `Load` (None when there is none).
+    /// The bytes of a finished `Load` (None when there is none; a held window is not one).
     pub fn held(&self) -> Option<u32> {
-        (self.phase == Phase::Held).then_some(self.got)
+        (self.phase == Phase::Held && self.job == Job::Load).then_some(self.got)
     }
 
-    /// The kernel is done with a finished `Load`.
+    /// The kernel is done with a finished `Load` or a held window.
     pub fn release(&mut self) {
         if self.phase == Phase::Held {
             self.phase = Phase::Idle;
@@ -132,7 +173,7 @@ impl Ingress {
         if self.phase != Phase::Receiving {
             return Err(Refusal::Order);
         }
-        let end = (self.got as usize).checked_add(data.len()).filter(|&e| e <= self.arg as usize);
+        let end = (self.got as usize).checked_add(data.len()).filter(|&e| e <= self.got_max as usize);
         let slot = end.and_then(|e| staging.get_mut(self.got as usize..e)).ok_or(Refusal::Length)?;
         slot.copy_from_slice(data);
         self.got += data.len() as u32;
@@ -150,16 +191,17 @@ impl Ingress {
         if self.phase != Phase::Receiving {
             return Err(Refusal::Order);
         }
-        if self.got != self.arg {
+        if self.got != self.got_max {
             return Err(Refusal::Length);
         }
-        let data = staging.get(..self.arg as usize).ok_or(Refusal::Size)?;
+        let data = staging.get(..self.got as usize).ok_or(Refusal::Size)?;
         if hash(data) != *digest {
             self.phase = Phase::Idle;
             return Err(Refusal::Digest);
         }
-        self.phase = Phase::Pending;
-        Ok(self.arg)
+        // a window upload is the kernel's own: held for it, never a job for fs
+        self.phase = if self.job == Job::Window { Phase::Held } else { Phase::Pending };
+        Ok(self.got)
     }
 
     /// The path of the current job (what a source's validation looks at before fs takes it).
@@ -168,14 +210,35 @@ impl Ingress {
     }
 
     /// Drops an open upload or a job nobody has taken, if there is one. False when the slot is not the source's to drop:
-    /// fs is on the job, or it is the kernel's own `Load`.
+    /// fs is on the job, or it is the kernel's own (`Load`, `Window`).
     pub fn abort(&mut self) -> bool {
-        let kept =
-            matches!(self.phase, Phase::Taken | Phase::Held) || (self.phase == Phase::Pending && self.job == Job::Load);
+        let kernels = matches!(self.job, Job::Load | Job::Window);
+        let kept = matches!(self.phase, Phase::Taken | Phase::Held) || (kernels && self.phase != Phase::Idle);
         if !kept {
             self.phase = Phase::Idle;
         }
         !kept
+    }
+
+    /// The kernel drops its window (#734: the install stopped): an upload open for it, a request fs has not taken, or a
+    /// held one. A window fs is writing finishes first (it lands held, and the kernel drops it then). False when there
+    /// is no window to drop now.
+    pub fn drop_window(&mut self) -> bool {
+        let drop = self.job == Job::Window && matches!(self.phase, Phase::Receiving | Phase::Pending | Phase::Held);
+        if drop {
+            self.phase = Phase::Idle;
+        }
+        drop
+    }
+
+    /// Bytes staged or written so far for the current job (an upload's progress).
+    pub fn received(&self) -> u32 {
+        self.got
+    }
+
+    /// A window job is open in any phase (requested, taken by fs, uploading or held).
+    pub fn window_open(&self) -> bool {
+        self.job == Job::Window && self.phase != Phase::Idle
     }
 
     /// The waiting job, which is the taker's from here on; `Job::None` when there is none.
@@ -188,9 +251,9 @@ impl Ingress {
         (self.job, self.arg, path)
     }
 
-    /// Up to `JOB_DATA_MAX` staged bytes of the taken Put from `offset`.
+    /// Up to `JOB_DATA_MAX` staged bytes of the taken Put or Append from `offset`.
     pub fn read<'a>(&self, staging: &'a [u8], offset: u32) -> Result<&'a [u8], isize> {
-        if self.phase != Phase::Taken || self.job != Job::Put {
+        if self.phase != Phase::Taken || !matches!(self.job, Job::Put | Job::Append) {
             return Err(err::ENOENT);
         }
         let data = staging.get(..self.arg as usize).ok_or(err::EIO)?;
@@ -201,7 +264,7 @@ impl Ingress {
     /// The taken job is finished with `ok`: which one it was. A `Load` that succeeded is held (`held`).
     pub fn done(&mut self, ok: bool) -> Option<Job> {
         (self.phase == Phase::Taken).then(|| {
-            self.phase = if ok && self.job == Job::Load { Phase::Held } else { Phase::Idle };
+            self.phase = if ok && matches!(self.job, Job::Load | Job::Window) { Phase::Held } else { Phase::Idle };
             self.job
         })
     }
@@ -220,11 +283,68 @@ impl Default for Ingress {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::sha::sha256_parts;
 
     fn hash(d: &[u8]) -> [u8; 32] {
         sha256_parts(&[d])
+    }
+
+    /// #734: an SD window lands held for the kernel, bounded by `JOB_WINDOW`, never as an app image (`held`).
+    #[test]
+    fn a_window_job_lands_held_for_the_kernel_never_as_a_load() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 16];
+        q.request_window("/c6/fw.c6img", 0x4_0000).unwrap();
+        assert_eq!(q.request_load("/apps/a/app.elf"), Err(Refusal::Busy));
+        assert!(!q.abort(), "the kernel's request is not the console's to drop");
+        assert_eq!(q.take(), (Job::Window, 0x4_0000, "/c6/fw.c6img"));
+        q.write(&mut st, 0, &[1, 2, 3]).unwrap();
+        q.write(&mut st, 3, &[4]).unwrap();
+        assert_eq!(q.done(true), Some(Job::Window));
+        assert_eq!((q.window(), q.held()), (Some((0x4_0000, 4)), None));
+        assert!(q.window_open());
+        q.release();
+        assert_eq!((q.window(), q.window_open()), (None, false));
+        // a failed window holds nothing
+        q.request_window("/c6/fw.c6img", 0).unwrap();
+        q.take();
+        assert_eq!((q.done(false), q.window()), (Some(Job::Window), None));
+        // fs never sends more than a window
+        let mut big = std::vec![0u8; JOB_WINDOW as usize + 8];
+        q.request_window("/c6/fw.c6img", 0).unwrap();
+        q.take();
+        q.write(&mut big, 0, &std::vec![0u8; JOB_WINDOW as usize]).unwrap();
+        assert_eq!(q.write(&mut big, JOB_WINDOW, &[0]), Err(err::ENOSPC));
+    }
+
+    /// #734: a window upload (a C6 image over USB) is digest-checked as a Put and then held for the kernel, never
+    /// given to fs; the kernel drops it whenever its install stops.
+    #[test]
+    fn a_window_upload_is_held_for_the_kernel_and_dropped_by_it() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 8];
+        assert_eq!(q.begin_window_put(0x1000, 9, st.len()), Err(Refusal::Size));
+        q.begin_window_put(0x1000, 4, st.len()).unwrap();
+        assert!(!q.abort(), "the console's fs abort leaves the kernel's upload");
+        assert_eq!(q.push(&mut st, &[9, 8, 7, 6, 5]), Err(Refusal::Length));
+        assert_eq!(q.push(&mut st, &[9, 8, 7, 6]), Ok(4));
+        assert_eq!(q.commit(&st, &[0; 32], hash), Err(Refusal::Digest));
+        q.begin_window_put(0x1000, 4, st.len()).unwrap();
+        q.push(&mut st, &[9, 8, 7, 6]).unwrap();
+        let d = hash(&st[..4]);
+        assert_eq!(q.commit(&st, &d, hash), Ok(4));
+        assert_eq!(q.take().0, Job::None, "nothing for fs");
+        assert_eq!(q.window(), Some((0x1000, 4)));
+        assert!(q.drop_window());
+        assert!(!q.drop_window() && !q.window_open());
+        // taken by fs: it finishes first
+        q.request_window("/x", 0).unwrap();
+        q.take();
+        assert!(!q.drop_window() && q.window_open());
+        q.done(true);
+        assert!(q.drop_window());
     }
 
     #[test]

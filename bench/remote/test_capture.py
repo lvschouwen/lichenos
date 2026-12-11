@@ -1007,6 +1007,7 @@ class FsDev:
 
     def __init__(self, refuse_at=None):
         self.written, self.pending, self.data, self.refuse_at, self.n = bytearray(), [], b"", refuse_at, 0
+        self.file, self.verb = b"", None  # the card's file: a put's piece, then each append's (#734)
 
     def write(self, b):
         self.written += b
@@ -1020,19 +1021,58 @@ class FsDev:
         if verb == "abort":
             self.data = b""
             self.pending.append(b"fs abort ok\n")
-        elif verb == "put":
-            self.want = int(line.split(" ")[2])
-            self.pending.append(f"fs put ready len={self.want}\n".encode())
+        elif verb in ("put", "append"):
+            self.want, self.verb, self.data = int(line.split(" ")[2]), verb, b""
+            self.pending.append(f"fs {verb} ready len={self.want}\n".encode())
         elif verb == "data":
             self.data += base64.b64decode(line.split(" ")[2])
             self.pending.append(f"I (1) noise\nfs data ok off={len(self.data)}\n".encode())
         elif verb == "commit":
             ok = line.split(" ")[2] == hashlib.sha256(self.data).hexdigest() and len(self.data) == self.want
             self.pending.append(f"fs commit ok len={self.want}\n".encode() if ok else b"fs err reason=digest\n")
+            if ok:
+                self.committed()
+
+    def committed(self):
+        self.file = self.data if self.verb == "put" else self.file + self.data
+        self.pending.append(f"fs {self.verb} ok len={len(self.file)} crc=0\n".encode())
+
+
+class C6Dev(FsDev):
+    """The C6 install's USB words (#734, c6::mgr::cold): `c6up usb <len>`, then a window upload per `c6up want`."""
+
+    def __init__(self, window=1000, fail=None):
+        super().__init__()
+        self.window, self.fail, self.total, self.at, self.got = window, fail, 0, 0, b""
+
+    def write(self, b):
+        line = b.rstrip(b"\r\n").decode()
+        if line.startswith("c6up usb "):
+            self.written += b
+            self.total = int(line.split(" ")[2])
+            # the begin and the first want in one chunk: the helper must read past the line it waited for
+            self.pending.append(b"c6up begin slot=b\nc6up p4 slot=b names fw=0000c0c0 link=1\n" + self.want_line())
+            return
+        super().write(b)
+
+    def want_line(self):
+        # a new window upload: its offsets count from 0 (kcore ingress `begin_window_put`)
+        self.want, self.data = min(self.window, self.total - self.at), b""
+        return f"c6up want off={self.at} len={self.want}\n".encode()
+
+    def committed(self):
+        self.got += self.data
+        self.at += len(self.data)
+        if self.fail is not None and self.at >= self.fail:
+            self.pending[-1] += b"c6up err reason=md5\n"
+        elif self.at < self.total:
+            self.pending[-1] += self.want_line()
+        else:
+            self.pending[-1] += b"c6up ok fw=0000c0c0 slot=b\n"
 
 
 class StorageTests(unittest.TestCase):
-    def upload(self, payload, dev):
+    def upload(self, payload, dev, word="fs upload /apps/a/app.elf", rounds=2000):
         clock, out = Clock(), bytearray()
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "upload.bin")
@@ -1041,9 +1081,9 @@ class StorageTests(unittest.TestCase):
                     f.write(payload)
             prior, capture.UPLOAD = capture.UPLOAD, path
             try:
-                s = capture.Sender(dev, ["fs upload /apps/a/app.elf"], 2, out.extend, clock)
+                s = capture.Sender(dev, [word], 2, out.extend, clock)
                 s.step(b"lichen-v3 x\nkernel ready\n")
-                for _ in range(2000):
+                for _ in range(rounds):
                     if s.done:
                         break
                     clock.t += 0.01
@@ -1061,6 +1101,41 @@ class StorageTests(unittest.TestCase):
         self.assertIn("--- reply fs upload /apps/a/app.elf ok", out)
         self.assertIn("--- got fs commit ok len=1280", out)
         self.assertTrue(dev.written.startswith(b"fs abort\r\nfs put 1280 /apps/a/app.elf\r\nfs data "))
+
+    def test_a_file_over_the_staging_block_goes_as_a_put_and_appends(self):
+        payload = bytes(i * 7 % 251 for i in range(capture.UPLOAD_PIECE * 2 + 999))
+        dev = FsDev()
+        out = self.upload(payload, dev, rounds=60_000)
+        self.assertEqual(dev.file, payload)
+        self.assertIn("--- reply fs upload /apps/a/app.elf ok", out)
+        self.assertEqual(dev.written.count(b"fs append "), 2)
+        self.assertEqual(dev.written.count(b"fs put "), 1)
+
+    def test_a_c6up_upload_answers_every_window_the_badge_asks_for(self):
+        payload = bytes(i % 253 for i in range(2500))
+        dev = C6Dev(window=1000)
+        out = self.upload(payload, dev, word="c6up upload")
+        self.assertEqual(dev.got, payload)
+        self.assertTrue(dev.written.startswith(b"c6up usb 2500\r\nfs data "))
+        self.assertIn("--- got c6up ok fw=0000c0c0 slot=b", out)
+        self.assertIn("--- reply c6up upload ok", out)
+        dev = C6Dev(window=1000, fail=2000)
+        out = self.upload(payload, dev, word="c6up upload")
+        self.assertIn("--- reply c6up upload err", out)
+        self.assertEqual(len(dev.got), 2000, "nothing after the badge's error")
+
+    def test_the_c6up_words_have_their_own_grammar(self):
+        for ok in ("c6up status", "c6up abort", "c6up upload", "c6up sd /c6/fw.c6img"):
+            self.assertTrue(capture.word_ok(ok), ok)
+        for bad in ("c6up", "c6up usb 9", "c6up sd c6", "c6up sd /a/../b", "c6up sd /A", "c6up upload x", "c6up status now"):
+            self.assertFalse(capture.word_ok(bad), bad)
+        self.assertEqual(capture.c6_wait("c6up sd /c6/fw.c6img", 3), 1800)
+        reply = capture.Reply("c6up sd /c6/fw.c6img")
+        self.assertIsNone(reply.feed("c6up begin slot=b"), "the begin is not the result")
+        self.assertIsNone(reply.feed("c6up writing fw=0000c0c0 slot=b len=4"))
+        self.assertEqual(reply.feed("c6up ok fw=0000c0c0 slot=b"), "ok")
+        self.assertEqual(capture.Reply("c6up abort").feed("c6up err reason=aborted"), "err")
+        self.assertEqual(capture.Reply("c6up status").feed("c6up status step=idle c6mgr state=running"), "ok")
 
     def test_a_refused_line_or_a_missing_file_ends_it_as_an_error(self):
         dev = FsDev(refuse_at=4)
