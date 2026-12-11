@@ -1,0 +1,406 @@
+//! The full-image install's kernel side (#734, #640): a C6 bundle from the card or a USB upload, streamed window by
+//! window into the C6 slot the other P4 slot pairs with, through `Manager::install`. Below the console words
+//! (`c6upcmd`, a `sys-dev` image's), which only start, abort and report it: the updater (#640) can start the same
+//! install from its own source.
+//!
+//! 1. **The paired manifest.** The other P4 slot's image carries the C6 manifest its pair must match; nothing else
+//!    says where, so its kernel image is verified (its SHA-256) and then scanned for it (`c6man::Scan`, one piece per
+//!    pass): exactly one manifest in verified bytes, or no install. When the C6 runs c6rec (recovery without SD), the target is this slot's own pair
+//!    instead, and the manager repairs the working slot.
+//! 2. **The header.** The bundle's first window: its 4 KiB header must parse (CRC, canonical layout) and name exactly
+//!    that manifest's image (`c6mgr::matches`) before the C6 is touched.
+//! 3. **The stream.** The manager writes the kernel part in one pass (`Action::Stream`); a block that is not in the
+//!    window held makes the stream wait and the next window is asked for: from the card a `Job::Window` (fs reads it),
+//!    over USB a window upload the host is asked for with `c6up want off=<n> len=<m>` and sends as `fs data` lines and
+//!    `fs commit <sha256>` (the storage words' upload, held for the kernel instead of written to the card).
+//!
+//! One window in the staging memory at a time (no image in RAM, no staging partition). The result line is
+//! `c6up ok fw=<id> slot=<s>` or `c6up err reason=<r>`; the selector moves to the slot only when the paired P4 slot
+//! trial-boots (the boot check, which MD5s the slot again).
+//!
+//! Cold code (the module's name, and `c6::mgr`'s path): reached from the manager's pass, the console's cold dispatch
+//! and the storage jobs' cold report only. Core 0 only.
+use super::{begin, slot_name, Work, WORK};
+use crate::kreplyln;
+use crate::platform::hw::flash::SpiFlash;
+use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
+use boot_core::flash::FlashRead;
+use boot_core::{c6, c6img, c6man, c6sel, image, layout};
+use core::sync::atomic::Ordering::Relaxed;
+use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
+use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
+use lichen_kcore::c6rom::Part;
+#[cfg(feature = "sys-dev")]
+use lichen_kcore::c6upcmd::{self, C6Up};
+use lichen_kcore::ingress::Refusal;
+
+/// The other P4 slot's kernel image ends before its KCOLD blob: the most its verify reads.
+const IMAGE_MAX: u32 = layout::SLOT_KCOLD_OFFSET;
+/// Bytes of the other P4 slot scanned per pass.
+const SCAN_PER_PASS: u32 = 0x4000;
+/// A USB upload that brings no byte for this long ends the install (the C6 sits in its ROM loader, dark, meanwhile).
+const UPLOAD_IDLE_US: u64 = 30_000_000;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+enum Source {
+    Sd { path: [u8; JOB_PATH_MAX], len: u8 },
+    Usb { total: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Idle,
+    Scan(u32),
+    Header,
+    Stream,
+}
+
+/// The install's state, in the manager's PSRAM block.
+pub(in crate::c6) struct Inst {
+    src: Option<Source>,
+    step: Step,
+    scan: c6man::Scan,
+    /// The other P4 slot's image length, once its SHA-256 verified: the scan stays inside what was verified.
+    scan_end: u32,
+    target: Option<Target>,
+    pub(super) feed: Feed,
+    /// The bundle offset the stream waits for: set by the ROM write's source (`ops::RomIo::Stream`).
+    pub(super) need: Option<u32>,
+    /// The window asked for and not arrived yet, and since when no byte of it came (`got`: the staged count then).
+    asked: Option<u32>,
+    since: u64,
+    got: u32,
+    /// A card window that failed (`window_failed`), until the next pass reads it.
+    failed: Option<i32>,
+}
+
+impl Inst {
+    pub(super) const fn new() -> Inst {
+        Inst {
+            src: None,
+            step: Step::Idle,
+            scan: c6man::Scan::new(),
+            scan_end: 0,
+            target: None,
+            feed: Feed::new(0, 0),
+            need: None,
+            asked: None,
+            since: 0,
+            got: 0,
+            failed: None,
+        }
+    }
+}
+
+/// The manager's block, once it is running.
+fn work() -> Option<&'static mut Work> {
+    match WORK.load(Relaxed) {
+        0 | super::FAILED => None,
+        // SAFETY: the live kernel PSRAM block the manager's `start` built; core 0 only, and the console's dispatch and
+        // the storage report that call this never run inside the manager's pass, so no other reference is live.
+        a => Some(unsafe { &mut *(a as *mut Work) }),
+    }
+}
+
+/// One `c6up ...` line of the dev console.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+pub(crate) fn word(line: &str) {
+    if let Err(reason) = run(line) {
+        kreplyln!("c6up err reason={reason}");
+    }
+}
+
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn run(line: &str) -> Result<(), &'static str> {
+    let cmd = c6upcmd::parse(line)?;
+    let w = work().ok_or("no_manager")?;
+    let now = crate::timebase::now_us();
+    match cmd {
+        C6Up::Status => {
+            let d = w.s.mgr.diag();
+            kreplyln!("c6up status step={} {d}", step_name(w.s.inst.step));
+            Ok(())
+        }
+        C6Up::Abort => {
+            if w.s.inst.src.is_none() {
+                return Err("idle");
+            }
+            stop(w, now, "aborted");
+            Ok(())
+        }
+        C6Up::Sd(path) => {
+            if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
+                return Err("nofs");
+            }
+            let mut p = [0u8; JOB_PATH_MAX];
+            p[..path.len()].copy_from_slice(path.as_bytes());
+            open(w, Source::Sd { path: p, len: path.len() as u8 })
+        }
+        C6Up::Usb(total) => open(w, Source::Usb { total }),
+    }
+}
+
+/// Begin an install: the manager at rest with a pair of its own, the staging memory ready. The updater (#640) will
+/// start one here too.
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
+    if w.s.inst.src.is_some() || queue().window_open() {
+        return Err("busy");
+    }
+    let d = w.s.mgr.diag();
+    if d.state != c6mgr::State::Running || !matches!(w.s.op, super::ops::Op::Idle) {
+        return Err("busy");
+    }
+    let own = *w.s.mgr.target().ok_or("no_target")?;
+    if !stage_ready() {
+        return Err("notready");
+    }
+    w.s.inst = Inst::new();
+    w.s.inst.src = Some(src);
+    if d.rescue {
+        // the working pair runs c6rec: its own image goes back into its own slot (the manager's repair), no scan
+        (w.s.inst.target, w.s.inst.step) = (Some(own), Step::Header);
+        kreplyln!("c6up begin slot={} repair", slot_name(own.slot));
+    } else {
+        w.s.inst.step = Step::Scan(0);
+        kreplyln!("c6up begin slot={}", slot_name(1 - own.slot));
+    }
+    Ok(())
+}
+
+/// A card window failed (`prod::jobs`): the next pass ends the install.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn window_failed(status: i32) {
+    if let Some(w) = work() {
+        w.s.inst.failed = Some(status);
+    }
+}
+
+/// One pass of the install, from the manager's pass.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn poll(w: &mut Work, now: u64) {
+    match w.s.inst.step {
+        // a window fs was still writing when the install stopped lands held: nobody else asks for windows
+        Step::Idle => {
+            if queue().window().is_some() {
+                queue().release();
+            }
+        }
+        Step::Scan(pos) => scan(w, pos),
+        Step::Header => header(w, now),
+        Step::Stream => stream(w, now),
+    }
+}
+
+/// The other P4 slot's manifest: its image verified first (the SHA-256 it carries, as the stage checks it), then
+/// scanned a piece per pass; then the bundle's first window is asked for. A manifest is never taken from bytes that
+/// did not verify (review H1: this gate must not fail open).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn scan(w: &mut Work, pos: u32) {
+    let Some(own) = w.s.mgr.target().map(|t| t.slot) else { return end(w, Err("no_target")) };
+    let slot = 1 - own;
+    let base = layout::KERNEL_SLOTS[usize::from(slot)].offset;
+    let Some(mut f) = SpiFlash::take() else { return }; // busy: the next pass
+    if pos == 0 && w.s.inst.scan_end == 0 {
+        let opts = image::VerifyOpts { chip_id: image::CHIP_ID_ESP32P4, require_hash: true };
+        match image::verify(&mut f, base, IMAGE_MAX, opts, &mut || {}) {
+            Ok(v) => w.s.inst.scan_end = v.image_len,
+            Err(_) => return end(w, Err("p4_image")),
+        }
+        return; // the scan from the next pass: the verify took this one
+    }
+    let scan_end = w.s.inst.scan_end;
+    let end_at = (pos + SCAN_PER_PASS).min(scan_end);
+    let mut buf = [0u8; 256];
+    let mut at = pos;
+    while at < end_at {
+        let n = (end_at - at).min(buf.len() as u32) as usize;
+        if f.read(base + at, &mut buf[..n]).is_err() {
+            return end(w, Err("p4_read"));
+        }
+        w.s.inst.scan.feed(&buf[..n]);
+        at += n as u32;
+    }
+    drop(f);
+    if at < scan_end {
+        w.s.inst.step = Step::Scan(at);
+        return;
+    }
+    let m = match w.s.inst.scan.result() {
+        c6man::Found::One(m) => m,
+        c6man::Found::None => return end(w, Err("p4_no_manifest")),
+        c6man::Found::Ambiguous => return end(w, Err("p4_manifest_ambiguous")),
+    };
+    let part = |offset, i: &c6man::Image| Part { offset, len: i.len, crc32: i.crc32, md5: i.md5 };
+    let (stage, kernel) = (part(c6::STAGE_AT, &m.stage), part(c6sel::SLOT_AT[usize::from(slot)], &m.kernel));
+    match Target::new(slot, m.fw_id, m.link_major, stage, kernel) {
+        Ok(t) => {
+            kreplyln!("c6up p4 slot={} names fw={:08x} link={}", slot_name(slot), t.fw_id, t.link_major);
+            (w.s.inst.target, w.s.inst.step) = (Some(t), Step::Header);
+            ask(w, 0, crate::timebase::now_us());
+        }
+        Err(e) => end(w, Err(e.name())),
+    }
+}
+
+/// The bundle's header, once its first window is held: exactly the paired manifest's image, or nothing is touched.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn header(w: &mut Work, now: u64) {
+    if let Err(e) = arrival(w, now) {
+        return end(w, Err(e));
+    }
+    let Some((0, len)) = queue().window() else {
+        // not asked yet: the slot was busy with another job when it was
+        if w.s.inst.asked.is_none() {
+            ask(w, 0, now);
+        }
+        return;
+    };
+    let Some(t) = w.s.inst.target else { return end(w, Err("no_target")) };
+    let avail = match w.s.inst.src {
+        Some(Source::Usb { total }) => total,
+        _ => c6img::BUNDLE_MAX,
+    };
+    let held = &staging()[..(len as usize).min(STAGE_LEN)];
+    let b = match c6img::parse(held, avail) {
+        Ok(b) => b,
+        Err(_) => return end(w, Err("bundle_header")),
+    };
+    let Some((fw_id, s, k)) = b.lichen() else { return end(w, Err("bundle_layout")) };
+    let part = |offset, p: &c6img::Part| Part { offset, len: p.len, crc32: p.crc32, md5: p.md5 };
+    if let Err(e) = c6mgr::matches(&t, fw_id, part(c6::STAGE_AT, &s), part(t.kernel.offset, &k)) {
+        return end(w, Err(e));
+    }
+    w.s.inst.feed = Feed::new(k.data_offset, k.len);
+    w.s.inst.feed.set_window(Some((0, len)));
+    match w.s.mgr.install(t) {
+        Ok(a) => {
+            w.s.inst.step = Step::Stream;
+            kreplyln!("c6up writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
+            begin(w, a, now);
+        }
+        Err(e) => end(w, Err(e)),
+    }
+}
+
+/// The stream: the window it waits for, until the manager's install is over.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn stream(w: &mut Work, now: u64) {
+    if w.s.mgr.installing().is_none() {
+        let d = w.s.mgr.diag();
+        return end(w, if d.up == Up::Done { Ok(()) } else { Err(d.up_reason.unwrap_or("install")) });
+    }
+    if let Err(e) = arrival(w, now) {
+        return stop(w, now, e);
+    }
+    let held = queue().window();
+    w.s.inst.feed.set_window(held);
+    let Some(at) = w.s.inst.need.filter(|_| w.s.inst.asked.is_none()) else { return };
+    match held {
+        // the window the stream asked for came and still lacks its block: the file or upload ends too soon
+        Some((h, _)) if h == at => stop(w, now, "short"),
+        Some(_) => {
+            queue().release();
+            w.s.inst.feed.set_window(None);
+            ask(w, at, now);
+        }
+        None => ask(w, at, now),
+    }
+}
+
+/// A failed card window, or an upload that stopped bringing bytes; else the asked window's arrival.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
+    if w.s.inst.failed.take().is_some() {
+        return Err("sd_read");
+    }
+    if let (Some(at), Some((held, _))) = (w.s.inst.asked, queue().window()) {
+        if held == at {
+            (w.s.inst.asked, w.s.inst.need) = (None, None);
+        }
+    }
+    // the idle time counts from the last bytes that came in, not from the ask: a window takes minutes over USB
+    let got = queue().received();
+    if got != w.s.inst.got {
+        (w.s.inst.got, w.s.inst.since) = (got, now);
+    }
+    let usb = matches!(w.s.inst.src, Some(Source::Usb { .. }));
+    if w.s.inst.asked.is_some() && usb && now.saturating_sub(w.s.inst.since) > UPLOAD_IDLE_US {
+        return Err("upload_timeout");
+    }
+    Ok(())
+}
+
+/// Ask the source for the window from bundle byte `at`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn ask(w: &mut Work, at: u32, now: u64) {
+    let q = queue();
+    let asked = match w.s.inst.src {
+        Some(Source::Sd { path, len }) => {
+            let path = core::str::from_utf8(&path[..usize::from(len)]).unwrap_or("");
+            q.request_window(path, at)
+        }
+        Some(Source::Usb { total }) if at < total => {
+            let n = (total - at).min(JOB_WINDOW);
+            let r = q.begin_window_put(at, n, STAGE_LEN);
+            if r.is_ok() {
+                kreplyln!("c6up want off={at} len={n}");
+            }
+            r
+        }
+        Some(Source::Usb { .. }) => return stop(w, now, "short"),
+        None => return,
+    };
+    match asked {
+        Ok(()) => (w.s.inst.asked, w.s.inst.since) = (Some(at), now),
+        // another job holds the slot (a console upload, an app load): the next pass asks again
+        Err(Refusal::Busy) => {}
+        Err(e) => stop(w, now, e.name()),
+    }
+}
+
+/// End the install from outside the manager's own course: an install in progress gets the failure as its answer (the
+/// C6 is released onto its working pair); before it began, the install just ends.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn stop(w: &mut Work, now: u64, why: &'static str) {
+    match w.s.mgr.install_abort(why) {
+        Some(a) => {
+            // the pending action is answered here: whatever the action in progress was doing is over
+            w.s.op = super::ops::Op::Idle;
+            begin(w, a, now);
+            end(w, Err(why));
+        }
+        None => end(w, Err(why)),
+    }
+}
+
+/// The install is over: the window goes back, the result line goes out.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn end(w: &mut Work, r: Result<(), &'static str>) {
+    let t = w.s.inst.target;
+    let q = queue();
+    if !q.drop_window() && q.window().is_some() {
+        q.release();
+    }
+    w.s.inst = Inst::new();
+    match (r, t) {
+        (Ok(()), Some(t)) => kreplyln!("c6up ok fw={:08x} slot={}", t.fw_id, slot_name(t.slot)),
+        (Ok(()), None) => kreplyln!("c6up ok"),
+        (Err(e), _) => kreplyln!("c6up err reason={e}"),
+    }
+}
+
+#[cfg(feature = "sys-dev")]
+fn step_name(s: Step) -> &'static str {
+    match s {
+        Step::Idle => "idle",
+        Step::Scan(_) => "scan",
+        Step::Header => "header",
+        Step::Stream => "stream",
+    }
+}

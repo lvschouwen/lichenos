@@ -9,19 +9,19 @@ use lichen_kcore::ingress::Ingress;
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 
 /// The staging block: the most one upload or one app image holds (an app's ELF is below `svc::FILE_MAX`).
-pub(super) const STAGE_LEN: usize = 512 * 1024;
+pub(crate) const STAGE_LEN: usize = 512 * 1024;
 
 static QUEUE: Global<Ingress> = Global::new(Ingress::new());
 /// The staging block's kernel address once allocated (kept for the boot), 0 before.
 static STAGE: Global<usize> = Global::new(0);
 
-pub(super) fn queue() -> &'static mut Ingress {
+pub(crate) fn queue() -> &'static mut Ingress {
     // SAFETY: core 0's console, serve pass and block service calls only, one at a time; none keeps it across another.
     unsafe { QUEUE.get() }
 }
 
 /// The staging block, empty before its first use.
-pub(super) fn staging() -> &'static mut [u8] {
+pub(crate) fn staging() -> &'static mut [u8] {
     // SAFETY: as `queue`.
     let at = unsafe { *STAGE.get() };
     if at == 0 {
@@ -34,7 +34,7 @@ pub(super) fn staging() -> &'static mut [u8] {
 
 /// Allocate the staging block if there is none: false while the heap's pages wait for the scrub.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub(super) fn stage_ready() -> bool {
+pub(crate) fn stage_ready() -> bool {
     if !staging().is_empty() {
         return true;
     }
@@ -60,6 +60,11 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
     match job {
         Job::Load if status != 0 => super::plaunch::load_refused(status as isize),
         Job::Load => {}
+        // #734: a C6 install's window from the card; one that worked is held (`Ingress::window`)
+        #[cfg(feature = "c6-mgr")]
+        Job::Window if status != 0 => crate::c6::window_failed(status),
+        #[cfg(feature = "c6-mgr")]
+        Job::Window => {}
         // every other job is the dev console's; an image without it files none
         _ => {
             #[cfg(feature = "sys-dev")]
@@ -73,6 +78,9 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
 pub(super) fn lost(job: Job) {
     if job == Job::Load {
         super::plaunch::load_refused(lichen_abi::err::EIO);
+    } else if cfg!(feature = "c6-mgr") && job == Job::Window {
+        #[cfg(feature = "c6-mgr")]
+        crate::c6::window_failed(lichen_abi::err::EIO as i32);
     } else {
         #[cfg(feature = "sys-dev")]
         super::jobcmd::lost(job);

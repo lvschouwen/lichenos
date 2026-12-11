@@ -414,8 +414,8 @@ step "sys-dev stays out of every other image (#757)"
 # The settings dev commands with their synthetic caps: their module's symbols (command is #[inline(never)], the parser
 # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
 # to grep). Prod proves the caps gate with a real manifest (#634).
-sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|prod::jobcmd::'
-sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd'
+sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|prod::jobcmd::|c6upcmd::|c6::mgr::cold::word'
+sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_c6up_cmd'
 sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
 if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
   echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
@@ -439,6 +439,11 @@ done
 # the storage words (#836: they format the card without the key hold) are in the one dev image that has a card
 if ! grep -Eq 'fscmd::' <<<"$sdp_nm" || ! grep -Eq 'prod::jobcmd::' <<<"$sdp_nm" || ! grep -aq 'bad_fs_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin; then
   echo "guard self-test failed: kernel-sys-dev-prod lacks the storage dev words" >&2
+  exit 1
+fi
+# the C6 install words (#734) are in the one dev image that has the C6 manager
+if ! grep -Eq 'c6::mgr::cold::word' <<<"$sdp_nm" || ! grep -aq 'bad_c6up_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin; then
+  echo "guard self-test failed: kernel-sys-dev-prod lacks the c6up words" >&2
   exit 1
 fi
 echo "sys-dev: only in kernel-sys-dev and kernel-sys-dev-prod"

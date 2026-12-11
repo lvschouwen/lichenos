@@ -19,7 +19,7 @@
 
 mod part;
 mod wire;
-pub use part::{crc32, Part, PartCheck, Verified};
+pub use part::{crc32, Part, PartCheck, Streamed, Verified};
 pub use wire::*;
 use wire::{in_flash, seal_flash_data, DATA_HDR, HDR, ROM_INVALID_RECV_MSG};
 
@@ -86,6 +86,11 @@ pub trait Io {
     fn erased(&mut self, _addr: u32, _len: u32) -> bool {
         false
     }
+    /// Are `len` bytes of the part from `offset` there to be read now? A streamed source (`Job::Stream`) answers
+    /// false while its next window is still on its way: the block waits, no request is sent and no deadline runs.
+    fn ready(&mut self, _offset: u32, _len: u32) -> bool {
+        true
+    }
 }
 
 /// For jobs that move no data (`Info`, `ChangeBaud`, `Md5`, `FlashEnd`).
@@ -112,6 +117,10 @@ pub enum Job {
     /// corrupt part never reaches FLASH_BEGIN), reading them again from `Io::part`; the bytes are checked against the
     /// CRC once more as they are sent, then the ROM's MD5 of the range against the part's MD5.
     Write(Verified),
+    /// Erase and write a part in one pass from `Io::part`, the bytes CRC-checked as they are sent (the last block is
+    /// withheld on a mismatch: `PartCrc`), then the ROM's MD5 of the range against the part's. FLASH_BEGIN erases the
+    /// range before any byte is known: see `Streamed` for where that is allowed.
+    Stream(Streamed),
     /// FLASH_END with "no reboot": per the pinned source the ROM then leaves the loader and runs the flashed app, so
     /// it is never part of `Write` (whose MD5 check needs the loader) and is the last thing a restore sends, if
     /// anything. Afterwards the session needs a new `Info`.
@@ -176,6 +185,8 @@ pub struct Session {
     md5: [u8; 16],
     crc_want: u32,
     crc: u32,
+    /// The write is a `Stream`: a CRC mismatch is the source's (`PartCrc`), not a change since a check.
+    streamed: bool,
     new_baud: u32,
     pos: u32,
     block_end: u32,
@@ -217,6 +228,7 @@ impl Session {
             md5: [0; 16],
             crc_want: 0,
             crc: 0,
+            streamed: false,
             new_baud: 0,
             pos: 0,
             block_end: 0,
@@ -257,6 +269,7 @@ impl Session {
             md5,
             crc_want,
             crc,
+            streamed,
             new_baud,
             pos,
             block_end,
@@ -284,6 +297,7 @@ impl Session {
             verified,
         } = self;
         (*kind, *step, *addr, *len, *md5, *crc_want, *crc, *new_baud) = (None, Step::Sync, 0, 0, [0; 16], 0, 0, 0);
+        *streamed = false;
         (*pos, *block_end, *seq, *erased) = (0, 0, 0, 0);
         *info = ChipInfo { magic: 0, flags: 0, crypt_cnt: 0, key_purposes: [0; 7], chip_id: 0, api_version: 0 };
         (*raw_len, *tx_at, *tx_active, *esc_pending, *waiting, *issued) = (0, 0, false, None, None, false);
@@ -301,6 +315,12 @@ impl Session {
     /// budget for a READ_FLASH_SLOW reply, whose 64 data bytes could otherwise overflow the RX FIFO between passes).
     pub fn waiting(&self) -> Option<Op> {
         self.waiting
+    }
+
+    /// A job waits for its source (`Io::ready` said no): nothing is in flight, so a pump can stop until the source has
+    /// more (#734).
+    pub fn starved(&self) -> bool {
+        self.kind.is_some() && !self.issued && !self.tx_active && self.failed.is_none() && !self.have_reply
     }
 
     /// Has an `Info` job passed (flash jobs allowed)?
@@ -331,11 +351,8 @@ impl Session {
             Job::Read { addr, len } if in_flash(addr, len) => self.set_range(Kind::Read, addr, len, Step::BlockMd5),
             // `PartCheck::finish` checked the geometry: sector-aligned, whole words (the ROM path pads to 4 B before
             // the erase and the MD5), inside the 8 MB
-            Job::Write(v) => {
-                let p = v.part();
-                (self.md5, self.crc_want, self.crc) = (p.md5, p.crc32, 0);
-                self.set_range(Kind::Write, p.offset, p.len, Step::Begin)
-            }
+            Job::Write(v) => self.set_write(v.part(), false),
+            Job::Stream(s) => self.set_write(s.part(), true),
             Job::FlashEnd => (Kind::End, Step::End),
             _ => return Err(RomError::BadArg),
         };
@@ -348,6 +365,11 @@ impl Session {
             self.read_next_step();
         }
         Ok(())
+    }
+
+    fn set_write(&mut self, p: Part, streamed: bool) -> (Kind, Step) {
+        (self.md5, self.crc_want, self.crc, self.streamed) = (p.md5, p.crc32, 0, streamed);
+        self.set_range(Kind::Write, p.offset, p.len, Step::Begin)
     }
 
     fn set_range(&mut self, kind: Kind, addr: u32, len: u32, first: Step) -> (Kind, Step) {
@@ -486,8 +508,9 @@ impl Session {
         }
     }
 
-    /// The request of the current step, into `raw`; arms the deadline.
-    fn issue(&mut self, now: u64, io: &mut dyn Io) -> Result<(), RomError> {
+    /// The request of the current step, into `raw`; arms the deadline. Ok(false): nothing sent yet (a streamed
+    /// block whose bytes are not there).
+    fn issue(&mut self, now: u64, io: &mut dyn Io) -> Result<bool, RomError> {
         let (cmd, size) = match self.step {
             Step::Sync => {
                 self.sync_tries += 1;
@@ -507,12 +530,15 @@ impl Session {
         };
         let n = cmd.encode(&mut self.raw)?;
         self.arm(cmd.op(), n, size, now);
-        Ok(())
+        Ok(true)
     }
 
-    /// The next FLASH_DATA block, read from the source straight into the request buffer.
-    fn issue_data(&mut self, now: u64, io: &mut dyn Io) -> Result<(), RomError> {
+    /// The next FLASH_DATA block, read from the source straight into the request buffer, once it is there.
+    fn issue_data(&mut self, now: u64, io: &mut dyn Io) -> Result<bool, RomError> {
         let n = (self.len - self.pos).min(BLOCK as u32) as usize;
+        if !io.ready(self.pos, n as u32) {
+            return Ok(false);
+        }
         let data = &mut self.raw[HDR + DATA_HDR..HDR + DATA_HDR + n];
         if !io.part(self.pos, data) {
             return Err(RomError::Source);
@@ -520,11 +546,11 @@ impl Session {
         // the source is read twice (check, then write): a change in between is caught before the last block goes out
         self.crc = crc32(self.crc, data);
         if self.pos + n as u32 == self.len && self.crc != self.crc_want {
-            return Err(RomError::PartChanged);
+            return Err(if self.streamed { RomError::PartCrc } else { RomError::PartChanged });
         }
         let len = seal_flash_data(&mut self.raw, self.seq, n);
         self.arm(Op::FlashData, len, 0, now);
-        Ok(())
+        Ok(true)
     }
 
     fn arm(&mut self, op: Op, raw_len: usize, size: u32, now: u64) {

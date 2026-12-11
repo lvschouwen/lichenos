@@ -427,6 +427,44 @@ fn a_wiped_card_is_reported_as_what_was_asked_and_left_alone() {
     }
 }
 
+/// #734: a file put in two pieces (`fs append`) is sent back in windows from any offset, at offsets from 0; past the
+/// end, nothing.
+#[test]
+fn an_appended_file_is_sent_back_in_windows_from_any_offset() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    let file: Vec<u8> = (0..5000u32).map(|i| (i * 13 + 1) as u8).collect();
+    j.run(|q, staging| {
+        q.begin_put(5000, staging.len(), "/c6/fw.c6img").unwrap();
+        q.push(staging, &file).unwrap();
+        q.commit(staging, &[0; 32], |_| [0; 32]).unwrap();
+    });
+    // a second piece at the end (`fs append`): the file is both pieces
+    let more: Vec<u8> = (0..700u32).map(|i| (i * 3) as u8).collect();
+    let report = j.run(|q, staging| {
+        q.begin_append(700, staging.len(), "/c6/fw.c6img").unwrap();
+        q.push(staging, &more).unwrap();
+        q.commit(staging, &[0; 32], |_| [0; 32]).unwrap();
+    });
+    let mut file = file;
+    file.extend_from_slice(&more);
+    let crc = crate::server::crc32(0, &file);
+    assert_eq!(report, (Job::Append, 0, std::format!("len=5700 crc={crc:08x}")));
+    for at in [0u32, 1000, 4999, 5700, 6000] {
+        let report = j.run(|q, _| q.request_window("/c6/fw.c6img", at).unwrap());
+        assert_eq!((report.0, report.1), (Job::Window, 0), "at {at}");
+        let mut svc = j.svc.borrow_mut();
+        let (q, staging) = svc.host().2.as_mut().unwrap();
+        let want = &file[(at as usize).min(file.len())..];
+        assert_eq!(q.window(), Some((at, want.len() as u32)), "at {at}");
+        assert!(staging[..want.len()] == *want, "at {at}");
+        assert_eq!(q.held(), None, "a window is never an app image");
+        q.release();
+    }
+    let report = j.run(|q, _| q.request_window("/c6/none", 0).unwrap());
+    assert_eq!(report.1, err::ENOENT as i32);
+}
+
 #[test]
 fn a_load_job_sends_the_installed_image_to_the_kernel() {
     let mut j = jobs_rig(true);

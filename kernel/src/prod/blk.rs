@@ -14,7 +14,7 @@ use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 
 /// The pid of fs's running life (the supervisor's role for service `FS`); 0: none. Access is by this pid, never by a
 /// process index, which a later process could take over.
-pub(super) static FS_PID: AtomicU32 = AtomicU32::new(0);
+pub(crate) static FS_PID: AtomicU32 = AtomicU32::new(0);
 
 /// fs's running life had a sector transfer on a ready card (`BlkSvc::take_touched`, #831): the supervisor takes it
 /// (`fs_touched`) before it counts that life's end, so a crash after the medium is a storage failure.

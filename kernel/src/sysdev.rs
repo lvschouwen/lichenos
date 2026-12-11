@@ -10,6 +10,9 @@
 //!
 //! #836: `fs ...` is the storage dev words (`prod::jobcmd`, `lichen_kcore::fscmd`): check, format, upload.
 //!
+//! #734: `c6up ...` (`lichen_kcore::c6upcmd`, images with the C6 manager): a full C6 image from the card or a USB
+//! upload into the C6 slot the other P4 slot pairs with (`c6::mgr::cold`).
+//!
 //! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
 //! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
 //! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
@@ -102,6 +105,8 @@ pub fn console_poll() {
 /// A line this console answers itself.
 fn is_word(l: &str) -> bool {
     setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
+        // resident: a prefix test, the parser itself is cold (#734)
+        || (cfg!(feature = "c6-mgr") && l.starts_with("c6up "))
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -128,6 +133,11 @@ fn command(line: &str) {
     }
     if setcmd::is_time(line) {
         return time(line);
+    }
+    // #734: the C6 full-image install's words, in an image with the C6 manager
+    #[cfg(feature = "c6-mgr")]
+    if lichen_kcore::c6upcmd::is_c6up(line) {
+        return crate::c6::install_word(line);
     }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,

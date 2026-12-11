@@ -166,8 +166,12 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*2c63mgr*", ".text.*2c64link*", ".text.*c6rom*", ".text.*c6mgr*", ".text.*9boot_core5c6img*"]);
         g.extend([".text.*9boot_core3md5*", ".text.*9boot_core5c6man*", ".text.*9boot_core5c6sel*"]);
         g.extend([".text.*9boot_core9bootstate9slot_good*", ".text.*esp32p44uart2u1*"]);
+        // #734: the verify of the other slot's image before a full C6 install trusts its manifest
+        g.push(".text.*9boot_core5image*");
         // #770: the C6 log lines it copies to the console (kcore `c6log`)
         g.push(".text.*12lichen_kcore5c6log*");
+        // #734: the C6 install's console words (kcore `c6upcmd`), called from the cold console dispatch only
+        g.push(".text.*12lichen_kcore7c6upcmd*");
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {

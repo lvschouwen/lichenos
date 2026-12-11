@@ -20,8 +20,10 @@ const fn verb(job: Job) -> &'static str {
         Job::Check => "check",
         Job::Format => "format",
         Job::Put => "put",
+        Job::Append => "append",
         Job::Sum => "sum",
         Job::Remove => "rm",
+        Job::Window => "window",
         Job::Load | Job::None => "none",
     }
 }
@@ -102,6 +104,18 @@ fn run(line: &str) -> Result<(), &'static str> {
             }
             q.begin_put(len, STAGE_LEN, path).map_err(refused)?;
             kreplyln!("fs put ready len={len}");
+            Ok(())
+        }
+        FsCmd::Append { len, path } => {
+            if !stage_ready() {
+                return Err("notready");
+            }
+            // an app image is installed whole (`put`, checked first), never in pieces
+            if fscmd::app_image(path).is_some() {
+                return Err("app_append");
+            }
+            q.begin_append(len, STAGE_LEN, path).map_err(refused)?;
+            kreplyln!("fs append ready len={len}");
             Ok(())
         }
         FsCmd::Data { bytes, len } => {

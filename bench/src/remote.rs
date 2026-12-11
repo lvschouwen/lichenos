@@ -177,6 +177,7 @@ pub fn send_word_ok(w: &str) -> bool {
     // the storage words carry paths and destroy a card: their own exact grammar, never the generic one
     match w.split(' ').next() {
         Some("fs") => return fs_word_ok(w),
+        Some("c6up") => return c6up_word_ok(w),
         Some("setting") => return setting_word_ok(w),
         Some("time") if w.contains('=') => return time_caps_ok(w),
         _ => {}
@@ -237,8 +238,20 @@ pub fn fs_word_ok(w: &str) -> bool {
     }
 }
 
-/// The largest `--upload` file (the kernel's staging block, `prod::jobs`; capture.py UPLOAD_MAX).
-pub const UPLOAD_MAX: usize = 512 * 1024;
+/// A C6 install word (#734, the sys-dev-prod image; capture.py C6UP_WORD: keep both equal): `c6up status`, `c6up
+/// abort`, `c6up sd <path>` (a bundle on the card) and `c6up upload` (the helper's own: the `--upload` bundle, sent as
+/// `c6up usb <len>` and the windows the badge asks for).
+pub fn c6up_word_ok(w: &str) -> bool {
+    match w.split(' ').collect::<Vec<_>>()[..] {
+        ["c6up", "status" | "abort" | "upload"] => true,
+        ["c6up", "sd", p] => fs_word_ok(&format!("fs sum {p}")),
+        _ => false,
+    }
+}
+
+/// The largest `--upload` file: a whole C6 bundle (#734; capture.py UPLOAD_MAX). Over the kernel's staging block
+/// (512 KiB) the helper sends it as an `fs put` piece and `fs append` pieces.
+pub const UPLOAD_MAX: usize = 5 * 1024 * 1024;
 
 /// How long a storage word may take whatever `--reply-timeout` says (capture.py FS_SECS): a format or a deep check
 /// of a large card, and a whole upload at 115200.
@@ -247,6 +260,8 @@ pub fn fs_secs(word: &str) -> u32 {
     match (w.next(), w.next(), w.next()) {
         (Some("fs"), Some("format" | "upload"), _) => 600,
         (Some("fs"), Some("check"), Some("deep")) => 600,
+        // a whole C6 install (#734): the window reads or the upload, the slot's erase and the stream
+        (Some("c6up"), Some("sd" | "upload"), _) => 1800,
         _ => 0,
     }
 }

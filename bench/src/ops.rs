@@ -221,13 +221,13 @@ pub struct RunOpts {
     /// Diag console words sent once `kernel ready` shows (#797, as load-ram's `--send`), and each one's reply timeout.
     pub send: Vec<String>,
     pub reply_secs: u32,
-    /// The file an `fs upload <path>` word sends (#836).
+    /// The file an `fs upload <path>` or `c6up upload` word sends (#836, #734).
     pub upload: Option<Vec<u8>>,
 }
 
-/// `fs upload` words and `--upload` come together: one word, one file inside the kernel's staging block.
+/// `fs upload` or `c6up upload` words and `--upload` come together: one word, one file of at most `UPLOAD_MAX`.
 pub fn upload_ok(send: &[String], upload: Option<&[u8]>) -> std::result::Result<(), String> {
-    let words = send.iter().filter(|w| w.starts_with("fs upload ")).count();
+    let words = send.iter().filter(|w| w.starts_with("fs upload ") || *w == "c6up upload").count();
     match upload {
         None if words == 0 => Ok(()),
         None => Err("an `fs upload` word needs --upload <file>".into()),
@@ -641,6 +641,10 @@ mod tests {
         assert!(upload_ok(&[up[0].clone(), up[0].clone()], Some(b"x")).is_err());
         assert!(upload_ok(&up, Some(b"")).is_err());
         assert!(upload_ok(&up, Some(&vec![0; crate::remote::UPLOAD_MAX + 1])).is_err());
+        // #734: a C6 bundle over USB is the other upload word
+        let c6 = word("c6up upload");
+        assert!(upload_ok(&c6, Some(b"x")).is_ok() && upload_ok(&c6, None).is_err());
+        assert!(upload_ok(&[c6[0].clone(), up[0].clone()], Some(b"x")).is_err());
     }
 
     fn opts(image: Option<(Vec<u8>, String)>) -> RunOpts {

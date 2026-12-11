@@ -60,6 +60,8 @@ pub const JOB_DATA_MAX: usize = 224;
 pub const JOB_PATH_MAX: usize = 80;
 /// Longest report line of JOB_DONE, in bytes.
 pub const JOB_TEXT_MAX: usize = 160;
+/// Most bytes one `Job::Window` sends (#734): a quarter of a C6 image slot, half the kernel's staging memory.
+pub const JOB_WINDOW: u32 = 256 * 1024;
 
 wire_enum! {
     /// What the kernel asks of fs. `arg` of the JOB reply: see each.
@@ -78,6 +80,13 @@ wire_enum! {
         Load = 5,
         /// Remove the file or empty directory at `path`.
         Remove = 6,
+        /// Send `path` from byte `arg` on to the kernel (JOB_WRITE, offsets from 0 at `arg`), at most `JOB_WINDOW`
+        /// bytes: one window of a file larger than the kernel's staging memory (#734, a C6 image). The report's
+        /// `len=` is the bytes sent.
+        Window = 7,
+        /// Write the staged data, `arg` bytes, at the end of `path` (created if missing): a file larger than the
+        /// staging memory arrives in pieces (#734, a C6 bundle over the console). The report is the whole file's.
+        Append = 8,
     }
 }
 

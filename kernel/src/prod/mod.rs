@@ -106,7 +106,7 @@ pub(crate) mod jobcmd;
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
-mod jobs;
+pub(crate) mod jobs;
 /// Apps from the card (#634); the images without the card have none.
 #[cfg(all(
     feature = "blk",

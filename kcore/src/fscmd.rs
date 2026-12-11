@@ -4,7 +4,8 @@
 //! - `fs format blank|foreign|corrupt|ok`: destroys the card, naming the volume state it expects to destroy;
 //! - `fs wipe blank|foreign|corrupt`: damages the card so that it is in that state (bench rows for "mount never writes");
 //! - `fs rm <path>`: removes a file or an empty directory (an app is uninstalled file first);
-//! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume.
+//! - `fs put <len> <path>`, `fs data <base64>` ..., `fs commit <sha256 hex>`, `fs abort`: an upload into the volume;
+//!   `fs append <len> <path>` in place of `put` adds the upload to the file's end (a file over the staging memory).
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
 use lichen_abi::svc::blk::JOB_PATH_MAX;
@@ -15,13 +16,27 @@ pub const DATA_MAX: usize = 66;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsCmd<'a> {
-    Check { deep: bool },
+    Check {
+        deep: bool,
+    },
     Format(Volume),
     Wipe(Volume),
     Sum(&'a str),
     Remove(&'a str),
-    Put { len: u32, path: &'a str },
-    Data { bytes: [u8; DATA_MAX], len: usize },
+    Put {
+        len: u32,
+        path: &'a str,
+    },
+    /// `fs append <len> <path>` (#734): the upload goes at the end of the file, so a file larger than the staging
+    /// memory arrives in pieces.
+    Append {
+        len: u32,
+        path: &'a str,
+    },
+    Data {
+        bytes: [u8; DATA_MAX],
+        len: usize,
+    },
     Commit([u8; 32]),
     Abort,
 }
@@ -39,7 +54,7 @@ pub fn is_fs(line: &str) -> bool {
 
 // No `&str` indexing here: its panic path would link the Debug formatting of strings, unicode tables and all, into a
 // kernel image that has no room for them.
-fn path_ok(p: &str) -> Result<&str, &'static str> {
+pub(crate) fn path_ok(p: &str) -> Result<&str, &'static str> {
     let rest = p.strip_prefix('/').filter(|_| p.len() <= JOB_PATH_MAX);
     let ok = rest.is_some_and(|r| {
         r.split('/').all(|c| {
@@ -140,6 +155,10 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
             let len = len.parse().map_err(|_| BAD)?;
             Ok(FsCmd::Put { len, path: path_ok(p)? })
         }
+        ("append", Some(len), Some(p)) => {
+            let len = len.parse().map_err(|_| BAD)?;
+            Ok(FsCmd::Append { len, path: path_ok(p)? })
+        }
         ("data", Some(d), None) => base64(d).map(|(bytes, len)| FsCmd::Data { bytes, len }),
         ("commit", Some(d), None) => digest(d).map(FsCmd::Commit),
         ("abort", None, None) => Ok(FsCmd::Abort),
@@ -162,6 +181,8 @@ mod tests {
         assert!(parse("fs wipe ok").is_err() && parse("fs wipe").is_err());
         assert_eq!(parse("fs sum /apps/a/app.elf"), Ok(FsCmd::Sum("/apps/a/app.elf")));
         assert_eq!(parse("fs put 900 /data/x"), Ok(FsCmd::Put { len: 900, path: "/data/x" }));
+        assert_eq!(parse("fs append 900 /c6/fw.c6img"), Ok(FsCmd::Append { len: 900, path: "/c6/fw.c6img" }));
+        assert!(parse("fs append x /a").is_err() && parse("fs append 9").is_err());
         assert_eq!(parse("fs abort"), Ok(FsCmd::Abort));
         assert_eq!(parse("fs rm /apps/a/app.elf"), Ok(FsCmd::Remove("/apps/a/app.elf")));
         assert!(parse("fs rm /").is_err() && parse("fs rm apps").is_err());

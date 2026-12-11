@@ -10,7 +10,7 @@
 //!   old file (atomic on the LittleFS volume; FAT removes the old file first), and read back.
 use super::{errno, CardState, Medium, Peer, Policy, Server, VolumeState};
 use crate::path::MAX_PATH;
-use crate::{Backend, Capability, CheckReport, FsError, FsService, OpenMode, Rights};
+use crate::{Backend, Capability, CheckReport, FsError, FsService, OpenMode, Rights, SeekFrom};
 use lichen_abi::err;
 use lichen_abi::svc::fs::{Checked, Reply, Request, Volume};
 
@@ -174,9 +174,27 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.with_root(|v, cap| put_file(v, cap, path, len, source))
     }
 
+    /// Appends `len` bytes, read from `source(offset, buf)`, to the file `path` (made, with its parents, if missing) and
+    /// returns what the whole file reads back as (#734: a file larger than the kernel's staging memory, in pieces).
+    /// Not atomic like `put`: a cut leaves a short file, which its reader's own check refuses.
+    pub fn append(&mut self, path: &str, len: u64, source: &mut Source<'_>) -> Result<FileSum, isize> {
+        self.with_root(|v, cap| {
+            make_parents(v, cap, path)?;
+            stream_mode(v, cap, path, OpenMode::Append, len, source)?;
+            v.sync().map_err(errno)?;
+            sum_file(v, cap, path)
+        })
+    }
+
     /// Reads the file at `path` into `sink(offset, bytes)`, piece by piece (an app image the kernel asked for).
     pub fn load(&mut self, path: &str, sink: &mut Sink<'_>) -> Result<FileSum, isize> {
-        self.with_root(|v, cap| read_file(v, cap, path, sink))
+        self.with_root(|v, cap| read_file(v, cap, path, 0, u32::MAX, sink))
+    }
+
+    /// At most `max` bytes of the file at `path` from byte `at` on into `sink`, at offsets from 0 (#734: one window of
+    /// a file larger than the kernel's staging memory). Past the end: nothing, and a length of 0.
+    pub fn load_window(&mut self, path: &str, at: u64, max: u32, sink: &mut Sink<'_>) -> Result<FileSum, isize> {
+        self.with_root(|v, cap| read_file(v, cap, path, at, max, sink))
     }
 
     /// Removes the file or empty directory at `path` and makes it durable.
@@ -216,7 +234,19 @@ fn stream_into<'m, B: Backend<'m, FILES>, const FILES: usize>(
     len: u64,
     source: &mut Source<'_>,
 ) -> Result<u32, isize> {
-    let h = v.open(cap, path, OpenMode::Create).map_err(errno)?;
+    stream_mode(v, cap, path, OpenMode::Create, len, source)
+}
+
+/// Streams `len` bytes of `source` into `path` opened as `mode`. Returns their CRC-32.
+fn stream_mode<'m, B: Backend<'m, FILES>, const FILES: usize>(
+    v: &mut FsService<'m, B, FILES>,
+    cap: &Capability,
+    path: &str,
+    mode: OpenMode,
+    len: u64,
+    source: &mut Source<'_>,
+) -> Result<u32, isize> {
+    let h = v.open(cap, path, mode).map_err(errno)?;
     let mut buf = [0u8; CHUNK];
     let (mut at, mut crc) = (0u64, 0u32);
     let mut done = Ok(());
@@ -305,7 +335,7 @@ fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     cap: &Capability,
     path: &str,
 ) -> Result<FileSum, isize> {
-    read_file(v, cap, path, &mut |_, _| Ok(()))
+    read_file(v, cap, path, 0, u32::MAX, &mut |_, _| Ok(()))
 }
 
 /// Reads the whole file into `sink`; its length and CRC-32.
@@ -313,13 +343,20 @@ fn read_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,
     path: &str,
+    from: u64,
+    max: u32,
     sink: &mut Sink<'_>,
 ) -> Result<FileSum, isize> {
     let h = v.open(cap, path, OpenMode::Read).map_err(errno)?;
     let mut buf = [0u8; CHUNK];
     let mut sum = FileSum { len: 0, crc: 0 };
-    let read = loop {
-        match v.read(cap, h, &mut buf) {
+    let start = if from == 0 { Ok(0) } else { v.seek(cap, h, SeekFrom::Start(from)).map_err(errno) };
+    let read = start.and_then(|_| loop {
+        let want = CHUNK.min(usize::try_from(u64::from(max) - sum.len).unwrap_or(CHUNK));
+        if want == 0 {
+            break Ok(sum);
+        }
+        match v.read(cap, h, &mut buf[..want]) {
             Ok(0) => break Ok(sum),
             Ok(n) => {
                 let at = u32::try_from(sum.len).map_err(|_| err::E2BIG);
@@ -331,7 +368,7 @@ fn read_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
             }
             Err(e) => break Err(errno(e)),
         }
-    };
+    });
     let closed = v.close(cap, h).map_err(errno);
     read.and_then(|s| closed.map(|()| s))
 }

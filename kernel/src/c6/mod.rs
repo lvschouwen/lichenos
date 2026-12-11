@@ -30,6 +30,11 @@ mod link;
 // The C6 manager (#734, prod): cold code behind one entry (`mgr_poll`), polled from core 0's serve loop.
 #[cfg(feature = "c6-mgr")]
 mod mgr;
+// The full-image install (#734): the dev console's words and the storage jobs' window report reach it here.
+#[cfg(feature = "c6-mgr")]
+pub(crate) use mgr::cold::window_failed;
+#[cfg(all(feature = "c6-mgr", feature = "sys-dev"))]
+pub(crate) use mgr::cold::word as install_word;
 #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdio;
 // The link's bus over SDMMC slot 1 (#794): prod's link and the link bench share it.

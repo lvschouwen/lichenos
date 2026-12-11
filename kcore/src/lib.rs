@@ -14,6 +14,7 @@ pub mod c6gate;
 pub mod c6log;
 pub mod c6mgr;
 pub mod c6rom;
+pub mod c6upcmd;
 pub mod check;
 pub mod clock;
 pub mod console;

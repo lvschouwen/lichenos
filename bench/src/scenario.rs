@@ -137,6 +137,8 @@ pub fn send_allowed(w: &str) -> bool {
         // #836: the storage words of the sys-dev image, `fs format` included (owner 2026-12-11: the bench owner may
         // format the development badge's card). `fs upload` needs `run --upload`, which a scenario has not.
         ["fs", verb, ..] => *verb != "upload" && crate::remote::fs_word_ok(w),
+        // #734: the C6 install words of the sys-dev-prod image; `c6up upload` needs `run --upload` too
+        ["c6up", verb, ..] => *verb != "upload" && crate::remote::c6up_word_ok(w),
         _ => false,
     }
 }
@@ -392,6 +394,9 @@ mod tests {
             "fs rm /apps/hello/app.elf",
             "fs sum /apps/hello/app.elf",
             "fs abort",
+            "c6up status",
+            "c6up abort",
+            "c6up sd /c6/fw.c6img",
         ] {
             assert!(send_allowed(ok), "{ok}");
         }
@@ -449,6 +454,12 @@ mod tests {
             "fs sum /a;b",
             "fs sum /A",
             "fs check now",
+            "fs append 4 /a",
+            "c6up upload",
+            "c6up usb 9",
+            "c6up sd c6",
+            "c6up sd /a/../b",
+            "c6up status now",
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }

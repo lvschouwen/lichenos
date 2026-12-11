@@ -68,7 +68,8 @@ impl Link {
             }
             self.s.feed_rx(&rx[..n]);
             let p = self.s.poll(now_us(), io);
-            if !matches!(p, Poll::Progress { .. }) {
+            // a streamed write waiting for its source (#734): nothing in flight, nothing to pump until it has more
+            if !matches!(p, Poll::Progress { .. }) || self.s.starved() {
                 return p;
             }
             let spent = now_us() - t0;

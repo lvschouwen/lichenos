@@ -82,3 +82,20 @@ impl Rescue {
         Ok(Rescue { fw_id, stage, kernel })
     }
 }
+
+/// Is a source's image (#734: an SD file's or an upload's bundle header) exactly the manifest `t` of the P4 slot it
+/// pairs with? Compared as the ROM sees the parts (length, CRC-32, MD5), not where the bundle puts them; checked before
+/// the C6 is touched, so a foreign, older or damaged image is refused without an erase.
+pub fn matches(t: &Target, fw_id: u32, stage: Part, kernel: Part) -> Result<(), &'static str> {
+    let same = |a: &Part, b: &Part| a.len == b.len && a.crc32 == b.crc32 && a.md5 == b.md5;
+    if fw_id != t.fw_id {
+        return Err("fw_id");
+    }
+    if !same(&stage, &t.stage) {
+        return Err("stage");
+    }
+    if !same(&kernel, &t.kernel) {
+        return Err("kernel");
+    }
+    Ok(())
+}
