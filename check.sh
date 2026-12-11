@@ -180,7 +180,7 @@ LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTAC
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
 # Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
 for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,kcold,blk,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,sd-image; do
+  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,crash-test esp32p4,crash-test-late esp32p4,display-bench esp32p4,gfx-bench esp32p4,gfx-bench-l2-64 esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,kcold,blk,sys-dev esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,c6-mgr esp32p4,kcold,blk,sd-image; do
   "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
 done
 
@@ -343,13 +343,20 @@ done
 echo "gfx-bench: only in kernel-gfx-bench and kernel-gfx-bench-l2-64"
 
 step "c6-dev stays out of every other image (#720)"
-# The C6 dev commands: their module's symbols (the ROM pump, the jobs, the SDIO bring-up, the ROM session of #719 that
-# only they drive) and their write record text in the loaded image. Prod keeps only boot_release and its c6.* rows.
-c6_syms='c6::(bench|jobs|link|sdio)::|c6rom::Session'
+# The C6 dev commands: their module's symbols (the console jobs, the SDIO bring-up) and their write record text in the
+# loaded image: c6-dev only. The ROM session (#719: the pump and kcore's Session) is the dev commands' and, since #734,
+# the C6 manager's (`c6-mgr`, prod only), which no console reaches; every other image has neither.
+c6_syms='c6::(bench|jobs|sdio)::'
+c6_rom='c6::link::|c6rom::Session'
 c6_text='c6write parts='
 c6_nm=$("$NM" -C target/lichen/esp32p4/kernel-c6-dev.elf)
-if ! grep -Eq "$c6_syms" <<<"$c6_nm" || ! grep -aq "$c6_text" target/lichen/esp32p4/kernel-c6-dev.bin; then
+if ! grep -Eq "$c6_syms" <<<"$c6_nm" || ! grep -Eq "$c6_rom" <<<"$c6_nm" || ! grep -aq "$c6_text" target/lichen/esp32p4/kernel-c6-dev.bin; then
   echo "guard self-test failed: the c6-dev image shows no c6 dev symbol or text" >&2
+  exit 1
+fi
+k_nm=$("$NM" -C target/lichen/esp32p4/kernel.elf)
+if ! grep -q 'c6::mgr::' <<<"$k_nm" || ! grep -Eq "$c6_rom" <<<"$k_nm"; then
+  echo "guard self-test failed: prod shows no C6 manager (#734)" >&2
   exit 1
 fi
 for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
@@ -358,6 +365,11 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
   if grep -Eq "$c6_syms" <<<"$k_nm" || grep -aq "$c6_text" target/lichen/esp32p4/$k.bin; then
     echo "c6-dev code in $k" >&2
+    exit 1
+  fi
+  [ $k = kernel ] && continue
+  if grep -Eq "$c6_rom" <<<"$k_nm"; then
+    echo "the C6 ROM session in $k, which has no C6 manager" >&2
     exit 1
   fi
 done

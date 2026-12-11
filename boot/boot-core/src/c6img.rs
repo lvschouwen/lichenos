@@ -146,6 +146,21 @@ impl Bundle {
         let n = self.label.iter().position(|&b| b == 0).unwrap_or(LABEL_LEN);
         &self.label[..n]
     }
+
+    /// A Lichen C6 bundle (`lichen-bench c6img pack-lichen`) as the P4's C6 manager uses `c6rec` (#734): the fw_id its
+    /// label names, the stage part (at `c6::STAGE_AT`) and the kernel part (at either slot's start; one image runs
+    /// from both). The bundle must be exactly that layout (stage, both selector sectors, one kernel), so an IDF bundle
+    /// or anything else is never taken for one; the selector parts are left out, the manager writes its own. None
+    /// otherwise, or when the label is no build id.
+    pub fn lichen(&self) -> Option<(u32, Part, Part)> {
+        use crate::c6sel::{RECORD_AT, SLOT_AT};
+        let fw_id = core::str::from_utf8(self.label()).ok().map(crate::c6::parse_build_id).filter(|&f| f != 0)?;
+        let [stage, r0, r1, kernel] = self.parts() else { return None };
+        let layout = stage.flash_offset == crate::c6::STAGE_AT
+            && [r0.flash_offset, r1.flash_offset] == RECORD_AT
+            && SLOT_AT.contains(&kernel.flash_offset);
+        layout.then_some((fw_id, *stage, *kernel))
+    }
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
@@ -380,6 +395,33 @@ mod tests {
 
     fn md5(d: &[u8]) -> [u8; 16] {
         Md5::digest(d)
+    }
+
+    #[test]
+    fn a_lichen_bundle_gives_its_fw_id_stage_and_kernel_and_nothing_else_does() {
+        let parts = |kernel_at: u32| {
+            std::vec![
+                (0x0, std::vec![1; 4096]),
+                (0x8000, std::vec![2; 20]),
+                (0x9000, std::vec![0xFF; 4096]),
+                (kernel_at, std::vec![4; 8192])
+            ]
+        };
+        for at in crate::c6sel::SLOT_AT {
+            let b = parse(&pack(&parts(at), b"0c41ceff"), BUNDLE_MAX).unwrap();
+            let (fw, stage, kernel) = b.lichen().unwrap();
+            assert_eq!((fw, stage.flash_offset, stage.len), (0x0c41_ceff, 0, 4096));
+            assert_eq!((kernel.flash_offset, kernel.len, kernel.data_offset), (at, 8192, b.parts()[3].data_offset));
+        }
+        let not_a_build = parse(&pack(&parts(0x1_0000), b"recovery"), BUNDLE_MAX).unwrap();
+        assert_eq!(not_a_build.lichen(), None, "the label is no build id");
+        let no_kernel = parse(&pack(&parts(0x2_0000), b"0c41ceff"), BUNDLE_MAX).unwrap();
+        assert_eq!(no_kernel.lichen(), None, "no part at a slot start");
+        let idf = parse(&pack(&c6_parts(), b"0c41ceff"), BUNDLE_MAX).unwrap();
+        assert_eq!(idf.lichen(), None, "an IDF bundle (partition table, otadata, app) is no Lichen bundle");
+        let mut three = parts(0x1_0000);
+        three.remove(2);
+        assert_eq!(parse(&pack(&three, b"0c41ceff"), BUNDLE_MAX).unwrap().lichen(), None, "a selector sector missing");
     }
 
     #[test]

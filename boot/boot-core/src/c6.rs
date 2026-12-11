@@ -424,6 +424,45 @@ pub fn parse_id_line(line: &[u8]) -> Option<IdLine> {
     Some(IdLine { fw_id: fw?, link_major: major?, reset_reason: rst, slot, trial })
 }
 
+/// Bytes of one UART line `IdScan` keeps; the ID line is about 110.
+pub const ID_LINE_MAX: usize = 192;
+
+/// The P4's reader of the C6's UART: bytes in as they arrive, an `IdLine` out at the end of a line that is one. A line
+/// longer than `ID_LINE_MAX` is dropped whole (its tail is no line start), so a cut never parses as half an ID.
+pub struct IdScan {
+    buf: [u8; ID_LINE_MAX],
+    len: usize,
+    overflow: bool,
+}
+
+impl IdScan {
+    pub const fn new() -> IdScan {
+        IdScan { buf: [0; ID_LINE_MAX], len: 0, overflow: false }
+    }
+
+    pub fn feed(&mut self, b: u8) -> Option<IdLine> {
+        if b == b'\n' {
+            let line = (!self.overflow).then(|| parse_id_line(&self.buf[..self.len])).flatten();
+            (self.len, self.overflow) = (0, false);
+            return line;
+        }
+        match self.buf.get_mut(self.len) {
+            Some(slot) => {
+                *slot = b;
+                self.len += 1;
+            }
+            None => self.overflow = true,
+        }
+        None
+    }
+}
+
+impl Default for IdScan {
+    fn default() -> IdScan {
+        IdScan::new()
+    }
+}
+
 fn parse_hex(v: &[u8]) -> Option<u32> {
     v.iter().try_fold(0u32, |a, &c| Some(a << 4 | (c as char).to_digit(16)?))
 }
@@ -618,6 +657,21 @@ mod tests {
         assert_eq!(parse_id_line(b"lichen-c6 fw=12zz5678 link=1.1"), None, "a bad fw id");
         assert_eq!(parse_id_line(b"lichen-c6 link=1.1 rst=1"), None, "no fw id");
         assert_eq!(parse_id_line(b"c6 up s=10 fw=12345678"), None, "not an ID line");
+    }
+
+    #[test]
+    fn the_uart_scan_finds_the_id_line_among_others_and_drops_an_overlong_one() {
+        let mut s = IdScan::new();
+        let feed = |s: &mut IdScan, bytes: &[u8]| bytes.iter().filter_map(|&b| s.feed(b)).collect::<std::vec::Vec<_>>();
+        assert!(feed(&mut s, b"ESP-ROM:esp32c6\r\nc6 up s=1\n").is_empty());
+        let got = feed(&mut s, b"lichen-c6 fw=0c41ceff link=1.1 rst=1 slot=b sel=trial\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].fw_id, got[0].slot, got[0].trial), (0x0c41_ceff, Some(1), Some(true)));
+        // an ID line whose start was lost in a long line is not one
+        let mut long = std::vec![b'x'; ID_LINE_MAX];
+        long.extend_from_slice(b"lichen-c6 fw=0c41ceff link=1.1\n");
+        assert!(feed(&mut s, &long).is_empty());
+        assert_eq!(feed(&mut s, b"lichen-c6 fw=0c41ceff link=1.1\n").len(), 1, "the next line is read again");
     }
 
     #[test]

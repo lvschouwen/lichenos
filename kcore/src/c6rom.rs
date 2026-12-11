@@ -245,6 +245,54 @@ impl Session {
         }
     }
 
+    /// `new(baud)` in place, for a session that lives in a static or a PSRAM block: a kernel stack never holds the
+    /// 1.2 KB of a fresh one (#734). The buffers keep their bytes, their lengths go to 0. The pattern names every
+    /// field, so a new field cannot be left out.
+    pub fn restart(&mut self, baud: u32) {
+        let Session {
+            kind,
+            step,
+            addr,
+            len,
+            md5,
+            crc_want,
+            crc,
+            new_baud,
+            pos,
+            block_end,
+            seq,
+            erased,
+            info,
+            raw: _,
+            raw_len,
+            tx_at,
+            tx_active,
+            esc_pending,
+            waiting,
+            issued,
+            deadline,
+            sync_tries,
+            strays,
+            rx,
+            reply: _,
+            reply_len,
+            reply_value,
+            have_reply,
+            failed,
+            baud: rate,
+            attached,
+            verified,
+        } = self;
+        (*kind, *step, *addr, *len, *md5, *crc_want, *crc, *new_baud) = (None, Step::Sync, 0, 0, [0; 16], 0, 0, 0);
+        (*pos, *block_end, *seq, *erased) = (0, 0, 0, 0);
+        *info = ChipInfo { magic: 0, flags: 0, crypt_cnt: 0, key_purposes: [0; 7], chip_id: 0, api_version: 0 };
+        (*raw_len, *tx_at, *tx_active, *esc_pending, *waiting, *issued) = (0, 0, false, None, None, false);
+        (*deadline, *sync_tries, *strays) = (0, 0, 0);
+        rx.reset();
+        (*reply_len, *reply_value, *have_reply, *failed) = (0, 0, false, None);
+        (*rate, *attached, *verified) = (baud, false, false);
+    }
+
     pub fn baud(&self) -> u32 {
         self.baud
     }

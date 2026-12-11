@@ -54,6 +54,13 @@ pub enum Action {
     Idle,
 }
 
+impl Action {
+    /// Writes either flash, or keeps the C6 dark: where a report-only manager stops (#734 first bench image).
+    pub const fn mutates(&self) -> bool {
+        matches!(self, Action::WriteRecord { .. } | Action::WritePart(_) | Action::WriteSelector { .. } | Action::Hold)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Released,
@@ -294,7 +301,9 @@ impl Manager {
         if self.phase != Phase::Start {
             return self.pending;
         }
-        self.rescue = rescue;
+        // a recovery image that says it is the target could never be told from it (the C6's recovery build reports
+        // the complement of its commit's id for that reason): without a distinct identity it is no rescue
+        self.rescue = rescue.filter(|r| target.as_ref().ok().is_none_or(|t| t.fw_id != r.fw_id));
         self.p4_trial = p4_trial;
         match target {
             Err(t) => self.refused(t),
@@ -321,6 +330,16 @@ impl Manager {
 
     pub fn rescue(&self) -> Option<&Rescue> {
         self.rescue.as_ref()
+    }
+
+    /// The fw_id a selector record written now names (informational in the record): the recovery image's once it is
+    /// in the slot, otherwise the target's.
+    pub fn slot_fw_id(&self) -> u32 {
+        match (self.rescue_in_slot, self.rescue, self.target) {
+            (true, Some(r), _) => r.fw_id,
+            (_, _, Some(t)) => t.fw_id,
+            _ => 0,
+        }
     }
 
     /// The action the manager waits on an event for (or `Idle`/`Hold` at rest).

@@ -147,6 +147,20 @@ pub fn next_write(r: [Read; 2]) -> (usize, u32) {
     }
 }
 
+/// The record the P4 writes next to name `slot` in `state`, and the C6 flash offset of its sector (`next_write`).
+pub fn write_next(r: [Read; 2], slot: u8, state: State, fw_id: u32) -> (u32, [u8; LEN]) {
+    let (sector, seq) = next_write(r);
+    (RECORD_AT[sector], Record { slot, state, seq, fw_id }.encode())
+}
+
+/// What the P4's manager acts on: the slot the stage boots and whether its record is TRIAL; None when it parks.
+pub fn selection(r: [Read; 2]) -> Option<(u8, bool)> {
+    match choose(r) {
+        Choice::Boot { slot, state, .. } => Some((slot, state == State::Trial)),
+        Choice::Corrupt => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +244,20 @@ mod tests {
         let mut undone = start;
         undone[sector] = Read::Valid(Record { slot: 0, state: State::Good, seq, fw_id: 1 });
         assert_eq!(choose(undone), Choice::Boot { slot: 0, from: Some(0), state: State::Good });
+    }
+
+    #[test]
+    fn the_written_record_is_what_the_stage_then_boots() {
+        let r = [rec(0, 5), Read::Corrupt];
+        assert_eq!(selection(r), Some((0, false)));
+        let (at, bytes) = write_next(r, 1, State::Trial, 7);
+        assert_eq!(at, RECORD_AT[1], "over the corrupt sector, the record in use untouched");
+        let mut after = r;
+        after[1] = Record::decode(&bytes);
+        assert_eq!(selection(after), Some((1, true)));
+        assert_eq!(after[1], Read::Valid(Record { slot: 1, state: State::Trial, seq: 6, fw_id: 7 }));
+        assert_eq!(selection([Read::Corrupt, Read::Absent]), None);
+        assert_eq!(selection([Read::Absent, Read::Absent]), Some((0, false)));
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl Link {
         if !Self::uart(BASE_BAUD) {
             return Err(RomError::BadArg);
         }
-        self.s = Session::new(BASE_BAUD);
+        self.s.restart(BASE_BAUD); // in place: no 1.2 KB session on the stack (#734)
         self.s.start(Job::Info)
     }
 

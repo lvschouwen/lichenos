@@ -324,6 +324,11 @@ impl SlipDecoder {
         SlipDecoder { buf: [0; RX_MAX], len: 0, state: RxState::Idle, bad: false }
     }
 
+    /// `new` in place (the buffer keeps its bytes).
+    pub fn reset(&mut self) {
+        (self.len, self.state, self.bad) = (0, RxState::Idle, false);
+    }
+
     /// Feed one byte; returns the frame's length when it completes (the frame is then `frame()`).
     pub fn push(&mut self, b: u8) -> Option<usize> {
         match (self.state, b) {

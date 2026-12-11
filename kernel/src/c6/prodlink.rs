@@ -8,7 +8,7 @@ use crate::kprintln;
 use crate::sdhost;
 use crate::timebase::now_us;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use lichen_abi::svc::system::LinkState;
 use lichen_kcore::backlight::{Delivery, Levels};
 use lichen_link_host::session::DownWhy;
@@ -34,6 +34,9 @@ static NET_SET: AtomicBool = AtomicBool::new(false);
 /// What `state` and `screen_dark` answer, for the resident side.
 static STATE: AtomicU8 = AtomicU8::new(0);
 static DARK: AtomicBool = AtomicBool::new(false);
+/// The C6 manager's view of the HELLO (#734): how often the link came up, and the peer build the last one named.
+static UPS: AtomicU32 = AtomicU32::new(0);
+static PEER: AtomicU32 = AtomicU32::new(0);
 
 /// The link as SYSTEM's C6_STATUS reports it.
 pub fn state() -> LinkState {
@@ -42,6 +45,12 @@ pub fn state() -> LinkState {
         2 => LinkState::Up,
         _ => LinkState::Off,
     }
+}
+
+/// (times the link came up since boot, the C6 build id of the last HELLO): the C6 manager's identity check (#734).
+#[cfg_attr(not(feature = "c6-mgr"), allow(dead_code))]
+pub fn peer() -> (u32, u32) {
+    (UPS.load(Relaxed), PEER.load(Relaxed))
 }
 
 /// The C6 said the screen backlight is off.
@@ -115,6 +124,8 @@ fn on_event(n: &mut Net, e: HostEvent) {
             n.card.healthy();
             n.light.lost();
             STATE.store(2, Relaxed);
+            PEER.store(peer_build, Relaxed);
+            UPS.fetch_add(1, Relaxed);
         }
         HostEvent::Down(why) => {
             // only a link that was up is news: a C6 that never answers would repeat this for good

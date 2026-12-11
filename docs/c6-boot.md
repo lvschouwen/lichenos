@@ -35,8 +35,25 @@ Bundle: `lichen-bench c6img pack-lichen <stage> <kernel> -o <file> --label <fw_i
 selecting that slot GOOD (seq 1, record 1 erased) and the kernel at the slot's start, so writing the bundle selects its slot.
 It refuses images without a SHA-256, a swapped pair and a kernel the stage would not load from that slot. Discovery
 stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The recovery kernel for `c6rec` is the
-radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192 B; screen and link, no radio). The P4 side (its recovery bundle, the
-manager that writes slots and the selector, one P4 table change) follows; the decision and the P4 table are on #734.
+radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192 B; screen and link, no radio).
+
+## The P4's C6 manager (#734)
+
+Logic in `lichen_kcore::c6mgr` (host-tested on an A/B model, cuts at every step), glue in `kernel/src/c6/mgr.rs`:
+prod only (feature `c6-mgr`, added by `./build.sh esp32p4 prod`), cold code (KCOLD) behind kcold entry 10, its state in
+one kernel PSRAM block. Inputs: the 64-byte manifest the P4 slot image carries (`lichen-bench c6img manifest`, built in
+through `LICHEN_C6_MANIFEST`; without one the C6 is released unchecked, as before), the booted P4 slot (= the C6 slot),
+the P4's trial flag, `c6rec` (a `pack-lichen` bundle of the stage and the radio-less kernel, its kernel placed at the
+target slot; `--label` is the recovery kernel's own fw_id, the complement of its build's, which `c6/check.sh` prints:
+a rescue that names the target's fw_id is refused) and the install record. Who
+the C6 is: the link's HELLO after the C6's last reset, else its UART ID line (UART1 read from every C6 boot on), else the
+ROM (selector, stage and slot MD5). Writes only at boot, only into the paired slot: the selector, or c6rec's parts, each
+CRC-checked from the P4's flash right before it is sent and MD5-checked by the ROM after. The selector's GOOD record
+follows once the bootstate record says the booted P4 slot is GOOD for this image. Hold keeps the C6 in its ROM loader,
+never in reset (EN is the keyboard controller's reset too). Console: `c6mgr: target ...`, `c6mgr: > <action>` per
+action, the `c6mgr state=...` diag line at rest, `c6: on c6rec, the recovery image (no radio)`. A build with
+`LICHEN_C6_MGR_REPORT=1` runs every check and stops before the first write or hold (`c6mgr: report-only, stop before
+...`), releasing the C6. Not yet: the C6 check as part of the P4's own GOOD gate (#734 open question), images from #640.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 

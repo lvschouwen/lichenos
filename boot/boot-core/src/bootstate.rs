@@ -198,6 +198,14 @@ pub fn next_attempt(b: &[u8; RECORD_LEN]) -> Option<(usize, u8)> {
     (BITMAP_OFF..RECORD_LEN).find(|&i| b[i] != 0).map(|i| (i, b[i] & (b[i] - 1)))
 }
 
+/// The record in force says `slot` is GOOD for the image whose SHA-256 starts with `sha8` (the C6 manager's "the P4's
+/// pair is GOOD", #734): read only, after the kernel's own confirm wrote it or because it was GOOD before this boot.
+pub fn slot_good(a: &[u8; RECORD_LEN], b: &[u8; RECORD_LEN], slot: u8, sha8: &[u8; 8]) -> bool {
+    pick(a, b)
+        .and_then(|(r, _)| r.slots.get(usize::from(slot)).copied())
+        .is_some_and(|s| s.state == State::Good && s.sha8 == *sha8)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -225,6 +233,19 @@ pub(crate) mod tests {
         assert_eq!(u32::from_le_bytes(b[36..40].try_into().unwrap()), crc32_le(u32::MAX, &b[..36]));
         assert!(b[40..].iter().all(|&x| x == 0xFF));
         assert_eq!(Record::parse(&b), Some(rec(7, 1, State::Good, State::Trial)));
+    }
+
+    #[test]
+    fn a_slot_is_good_only_for_its_own_image_in_the_record_in_force() {
+        let old = rec(4, 0, State::Good, State::Good).to_bytes();
+        let new = rec(5, 1, State::Good, State::Trial).to_bytes();
+        assert!(slot_good(&old, &new, 0, &[0xA0; 8]));
+        assert!(!slot_good(&old, &new, 1, &[0xB1; 8]), "the newer record says TRIAL");
+        assert!(slot_good(&new, &old, 0, &[0xA0; 8]), "either sector order");
+        assert!(!slot_good(&old, &new, 0, &[0xA1; 8]), "GOOD for another image");
+        assert!(!slot_good(&old, &new, 2, &[0xA0; 8]), "no such slot");
+        let erased = [0xFF; RECORD_LEN];
+        assert!(!slot_good(&erased, &erased, 0, &[0xA0; 8]));
     }
 
     #[test]

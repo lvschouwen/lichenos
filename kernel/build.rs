@@ -6,7 +6,8 @@ fn main() {
     // whose path names the SD host (`sdmmc`), the card (`sdcard`), the service (`blksvc`) or the kernel's glue module
     // (`prod::blkdrv`) goes to KCOLD, whoever instantiates it. Resident code reaches it only through the `kcold_fn!` entries
     // in prod/blk.rs (tools/check_image.py refuses any other call into KCOLD). #794: the C6 link the same way, and its 1 KiB
-    // CRC table, which only that cold code reads. #841: the proc service (`kcore::procsvc`) is
+    // CRC table, which only that cold code reads. #734: the C6 manager (`c6::mgr`), its ROM session (`c6::link`,
+    // kcore `c6rom`, `c6mgr`) and the boot-core parts only it uses (`c6img`, `md5`, `c6man`, `c6sel`). #841: the proc service (`kcore::procsvc`) is
     // cold the same way, through prod/plaunch.rs.
     let cold_blk = plat == "esp32p4"
         && std::env::var("CARGO_FEATURE_BLK").is_ok()
@@ -17,7 +18,7 @@ fn main() {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";
         assert!(base.contains(anchor), "the link script's cold rule moved");
-        let mut globs = String::from("*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*4prod6jobcmd* .text.*12lichen_kcore3elf4load* .text.*12lichen_kcore3elf5loads* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd* .text.*6sdhost* .text.*2c64wire* .text.*2c68prodlink* .text.*16lichen_link_host* .text.*11lichen_link* .text.*esp32p44sdio* .rodata.*11lichen_link*9CRC_TABLE*)");
+        let mut globs = String::from("*(.text.*sdmmc* .text.*sdcard* .text.*blksvc* .text.*4prod6blkdrv* .text.*3svc3blk* .text.*entropysvc* .text.*4prod10entropydrv* .text.*3svc7entropy* .text.*esp32p43rng* .text.*lichen_abi4wipe* .text.*7procsvc* .text.*12lichen_kcore6launch* .text.*10lichen_abi3svc4proc* .text.*4prod4jobs* .text.*4prod6jobcmd* .text.*12lichen_kcore3elf4load* .text.*12lichen_kcore3elf5loads* .text.*12lichen_kcore7ingress* .text.*12lichen_kcore5fscmd* .text.*6sdhost* .text.*2c64wire* .text.*2c68prodlink* .text.*2c63mgr* .text.*2c64link* .text.*c6rom* .text.*c6mgr* .text.*9boot_core5c6img* .text.*9boot_core3md5* .text.*9boot_core5c6man* .text.*9boot_core5c6sel* .text.*9boot_core9bootstate9slot_good* .text.*esp32p44uart2u1* .text.*16lichen_link_host* .text.*11lichen_link* .text.*esp32p44sdio* .rodata.*11lichen_link*9CRC_TABLE*)");
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if std::env::var("CARGO_FEATURE_SYS_DEV").is_ok() {

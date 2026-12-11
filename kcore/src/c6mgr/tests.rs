@@ -77,6 +77,49 @@ fn a_bad_slot_gets_the_recovery_image_in_that_slot_only() {
     }
 }
 
+/// The selector record names what the slot holds: the target, or the recovery image once it was written there.
+#[test]
+fn the_selector_record_names_the_image_in_the_slot() {
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    let mut a = s.start(&mut m);
+    assert_eq!(m.slot_fw_id(), T);
+    let mut named = None;
+    for _ in 0..MAX {
+        if let Action::WriteSelector { .. } = a {
+            named = Some(m.slot_fw_id());
+        }
+        match exec(&mut s, a) {
+            Some(ev) => a = m.next(ev),
+            None => break,
+        }
+    }
+    assert_eq!(named, Some(R), "the selector after the recovery kernel names c6rec's fw_id");
+}
+
+/// The first bench image's report-only manager stops before the first action that writes or holds the C6: on a boot
+/// that needs the recovery image, nothing on either flash changed when it stops.
+#[test]
+fn a_report_only_run_stops_before_anything_is_written() {
+    let mut s = Sim::new(Cell::Whole(O), Cell::Erased, Some(0), 1);
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    let mut a = s.start(&mut m);
+    for _ in 0..MAX {
+        if a.mutates() {
+            break;
+        }
+        match exec(&mut s, a) {
+            Some(ev) => a = m.next(ev),
+            None => break,
+        }
+    }
+    assert!(matches!(a, Action::WriteRecord { .. }), "the install marker is the first write: {a:?}");
+    assert!(s.boot_writes.is_empty() && s.record().is_none(), "no C6 write, no sysdata record");
+    assert!(!Action::Release.mutates() && !Action::Md5(target(0).stage).mutates() && Action::Hold.mutates());
+}
+
 #[test]
 fn the_right_image_hung_or_crash_looping_is_never_rewritten() {
     let mut s = Sim::new(Cell::Whole(T), Cell::Erased, Some(0), 0);
@@ -251,4 +294,17 @@ fn the_good_step_runs_at_most_once_per_boot() {
     assert!(m.pair_good().is_none(), "not again this boot");
     let (m, _) = boot(&mut s, true);
     assert!(!m.diag().good_due, "the next boot finished it");
+}
+
+/// A recovery bundle that names the target's fw_id could never be told from it: it is no rescue.
+#[test]
+fn a_rescue_with_the_targets_identity_is_refused() {
+    let mut m = Manager::new(None);
+    let mut same = rescue(0);
+    same.fw_id = T;
+    let _ = m.start(Ok(target(0)), Some(same), false);
+    assert!(m.rescue().is_none());
+    let mut m = Manager::new(None);
+    let _ = m.start(Ok(target(0)), Some(rescue(0)), false);
+    assert_eq!(m.rescue().map(|r| r.fw_id), Some(R));
 }

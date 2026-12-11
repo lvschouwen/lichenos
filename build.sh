@@ -276,7 +276,7 @@ else
     PLACECMD=coreplace slink lichen-status-app 2 status # #822: Status (core app place 2)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    kernel prod esp32p4,kcold,blk kernel kcold
+    kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager, prod only
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel.bin" "$OUT/kernel.slot.bin" "$OUT/kernel.kcold.blob"
     echo "slot image: $OUT/kernel.slot.bin ($(stat -c %s "$OUT/kernel.slot.bin") bytes)"
     SYSTABLE=$empty

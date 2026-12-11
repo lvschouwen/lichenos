@@ -514,6 +514,28 @@ fn info_identifies_an_unsecured_c6() {
     assert_eq!(rom.ops, [0x08, 0x14, 0x0A]);
 }
 
+/// #734: a session restarted in place (mid-job, after a CHANGE_BAUDRATE) is a fresh one: not verified, at its new
+/// rate, nothing in flight, and the next `Info` sends exactly what a new session's does.
+#[test]
+fn a_restarted_session_is_a_new_one() {
+    let mut rom = Fake::new();
+    let mut s = Session::new(115_200);
+    assert!(matches!(info(&mut s, &mut rom), Poll::Done(_)));
+    assert!(matches!(run(&mut s, &mut rom, Job::ChangeBaud(921_600)), Poll::Done(Outcome::Baud(921_600))));
+    s.start(Job::Md5 { addr: 0, len: 0x1000 }).unwrap();
+    assert!(matches!(s.poll(0, &mut NoIo), Poll::Progress { .. }));
+    let mut buf = [0u8; 8];
+    assert!(s.next_tx(&mut buf) > 0, "a request half sent");
+    s.feed_rx(&[0xC0, 0x01]); // and half a reply
+    s.restart(115_200);
+    assert!(!s.verified() && s.waiting().is_none());
+    assert_eq!((s.baud(), s.next_tx(&mut buf)), (115_200, 0));
+    assert_eq!(s.start(Job::Md5 { addr: 0, len: 16 }), Err(RomError::NotVerified));
+    let (mut fresh_rom, mut again) = (Fake::new(), Fake::new());
+    assert_eq!(info(&mut Session::new(115_200), &mut fresh_rom), info(&mut s, &mut again));
+    assert_eq!(fresh_rom.ops, again.ops);
+}
+
 #[test]
 fn a_secured_or_foreign_chip_is_refused() {
     let cases: [(u32, u32, u8, RomError); 5] = [
@@ -659,6 +681,36 @@ fn read_skips_erased_blocks_and_reads_the_rest() {
     assert_eq!((md5s, reads), (2, 0x1000 / 64 + 0x1_0000 / 64 + 1));
     let mut img = Image { fail_at: Some(0xF040), ..Image::default() };
     assert_eq!(run_io(&mut s, &mut rom, Job::Read { addr, len }, &mut img), Poll::Failed(RomError::Sink));
+}
+
+/// #734: the C6 manager's selector jobs: a 64-byte read at each record sector (one READ_FLASH_SLOW, the bytes at the
+/// sector's address) and a 20-byte record written over the sector not in use, the rest of that sector erased.
+#[test]
+fn a_selector_record_is_read_and_written_at_its_sector() {
+    let mut rom = Fake::new();
+    let rec: Vec<u8> = (0..20u8).collect();
+    rom.flash[0x8000..0x8014].copy_from_slice(&rec);
+    rom.flash[0x9000..0xA000].fill(0x00); // an old record and junk, erased by FLASH_BEGIN
+    let mut s = Session::new(921_600);
+    info(&mut s, &mut rom);
+    for at in [0x8000u32, 0x9000] {
+        let mut img = Image::default();
+        assert_eq!(
+            run_io(&mut s, &mut rom, Job::Read { addr: at, len: 64 }, &mut img),
+            Poll::Done(Outcome::Read { erased_blocks: 0 })
+        );
+        assert_eq!(img.bytes.len(), 1, "one READ_FLASH_SLOW");
+        assert_eq!(
+            (img.bytes[0].0, img.bytes[0].1[..20].to_vec()),
+            (at, rom.flash[at as usize..at as usize + 20].to_vec())
+        );
+    }
+    let new: Vec<u8> = (100..120u8).collect();
+    let r = run_io(&mut s, &mut rom, wv(0x9000, &new, md5(&new)), &mut Image::with_part(new.clone()));
+    assert_eq!(r, Poll::Done(Outcome::Written));
+    assert_eq!(&rom.flash[0x9000..0x9014], &new[..]);
+    assert!(rom.flash[0x9014..0xA000].iter().all(|&b| b == 0xFF), "the rest of the sector erased");
+    assert_eq!(&rom.flash[0x8000..0x8014], &rec[..], "the record in use untouched");
 }
 
 fn after_info(faults: Vec<(u8, usize, Fault)>) -> (Session, Fake) {

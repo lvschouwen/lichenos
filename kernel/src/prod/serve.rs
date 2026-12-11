@@ -34,6 +34,9 @@ pub(super) fn serve(l: &mut Link) -> ! {
         super::system::poll();
         // The backlight settings and the screen timeout (#825).
         super::light::poll();
+        // The C6 manager (#734): one bounded step of its boot check, install or GOOD record per pass.
+        #[cfg(feature = "c6-mgr")]
+        crate::c6::mgr_poll();
         // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).
         super::dispsvc::poll();
         // The card's bring-up: one bounded step per pass (#630).

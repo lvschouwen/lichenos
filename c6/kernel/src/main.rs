@@ -31,11 +31,20 @@ use boot_core::console::Console;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use hw::Uart;
 
-/// The C6 firmware id: the commit this kernel is built from (check.sh exports LICHEN_C6_BUILD).
-const FW_ID: u32 = c6::parse_build_id(match option_env!("LICHEN_C6_BUILD") {
-    Some(s) => s,
-    None => "0",
-});
+/// The C6 firmware id: the commit this kernel is built from (check.sh exports LICHEN_C6_BUILD). The radio-less
+/// recovery kernel (`c6rec`, #734) reports its complement, so the P4's manager never takes it for the full image of the
+/// same commit: the two are told apart by HELLO and ID line alone.
+const FW_ID: u32 = {
+    let id = c6::parse_build_id(match option_env!("LICHEN_C6_BUILD") {
+        Some(s) => s,
+        None => "0",
+    });
+    if cfg!(feature = "radio") {
+        id
+    } else {
+        !id
+    }
+};
 
 /// The stage's BootInfo, if a0 says there is one and a1 points into the stage's RAM; copied before anything else.
 fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {

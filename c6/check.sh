@@ -62,7 +62,7 @@ grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' target/kernel-c6-radio-scan.bin ||
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir target/rec
 ../boot/pack-c6.sh target/rec/$TARGET/release/lichen-c6-kernel target/kernel-c6-rec.bin
 REC=$(stat -c %s target/kernel-c6-rec.bin)
-echo "C6 recovery kernel (no radio): $REC bytes"
+echo "C6 recovery kernel (no radio): $REC bytes; fw_id $(printf %08x $((~0x$LICHEN_C6_BUILD & 0xFFFFFFFF))) (the build's complement: the c6rec bundle's --label)"
 [ "$REC" -le $((512 * 1024 - 64 * 1024)) ] || { echo "the recovery kernel no longer leaves the c6rec bundle room for the stage" >&2; exit 1; }
 # #754: access faults never push a frame (the faulting sp may sit in a guard): trap_common's first instructions
 # test mcause for 5 and 7 and branch to access_fault before the frame push
