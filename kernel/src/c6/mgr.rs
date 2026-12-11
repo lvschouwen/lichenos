@@ -76,6 +76,9 @@ pub(super) struct State {
     rec: [u8; c6sel::LEN],
     /// Where c6rec's stage and kernel data are in the P4's flash.
     rescue_at: [u32; 2],
+    /// The stage a rewrite sends (`Action::WriteStage`): `c6::STAGE_SLOT` bytes of the manager's PSRAM block, filled
+    /// from c6rec or from the install's image (`ops::stage`).
+    stage_buf: usize,
     good_next: u64,
     shown: Option<c6mgr::Diag>,
     stopped: bool,
@@ -159,7 +162,9 @@ use NoWork::{Later, Never};
 fn start() -> Result<&'static mut Work, NoWork> {
     // the Work, then c6rec's bundle header (read once here; PSRAM, not the core 0 stack)
     let hdr_at = core::mem::size_of::<Work>().next_multiple_of(16);
-    let req = hdr_at + c6img::HEADER_LEN;
+    // then the stage a rewrite sends (#734), the most a stage is
+    let stage_at = hdr_at + c6img::HEADER_LEN;
+    let req = stage_at + c6::STAGE_SLOT as usize;
     let b = match crate::psram::alloc_kernel(Kind::Data, req, Purpose::KernelData, Life::Service) {
         Ok((_, b)) => b,
         Err(Error::Dirty | Error::NotReady) => return Err(Later),
@@ -189,6 +194,7 @@ fn start() -> Result<&'static mut Work, NoWork> {
         sel: [[0xFF; c6sel::LEN]; 2],
         rec: [0xFF; c6sel::LEN],
         rescue_at,
+        stage_buf: CACHED_BASE + b.off + stage_at,
         good_next: 0,
         shown: None,
         stopped: false,
@@ -343,6 +349,7 @@ fn name(a: &Action) -> &'static str {
         Action::CheckRescue { .. } => "c6rec-check",
         Action::WriteRecord { .. } => "record",
         Action::WritePart(_) => "c6rec-write",
+        Action::WriteStage { .. } => "stage-write",
         Action::WriteSelector { .. } => "sel-write",
         Action::Stream(_) => "stream",
         Action::Hold => "hold",

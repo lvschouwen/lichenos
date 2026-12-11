@@ -122,7 +122,11 @@ impl Manager {
                 self.go(Phase::UpStage, Action::Md5(t.stage))
             }
             (true, _) => self.up_end(Err("not_selected")),
-            (false, Some((s, _))) if s != t.slot => self.go(Phase::UpStage, Action::Md5(t.stage)),
+            // it names the working slot (two slots): verified, as the release after a stage write needs it
+            (false, Some((s, _))) if s != t.slot => {
+                self.verified |= SEL;
+                self.go(Phase::UpStage, Action::Md5(t.stage))
+            }
             (false, _) => self.up_end(Err("selected")),
         }
     }
@@ -135,7 +139,9 @@ impl Manager {
             Phase::UpRom => Event::Rom(Err(why)),
             Phase::UpSel => Event::Selector(Err(why)),
             Phase::UpStage | Phase::UpStageRescue => Event::Md5(Err(why)),
-            Phase::UpWrite => Event::Done(Err(why)),
+            Phase::UpWrite | Phase::UpStageWrite => Event::Done(Err(why)),
+            Phase::UpStageMd5 | Phase::UpOwnMd5 => Event::Md5(Err(why)),
+            Phase::UpStageRecord | Phase::UpStageClear => Event::Record(false),
             _ => return None,
         };
         self.up = self.up.map(|(t, _)| (t, TRIES_PER_BOOT));
@@ -145,9 +151,17 @@ impl Manager {
     /// The install's image while one runs (the kernel's stream source reads its kernel part).
     pub fn installing(&self) -> Option<&Target> {
         match self.phase {
-            Phase::UpRecord | Phase::UpRom | Phase::UpSel | Phase::UpStage | Phase::UpStageRescue | Phase::UpWrite => {
-                self.up.as_ref().map(|(t, _)| t)
-            }
+            Phase::UpRecord
+            | Phase::UpRom
+            | Phase::UpSel
+            | Phase::UpStage
+            | Phase::UpStageRescue
+            | Phase::UpWrite
+            | Phase::UpStageRecord
+            | Phase::UpStageWrite
+            | Phase::UpStageMd5
+            | Phase::UpOwnMd5
+            | Phase::UpStageClear => self.up.as_ref().map(|(t, _)| t),
             _ => None,
         }
     }
@@ -182,17 +196,121 @@ impl Manager {
         let ok =
             if rescue_pass { rescue_md5 == Some(m) } else { m == t.stage.md5 || (same_len && rescue_md5 == Some(m)) };
         match (ok, rescue_pass, self.rescue) {
-            (true, _, _) => {
-                if self.up_repair {
-                    // from here the working slot is erased: only a verified write releases the C6 again
-                    (self.erased, self.up_erased) = (true, true);
-                    self.verified = (self.verified | STAGE) & !KERNEL;
-                }
-                self.go(Phase::UpWrite, Action::Stream(t.kernel))
-            }
+            (true, _, _) => self.up_stream(t, false),
             (false, false, Some(x)) if !same_len => self.go(Phase::UpStageRescue, Action::Md5(x.stage)),
-            _ => self.up_end(Err("stage_differs")),
+            // a stage neither pair accepts: rewritten after the kernel, from the image. The one stage boots both
+            // pairs, so only within the working pair's link major (stages are compatible within one, #734 decision A)
+            _ if self.target.is_some_and(|own| own.link_major != t.link_major) => self.up_end(Err("stage_major")),
+            _ => self.up_stream(t, true),
         }
+    }
+
+    fn up_stream(&mut self, t: Target, stage: bool) -> Action {
+        self.up_stage = stage;
+        if self.up_repair {
+            // from here the working slot is erased: only a verified write releases the C6 again
+            (self.erased, self.up_erased) = (true, true);
+            self.verified = if stage { self.verified & !KERNEL & !STAGE } else { (self.verified | STAGE) & !KERNEL };
+        }
+        self.go(Phase::UpWrite, Action::Stream(t.kernel))
+    }
+
+    pub(super) fn on_up_write(&mut self, r: Result<(), &'static str>) -> Action {
+        let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
+        if r.is_err() || !self.up_stage {
+            return self.up_end(r);
+        }
+        if self.up_repair {
+            self.verified |= KERNEL;
+            return self.up_stage_write(t);
+        }
+        // the stage is the working pair's too: the install record covers its rewrite (a cut is the next boot's)
+        let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
+        let good_pending = self.rec.is_some_and(|(_, r)| r.good_pending);
+        let record = Record { seq, install: Install::Installing, fw_id: t.fw_id, sessions: 1, total: 1, good_pending };
+        self.go(Phase::UpStageRecord, Action::WriteRecord { sector: next_sector(self.rec), record })
+    }
+
+    pub(super) fn on_up_stage_record(&mut self, ok: bool) -> Action {
+        let (Some((t, _)), Action::WriteRecord { sector, record }) = (self.up, self.pending) else {
+            return self.up_end(Err("record"));
+        };
+        if !ok {
+            // the stage untouched: the kernel is in its slot, the stage stays the old one
+            return self.up_end(Err("record"));
+        }
+        self.rec = Some((sector, record));
+        self.up_stage_write(t)
+    }
+
+    fn up_stage_write(&mut self, t: Target) -> Action {
+        (self.erased, self.up_erased) = (true, true);
+        self.verified &= !STAGE;
+        self.go(Phase::UpStageWrite, Action::WriteStage { part: t.stage, rescue: false })
+    }
+
+    pub(super) fn on_up_stage_write(&mut self, r: Result<(), &'static str>) -> Action {
+        let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
+        match r {
+            Ok(()) => self.go(Phase::UpStageMd5, Action::Md5(t.stage)),
+            Err(e) => self.up_end(Err(e)),
+        }
+    }
+
+    /// The whole stage against the manifest, then the record cleared (a repair clears it in its own end).
+    pub(super) fn on_up_stage_md5(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
+        let Some((t, _)) = self.up else { return self.up_end(Err("no_install")) };
+        match r {
+            Ok(m) if m == t.stage.md5 => {}
+            Ok(_) => return self.up_end(Err("stage_md5")),
+            Err(e) => return self.up_end(Err(e)),
+        }
+        (self.verified, self.up_stage) = (self.verified | STAGE, false);
+        self.diag.written = self.diag.written.saturating_add(1);
+        if self.up_repair {
+            self.up_erased = false;
+            return self.up_end(Ok(()));
+        }
+        // the release rule after a stage write: the working slot's image checked too (stage, slot, selector)
+        let Some(own) = self.target else { return self.up_end(Err("no_target")) };
+        let part = match self.rescue {
+            Some(r) if self.diag.rescue => r.kernel,
+            _ => own.kernel,
+        };
+        self.go(Phase::UpOwnMd5, Action::Md5(part))
+    }
+
+    pub(super) fn on_up_own_md5(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
+        let Some(own) = self.target else { return self.up_end(Err("no_target")) };
+        let want = match self.rescue {
+            Some(r) if self.diag.rescue => r.kernel.md5,
+            _ => own.kernel.md5,
+        };
+        match r {
+            Ok(m) if m == want => {}
+            Ok(_) => return self.up_end(Err("kernel_md5")),
+            Err(e) => return self.up_end(Err(e)),
+        }
+        (self.verified, self.up_erased) = (self.verified | KERNEL, false);
+        let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
+        let record = Record {
+            seq,
+            install: Install::Clean,
+            fw_id: own.fw_id,
+            sessions: 0,
+            total: 0,
+            good_pending: self.diag.good_due,
+        };
+        self.go(Phase::UpStageClear, Action::WriteRecord { sector: next_sector(self.rec), record })
+    }
+
+    /// A clear that did not take leaves the record set: the next boot checks everything in the ROM and clears it.
+    pub(super) fn on_up_stage_clear(&mut self, ok: bool) -> Action {
+        match (ok, self.pending) {
+            (true, Action::WriteRecord { sector, record }) => self.rec = Some((sector, record)),
+            _ => self.diag.reason = Some("record_clear"),
+        }
+        self.up_end(Ok(()))
     }
 
     /// The install is over: reported, and the C6 released onto the pair it was running (nothing it boots was
@@ -210,16 +328,18 @@ impl Manager {
                 self.diag.installs_failed = self.diag.installs_failed.saturating_add(1);
             }
         }
+        let erased = core::mem::take(&mut self.up_erased);
+        self.up_stage = false;
         match (repair, r) {
             // the full image is back in the working slot: the record cleared, then the release rule's confirm
             (true, Ok(())) => {
-                self.verified |= KERNEL;
+                self.verified |= KERNEL | STAGE;
                 (self.rescue_in_slot, self.diag.written) = (false, self.diag.written.saturating_add(1));
                 self.clear()
             }
             // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back. Its own erase, not
             // the boot's: c6rec may have been written this very boot (`erased` is boot-wide)
-            (true, Err(e)) if core::mem::take(&mut self.up_erased) => self.refused(e),
+            (_, Err(e)) if erased => self.refused(e),
             // before the erase: the record cleared again and the C6 back on c6rec
             (true, Err(_)) => self.clear(),
             (false, _) => self.go(Phase::UpRelease, Action::Release),

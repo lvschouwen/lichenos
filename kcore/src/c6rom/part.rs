@@ -91,3 +91,13 @@ impl Streamed {
         self.0
     }
 }
+
+/// The order a stage (the one copy at C6 flash 0) is rewritten in (#734), as `(offset, len, blank)` writes, each its own
+/// `Job::Write` with its ROM MD5 checked: sector 0 erased first (`blank`: written as 0xFF, so the ROM boots no stage from
+/// here on), the rest of the image, sector 0 with its header last. A cut anywhere leaves a stage whose header the ROM
+/// refuses (blank, or the old header over a new body that fails its checksum) until the last write, which completes it;
+/// the P4 then rewrites it through the ROM loader. `len` is the stage's, a multiple of 4 inside its 32 KiB.
+pub fn stage_writes(len: u32) -> [(u32, u32, bool); 3] {
+    let head = len.min(SECTOR);
+    [(0, SECTOR, true), (SECTOR, len.saturating_sub(SECTOR), false), (0, head, false)]
+}

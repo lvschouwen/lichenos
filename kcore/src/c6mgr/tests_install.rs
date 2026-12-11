@@ -91,11 +91,12 @@ fn an_install_is_refused_outside_rest_into_the_working_slot_or_onto_a_foreign_st
     let a = s.start(&mut m);
     drive(&mut m, &mut s, a, MAX);
     assert_eq!(m.install(target_fw(0, N)), Err("active_slot"));
-    // a stage neither the manifest's nor the recovery bundle's: never rewritten here
+    // a stage of another link major than the working pair's is never written (it boots both pairs)
     s.stage = Cell::Whole(u32::from(STAGE_OLD));
-    assert_eq!(install(&mut s, &mut m, target_fw(1, N)), Action::Idle);
+    let other_major = Target { link_major: MAJOR + 1, ..target_fw(1, N) };
+    assert_eq!(install(&mut s, &mut m, other_major), Action::Idle);
     assert_eq!((s.slots[1], s.boot_writes.len()), (Cell::Whole(O), 0));
-    assert_eq!((m.diag().up, m.diag().up_reason), (Up::Failed, Some("stage_differs")));
+    assert_eq!((m.diag().up, m.diag().up_reason), (Up::Failed, Some("stage_major")));
     assert_eq!(running(&s), Some((T, 0)));
     // the recovery bundle's stage (another length) is one the new pair accepts
     s.stage = Cell::Whole(u32::from(STAGE_REC));
@@ -346,4 +347,79 @@ fn no_install_while_the_p4_pair_is_on_trial() {
     assert!(!m.diag().good_due);
     install(&mut s, &mut m, target_fw(1, N));
     assert_eq!(m.diag().up, Up::Done);
+}
+
+/// #734 owner directive: a stage neither pair accepts is rewritten from the image after the kernel, under an install
+/// record, in the header-last order (one `WriteStage`), then checked whole; the working pair runs on it.
+#[test]
+fn an_install_rewrites_a_stage_neither_pair_accepts() {
+    let (mut s, mut m) = working();
+    s.stage = Cell::Whole(u32::from(STAGE_OLD));
+    assert_eq!(install(&mut s, &mut m, target_fw(1, N)), Action::Idle);
+    assert_eq!(s.boot_writes, [SLOT_AT[1], 0], "the kernel, then the stage");
+    assert_eq!((s.stage, s.slots[1]), (Cell::Whole(u32::from(STAGE_OK)), Cell::Whole(N)));
+    assert_eq!((m.diag().up, running(&s)), (Up::Done, Some((T, 0))));
+    assert!(s.record().is_some_and(|(_, r)| !r.installing()), "the record is clear again");
+    // the new pair's trial boot finds its stage: only the selector moves
+    (s.slot, s.pair, s.p4_trial) = (1, N, true);
+    let _ = boot(&mut s, false);
+    assert_eq!((running(&s), s.boot_writes.len()), (Some((N, 1)), 1));
+}
+
+/// A stage write that fails holds the C6 (its stage is torn, the record set); the next boot's check writes the
+/// recovery bundle's stage and the working pair runs again, without SD.
+#[test]
+fn a_failed_stage_write_is_recovered_by_the_next_boot() {
+    let (mut s, mut m) = working();
+    s.stage = Cell::Whole(u32::from(STAGE_OLD));
+    // the kernel stream works, the stage write fails
+    let a = m.install(target_fw(1, N)).unwrap();
+    let mut a = a;
+    while !matches!(a, Action::WriteStage { .. }) {
+        let ev = s.exec(a).unwrap();
+        a = m.next(ev);
+    }
+    s.write_fail_left = 1;
+    assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
+    assert_eq!(s.stage, Cell::Torn);
+    assert!(s.record().is_some_and(|(_, r)| r.installing()));
+    let m = boot(&mut s, true);
+    assert_eq!(s.stage, Cell::Whole(u32::from(STAGE_REC)));
+    assert_eq!((running(&s), m.diag().rescue), (Some((T, 0)), false));
+    assert!(s.record().is_some_and(|(_, r)| !r.installing()));
+}
+
+/// A power cut at every step of an install with a stage rewrite: three boots later the working pair runs from its own
+/// slot on a whole stage (the new one or the recovery bundle's) and no record stays set.
+#[test]
+fn a_cut_at_any_step_of_a_stage_rewrite_converges() {
+    for cut in 0.. {
+        let (mut s, mut m) = working();
+        s.stage = Cell::Whole(u32::from(STAGE_OLD));
+        let mut a = m.install(target_fw(1, N)).unwrap();
+        let mut n = 0;
+        let finished = loop {
+            if n == cut {
+                s.partial(a);
+                break false;
+            }
+            n += 1;
+            match s.exec(a) {
+                Some(ev) => a = m.next(ev),
+                None => break true,
+            }
+            assert!(n < MAX);
+        };
+        s.power_on();
+        for _ in 0..3 {
+            let _ = boot(&mut s, true);
+        }
+        assert_eq!(running(&s), Some((T, 0)), "cut {cut}: {:?} stage {:?}", s.mode, s.stage);
+        assert!(matches!(s.stage, Cell::Whole(_)), "cut {cut}");
+        assert!(s.record().is_none_or(|(_, r)| !r.installing()), "cut {cut}");
+        if finished {
+            assert_eq!(s.stage, Cell::Whole(u32::from(STAGE_OK)));
+            break;
+        }
+    }
 }

@@ -8,7 +8,9 @@ use boot_core::bootstate_write::FlashWrite;
 use boot_core::flash::FlashRead;
 use boot_core::{bootstate as bs, c6, c6sel, layout, md5::Md5};
 use lichen_kcore::c6mgr::{record, Action, Event};
-use lichen_kcore::c6rom::{Io, Job, Outcome, Part, PartCheck, Poll, RomError, Streamed};
+use lichen_kcore::c6rom::{
+    crc32 as crc32_chain, stage_writes, Io, Job, Outcome, Part, PartCheck, Poll, RomError, Streamed,
+};
 use lichen_kcore::sysdata;
 
 /// ROM work per serve pass (`c6::jobs` keeps the same): the console answers and the RWDT is fed every pass.
@@ -47,6 +49,11 @@ pub(super) enum Op {
     },
     /// A full image's kernel part streamed from the install's window (`Action::Stream`, `cold`).
     Stream,
+    /// A stage rewrite (`Action::WriteStage`): the `c6rom::stage_writes` writes in turn from the stage buffer.
+    Stage {
+        part: Part,
+        i: usize,
+    },
     /// A part checked from its source, then sent (`sent`).
     Write {
         part: Part,
@@ -114,6 +121,7 @@ pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
             w.s.op = Op::Write { part, src: Src::Rec, pos: 0, chk: None, sent: false };
             None
         }
+        Action::WriteStage { part, rescue } => stage_begin(w, part, rescue),
         Action::Stream(p) => {
             let s = match Streamed::new(p) {
                 Ok(s) => s,
@@ -144,6 +152,7 @@ pub(super) fn poll(w: &mut Work, now: u64) -> Option<Event> {
             p => settled(w, p).map(|e| Event::Md5(Err(e))),
         },
         Op::Check { .. } => check_poll(w),
+        Op::Stage { .. } => stage_poll(w),
         Op::Stream => {
             let io = &mut RomIo::Stream { staging: crate::prod::jobs::staging(), inst: &mut w.s.inst };
             match w.link.pump(io, BUDGET_US) {
@@ -347,6 +356,94 @@ fn sel_reads(w: &Work) -> [c6sel::Read; 2] {
     [c6sel::Record::decode(&w.s.sel[0]), c6sel::Record::decode(&w.s.sel[1])]
 }
 
+/// The stage buffer (`State::stage_buf`).
+pub(super) fn stage(w: &mut Work) -> &'static mut [u8] {
+    // SAFETY: `stage_buf` is `c6::STAGE_SLOT` bytes of the manager's own live PSRAM block, past the Work and the
+    // header; core 0 only, and the slice is used within one pass of the manager (or the console dispatch that fills it,
+    // never inside a pass) while no other reference to those bytes is live.
+    unsafe { core::slice::from_raw_parts_mut(w.s.stage_buf as *mut u8, c6::STAGE_SLOT as usize) }
+}
+
+/// A stage rewrite (#734): the stage in the buffer (copied from c6rec for `rescue`; the install put its image's there)
+/// checked against `part`'s CRC before anything is erased, then the header-last writes.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn stage_begin(w: &mut Work, part: Part, rescue: bool) -> Option<Event> {
+    let len = part.len as usize;
+    let buf = stage(w);
+    if part.offset != 0 || len > buf.len() {
+        return Some(Event::Done(Err("stage_len")));
+    }
+    if rescue {
+        let Some(mut f) = SpiFlash::take() else { return Some(Event::Done(Err("flash_busy"))) };
+        if f.read(w.s.rescue_at[0], &mut buf[..len]).is_err() {
+            return Some(Event::Done(Err("flash_read")));
+        }
+    }
+    let mut c = PartCheck::new(part);
+    c.update(&buf[..len]);
+    if let Err(e) = c.finish() {
+        return Some(Event::Done(Err(rescue_reason(e))));
+    }
+    w.s.op = Op::Stage { part, i: 0 };
+    stage_next(w, part, 0)
+}
+
+/// Start write `i` of the stage's order (an empty one is skipped); Done once all went out.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn stage_next(w: &mut Work, part: Part, mut i: usize) -> Option<Event> {
+    let writes = stage_writes(part.len);
+    while writes.get(i).is_some_and(|&(_, len, _)| len == 0) {
+        i += 1;
+    }
+    let Some(&(off, len, blank)) = writes.get(i) else { return Some(Event::Done(Ok(()))) };
+    let (mut c, mut md5) = (0u32, Md5::new());
+    let mut check = |d: &[u8]| {
+        c = crc32_chain(c, d);
+        md5.update(d);
+    };
+    let buf = stage(w);
+    if blank {
+        let ff = [0xFFu8; 256];
+        for _ in 0..len / 256 {
+            check(&ff);
+        }
+    } else {
+        check(&buf[off as usize..(off + len) as usize]);
+    }
+    let p = Part { offset: off, len, crc32: c, md5: md5.finalize() };
+    let mut pc = PartCheck::new(p);
+    if blank {
+        let ff = [0xFFu8; 256];
+        for _ in 0..len / 256 {
+            pc.update(&ff);
+        }
+    } else {
+        pc.update(&buf[off as usize..(off + len) as usize]);
+    }
+    let v = match pc.finish() {
+        Ok(v) => v,
+        Err(e) => return Some(Event::Done(Err(reason(e)))),
+    };
+    w.s.op = Op::Stage { part, i };
+    start_job(w, Job::Write(v), Op::Stage { part, i })
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn stage_poll(w: &mut Work) -> Option<Event> {
+    let Op::Stage { part, i } = w.s.op else { return None };
+    let (off, len, blank) = stage_writes(part.len)[i];
+    let buf = stage(w);
+    let p = if blank {
+        w.link.pump(&mut RomIo::Fill, BUDGET_US)
+    } else {
+        w.link.pump(&mut RomIo::Ram(&buf[off as usize..(off + len) as usize]), BUDGET_US)
+    };
+    match p {
+        Poll::Done(Outcome::Written) => stage_next(w, part, i + 1),
+        p => settled(w, p).map(|e| Event::Done(Err(e))),
+    }
+}
+
 /// The recovery parts' bytes from c6rec through `PartCheck`, a piece per pass, before anything is erased.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn check_poll(w: &mut Work) -> Option<Event> {
@@ -514,8 +611,10 @@ enum RomIo<'a> {
     Read { buf: &'a mut [u8], at: u32 },
     /// A write's bytes from the P4's flash at this offset (c6rec).
     Flash(u32),
-    /// A write's bytes from RAM (a selector record).
+    /// A write's bytes from RAM (a selector record, a stage piece).
     Ram(&'a [u8]),
+    /// A write of erased flash: every byte 0xFF (the blanked first stage sector).
+    Fill,
     /// A streamed write's bytes from the install's window in the staging memory (#734); a block it does not hold
     /// names the window to fetch (`Inst::need`) and waits.
     Stream { staging: &'a [u8], inst: &'a mut super::cold::Inst },
@@ -532,6 +631,10 @@ impl Io for RomIo<'_> {
                 }
                 None => false,
             },
+            RomIo::Fill => {
+                buf.fill(0xFF);
+                true
+            }
             RomIo::Stream { staging, inst } => match inst.feed.range(offset, buf.len() as u32) {
                 Ok(r) => match staging.get(r) {
                     Some(b) if b.len() == buf.len() => {

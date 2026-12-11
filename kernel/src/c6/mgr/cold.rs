@@ -254,6 +254,12 @@ fn header(w: &mut Work, now: u64) {
     if let Err(e) = c6mgr::matches(&t, fw_id, part(c6::STAGE_AT, &s), part(t.kernel.offset, &k)) {
         return end(w, Err(e));
     }
+    // the new stage, in case the install has to rewrite the C6's (it is ahead of the kernel, in this first window)
+    let stage = super::ops::stage(w);
+    match held.get(s.data_offset as usize..(s.data_offset + s.len) as usize) {
+        Some(b) if b.len() <= stage.len() => stage[..b.len()].copy_from_slice(b),
+        _ => return end(w, Err("stage_window")),
+    }
     w.s.inst.feed = Feed::new(k.data_offset, k.len);
     w.s.inst.feed.set_window(Some((0, len)));
     match w.s.mgr.install(t) {

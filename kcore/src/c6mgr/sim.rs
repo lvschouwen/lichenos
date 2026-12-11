@@ -251,6 +251,7 @@ impl Sim {
                 s[..LEN / 2].copy_from_slice(&record.encode()[..LEN / 2]);
             }
             Action::WritePart(p) if p.offset == 0 => self.stage = Cell::Torn,
+            Action::WriteStage { .. } => self.stage = Cell::Torn,
             Action::WritePart(p) => {
                 let i = SLOT_AT.iter().position(|&a| a == p.offset).unwrap();
                 self.slots[i] = Cell::Torn;
@@ -419,6 +420,24 @@ impl Edges for Sim {
         self.sel[sector] = SelRec::Valid { slot, trial, seq };
         self.read = Some(self.sel);
         self.verified[2] = true;
+        Ok(())
+    }
+
+    /// The stage rewritten (#734): with a durable record, in the ROM; the recovery bundle's or the install's image.
+    fn write_stage(&mut self, p: Part, rescue: bool) -> Result<(), &'static str> {
+        self.assert_durable();
+        assert_eq!(p.offset, 0);
+        self.written = true;
+        self.boot_writes.push(0);
+        self.verified[0] = false;
+        if self.write_fail_left > 0 {
+            self.write_fail_left -= 1;
+            self.stage = Cell::Torn;
+            return Err("write");
+        }
+        let gen = u32::from_le_bytes([p.md5[0], p.md5[1], p.md5[2], p.md5[3]]);
+        self.stage = Cell::Whole(if rescue { u32::from(STAGE_REC) } else { gen });
+        self.verified[0] = true;
         Ok(())
     }
 
