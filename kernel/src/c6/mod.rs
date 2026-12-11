@@ -33,8 +33,14 @@ mod mgr;
 // The full-image install (#734): the dev console's words and the storage jobs' window report reach it here.
 #[cfg(feature = "c6-mgr")]
 pub(crate) use mgr::cold::window_failed;
+// The full-image install's kernel-internal start and result, for the updater (#640): the same install the words start.
 #[cfg(all(feature = "c6-mgr", feature = "sys-dev"))]
 pub(crate) use mgr::cold::word as install_word;
+#[cfg(feature = "c6-mgr")]
+#[allow(unused_imports)] // the updater (#640) is the prod caller
+pub(crate) use mgr::cold::{
+    may_install_other as install_may_other, result as install_result, start as install_start, InstallSource,
+};
 #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdio;
 // The link's bus over SDMMC slot 1 (#794): prod's link and the link bench share it.

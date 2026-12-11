@@ -69,6 +69,8 @@ pub(in crate::c6) struct Inst {
     got: u32,
     /// Asked windows that went away without arriving.
     lost: u8,
+    /// The last install's outcome, for `result` (kept across the reset `end` does).
+    result: Option<Result<(u32, u8), &'static str>>,
     /// A card window that failed (`window_failed`), until the next pass reads it.
     failed: Option<i32>,
 }
@@ -85,6 +87,7 @@ impl Inst {
             since: 0,
             got: 0,
             lost: 0,
+            result: None,
             failed: None,
         }
     }
@@ -129,16 +132,65 @@ fn run(line: &str) -> Result<(), &'static str> {
             stop(w, now, "aborted");
             Ok(())
         }
-        C6Up::Sd(path) => {
-            if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
-                return Err("nofs");
-            }
-            let mut p = [0u8; JOB_PATH_MAX];
-            p[..path.len()].copy_from_slice(path.as_bytes());
-            open(w, Source::Sd { path: p, len: path.len() as u8 })
-        }
+        C6Up::Sd(path) => open(w, sd_source(path)?),
         C6Up::Usb(total) => open(w, Source::Usb { total }),
     }
+}
+
+/// Where a full C6 image comes from (the kernel-internal start, `start`): a bundle on the card, or a USB upload of
+/// `total` bytes whose windows the host sends when the badge asks (`c6up want`).
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // until the updater (#640) calls it
+pub(crate) enum InstallSource<'a> {
+    Sd(&'a str),
+    Usb { total: u32 },
+}
+
+/// Start a full C6 install from `src` into the C6 slot the other P4 slot pairs with (or, with the C6 on c6rec, the
+/// repair of the working slot): the `c6up` words' start, for the updater (#640). The refusals are the words' (`busy`,
+/// `nofs`, `no_target`, `may_install`'s, `notready`); the outcome comes from `result`. The other P4 slot must not
+/// change until then: its image is verified and its manifest read at the start.
+#[allow(dead_code)] // until the updater (#640) calls it
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn start(src: InstallSource<'_>) -> Result<(), &'static str> {
+    let w = work().ok_or("no_manager")?;
+    let src = match src {
+        InstallSource::Sd(path) => sd_source(path)?,
+        InstallSource::Usb { total } if total > 0 => Source::Usb { total },
+        InstallSource::Usb { .. } => return Err("short"),
+    };
+    open(w, src)
+}
+
+/// Whether an install into the other C6 slot may start now (`Manager::may_install`): the updater asks before its first
+/// P4 erase.
+#[allow(dead_code)] // until the updater (#640) calls it
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn may_install_other() -> Result<(), &'static str> {
+    let w = work().ok_or("no_manager")?;
+    let own = w.s.mgr.target().ok_or("no_target")?.slot;
+    w.s.mgr.may_install(1 - own)
+}
+
+/// The last install's outcome, once (the fw_id and C6 slot it wrote, or why not); None while one runs or none ended.
+#[allow(dead_code)] // until the updater (#640) calls it
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn result() -> Option<Result<(u32, u8), &'static str>> {
+    work()?.s.inst.result.take()
+}
+
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn sd_source(path: &str) -> Result<Source, &'static str> {
+    if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return Err("nofs");
+    }
+    if path.is_empty() || path.len() > JOB_PATH_MAX {
+        return Err("bad_path");
+    }
+    let mut p = [0u8; JOB_PATH_MAX];
+    p[..path.len()].copy_from_slice(path.as_bytes());
+    Ok(Source::Sd { path: p, len: path.len() as u8 })
 }
 
 /// Begin an install: the manager at rest with a pair of its own, the staging memory ready. The updater (#640) will
@@ -383,6 +435,11 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
         q.release();
     }
     w.s.inst = Inst::new();
+    w.s.inst.result = Some(match (r, t) {
+        (Ok(()), Some(t)) => Ok((t.fw_id, t.slot)),
+        (Ok(()), None) => Err("no_target"),
+        (Err(e), _) => Err(e),
+    });
     match (r, t) {
         (Ok(()), Some(t)) => kreplyln!("c6up ok fw={:08x} slot={}", t.fw_id, slot_name(t.slot)),
         (Ok(()), None) => kreplyln!("c6up ok"),
