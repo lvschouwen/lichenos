@@ -1,0 +1,218 @@
+//! The radio service (lora, service 16, #637): MeshCore frames to and from the LoRa radio. An app hands the service a frame
+//! and a priority and takes the frames it heard; whether a frame may go on air is the C6's policy (region cap, airplane
+//! mode), reported back as a refusal. Sending needs the `RADIO_TX` capability, which an SD app never holds; listening and
+//! reading the airtime need none.
+//!
+//! Frames are up to 255 bytes and a message holds 240, so this client sends and receives them in parts; the caller never
+//! sees that. Nothing waits: no frame heard is `AGAIN`, a radio that is off `NODEV`, a full transmit queue `BUSY`.
+use crate::abi::msg::MSG_MAX;
+use crate::abi::svc::id;
+use crate::abi::svc::lora::{Reply, Request, CHUNK};
+use crate::client::Client;
+use crate::os::{Error, Os, Result, Sys};
+
+pub use crate::abi::svc::lora::{Info, Prio, RadioState, Refusal, TxState, FRAME_MAX};
+
+/// A frame heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heard {
+    /// Pass this as `after` next time.
+    pub seq: u32,
+    /// Frames dropped before this one (the service's queue was full) since the caller's `after`.
+    pub lost: u32,
+    pub rssi_dbm: i16,
+    pub snr_q4: i8,
+    pub len: usize,
+}
+
+#[derive(Debug)]
+pub struct Lora<O: Os = Sys> {
+    c: Client<O>,
+}
+
+impl<O: Os> Lora<O> {
+    pub fn connect(os: O) -> Result<Self> {
+        Ok(Lora { c: Client::connect(os, id::LORA, None)? })
+    }
+
+    /// The radio's state and the airtime left for ordinary mesh traffic.
+    pub fn info(&mut self) -> Result<Info> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Info, &mut b)? {
+            Reply::Info(i) => Ok(i),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// Queues `frame` (1..=255 bytes) at `prio`; the id for `tx_status`. Needs `RADIO_TX` (`PERM` otherwise).
+    pub fn send(&mut self, frame: &[u8], prio: Prio) -> Result<u16> {
+        if frame.is_empty() || frame.len() > FRAME_MAX {
+            return Err(Error::INVAL);
+        }
+        let mut off = 0;
+        while off < frame.len() {
+            let end = frame.len().min(off + CHUNK);
+            let req = Request::Tx { prio, total: frame.len() as u8, off: off as u8, part: &frame[off..end] };
+            let mut b = [0; MSG_MAX];
+            match self.c.call_plain::<_, Reply>(&req, &mut b)? {
+                Reply::TxMore if end < frame.len() => off = end,
+                Reply::TxQueued { id } if end == frame.len() => return Ok(id),
+                _ => return Err(Error::PROTO),
+            }
+        }
+        Err(Error::PROTO)
+    }
+
+    /// What became of a queued frame.
+    pub fn tx_status(&mut self, id: u16) -> Result<TxState> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::TxStatus { id }, &mut b)? {
+            Reply::TxStatus(s) => Ok(s),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// The first frame heard after `after` into `buf`; `AGAIN` when there is none.
+    pub fn recv(&mut self, after: u32, buf: &mut [u8; FRAME_MAX]) -> Result<Heard> {
+        let mut got = 0usize;
+        let mut first: Option<Heard> = None;
+        loop {
+            let mut b = [0; MSG_MAX];
+            let reply = self.c.call_plain::<_, Reply>(&Request::Rx { after, off: got as u8 }, &mut b)?;
+            let Reply::Frame { seq, lost, rssi_dbm, snr_q4, total, off, part } = reply else {
+                return Err(Error::PROTO);
+            };
+            let h = Heard { seq, lost, rssi_dbm, snr_q4, len: usize::from(total) };
+            // every part must belong to the same frame and continue where the last one ended
+            if usize::from(off) != got || first.is_some_and(|f| f != h) {
+                return Err(Error::PROTO);
+            }
+            buf[got..got + part.len()].copy_from_slice(part);
+            got += part.len();
+            first = Some(h);
+            if got == usize::from(total) {
+                return Ok(h);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::msg;
+    use crate::client::testutil::{error, reply};
+    use crate::mock::MockOs;
+    use core::cell::RefCell;
+    use std::rc::Rc;
+    use std::vec::Vec;
+
+    #[test]
+    fn a_long_frame_goes_in_two_parts_and_the_last_reply_names_it() {
+        let os = MockOs::new();
+        let parts: Rc<RefCell<Vec<(u8, u8, usize)>>> = Rc::default();
+        let p2 = parts.clone();
+        os.serve(id::LORA, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Request::Tx { total, off, part, .. } = req.unwrap() else { return error(&h, crate::abi::err::ENOSYS) };
+            p2.borrow_mut().push((total, off, part.len()));
+            if usize::from(off) + part.len() == usize::from(total) {
+                reply(&h, &Reply::TxQueued { id: 77 }, None)
+            } else {
+                reply(&h, &Reply::TxMore, None)
+            }
+        });
+        let mut l = Lora::connect(&os).unwrap();
+        assert_eq!(l.send(&[9; 255], Prio::Message), Ok(77));
+        assert_eq!(*parts.borrow(), [(255, 0, 200), (255, 200, 55)]);
+        parts.borrow_mut().clear();
+        assert_eq!(l.send(&[1, 2, 3], Prio::Advert), Ok(77));
+        assert_eq!(*parts.borrow(), [(3, 0, 3)]);
+        assert_eq!(l.send(&[], Prio::Message), Err(Error::INVAL));
+        assert_eq!(l.send(&[0; 256], Prio::Message), Err(Error::INVAL));
+    }
+
+    #[test]
+    fn a_heard_frame_is_put_back_together_from_its_parts() {
+        let os = MockOs::new();
+        let frame: Vec<u8> = (0..230).map(|i| i as u8).collect();
+        let f2 = frame.clone();
+        os.serve(id::LORA, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Request::Rx { after, off } = req.unwrap() else { return error(&h, crate::abi::err::ENOSYS) };
+            if after >= 5 {
+                return error(&h, crate::abi::err::EAGAIN);
+            }
+            let end = f2.len().min(usize::from(off) + CHUNK);
+            reply(
+                &h,
+                &Reply::Frame {
+                    seq: 5,
+                    lost: 2,
+                    rssi_dbm: -97,
+                    snr_q4: -4,
+                    total: 230,
+                    off,
+                    part: &f2[usize::from(off)..end],
+                },
+                None,
+            )
+        });
+        let mut l = Lora::connect(&os).unwrap();
+        let mut buf = [0u8; FRAME_MAX];
+        let h = l.recv(3, &mut buf).unwrap();
+        assert_eq!((h.seq, h.lost, h.rssi_dbm, h.snr_q4, h.len), (5, 2, -97, -4, 230));
+        assert_eq!(&buf[..230], &frame[..]);
+        assert_eq!(l.recv(5, &mut buf), Err(Error::AGAIN));
+    }
+
+    #[test]
+    fn a_service_that_mixes_frames_or_skips_a_part_is_not_believed() {
+        let os = MockOs::new();
+        let calls = Rc::new(RefCell::new(0));
+        let c2 = calls.clone();
+        os.serve(id::LORA, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Request::Rx { off, .. } = req.unwrap() else { return error(&h, crate::abi::err::ENOSYS) };
+            *c2.borrow_mut() += 1;
+            // the second part comes from a different frame (another seq)
+            let seq = if off == 0 { 1 } else { 2 };
+            reply(
+                &h,
+                &Reply::Frame { seq, lost: 0, rssi_dbm: 0, snr_q4: 0, total: 230, off, part: &[0; 150][..] },
+                None,
+            )
+        });
+        let mut l = Lora::connect(&os).unwrap();
+        assert_eq!(l.recv(0, &mut [0u8; FRAME_MAX]), Err(Error::PROTO));
+    }
+
+    #[test]
+    fn the_refusals_are_the_errnos_the_service_gave_and_info_is_typed() {
+        let os = MockOs::new();
+        os.serve(id::LORA, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Info => reply(
+                    &h,
+                    &Reply::Info(Info {
+                        state: RadioState::Ready,
+                        region_cap_pm: 100,
+                        window_s: 3600,
+                        used_ms: 5,
+                        left_ms: 35_995,
+                    }),
+                    None,
+                ),
+                Request::Tx { .. } => error(&h, crate::abi::err::EPERM),
+                Request::TxStatus { .. } => reply(&h, &Reply::TxStatus(TxState::Refused(Refusal::Airtime)), None),
+                Request::Rx { .. } => error(&h, crate::abi::err::ENODEV),
+            }
+        });
+        let mut l = Lora::connect(&os).unwrap();
+        assert_eq!(l.info().unwrap().left_ms, 35_995);
+        assert_eq!(l.send(&[1], Prio::Message), Err(Error::PERM));
+        assert_eq!(l.tx_status(1), Ok(TxState::Refused(Refusal::Airtime)));
+        assert_eq!(l.recv(0, &mut [0u8; FRAME_MAX]), Err(Error::NODEV));
+    }
+}

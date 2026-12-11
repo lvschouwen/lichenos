@@ -120,3 +120,7 @@ send it yet (it is to go only to a client that asked for it, so older clients ne
 - `utc::zone`: POSIX `TZ` strings, the value of the `time.zone` setting, such as `CET-1CEST,M3.5.0,M10.5.0/3`: standard and daylight offset, `Mm.w.d` rules, northern and southern years. Anything outside that subset is a parse error, never a guess; there is no zone database.
 
 `sntp::query_sources` asks the servers the network offered (`Net::ntp_servers`, DHCP option 42) first and the name the program carries second; trust is unchanged (`Network`, never `NetworkAuth`), a DHCP-offered server is as unauthenticated as any other.
+
+## lora (#637): the radio
+
+`lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs `RADIO_TX`, which an SD app is never granted: an SD app can listen and read the airtime, not transmit. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
