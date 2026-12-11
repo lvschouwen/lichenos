@@ -87,6 +87,29 @@ class RenderTests(unittest.TestCase):
         self.assertIn("Copyright (c) A B", out)
         self.assertIn("Permission to use, copy, modify, and/or distribute this software", out)
 
+    def test_0bsd_fallback_without_a_file(self):
+        # owner decision 2026-12-11 (#735): xarxa-driver declares 0BSD and ships no licence file
+        out = gn.render([crate("xarxa-driver", "0.1.0", "0BSD", files=[])])
+        self.assertIn("SPDX-0BSD (generated)", out)
+        self.assertIn("Zero-Clause BSD", out)
+
+    def test_the_radio_libraries_section_lists_each_shipped_binary_with_its_texts(self):
+        blobs = [{"crate": "esp-wifi-sys-esp32c6", "version": "0.3.0", "path": "libs/libpp.a", "sha256": "ab" * 32,
+                  "licence": "Apache-2.0", "upstream": "Espressif esp32-wifi-lib"},
+                 {"crate": "esp-wifi-sys-esp32c6", "version": "0.3.0", "path": "libs/libwpa_supplicant.a",
+                  "sha256": "cd" * 32, "licence": "BSD-3-Clause AND Apache-2.0", "upstream": "ESP-IDF"}]
+        out = gn.render([crate("a", "1", files=[("LICENSE-APACHE", APACHE)])], blobs)
+        self.assertIn("ESPRESSIF ESP32-C6 RADIO LIBRARIES", out)
+        self.assertIn("libpp.a  (Apache-2.0)", out)
+        self.assertIn("sha256: " + "cd" * 32, out)
+        self.assertIn("--- BSD-3-Clause (libwpa_supplicant.a)", out)
+        self.assertEqual(out.count(APACHE), 2, "the crate's own text and the libraries' copy")
+        self.assertNotIn("RADIO LIBRARIES", gn.render([crate("a", "1")]))
+
+    def test_the_manifest_lists_only_shipped_binaries(self):
+        shipped = gn.shipped_blobs()
+        self.assertTrue(shipped and all(b["shipped"] for b in shipped))
+
     def test_no_fallback_for_other_licences(self):
         with self.assertRaises(ValueError):
             gn.render([crate("a", "1", "GPL-3.0-only", files=[])])
@@ -100,6 +123,7 @@ class StalenessTests(unittest.TestCase):
                 with open(path, "w") as f:
                     f.write(committed)
             with mock.patch.object(gn, "OUT", path), mock.patch.object(gn, "collect", lambda: crates), \
+                    mock.patch.object(gn, "shipped_blobs", lambda: []), \
                     contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                 return gn.main(["gen_notices.py", "--check"])
 

@@ -33,7 +33,9 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-kernel --features spi1 --target $TARGET -- -D warnings
 
 step "kernel build (release) and image"
-cargo build --locked -q --release -p lichen-c6-kernel --target $TARGET
+# with a link map: the licence step checks which binary libraries the link took (#735, the radio libraries' exception)
+MAP=$PWD/target/kernel-c6.map
+cargo rustc --locked -q --release -p lichen-c6-kernel --bin lichen-c6-kernel --target $TARGET -- -C link-arg=-Map="$MAP"
 ELF=target/$TARGET/release/lichen-c6-kernel
 OUT=target/kernel-c6.bin
 ../boot/pack-c6.sh "$ELF" "$OUT"
@@ -97,7 +99,7 @@ echo "C6 kernel image: $SIZE bytes (slot 0x1F0000 = 2031616, boot_core::c6::KERN
 [ "$SIZE" -le 2031616 ] || { echo "C6 kernel image larger than its slot" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$ELF"
 
-step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"
-cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin
+step "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD) and the recorded radio libraries (radio-blobs.toml)"
+cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin --blobs radio-blobs.toml --map "$MAP"
 
 printf '\nc6/check.sh: OK\n'

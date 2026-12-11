@@ -103,11 +103,17 @@ and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that 
 - **No transmission in the scan.** A station that never joins, scans with `ScanTypeConfig::Passive` (120 ms a
   channel): no probe requests. PHY calibration at init is the chip's internal loopback. The UART line carries channel
   and RSSI only, never an SSID, BSSID or MAC.
-- **Licences.** The crates are MIT OR Apache-2.0, `riscv`/`riscv-pac` ISC (#761); `xarxa-driver` (esp-radio's `wifi`
-  feature) is 0BSD and awaits an owner decision. The binary blobs (`libpp`, `libnet80211`, `libphy`, `libcoexist`,
-  ... in esp-wifi-sys-esp32c6 0.3.0) are Espressif's ESP-IDF libraries, which esp-wifi-sys redistributes under its
-  MIT OR Apache-2.0 terms; Espressif publishes them (esp32-wifi-lib) under Apache-2.0. Blob terms are judged
-  separately under the licence policy.
+- **Licences (owner decisions 2026-12-11).** The crates are MIT OR Apache-2.0, `riscv`/`riscv-pac` ISC (#761) and
+  `xarxa-driver` (esp-radio's `wifi` feature) 0BSD, now on the general allowed list. Espressif's radio libraries ship
+  under a specific exception, recorded binary by binary in `c6/radio-blobs.toml` (crate, version, path, SHA-256,
+  licence, upstream) and enforced fail-closed by `tools/check_licences.py --blobs ... --map ...` in `c6/check.sh`:
+  any new or changed binary in the dependency graph fails, and the link must take exactly the shipped set (9 today:
+  libcore, libespnow, libmesh, libnet80211, libphy, libpp, libprintf, libregulatory, libwpa_supplicant; the archive
+  copies the link used are hashed). Their notices are in `THIRD_PARTY_NOTICES.txt` (`tools/gen_notices.py`); one of
+  them, libwpa_supplicant, carries hostap's BSD-3-Clause terms besides Apache-2.0. The libraries are trusted but
+  unauditable vendor code: they run only on the C6, behind the adapter in `c6/kernel/src/radio.rs`, under our trap
+  entry, scheduler and PMP guards, with no ESP-IDF runtime; the C6 reaches the P4 only through lichen-link, never its
+  memory or hardware.
 
 ## What later parts need (to measure, not budgets)
 
