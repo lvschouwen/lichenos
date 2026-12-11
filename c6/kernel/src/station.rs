@@ -16,7 +16,7 @@ use esp_radio::wifi::{
     WifiController,
 };
 use lichen_c6_sdio::station::{Do, Station};
-use lichen_link::wifi::{Creds, StaState, Status};
+use lichen_link::wifi::{Auth, Creds, ScanEntry, StaState, Status};
 
 /// While up, wait this long for a disconnect before looking at the link channel again.
 const WATCH_MS: u32 = 200;
@@ -44,6 +44,9 @@ pub fn run() -> ! {
         while let Some(r) = sdio::wifi_take() {
             st.request(r, ms());
         }
+        if sdio::scan_take() {
+            scan(&mut st, &mut ctl);
+        }
         match st.next(ms()) {
             Do::Join(c) => join(&mut st, &mut ctl, &c),
             Do::Leave => {
@@ -67,6 +70,64 @@ pub fn run() -> ! {
             },
         }
         publish(&mut st);
+    }
+}
+
+/// A scan the host asked for (#871): the radio is started if it is not (a scan transmits probe requests, so it is only done on
+/// the host's word), the networks heard are sent strongest first, and a radio that nothing else wanted is stopped again.
+fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
+    use esp_radio::wifi::scan::ScanConfig;
+    let started_here = ctl.is_none();
+    if started_here {
+        match start() {
+            Some((w, mac)) => {
+                *ctl = Some(w);
+                st.set_mac(mac);
+            }
+            None => return sdio::scan_fault(),
+        }
+    }
+    let Some(w) = ctl.as_mut() else { return };
+    let cfg = ScanConfig::default().with_max(lichen_link::wifi::SCAN_MAX_APS);
+    match block_on(w.scan_async(&cfg)) {
+        Ok(mut aps) => {
+            aps.sort_by_key(|a| core::cmp::Reverse(a.signal_strength));
+            let list: alloc::vec::Vec<ScanEntry> = aps
+                .iter()
+                .filter_map(|a| {
+                    ScanEntry::new(
+                        a.ssid.as_str().as_bytes(),
+                        a.bssid,
+                        a.channel,
+                        a.signal_strength,
+                        auth_of(a.auth_method),
+                    )
+                })
+                .collect();
+            say(format_args!("c6 wifi: scan found {}", list.len()));
+            sdio::scan_put(&list);
+        }
+        Err(e) => {
+            say(format_args!("c6 wifi: scan FAIL {e:?}"));
+            sdio::scan_fault();
+        }
+    }
+    if started_here && !st.wants() {
+        leave(ctl);
+    }
+}
+
+fn auth_of(a: Option<esp_radio::wifi::AuthenticationMethod>) -> Auth {
+    use esp_radio::wifi::AuthenticationMethod as M;
+    match a {
+        Some(M::None) => Auth::Open,
+        Some(M::Wep) => Auth::Wep,
+        Some(M::Wpa | M::WpaWpa2Personal) => Auth::Wpa,
+        Some(M::Wpa2Personal) => Auth::Wpa2,
+        Some(M::Wpa3Personal | M::Wpa3ExtPsk | M::Owe) => Auth::Wpa3,
+        Some(M::Wpa2Wpa3Personal | M::Wpa3ExtPskMixed) => Auth::Wpa2Wpa3,
+        Some(M::Wpa2Enterprise | M::Wpa3EntSuiteB192Bit) => Auth::Enterprise,
+        _ => Auth::Other,
     }
 }
 

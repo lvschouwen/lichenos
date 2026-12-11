@@ -464,6 +464,24 @@ pub fn wifi_status(s: lichen_link::wifi::Status) {
     threads::irq_off(|| engine().set_wifi_status(s));
 }
 
+/// A scan was asked for (#871); once per request.
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn scan_take() -> bool {
+    threads::irq_off(|| engine().take_scan())
+}
+
+/// The scan's networks, for the host.
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn scan_put(found: &[lichen_link::wifi::ScanEntry]) {
+    threads::irq_off(|| engine().put_scan(found));
+}
+
+/// The scan could not run.
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn scan_fault() {
+    threads::irq_off(|| engine().put_scan_fault());
+}
+
 /// The station is associated (or not): the Ethernet channel carries frames only while it is (#870).
 #[cfg_attr(not(feature = "radio"), allow(dead_code))]
 pub fn net_up(up: bool) {
