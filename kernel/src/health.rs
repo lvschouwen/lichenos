@@ -379,7 +379,10 @@ fn c6_allows(now: u64) -> bool {
         Gate::Wait => false,
         Gate::Closed(c) => {
             if !TOLD.swap(true, Ordering::Relaxed) {
-                kprintln!("kernel: GOOD withheld for this trial: {} (the stage rolls the pair back)", c.name());
+                kprintln!(
+                    "kernel: GOOD withheld: {} (no reset now; later boots use up the trial, then roll back)",
+                    c.name()
+                );
             }
             false
         }

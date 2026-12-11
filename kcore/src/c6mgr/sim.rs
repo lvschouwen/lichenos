@@ -117,6 +117,8 @@ pub struct Sim {
     pub watchdog: bool,
     pub secured: bool,
     pub no_manifest: bool,
+    /// A manifest that gives no target, and why.
+    pub no_target: Option<&'static str>,
     pub no_rescue: bool,
     pub rescue_bad: bool,
     pub record_fail: bool,
@@ -149,6 +151,7 @@ impl Sim {
             watchdog: false,
             secured: false,
             no_manifest: false,
+            no_target: None,
             no_rescue: false,
             rescue_bad: false,
             record_fail: false,
@@ -207,7 +210,11 @@ impl Sim {
     }
 
     pub fn start(&mut self, m: &mut Manager) -> Action {
-        let t = if self.no_manifest { Err("no_manifest") } else { Ok(target(self.slot)) };
+        let t = match (self.no_manifest, self.no_target) {
+            (true, _) => Err("no_manifest"),
+            (_, Some(why)) => Err(why),
+            _ => Ok(target(self.slot)),
+        };
         let r = (!self.no_rescue).then(|| rescue(self.slot));
         m.start(t, r, self.p4_trial)
     }

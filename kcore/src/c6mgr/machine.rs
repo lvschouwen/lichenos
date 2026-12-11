@@ -1,6 +1,6 @@
 //! The manager's step machine (C6-local A/B, #734): boot check, the boot-time install session (the selector flip and the
 //! recovery image), the release rule, bounds, the GOOD record after the P4's own GOOD, runtime re-handshake, diag.
-use super::plan::{Rescue, Target};
+use super::plan::{Rescue, Target, NO_MANIFEST};
 use super::record::{next_sector, Install, Record};
 use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_TOTAL, TRIES_PER_BOOT};
 use crate::c6gate::{Closed, Gate};
@@ -227,6 +227,8 @@ pub struct Manager {
     phase: Phase,
     pending: Action,
     target: Option<Target>,
+    /// The slot carries a manifest, but it gives no target: nothing to prove the C6 against (`gate`).
+    unpaired: bool,
     rescue: Option<Rescue>,
     /// The P4's own bootstate is a trial this boot: a selector the manager writes is TRIAL, GOOD follows `pair_good`.
     p4_trial: bool,
@@ -281,6 +283,7 @@ impl Manager {
             phase: Phase::Start,
             pending: Action::Idle,
             target: None,
+            unpaired: false,
             rescue: None,
             p4_trial: false,
             rec,
@@ -300,7 +303,8 @@ impl Manager {
         }
     }
 
-    /// Begin the boot check: the booted P4 slot's target (from its C6 manifest, or why there is none), the recovery
+    /// Begin the boot check: the booted P4 slot's target (from its C6 manifest, or why there is none: `NO_MANIFEST` for
+    /// a slot without one), the recovery
     /// bundle if `c6rec` holds a sound one, and whether the P4 itself boots on trial. The first action.
     pub fn start(&mut self, target: Result<Target, &'static str>, rescue: Option<Rescue>, p4_trial: bool) -> Action {
         if self.phase != Phase::Start {
@@ -311,7 +315,10 @@ impl Manager {
         self.rescue = rescue.filter(|r| target.as_ref().ok().is_none_or(|t| t.fw_id != r.fw_id));
         self.p4_trial = p4_trial;
         match target {
-            Err(t) => self.refused(t),
+            Err(t) => {
+                self.unpaired = t != NO_MANIFEST;
+                self.refused(t)
+            }
             Ok(t) => {
                 self.diag.fw_id = t.fw_id;
                 self.diag.slot = t.slot;
@@ -389,11 +396,12 @@ impl Manager {
         a
     }
 
-    /// The P4 GOOD gate's verdict (`c6gate`, decision (A)): without a target (no manifest) the C6 is no condition; at
-    /// rest, the pair is open only when the paired image proved itself (identity, link major, answering, no watchdog
-    /// reset) and is neither c6rec nor hung; held or anything else closes it; before rest, wait.
+    /// The P4 GOOD gate's verdict (`c6gate`, decision (A)): without a manifest the C6 is no condition; at rest, the
+    /// pair is open only when the paired image proved itself (identity, link major, slot, answering, no watchdog
+    /// reset) and is neither c6rec nor hung; held or anything else (a manifest without a target too) closes it; before
+    /// rest, wait.
     pub fn gate(&self) -> Gate {
-        if self.target.is_none() {
+        if self.target.is_none() && !self.unpaired {
             return Gate::Open;
         }
         let d = &self.diag;
@@ -471,21 +479,18 @@ impl Manager {
     }
 
     fn slot_ok(&self, slot: Option<u8>) -> bool {
-        self.target.is_some_and(|t| slot.is_none_or(|s| s == t.slot))
+        self.target.is_some_and(|t| slot == Some(t.slot))
     }
 
     fn on_hello(&mut self, h: Option<(u32, u8)>) -> Action {
         match h {
             Some((id, major)) => {
                 self.diag.seen = Some(id);
-                if self.fw_target(id, Some(major)) {
-                    (self.diag.link_up, self.proven) = (true, true);
-                    return self.running(Via::Hello);
-                }
-                if self.fw_rescue(id) {
+                // HELLO names no slot, and both can hold this image (a P4-only update): the ID line must name the
+                // paired slot, or the ROM check moves the selector there
+                if self.fw_target(id, Some(major)) || self.fw_rescue(id) {
                     self.diag.link_up = true;
-                    self.diag.rescue = true;
-                    return self.running(Via::Hello);
+                    return self.go(Phase::UartId, Action::UartId);
                 }
                 self.enter_check_rom()
             }
@@ -493,8 +498,8 @@ impl Manager {
         }
     }
 
-    /// The UART ID: the right image in the right slot, not from a watchdog reset, is enough; a TRIAL selector makes the
-    /// GOOD record due. Anything else (no line, another fw, another slot, a watchdog reset) goes to the ROM check.
+    /// The UART ID (after a matching HELLO, or without any): the right image in the right slot, not from a watchdog
+    /// reset, is enough; a TRIAL selector makes the GOOD record due. Anything else (no line, another fw, another slot, a watchdog reset) goes to the ROM check.
     fn on_uart(&mut self, u: Option<Ident>) -> Action {
         if let Some(i) = u {
             self.diag.seen = Some(i.fw_id);
@@ -502,16 +507,18 @@ impl Manager {
                 if i.trial == Some(true) {
                     self.diag.good_due = true;
                 }
+                let via = if self.diag.link_up { Via::Hello } else { Via::Uart };
                 if self.fw_target(i.fw_id, i.link_major) {
                     self.proven = i.link_major.is_some();
-                    return self.running(Via::Uart);
+                    return self.running(via);
                 }
                 if self.fw_rescue(i.fw_id) {
                     self.diag.rescue = true;
-                    return self.running(Via::Uart);
+                    return self.running(via);
                 }
             }
         }
+        self.diag.link_up = false;
         self.enter_check_rom()
     }
 

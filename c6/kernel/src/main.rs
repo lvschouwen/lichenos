@@ -82,6 +82,8 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
         cpu_mhz: hw::measure_cpu_mhz(),
     };
     // SAFETY: written once here, before any thread runs; read only afterwards.
+    unsafe { core::ptr::write(&raw mut ID, Some((id, info))) };
+    // SAFETY: as above.
     unsafe {
         core::ptr::write(
             &raw mut BOOT,
@@ -181,6 +183,22 @@ struct Boot {
     wd_resets: u32,
 }
 static mut BOOT: Boot = Boot { cpu_mhz: 0, reset_reason: None, flash: None, wd_resets: 0 };
+/// The ID line's inputs, for its repeats (kmain fills it before the threads start).
+static mut ID: Option<(Ident, Option<BootInfo>)> = None;
+/// The P4's manager may start listening after the line kmain printed, and only the line names the slot (`slot=`), so
+/// it is repeated every second for this many seconds (#734).
+const ID_REPEATS: u32 = 10;
+
+fn repeat_id_line() {
+    for _ in 0..ID_REPEATS {
+        threads::sleep_ms(1_000);
+        // SAFETY: ID was written before the threads started and is only read since.
+        let boot_id = unsafe { core::ptr::read(&raw const ID) };
+        if let Some((id, info)) = boot_id {
+            threads::irq_off(|| c6::write_id_line(&mut hw::RawUart, &id, info.as_ref()));
+        }
+    }
+}
 
 unsafe extern "C" {
     /// link.ld: the end of the image, bss and the kernel stack (everything static in SRAM).
@@ -459,7 +477,7 @@ fn load() -> ! {
     }
 }
 
-/// Once at start (`c6 sched: running`), then every 10 s the diag line (lichen_c6_diag, directive §7) and the
+/// Once at start (`c6 sched: running`), the ID line's repeats for 10 s, then every 10 s the diag line (lichen_c6_diag, directive §7) and the
 /// wait-queue self-test's `c6 ipc done=.. sent=.. miss=..`.
 fn heartbeat() -> ! {
     // within milliseconds of start: the vector, the first switch, a sleep and its wake all worked
@@ -471,11 +489,12 @@ fn heartbeat() -> ! {
         con.dec(ticks as u32);
         con.put(b'\n');
     });
+    repeat_id_line();
+    hw::boot_record_clear(); // 10 s healthy: the stage's watchdog-reset count starts over
     let mut first = true;
     loop {
-        threads::sleep_ms(10_000);
-        if core::mem::take(&mut first) {
-            hw::boot_record_clear(); // 10 s healthy: the stage's watchdog-reset count starts over
+        if !core::mem::take(&mut first) {
+            threads::sleep_ms(10_000);
         }
         let (st, watch, ticks, stray, unused) = threads::snapshot();
         // SAFETY: BOOT was written before the threads started and is only read since.

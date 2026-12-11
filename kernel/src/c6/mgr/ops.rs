@@ -1,6 +1,6 @@
 //! The manager's actions on the hardware (#734): each begun at once (`begin`) and, when it spans passes, carried one
 //! bounded step per pass (`poll`) until its event. The ROM ones run over `link::Link` (UART1, the C6's ROM loader).
-use super::{hello_event, ident, Work, ID_US};
+use super::{hello_event, ident, Work, ID_REPEAT_US, ID_US};
 use crate::c6::link::{Link, BASE_BAUD};
 use crate::kprintln;
 use crate::platform::hw::{self, flash::SpiFlash, uart::u1};
@@ -30,6 +30,7 @@ pub(super) enum Op {
     },
     Uart {
         until: u64,
+        pulsed: bool,
     },
     Rom {
         step: RomStep,
@@ -125,7 +126,7 @@ pub(super) fn poll(w: &mut Work, now: u64) -> Option<Event> {
     let ev = match w.s.op {
         Op::Idle => return None,
         Op::Hello { until } => hello_event(w, now, until),
-        Op::Uart { until } => w.s.id.map(|i| Event::UartId(Some(i))).or((now >= until).then_some(Event::UartId(None))),
+        Op::Uart { until, pulsed } => uart_poll(w, now, until, pulsed),
         Op::Rom { step, baud } => rom_poll(w, step, baud, now),
         Op::ReadSel(i) => sel_poll(w, i),
         Op::Md5 => match w.link.pump(&mut RomIo::None, BUDGET_US) {
@@ -197,15 +198,29 @@ fn after_reset(w: &mut Work) {
     let _ = Link::uart(BASE_BAUD);
 }
 
-/// The ID line: the one the C6 printed since its last reset, else reset it (it was not answering its link anyway)
-/// and read the next.
+/// The ID line: the one the C6 printed since its last reset, else the next repeat, else reset it and read the next.
 fn uart_id(w: &mut Work, now: u64) -> Option<Event> {
     if let Some(i) = w.s.id {
         return Some(Event::UartId(Some(i)));
     }
+    w.s.op = Op::Uart { until: now + ID_REPEAT_US, pulsed: false };
+    None
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn uart_poll(w: &mut Work, now: u64, until: u64, pulsed: bool) -> Option<Event> {
+    if let Some(i) = w.s.id {
+        return Some(Event::UartId(Some(i)));
+    }
+    if now < until {
+        return None;
+    }
+    if pulsed {
+        return Some(Event::UartId(None));
+    }
     hw::c6::reset_pulse();
     after_reset(w);
-    w.s.op = Op::Uart { until: now + ID_US };
+    w.s.op = Op::Uart { until: now + ID_US, pulsed: true };
     None
 }
 

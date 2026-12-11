@@ -360,3 +360,49 @@ fn the_good_gate_waits_while_the_manager_works() {
     }
     assert_ne!(m.gate(), Gate::Wait, "a verdict at rest");
 }
+
+/// Review H1: a slot that carries a manifest which gives no target (corrupt, another version, no booted slot) is
+/// released unchecked, and a trial of it gets no GOOD; only a slot without a manifest has no C6 condition.
+#[test]
+fn a_manifest_that_gives_no_target_closes_the_good_gate() {
+    use crate::c6gate::{Closed, Gate};
+    for why in ["bad_manifest", "no_slot", "plan_kernel"] {
+        let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(0), 0);
+        (s.p4_trial, s.no_target) = (true, Some(why));
+        let (m, rest) = boot(&mut s, false);
+        assert_eq!((rest, s.boot_resets, s.boot_writes.len()), (Action::Idle, 0, 0), "{why}: released, untouched");
+        assert_eq!(m.gate(), Gate::Closed(Closed::Unchecked), "{why}");
+    }
+}
+
+/// Review M1: after a P4-only update both C6 slots can hold the same fw_id, and HELLO does not name the slot. The
+/// ID line does: the selector moves to the paired slot before the pair counts as proven, or the next update would
+/// overwrite the slot the selector boots.
+#[test]
+fn the_same_image_in_the_other_slot_flips_the_selector() {
+    use crate::c6gate::Gate;
+    let mut s = Sim::new(Cell::Whole(T), Cell::Whole(T), Some(0), 1);
+    s.p4_trial = true;
+    let (m, _) = boot(&mut s, false);
+    assert_eq!(s.boot_writes, [0x9000], "only the selector");
+    assert_eq!(running(&s), Some((T, 1)));
+    assert_eq!(m.gate(), Gate::Open);
+    // the same with the recovery image in both: the selector still follows the P4's slot
+    let mut s = Sim::new(Cell::Whole(R), Cell::Whole(R), Some(0), 1);
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    s.power_on();
+    let (m, _) = boot(&mut s, false);
+    assert_eq!((s.boot_writes.as_slice(), running(&s)), (&[0x9000][..], Some((R, 1))));
+    assert!(m.diag().rescue);
+}
+
+/// A HELLO alone proves no slot: with no ID line the ROM check does, and writes nothing when all is right.
+#[test]
+fn a_hello_without_an_id_line_is_settled_by_the_rom_check() {
+    use crate::c6gate::Gate;
+    let mut s = Sim::new(Cell::Whole(T), Cell::Whole(O), Some(0), 0);
+    s.uart_ok = false;
+    let (m, _) = boot(&mut s, false);
+    assert_eq!((s.boot_resets, s.boot_writes.len()), (1, 0));
+    assert_eq!((m.diag().hung, m.gate()), (false, Gate::Open));
+}

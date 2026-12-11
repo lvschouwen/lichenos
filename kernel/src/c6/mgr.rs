@@ -34,6 +34,8 @@ use ops::Op;
 const HELLO_US: u64 = 15_000_000;
 /// The C6 prints its ID line about 1 s after a reset.
 const ID_US: u64 = 3_000_000;
+/// It repeats the line every second for its first 10 s: this long for a repeat before a reset is used to get one.
+const ID_REPEAT_US: u64 = 2_000_000;
 /// How often the bootstate record is read while the selector's GOOD record is due.
 const GOOD_POLL_US: u64 = 1_000_000;
 /// Actions carried out in one pass when each answers at once.
@@ -214,10 +216,11 @@ fn report_inputs(w: &Work, why: Option<&'static str>, trial: bool) {
 /// This slot's C6 target from the manifest the kernel image carries (`crate::c6::MANIFEST`).
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn target() -> Result<Target, &'static str> {
-    let m = c6man::Manifest::decode(super::MANIFEST).map_err(|e| match e {
-        c6man::ManifestError::Absent => "no_manifest",
-        _ => "bad_manifest",
-    })?;
+    // only an empty one is "no manifest": anything else that gives no target closes a trial's GOOD gate
+    if super::MANIFEST.is_empty() {
+        return Err(c6mgr::NO_MANIFEST);
+    }
+    let m = c6man::Manifest::decode(super::MANIFEST).map_err(|_| "bad_manifest")?;
     let slot = crate::bootstate::booted_slot().ok_or("no_slot")?;
     let part = |offset, i: &c6man::Image| Part { offset, len: i.len, crc32: i.crc32, md5: i.md5 };
     let (stage, kernel) = (part(c6::STAGE_AT, &m.stage), part(c6sel::SLOT_AT[usize::from(slot & 1)], &m.kernel));

@@ -11,6 +11,10 @@ pub const SLOT_LEN: u32 = 0x3F_0000;
 /// The stage's region (0x0..0x8000).
 pub const STAGE_LEN: u32 = 0x8000;
 
+/// The one "no target" of a slot that carries no C6 manifest: the C6 is no condition for its GOOD. Any other reason
+/// is a manifest that failed to give a target.
+pub const NO_MANIFEST: &str = "no_manifest";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
     /// Slot not 0 or 1.

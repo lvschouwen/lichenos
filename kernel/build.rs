@@ -80,7 +80,11 @@ fn main() {
         Ok(p) if !p.is_empty() => {
             println!("cargo:rerun-if-changed={p}");
             let m = std::fs::read(&p).unwrap_or_else(|e| panic!("LICHEN_C6_MANIFEST {p}: {e}"));
-            assert!(m.len() == 64 && m.starts_with(b"LC6M"), "LICHEN_C6_MANIFEST {p}: not a 64-byte C6 manifest");
+            // the whole decode the kernel runs: a slot must never carry a manifest its own manager refuses
+            assert!(m.len() == boot_core::c6man::LEN, "LICHEN_C6_MANIFEST {p}: not a 64-byte C6 manifest");
+            if let Err(e) = boot_core::c6man::Manifest::decode(&m) {
+                panic!("LICHEN_C6_MANIFEST {p}: {e:?}");
+            }
             m
         }
         _ => Vec::new(),

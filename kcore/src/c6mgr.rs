@@ -49,7 +49,7 @@ mod plan;
 pub mod record;
 
 pub use machine::{drive, exec, Action, Diag, Edges, Event, Ident, Manager, Sel, State, Via};
-pub use plan::{PlanError, Rescue, Target, SLOT_AT, SLOT_LEN, STAGE_LEN};
+pub use plan::{PlanError, Rescue, Target, NO_MANIFEST, SLOT_AT, SLOT_LEN, STAGE_LEN};
 pub use record::{Install, Record};
 
 /// Install tries per P4 boot (plan decision e).

@@ -46,8 +46,9 @@ through `LICHEN_C6_MANIFEST`; without one the C6 is released unchecked, as befor
 the P4's trial flag, `c6rec` (a `pack-lichen` bundle of the stage and the radio-less kernel, its kernel placed at the
 target slot; `--label` is the recovery kernel's own fw_id, the complement of its build's, which `c6/check.sh` prints:
 a rescue that names the target's fw_id is refused) and the install record. Who
-the C6 is: the link's HELLO after the C6's last reset, else its UART ID line (UART1 read from every C6 boot on), else the
-ROM (selector, stage and slot MD5). Writes only at boot, only into the paired slot: the selector, or c6rec's parts, each
+the C6 is: the link's HELLO after the C6's last reset, then its UART ID line, which alone names the slot (`slot=`; the
+C6 repeats it every second for its first 10 s, and the manager resets the C6 only when none arrives), else the ROM
+(selector, stage and slot MD5): no ID line or another slot goes there, and the selector moves to the paired slot. Writes only at boot, only into the paired slot: the selector, or c6rec's parts, each
 CRC-checked from the P4's flash right before it is sent and MD5-checked by the ROM after. The selector's GOOD record
 follows once the bootstate record says the booted P4 slot is GOOD for this image. Hold keeps the C6 in its ROM loader,
 never in reset (EN is the keyboard controller's reset too). Console: `c6mgr: target ...`, `c6mgr: > <action>` per
@@ -55,9 +56,11 @@ action, the `c6mgr state=...` diag line at rest, `c6: on c6rec, the recovery ima
 `LICHEN_C6_MGR_REPORT=1` runs every check and stops before the first write or hold (`c6mgr: report-only, stop before
 ...`), releasing the C6. The P4's GOOD gate (decision (A), `lichen_kcore::c6gate`): a trial boot of a slot with a C6
 manifest writes GOOD only after the manager, at rest, has seen the paired image prove itself (fw_id and link major by
-HELLO, or by an ID line not from a watchdog reset; not c6rec, not hung); held, unchecked, another image, or no verdict
-within 90 s gives no GOOD (`kernel: GOOD withheld for this trial: ...`) and the stage rolls the pair back. Non-trial
-boots and slots without a manifest never wait for the C6. Not yet: full images from #640.
+HELLO or ID line, in the paired slot by the ID line or the ROM check, not from a watchdog reset; not c6rec, not hung);
+held, unchecked (a manifest that gives no target too), another image, or no verdict within 90 s gives no GOOD
+(`kernel: GOOD withheld: ...`): the boot stays a trial, and the stage rolls the pair back once later boots have used up
+its attempts. Non-trial boots and slots without a manifest never wait for the C6. Not
+yet: full images from #640.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 

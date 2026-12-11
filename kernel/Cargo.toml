@@ -123,3 +123,7 @@ lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }
 # #794: the P4 end of the C6 link (prod and the c6-link-bench image).
 lichen-link-host = { path = "../linkhost", optional = true }
 lichen-link = { path = "../link", optional = true }
+
+# build.rs decodes the C6 manifest with the kernel's own parser (#734).
+[build-dependencies]
+boot-core = { path = "../boot/boot-core", default-features = false }
