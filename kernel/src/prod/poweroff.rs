@@ -119,12 +119,22 @@ fn run(step: Step, skipped: u8) -> bool {
 }
 
 /// The sys-dev image wakes this long after it went down, so the bench can prove the sleep (the ROM names the reset) and
-/// gets its badge back. On battery the IP5306 has cut the 5 V long before (about 32 s). Prod never wakes.
+/// gets its badge back. On battery the IP5306 has cut the 5 V long before (about 32 s). Prod never wakes, and neither
+/// does sys-dev's power-off by hand (`no_timed_wake`).
 const DEV_WAKE_SECS: u32 = 60;
+
+/// Set by a power-off by hand (sys-dev's diamond key): that one ends as prod's does.
+static NO_TIMED_WAKE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "sys-dev")]
+pub(super) fn no_timed_wake() {
+    NO_TIMED_WAKE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn wake_secs() -> Option<u32> {
-    cfg!(feature = "sys-dev").then_some(DEV_WAKE_SECS)
+    let hand = NO_TIMED_WAKE.load(core::sync::atomic::Ordering::Relaxed);
+    (cfg!(feature = "sys-dev") && !hand).then_some(DEV_WAKE_SECS)
 }
 
 /// The end state: core 1 stalled, the RWDT off, then PMU deep sleep (`sleep::prepare` has run). Never returns: a PMU

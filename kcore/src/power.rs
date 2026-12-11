@@ -6,6 +6,7 @@
 //! The thresholds are v2's and were never measured on v3 hardware; the voltage curve is the typical published rest
 //! voltage of a Li-ion cell, not a calibration of the badge's meter.
 
+use crate::input::KeyEvent;
 use lichen_abi::svc::system::PowerOp;
 use lichen_abi::{err, Errno};
 
@@ -326,6 +327,14 @@ impl Default for Sequencer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The chip key number of the badge's diamond key, which no core app takes: sys-dev's power-off by hand.
+pub const DEV_OFF_KEY: u8 = 0x07;
+
+/// Whether `key` is that press: the key going down, by hand. An injected one never powers the badge off.
+pub fn is_dev_off_press(key: &KeyEvent) -> bool {
+    key.code == DEV_OFF_KEY && key.pressed && key.origin.is_hand()
 }
 
 /// How a power-off ends.

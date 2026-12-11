@@ -238,3 +238,16 @@ fn a_bus_that_never_frees_does_not_stop_the_die_readings() {
     assert_eq!(watch_due(20_000, 5_000, true), Some((true, 25_000)));
     assert_eq!(watch_due(500, u32::MAX - 499, false), Some((false, 4_500)));
 }
+
+#[test]
+fn only_a_hand_press_of_the_diamond_key_is_the_dev_power_off() {
+    use crate::input::{KeyEvent, Origin};
+    use crate::inputsvc::Keymap;
+    use crate::keymap::{usage, Badge};
+    assert_eq!(Badge.map(DEV_OFF_KEY).code, usage::DIAMOND);
+    let key = |code, pressed, origin| KeyEvent { code, pressed, origin, t_ms: 0 };
+    assert!(is_dev_off_press(&key(DEV_OFF_KEY, true, Origin::Hand)));
+    assert!(!is_dev_off_press(&key(DEV_OFF_KEY, false, Origin::Hand)), "the release");
+    assert!(!is_dev_off_press(&key(DEV_OFF_KEY, true, Origin::Injected)), "`key diamond` from the console");
+    assert!(!is_dev_off_press(&key(DEV_OFF_KEY + 1, true, Origin::Hand)));
+}

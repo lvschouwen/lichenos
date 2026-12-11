@@ -58,12 +58,20 @@ pub(super) fn poll() {
     }
     // Every pass, running or not: the service's clock and focus owner are never older than one pass when a request
     // arrives, also right after the keyboard (re)started.
+    // sys-dev: the diamond key powers the badge off, for the runs with no console (both USB cables out, #631)
+    #[cfg(feature = "sys-dev")]
+    let mut off_by_hand = false;
     let drain = || {
         let mut key = if input::running() { input::pop() } else { None };
         // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
         #[cfg(feature = "sys-dev")]
         {
             key = key.or_else(crate::sysdev::inject_pop);
+        }
+        // before the screen timeout's filter: one press is enough on a dark screen too
+        #[cfg(feature = "sys-dev")]
+        if matches!(key, Some(Raw::Key(e)) if lichen_kcore::power::is_dev_off_press(&e)) {
+            off_by_hand = true;
         }
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
@@ -79,5 +87,10 @@ pub(super) fn poll() {
     crate::sysdev::focus_ready(owner);
     if crate::ipc::serve::input_pump(now_ms, owner, drain) {
         reclaim_focus();
+    }
+    #[cfg(feature = "sys-dev")]
+    if off_by_hand {
+        super::poweroff::no_timed_wake();
+        crate::sysdev::hand_power_off();
     }
 }

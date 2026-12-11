@@ -12,7 +12,8 @@
 //!
 //! #844: `key <key> [down|up|tap]` and `keys <key>...` (`lichen_kcore::keycmd`) inject key events into the input service
 //! as if from the keyboard, origin Injected (never a hand-only consumer): reply `key ok n=<edges>` or `key err
-//! reason=<r>`. `power off|reboot` book a POWER request. The first pass prints `sysdev: console ready` (preceded at boot
+//! reason=<r>`. `power off|reboot` book a POWER request. A hand press of the diamond key does `power off` with no timed
+//! wake (#631). The first pass prints `sysdev: console ready` (preceded at boot
 //! by `sysdev: dev console follows`), and `sysdev: focus ready` (#848) when Home first holds the keyboard focus; the
 //! bench's `--send` waits for both.
 //!
@@ -63,6 +64,14 @@ pub fn focus_ready(owner: Option<u32>) {
 pub fn inject_pop() -> Option<Raw> {
     // SAFETY: core 0's serve loop is the only caller, outside any other borrow of the queue.
     unsafe { INJECT.get() }.pop()
+}
+
+/// The power-off by hand (the diamond key, `prod::input`): the same word as the console's, so the same path.
+pub fn hand_power_off() {
+    kreplyln!("sysdev: diamond key: power off, no timed wake");
+    const WORD: &str = "power off";
+    // NotReady (no cold blob): dropped, as the console's words
+    let _ = command_cold(WORD.as_ptr(), WORD.len());
 }
 
 /// UART0 for this pass: setting lines here, the rest to the #660 console. Core 0's serve loop only.
