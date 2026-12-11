@@ -1,6 +1,10 @@
 //! The file system service (fs, service 3). A file is a `FileId` the server hands out; the server drops a client's open
 //! files when its process ends (PEER_CLOSED), so a leaked id costs nothing past the app's life, but `close` is still the
 //! polite way. Data moves at most `IO_MAX` bytes per call; `read_to_end` and `write_all` loop.
+//!
+//! `save_atomic` is the way an app keeps a file that must not be lost half written (a high score, a save game): the old
+//! file stays whole until a complete new one has been synced and renamed over it. `space` tells how much the card has
+//! left, so a full card is a clean `NOSPC` before anything is touched.
 use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::fs::{Reply, Request};
 use crate::abi::svc::id;
@@ -38,6 +42,26 @@ impl Entry {
         // the server sends UTF-8 (the decoder checked it) and `from_reply` copies it whole
         core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
     }
+}
+
+/// What a volume has left, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub block_size: u32,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// `<path>.tmp` into `buf`.
+fn temp_path<'a>(path: &str, buf: &'a mut [u8; PATH_MAX]) -> Result<&'a str> {
+    const SUFFIX: &[u8] = b".tmp";
+    let n = path.len();
+    if path.is_empty() || n + SUFFIX.len() > PATH_MAX {
+        return Err(Error::NAMETOOLONG);
+    }
+    buf[..n].copy_from_slice(path.as_bytes());
+    buf[n..n + SUFFIX.len()].copy_from_slice(SUFFIX);
+    core::str::from_utf8(&buf[..n + SUFFIX.len()]).map_err(|_| Error::INVAL)
 }
 
 macro_rules! expect {
@@ -168,6 +192,61 @@ impl<O: Os> Fs<O> {
         let _ = self.close(f);
         r
     }
+    /// What the volume holding `path` has left (`FsStat` in bytes).
+    pub fn space(&mut self, path: &str) -> Result<Space> {
+        let s = self.statfs(path)?;
+        let bs = u64::from(s.block_size);
+        Ok(Space {
+            block_size: s.block_size,
+            free_bytes: s.free.saturating_mul(bs),
+            total_bytes: s.blocks.saturating_mul(bs),
+        })
+    }
+
+    /// Saves `data` as `path` so that a power cut or a full card leaves either the old file or the new one, never a
+    /// mix: the new bytes go to `<path>.tmp`, are made durable (`sync`), and only then replace `path` (a rename over it;
+    /// where the volume refuses that, the old file is removed first and `recover_atomic` finishes a cut in that gap).
+    /// A card with less room than the data needs (plus one block of slack for the directory) answers `NOSPC` before
+    /// anything is written. A stale `.tmp` of an earlier cut is replaced.
+    pub fn save_atomic(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let mut tmp = [0u8; PATH_MAX];
+        let tmp = temp_path(path, &mut tmp)?;
+        let room = self.space(path)?;
+        if room.free_bytes < (data.len() as u64).saturating_add(u64::from(room.block_size)) {
+            return Err(Error::NOSPC);
+        }
+        self.write_file(tmp, data).inspect_err(|_| {
+            let _ = self.remove(tmp); // a half-written temp is no use to anyone
+        })?;
+        self.sync()?;
+        match self.rename(tmp, path) {
+            Ok(()) => {}
+            Err(_) => {
+                // no replacing rename on this volume: the gap between these two is what `recover_atomic` closes
+                match self.remove(path) {
+                    Ok(()) | Err(Error::NOENT) => {}
+                    Err(e) => return Err(e),
+                }
+                self.rename(tmp, path)?;
+            }
+        }
+        self.sync()
+    }
+
+    /// At an app's start, for a file it saves with `save_atomic`: when `path` is missing but a complete `<path>.tmp`
+    /// is there (a cut between the remove and the rename), the temp becomes the file. Whether it did.
+    pub fn recover_atomic(&mut self, path: &str) -> Result<bool> {
+        let mut tmp = [0u8; PATH_MAX];
+        let tmp = temp_path(path, &mut tmp)?;
+        match (self.stat(path), self.stat(tmp)) {
+            (Err(Error::NOENT), Ok(t)) if t.kind == FileKind::File => {
+                self.rename(tmp, path)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Creates or truncates `path` and writes `data`.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let f = self.open(path, open::WRITE | open::CREATE | open::TRUNC)?;
@@ -386,5 +465,158 @@ mod tests {
         // the next call is a fresh connection
         assert_eq!(fs.write(FileId(1), b"x"), Ok(1));
         assert_eq!(*calls.borrow(), 1);
+    }
+
+    /// A file server with a volume that has `free` bytes in blocks of 512, optionally refusing a rename over an
+    /// existing file, and a log of every mutating request in order.
+    struct Vol {
+        files: BTreeMap<String, Vec<u8>>,
+        free: u64,
+        no_replace: bool,
+        log: Vec<String>,
+    }
+
+    fn vol_server(os: &MockOs, v: Rc<RefCell<Vol>>) {
+        let mut open_files: Vec<String> = Vec::new();
+        os.serve(id::FS, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let mut v = v.borrow_mut();
+            match req.unwrap() {
+                Request::Open { path, flags } => {
+                    if flags & open::CREATE != 0 && (flags & open::TRUNC != 0 || !v.files.contains_key(path)) {
+                        v.files.insert(path.to_string(), Vec::new());
+                        v.log.push(std::format!("create {path}"));
+                    } else if !v.files.contains_key(path) {
+                        return error(&h, crate::abi::err::ENOENT);
+                    }
+                    open_files.push(path.to_string());
+                    reply(&h, &Reply::Opened { file: open_files.len() as u32 }, None)
+                }
+                Request::Write { file, data } => {
+                    let p = open_files[file as usize - 1].clone();
+                    v.files.get_mut(&p).unwrap().extend_from_slice(data);
+                    v.log.push(std::format!("write {p} {}", data.len()));
+                    reply(&h, &Reply::Written { len: data.len() as u16 }, None)
+                }
+                Request::Close { .. } => reply(&h, &Reply::Closed, None),
+                Request::Sync => {
+                    v.log.push("sync".into());
+                    reply(&h, &Reply::Synced, None)
+                }
+                Request::Stat { path } => match v.files.get(path) {
+                    Some(d) => {
+                        reply(&h, &Reply::Stat(Stat { kind: FileKind::File, size: d.len() as u64, mtime: 0 }), None)
+                    }
+                    None => error(&h, crate::abi::err::ENOENT),
+                },
+                Request::StatFs { .. } => {
+                    let free = v.free / 512;
+                    reply(&h, &Reply::StatFs(FsStat { block_size: 512, blocks: 1000, free }), None)
+                }
+                Request::Remove { path } => {
+                    v.log.push(std::format!("remove {path}"));
+                    match v.files.remove(path) {
+                        Some(_) => reply(&h, &Reply::Removed, None),
+                        None => error(&h, crate::abi::err::ENOENT),
+                    }
+                }
+                Request::Rename { from, to } => {
+                    if v.no_replace && v.files.contains_key(to) {
+                        return error(&h, crate::abi::err::EEXIST);
+                    }
+                    let Some(d) = v.files.remove(from) else { return error(&h, crate::abi::err::ENOENT) };
+                    v.files.insert(to.to_string(), d);
+                    v.log.push(std::format!("rename {from} {to}"));
+                    reply(&h, &Reply::Renamed, None)
+                }
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+    }
+
+    fn vol(free: u64, no_replace: bool) -> Rc<RefCell<Vol>> {
+        Rc::new(RefCell::new(Vol { files: BTreeMap::new(), free, no_replace, log: Vec::new() }))
+    }
+
+    #[test]
+    fn save_atomic_writes_a_temp_syncs_then_renames_over_the_old_file() {
+        let os = MockOs::new();
+        let v = vol(1 << 20, false);
+        v.borrow_mut().files.insert("/sd/hi.dat".into(), b"old".to_vec());
+        vol_server(&os, v.clone());
+        let mut fs = Fs::connect(&os).unwrap();
+        fs.save_atomic("/sd/hi.dat", &[7u8; 500]).unwrap();
+        let v = v.borrow();
+        assert_eq!(v.files["/sd/hi.dat"], [7u8; 500]);
+        assert!(!v.files.contains_key("/sd/hi.dat.tmp"));
+        // the order is the guarantee: the new bytes are durable before they replace the old file
+        let order: Vec<&str> = v.log.iter().map(String::as_str).collect();
+        let sync_at = order.iter().position(|l| *l == "sync").unwrap();
+        let rename_at = order.iter().position(|l| l.starts_with("rename")).unwrap();
+        assert!(order[0] == "create /sd/hi.dat.tmp" && sync_at < rename_at, "{order:?}");
+        assert!(
+            !order[..rename_at].iter().any(|l| l.starts_with("remove /sd/hi.dat ")),
+            "the old file stays until the rename"
+        );
+        assert_eq!(order.last(), Some(&"sync"));
+    }
+
+    #[test]
+    fn a_volume_that_will_not_replace_gets_remove_then_rename_and_recovery_finishes_a_cut() {
+        let os = MockOs::new();
+        let v = vol(1 << 20, true);
+        v.borrow_mut().files.insert("/sd/hi.dat".into(), b"old".to_vec());
+        vol_server(&os, v.clone());
+        let mut fs = Fs::connect(&os).unwrap();
+        fs.save_atomic("/sd/hi.dat", b"new").unwrap();
+        assert_eq!(v.borrow().files["/sd/hi.dat"], b"new");
+        assert_eq!(v.borrow().files.len(), 1);
+        // a cut between the remove and the rename: the file is gone, a whole temp is there
+        {
+            let mut v = v.borrow_mut();
+            let d = v.files.remove("/sd/hi.dat").unwrap();
+            v.files.insert("/sd/hi.dat.tmp".into(), d);
+        }
+        assert_eq!(fs.recover_atomic("/sd/hi.dat"), Ok(true));
+        assert_eq!(v.borrow().files["/sd/hi.dat"], b"new");
+        // nothing to recover when the file is there, or when neither is
+        assert_eq!(fs.recover_atomic("/sd/hi.dat"), Ok(false));
+        assert_eq!(fs.recover_atomic("/sd/none"), Ok(false));
+    }
+
+    #[test]
+    fn a_full_card_is_nospc_before_anything_is_touched() {
+        let os = MockOs::new();
+        let v = vol(1000, false);
+        v.borrow_mut().files.insert("/sd/hi.dat".into(), b"old".to_vec());
+        vol_server(&os, v.clone());
+        let mut fs = Fs::connect(&os).unwrap();
+        assert_eq!(fs.space("/sd").unwrap(), Space { block_size: 512, free_bytes: 512, total_bytes: 512_000 });
+        assert_eq!(fs.save_atomic("/sd/hi.dat", &[1u8; 600]), Err(Error::NOSPC));
+        assert_eq!(v.borrow().files["/sd/hi.dat"], b"old", "the old file is whole");
+        assert!(v.borrow().log.is_empty(), "no write at all");
+    }
+
+    #[test]
+    fn a_failed_write_removes_its_temp_and_a_long_path_is_refused() {
+        let os = MockOs::new();
+        os.serve(id::FS, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::StatFs { .. } => {
+                    reply(&h, &Reply::StatFs(FsStat { block_size: 512, blocks: 9, free: 9 }), None)
+                }
+                Request::Open { .. } => reply(&h, &Reply::Opened { file: 1 }, None),
+                Request::Write { .. } => error(&h, crate::abi::err::EIO),
+                Request::Close { .. } => reply(&h, &Reply::Closed, None),
+                Request::Remove { .. } => reply(&h, &Reply::Removed, None),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        assert_eq!(fs.save_atomic("/sd/x", b"data"), Err(Error(crate::abi::err::EIO)));
+        let long = "/".to_string() + &"a".repeat(PATH_MAX);
+        assert_eq!(fs.save_atomic(&long, b"x"), Err(Error::NAMETOOLONG));
+        assert_eq!(fs.save_atomic("", b"x"), Err(Error::NAMETOOLONG));
     }
 }

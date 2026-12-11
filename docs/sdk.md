@@ -95,3 +95,10 @@ that asks `getrandom` (an SSH stack, `rand_core`'s `OsRng`) gets it through `lic
 in the app's root crate, with `getrandom` 0.3 in the app's own dependencies and `RUSTFLAGS='--cfg getrandom_backend="custom"'`.
 It uses one process-wide connection (`random::GLOBAL`) and has no fallback source: when the service is not ready the call
 fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines no symbol itself.
+
+## Saving files (#877)
+`Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
+the volume's free bytes; too little is `NOSPC` before anything is written), writes `<path>.tmp`, syncs, then renames it over
+`path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
+finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call) and
+read-only app assets (`/apps/<id>/assets`, a second read-only fs capability); both need an fs service change (ABI op and scope).

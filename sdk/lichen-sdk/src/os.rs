@@ -25,6 +25,9 @@ impl Error {
     pub const TIMEDOUT: Error = Error(err::ETIMEDOUT);
     pub const REVOKED: Error = Error(err::EREVOKED);
     pub const TOO_BIG: Error = Error(err::E2BIG);
+    pub const NOSPC: Error = Error(err::ENOSPC);
+    pub const EXIST: Error = Error(err::EEXIST);
+    pub const NAMETOOLONG: Error = Error(err::ENAMETOOLONG);
     // network (#770)
     pub const AFNOSUPPORT: Error = Error(err::EAFNOSUPPORT);
     pub const ADDRINUSE: Error = Error(err::EADDRINUSE);
