@@ -325,12 +325,13 @@ fn status() {
     let (used, peak, largest, q, qpeak) = threads::radio_counts();
     let h = heap();
     say(format_args!(
-        "c6 radio: pool {used}/{} peak {peak} largest_req {largest} (slot {}), queues {q} peak {qpeak} of {}, heap free {} min {} of {HEAP_BYTES}",
+        "c6 radio: pool {used}/{} peak {peak} largest_req {largest} (slot {}), queues {q} peak {qpeak} of {}, heap free {} min {} of {HEAP_BYTES}, blocked_irq_off {}",
         lichen_c6_sched::pool::RADIO_SLOTS,
         threads::POOL_BYTES,
         lichen_c6_sched::MAX_QUEUES - lichen_c6_sched::pool::FIRST_DYNAMIC_QUEUE,
         h.free,
-        h.min_free
+        h.min_free,
+        threads::BLOCKED_IRQ_OFF.load(core::sync::atomic::Ordering::Relaxed)
     ));
 }
 

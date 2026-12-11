@@ -324,6 +324,7 @@ fn sched_start(con: &mut Uart) -> ! {
     }
     con.put(b'\n');
     let t = tick::init();
+    tick::swi_init();
     con.puts("c6 sched: tick ");
     con.dec(tick::HZ);
     con.puts(" Hz line ");

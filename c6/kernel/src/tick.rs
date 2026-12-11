@@ -133,6 +133,30 @@ pub fn line_on(line: u32) {
     }
 }
 
+/// The CPU line of the deferred-switch software interrupt (INTPRI FROM_CPU_INTR0, interrupt source 22): a thread with
+/// interrupts off raises it instead of switching at once; it fires when the thread turns them on again (#735). IDF
+/// reserves 1, 3, 4, 6 and 7; the tick has 9, the SDIO slave 10, the Wi-Fi interrupt 16.
+pub const SWI_LINE: u32 = 11;
+const SWI_SOURCE: usize = 22;
+const INTPRI_FROM_CPU_0: usize = 0x600C_5000 + 0x90;
+const INTMTX_MAP: usize = 0x6001_0000;
+
+/// Route the software interrupt to `SWI_LINE`, cleared.
+pub fn swi_init() {
+    swi_clear();
+    route(INTMTX_MAP + 4 * SWI_SOURCE, SWI_LINE);
+}
+
+pub fn swi_raise() {
+    // SAFETY: INTPRI's CPU_INTR_FROM_CPU_0, the software interrupt only this kernel raises.
+    unsafe { wr(INTPRI_FROM_CPU_0, 1) }
+}
+
+pub fn swi_clear() {
+    // SAFETY: as swi_raise.
+    unsafe { wr(INTPRI_FROM_CPU_0, 0) }
+}
+
 /// Clear the level interrupt (it re-fires otherwise).
 pub fn ack() {
     // SAFETY: SYSTIMER INT_CLR bit 0, alarm 0's own.

@@ -679,6 +679,9 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     let preempt = if cause & MCAUSE_IRQ != 0 {
         if line == crate::radio::LINE {
             // handled above
+        } else if line == tick::SWI_LINE {
+            // a switch a thread deferred while its interrupts were off (notify, yield, a new thread)
+            tick::swi_clear();
         } else if line == crate::sdio::LINE {
             // the SDIO slave: latch and clear its status, wake its thread (it preempts at once: priority 4)
             crate::sdio::isr();
@@ -779,6 +782,9 @@ fn ecall2(num: u32, arg: u32, arg1: u32) {
 fn ecall4(num: u32, a: [u32; 4]) {
     // an ecall inside the trap would re-enter trap_common and reset sp onto the live kernel stack
     assert!(!in_isr(), "c6: blocking call from an interrupt");
+    if matches!(num, SYS_SLEEP | SYS_SLEEP_UNTIL | SYS_WAIT | SYS_WAIT_UNTIL) && !irqs_on() {
+        BLOCKED_IRQ_OFF.fetch_add(1, Relaxed);
+    }
     // SAFETY: an M-mode ecall into k_trap, which returns to the next instruction; a0..a3 and a7 are the arguments and
     // the thread's registers are saved and restored around it.
     unsafe {
@@ -807,12 +813,42 @@ pub fn wait(queue: u16, timeout_ms: u32) {
 
 /// Wake the highest-priority waiter on `queue` (none: nothing happens).
 pub fn notify(queue: u16) {
-    ecall(SYS_NOTIFY, queue as u32);
+    if irqs_on() {
+        ecall(SYS_NOTIFY, queue as u32);
+        return;
+    }
+    // interrupts off: the caller may hold a lock (an esp-sync critical section) a woken thread would take; switch when
+    // the caller turns interrupts back on, as a FreeRTOS port's deferred yield does (bench 2026-12-11: an immediate
+    // switch here panicked "lock is not reentrant")
+    // SAFETY: interrupts are off.
+    let woke = irq_off(|| unsafe { k() }.sched.notify(queue) == Some(true));
+    if woke {
+        tick::swi_raise();
+    }
 }
 
+/// Give way to equal-priority ready threads. With interrupts off the switch waits until they are on again (`notify`).
 pub fn yield_now() {
-    ecall(SYS_YIELD, 0);
+    if irqs_on() {
+        ecall(SYS_YIELD, 0);
+        return;
+    }
+    // SAFETY: interrupts are off.
+    irq_off(|| unsafe { k() }.sched.yield_now());
+    tick::swi_raise();
 }
+
+/// Whether mstatus.MIE is set (a thread outside any critical section).
+fn irqs_on() -> bool {
+    let m: usize;
+    // SAFETY: reads mstatus.
+    unsafe { core::arch::asm!("csrr {0}, mstatus", out(reg) m, options(nomem, nostack)) };
+    m & MSTATUS_MIE != 0
+}
+
+/// Blocking calls made with interrupts off (a caller holding a critical section across a wait): they still block, so a
+/// thread woken meanwhile may find the lock taken. Counted for the radio status line.
+pub static BLOCKED_IRQ_OFF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Sleep for `ms` (1 kHz tick: one tick per ms).
 pub fn sleep_ms(ms: u32) {
