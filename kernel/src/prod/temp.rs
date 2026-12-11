@@ -61,22 +61,42 @@ pub(super) fn watch() {}
 #[cfg(thermal_watch)]
 pub(super) use thermal::watch;
 
-/// The thermal watch (#631).
+/// The thermal watch (#631): the die and the BME690 beside the cells, each with its own limits. Either one alone
+/// powers the badge off; a sensor that stops answering is reported and the other goes on.
 #[cfg(thermal_watch)]
 mod thermal {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
-    use lichen_kcore::power::{Event, Thermal, THERMAL_POLL_MS};
+    use lichen_kcore::bme690::{Bme690, Bus};
+    use lichen_kcore::i2c::Txn;
+    use lichen_kcore::power::{Event, Thermal, BOARD, DIE, THERMAL_POLL_MS};
 
     /// The uptime in ms (wrapping) of the thermal watch's next reading.
     static NEXT_MS: AtomicU32 = AtomicU32::new(THERMAL_POLL_MS);
-    static WATCH: Global<Thermal> = Global::new(Thermal::new());
 
-    /// Every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` the cold body. It needs
-    /// no display, shell or app (v2 #281).
+    struct Watch {
+        die: Thermal,
+        board: Thermal,
+        sensor: Bme690,
+        /// The board sensor's first reading was logged (the bench reads it).
+        seen: bool,
+    }
+    static WATCH: Global<Watch> =
+        Global::new(Watch { die: Thermal::new(), board: Thermal::new(), sensor: Bme690::new(), seen: false });
+
+    struct I2c0;
+    impl Bus for I2c0 {
+        #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+        fn transfer(&mut self, t: &Txn, rx: &mut [u8]) -> bool {
+            crate::input::shared_transact(t, rx).is_ok()
+        }
+    }
+
+    /// Every serve pass: a timestamp compare, and every `THERMAL_POLL_MS` (once the keyboard's transfer, if any, is
+    /// over) the cold body. It needs no display, shell or app (v2 #281).
     pub(in crate::prod) fn watch() {
         let now = (crate::timebase::now_us() / 1000) as u32;
-        if (now.wrapping_sub(NEXT_MS.load(Ordering::Relaxed)) as i32) < 0 {
+        if (now.wrapping_sub(NEXT_MS.load(Ordering::Relaxed)) as i32) < 0 || !crate::input::share_bus() {
             return;
         }
         NEXT_MS.store(now.wrapping_add(THERMAL_POLL_MS), Ordering::Relaxed);
@@ -84,16 +104,31 @@ mod thermal {
     }
 
     crate::kcold_fn!(9, __kcold_entry_9, watch_cold(_unused: u32) -> () {
+        // SAFETY: core 0's serve pass is the only caller; the borrow ends with this call.
+        let w = unsafe { WATCH.get() };
         let mc = millicelsius();
-        // SAFETY: core 0's serve pass is the only caller; the borrow ends with `update`.
-        match unsafe { WATCH.get() }.update(mc) {
-            Event::None => {}
-            Event::Warn => kprintln!("kernel: thermal: hot, die {mc} mC"),
-            Event::WarnCleared => kprintln!("kernel: thermal: cooled, die {mc} mC"),
-            Event::PowerOff => {
-                kprintln!("kernel: thermal: SHUTDOWN, die {mc} mC");
-                crate::prod::system::thermal_off();
-            }
+        act("die", mc, w.die.update(&DIE, mc));
+        let mc = w.sensor.poll(&mut I2c0);
+        if mc != 0 && !w.seen {
+            w.seen = true;
+            kprintln!("kernel: thermal: board sensor {mc} mC");
         }
+        act("board", mc, w.board.update(&BOARD, mc));
     });
+
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn act(sensor: &str, mc: i32, event: Event) {
+        let what = match event {
+            Event::None => return,
+            Event::Warn => "hot",
+            Event::WarnCleared => "cooled",
+            Event::PowerOff => "SHUTDOWN",
+            Event::Lost => "no reading, this protection is blind",
+            Event::Found => "reading again",
+        };
+        kprintln!("kernel: thermal: {sensor} {what}, {mc} mC");
+        if event == Event::PowerOff {
+            crate::prod::system::thermal_off();
+        }
+    }
 }
