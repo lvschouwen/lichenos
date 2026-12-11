@@ -185,7 +185,9 @@ slink() { # crate index [bin [name]]: the system image of crate at system place 
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   else
-    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} --target $TARGET \
+    # SLINK_SMALL=1: this bench-only image is built for size (opt-level z) so the bench code fits the place the prod service fills (#734)
+    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
+      ${SLINK_SMALL:+--config "profile.release.package.$1.opt-level=\"z\""} --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   fi
   "$OBJCOPY" --strip-debug "target/app-sys-$n-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$n.elf"
@@ -388,7 +390,7 @@ else
       # The fs service with its bench self-test alone in the slot bundle (#630): a prod kernel (the card driver and the block
       # service) whose table holds only it, so the card gets first light with no display service in the way. It writes, reads
       # and compares a file through the server, and an app connection without the system attestation is refused. Never release.
-      SLINK_FEATURES=selftest slink fs-svc 0 "" fs-svc-selftest
+      SLINK_SMALL=1 SLINK_FEATURES=selftest slink fs-svc 0 "" fs-svc-selftest
       SYSTABLE=$PWD/$OUT/sysimg-fs-bench.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-bench.json "$OUT"
       kernel sys-fs-bench esp32p4,kcold,blk kernel-sys-fs-bench kcold
