@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-use lichen_home::keys::ui_key;
+use lichen_home::keys::Presses;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
@@ -32,7 +32,6 @@ const SPEC: Spec = Spec {
 };
 manifest!(SPEC);
 
-const KEYS: usize = 8;
 /// How long the keys rest before a stepped value is stored (and so takes effect).
 const SETTLE_US: u64 = 600_000;
 /// The next try after the system service said it had too many writes.
@@ -48,22 +47,16 @@ fn main(_: Args) -> Result<()> {
     let (timer, settle) = hub.timer()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut screen = SettingsScreen::new(Settings::new(SystemStore::connect(Sys)));
-    let mut keys = [None; KEYS];
     loop {
         if draw(&mut screen, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
         // Nothing here changes on its own: wait for a key, the focus or a stepped value to settle.
         let bits = hub.wait_forever()?;
-        let mut n = 0;
+        let mut keys = Presses::new();
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => {
-                    if let (Some(key), true) = (ui_key(k.code), n < KEYS) {
-                        keys[n] = Some(key);
-                        n += 1;
-                    }
-                }
+                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
                 Event::FocusGained => screen.refocus(),
                 Event::FocusLost => {
                     screen.settle();
@@ -74,13 +67,13 @@ fn main(_: Args) -> Result<()> {
         if fired(bits, settle) && !screen.settle() && screen.pending() {
             timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
         }
-        for key in keys[..n].iter().copied() {
+        for key in keys.iter() {
             if draw(&mut screen, &mut gfx, &mut surface, key)? {
                 return Ok(());
             }
         }
         // each key starts the rest over
-        if n > 0 && screen.pending() {
+        if !keys.is_empty() && screen.pending() {
             timer.set(clock.now()?.as_micros() + SETTLE_US, 0)?;
         }
     }

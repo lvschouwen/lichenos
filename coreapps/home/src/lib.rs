@@ -18,6 +18,20 @@ mod tests {
     use lichen_ui::Key;
 
     #[test]
+    fn a_burst_of_taps_keeps_every_press_in_order() {
+        let mut p = super::keys::Presses::new();
+        assert!(p.is_empty());
+        // 6 left, down, 2 left, 2 down, right: the bench's burst, with a key the UI does not know in between
+        let codes = [0x50, 0x50, 0x50, 0x50, 0x50, 0x50, 0x51, 0x04, 0x50, 0x50, 0x51, 0x51, 0x4F];
+        codes.iter().for_each(|&c| p.push(c));
+        let got: std::vec::Vec<_> = p.iter().flatten().collect();
+        assert_eq!(got.len(), 12);
+        assert_eq!(got.last(), Some(&Key::Right));
+        (0..2 * super::keys::BATCH).for_each(|_| p.push(0x51));
+        assert_eq!(p.iter().count(), super::keys::BATCH);
+    }
+
+    #[test]
     fn hid_codes_map_to_ui_keys() {
         assert_eq!(ui_key(0x51), Some(Key::Down));
         assert_eq!(ui_key(0x52), Some(Key::Up));

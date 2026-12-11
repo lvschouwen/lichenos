@@ -5,7 +5,7 @@
 
 extern crate alloc;
 
-use lichen_home::keys::ui_key;
+use lichen_home::keys::Presses;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
@@ -31,7 +31,6 @@ const SPEC: Spec = Spec {
 };
 manifest!(SPEC);
 
-const KEYS: usize = 8;
 /// How often the figures are read again.
 const REFRESH_US: u64 = 1_000_000;
 
@@ -45,22 +44,16 @@ fn main(_: Args) -> Result<()> {
     input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut status = Status::new(SdkPlatform::connect(Sys));
-    let mut keys = [None; KEYS];
     loop {
         if draw(&mut status, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
         timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
         let bits = hub.wait_forever()?;
-        let mut n = 0;
+        let mut keys = Presses::new();
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => {
-                    if let (Some(key), true) = (ui_key(k.code), n < KEYS) {
-                        keys[n] = Some(key);
-                        n += 1;
-                    }
-                }
+                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
                 Event::FocusGained => status.invalidate(),
                 Event::FocusLost | Event::Key(_) => {}
             })?;
@@ -68,7 +61,7 @@ fn main(_: Args) -> Result<()> {
         if fired(bits, tick) {
             status.refresh();
         }
-        for key in keys[..n].iter().copied() {
+        for key in keys.iter() {
             if draw(&mut status, &mut gfx, &mut surface, key)? {
                 return Ok(());
             }

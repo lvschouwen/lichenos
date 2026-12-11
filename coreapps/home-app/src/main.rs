@@ -6,7 +6,7 @@
 extern crate alloc;
 
 use lichen_home::home::Focus;
-use lichen_home::keys::ui_key;
+use lichen_home::keys::Presses;
 use lichen_home::present::render_into;
 use lichen_home::{Home, SdkPlatform};
 use lichen_sdk::abi::svc::id;
@@ -37,7 +37,6 @@ const SPEC: Spec = Spec {
 manifest!(SPEC);
 
 /// How often the SD card and battery are looked at again.
-const KEYS: usize = 8;
 const REFRESH_US: u64 = 2_000_000;
 /// While a hand-over is pending (the child has no surface yet, so gfx FOCUS is refused): look again soon.
 const RETRY_US: u64 = 100_000;
@@ -53,22 +52,15 @@ fn main(_: Args) -> Result<()> {
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
     home.started(granted);
-    // Keys of one wake, in order (the queue is drained whole, none dropped); a full batch drops the rest.
-    let mut keys = [None; KEYS];
     loop {
         draw(&mut home, &mut gfx, &mut surface, None)?;
         let wait = if home.needs_retry() { RETRY_US } else { REFRESH_US };
         timer.set(clock.now()?.as_micros() + wait, 0)?;
         let bits = hub.wait_forever()?;
-        let mut n = 0;
+        let mut keys = Presses::new();
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => {
-                    if let (Some(key), true) = (ui_key(k.code), n < KEYS) {
-                        keys[n] = Some(key);
-                        n += 1;
-                    }
-                }
+                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
                 Event::FocusGained => home.on_focus(true),
                 Event::FocusLost => home.on_focus(false),
                 Event::Key(_) => {}
@@ -78,7 +70,7 @@ fn main(_: Args) -> Result<()> {
             home.refresh();
         }
         home.poll_child();
-        for key in keys[..n].iter().copied() {
+        for key in keys.iter() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
         }
         // A launch hands the keyboard to the child; an ended child hands it back.
