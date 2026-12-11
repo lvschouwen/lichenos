@@ -165,17 +165,23 @@ fn start() -> Option<(WifiController<'static>, [u8; 6])> {
     Some((w, station_mac()))
 }
 
+/// #770 (owner-approved): the TX power limit in 0.25 dBm units, 80 = 20 dBm, the EU 2.4 GHz limit (the driver's
+/// default of 20 = 5 dBm left the join at auth expiry). Never raise it past 80 (country NL).
+const TX_POWER_MAX: i8 = 80;
+
 /// #637: power save NONE after every start (the default modem sleep adds RTT spikes of hundreds of ms), read back; and
 /// the TX power limit the driver holds, read back for the record (esp-radio sets it at start; unit 0.25 dBm).
 fn set_ps_none() -> (&'static str, i8) {
     use esp_wifi_sys_esp32c6::include::{
-        esp_wifi_get_max_tx_power, esp_wifi_get_ps, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_NONE,
+        esp_wifi_get_max_tx_power, esp_wifi_get_ps, esp_wifi_set_max_tx_power, esp_wifi_set_ps,
+        wifi_ps_type_t_WIFI_PS_NONE,
     };
     let mut ps = u32::MAX;
     let mut tx = 0i8;
     // SAFETY: the driver is started (WifiController::new starts it); each call reads or writes one caller-owned value.
     let ok = unsafe {
         esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) == 0
+            && esp_wifi_set_max_tx_power(TX_POWER_MAX) == 0
             && esp_wifi_get_ps(&mut ps) == 0
             && esp_wifi_get_max_tx_power(&mut tx) == 0
     };
