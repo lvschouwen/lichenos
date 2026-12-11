@@ -294,10 +294,11 @@ fn power_off_sync(srv: &mut Srv, asked_us: &mut u64) {
         return;
     }
     let ok = srv.sync_all();
+    // the line first: once the kernel hears "done" it stops this core
+    abi::write(if ok { "fs-svc: synced for power-off\n" } else { "fs-svc: power-off sync failed\n" });
     if ok {
         CLIENT.0.borrow_mut().shutdown(true);
     }
-    abi::write(if ok { "fs-svc: synced for power-off\n" } else { "fs-svc: power-off sync failed\n" });
 }
 
 /// A moment with no request waiting: one step of the volume's background work (the bench image times it).
