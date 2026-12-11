@@ -223,6 +223,8 @@ else
   # boot-time display text and shapes, platform init, the SHA-256 of the image table) is built for size. c6-link-bench
   # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. Prod and every other image keep opt-level s.
   zsize() { local p; for p in "$@"; do printf -- '--config profile.release.package.%s.opt-level="z" ' "$p"; done; }
+  # LICHEN_C6_MANIFEST (#734): the 64-byte file of `lichen-bench c6img manifest` for the C6 images this kernel's slot goes
+  # with; kernel/build.rs embeds it. Unset: the kernel carries none. It reaches cargo through the environment.
   kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
