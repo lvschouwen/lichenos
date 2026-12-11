@@ -121,6 +121,8 @@ fn run(step: Step, skipped: u8) -> bool {
 /// The sys-dev image wakes this long after it went down, so the bench can prove the sleep (the ROM names the reset) and
 /// gets its badge back. On battery the IP5306 has cut the 5 V long before (about 32 s). Prod never wakes.
 const DEV_WAKE_SECS: u32 = 60;
+/// After the dev wake: the watchdog's reset when that wake did not come.
+const DEV_BACKSTOP_MS: u32 = 90_000;
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn wake_secs() -> Option<u32> {
@@ -142,7 +144,13 @@ fn halt(end: End) -> ! {
     unsafe {
         let _ = hw::core1::stall(100_000);
     }
-    hw::rwdt::off();
+    // sys-dev keeps the watchdog running through the sleep: if the wake fails, it brings the badge back with the PMU's
+    // and the LP timer's state still there (`sleep::take_trace`)
+    if end == End::Sleep && cfg!(feature = "sys-dev") {
+        hw::rwdt::set_timeout(DEV_BACKSTOP_MS);
+    } else {
+        hw::rwdt::off();
+    }
     if end == End::Sleep {
         hw::sleep::enter();
         kprintln!("kernel: power-off: sleep refused");
