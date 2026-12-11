@@ -72,6 +72,20 @@ fn main() {
         Err(_) => b"LSIT\x01\x00\x00\x00\x54\x00\x00\x00".to_vec(),
     };
     std::fs::write(out, table).unwrap();
+    // The C6 manifest of this kernel's slot (#734, boot-core `c6man`, 64 bytes): the file LICHEN_C6_MANIFEST names, or
+    // nothing (the manager then has no C6 image to hold the C6 to). A named file that is not one stops the build.
+    println!("cargo:rerun-if-env-changed=LICHEN_C6_MANIFEST");
+    let manifest = match std::env::var("LICHEN_C6_MANIFEST") {
+        Ok(p) if !p.is_empty() => {
+            println!("cargo:rerun-if-changed={p}");
+            let m = std::fs::read(&p).unwrap_or_else(|e| panic!("LICHEN_C6_MANIFEST {p}: {e}"));
+            assert!(m.len() == 64 && m.starts_with(b"LC6M"), "LICHEN_C6_MANIFEST {p}: not a 64-byte C6 manifest");
+            m
+        }
+        _ => Vec::new(),
+    };
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("c6-manifest.bin"), manifest).unwrap();
     // Check builds embed the two harness apps, each linked for its platform's slots (v3/build.sh builds them first).
     // Without the variables (a plain cargo call, e.g. the gate's esp32p4 clippy) the images build.sh wrote are used.
     // The #618 process-stage apps run on the P4 only, so only that build needs them.

@@ -16,6 +16,11 @@ use crate::kcheck;
 use crate::platform::hw;
 use lichen_kcore::check::Verdict::{Fail, Pass};
 
+/// The C6 manifest this kernel's slot carries (#734): 64 bytes inside the kernel image, so the stage's SHA-256 covers
+/// it, or empty for a build made without one.
+#[allow(dead_code)] // until the C6 manager reads it
+pub const MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/c6-manifest.bin"));
+
 #[cfg(feature = "c6-dev")]
 mod bench;
 #[cfg(feature = "c6-dev")]
