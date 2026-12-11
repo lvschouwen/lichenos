@@ -95,6 +95,13 @@ check 0 "row id shape after --log" 726 run PORT k.bin --log irq.sweep; has "--lo
 check 3 "row id shape outside, escaping" 726 load-ram PORT "$esc/x.y"; has outside
 check 0 "second value after a row id is a path" 726 load-ram PORT --require irq.sweep low.load "$tmp/under.bin"; has "irq.sweep $tmp/low.load"
 check 0 "flag between --require and id" 726 load-ram PORT --require --log irq.sweep "$tmp/under.bin"; has "--log $tmp/irq.sweep"
+# #850: a dotted settings key or a storage path after --send is a console word, handed over as given; nothing else is
+check 0 "--send setting key" 726 run PORT --reset-only --send "setting get display.brightness"
+has "--send setting get display.brightness"
+check 0 "--send storage path" 726 run PORT --reset-only --send "fs sum /sys/a.bin"; has "--send fs sum /sys/a.bin"
+check 3 "--send other path" 726 run PORT --reset-only --send /etc/x.y; has outside
+check 0 "--send setting with a slash is a path" 726 run PORT --send "setting get a/b"; has "--send $tmp/setting get a/b"
+check 0 "setting words without --send are paths" 726 run PORT --log "setting get a.b"; has "--log $tmp/setting get a.b"
 check 3 "load-ram image past the bound" 726 load-ram PORT "$tmp/over.bin"; has "outside the loaded window"
 check 0 "load-ram image under the bound" 726 load-ram PORT "$tmp/under.bin" --timeout 5; has "ARGS load-ram"
 check 0 "other verbs skip the load-ram check" 726 run PORT "$tmp/over.bin"

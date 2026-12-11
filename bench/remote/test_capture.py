@@ -424,6 +424,35 @@ class SendTests(unittest.TestCase):
                                    boot=(b"lichen-v3 abc platform p\n",))
         self.assertEqual(port.written, b"ver\r\n")
 
+    def test_dotted_setting_and_clock_words_are_sent_and_answered_850(self):
+        words = ["setting set display.brightness 30 caps=0x4", "time set 1800000000 manual caps=200", "time get"]
+        for w in words:
+            self.assertTrue(capture.word_ok(w), w)
+        for w in ("setting set a.b c;d", "setting set a.b c caps=zz", "setting set /a b", "time get caps=",
+                  "ver caps=1"):
+            self.assertFalse(capture.word_ok(w), w)
+        port, out = self.run_sends(words, {
+            words[0]: b"setting set key=display.brightness caps=0x4 ok\n",
+            words[1]: b"time set state=Estimated utc_s=1800000000\n",
+            words[2]: b"time err errno=-1\n"})
+        self.assertEqual(port.written, "".join(w + "\r\n" for w in words).encode())
+        for want in ("--- reply %s ok" % words[0], "--- reply %s ok" % words[1], "--- reply time get err"):
+            self.assertIn(want, out)
+
+    def test_a_slow_booting_sysdev_kernel_is_not_sent_to_before_its_announce_850(self):
+        clock = Clock()
+        port = PortRecorder({"key enter": b"key ok n=2\n"})
+        s = capture.Sender(port, ["key enter"], 2, bytearray().extend, clock)
+        s.step(b"lichen-v3 abc platform p\n")
+        for _ in range(40):  # 4 s: past the old 3 s grace, the console not yet announced
+            clock.t += 0.1
+            s.step(b"")
+        self.assertEqual(port.written, b"")
+        for c in (b"sysdev: dev console follows\n", b"kernel ready\n", b"sysdev: console ready\n",
+                  b"sysdev: focus ready\n"):
+            s.step(c)
+        self.assertEqual(port.written, b"key enter\r\n")
+
     def test_a_sysdev_kernel_is_sent_to_only_once_its_console_serves(self):
         # #844: 'kernel ready' comes before the console reads the UART; a word written then is lost
         clock = Clock()

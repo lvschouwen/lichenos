@@ -77,13 +77,23 @@ UPLOAD = os.path.expanduser("~/badge/v3/upload.bin")
 UPLOAD_MAX = 512 * 1024  # the kernel's staging block (remote.rs UPLOAD_MAX)
 UPLOAD_CHUNK = 66  # kcore fscmd DATA_MAX: a full data line is the console's 96 bytes
 UPLOAD_LINE = re.compile(r"fs (abort|put [0-9]{1,7} /[a-z0-9._/-]+|data [A-Za-z0-9+/]{2,88}={0,2}|commit [0-9a-f]{64})")
+# The settings words and the clock words with caps (#850, remote.rs setting_word_ok and time_caps_ok: keep equal): keys
+# are dotted and caps carry '=', which WORD does not allow. The console line is at most 96 bytes (kcore LINE_MAX).
+SETTING_WORD = re.compile(r"(?=.{1,96}$)setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})"
+                          r"( caps=0x[0-9a-fA-F]{1,8})?")
+TIME_CAPS_WORD = re.compile(r"time (get|set [0-9]{1,10} (manual|net|netauth)) caps=(0x)?[0-9a-fA-F]{1,8}")
 # a storage word's own deadline, whatever the reply timeout (remote.rs fs_secs)
 FS_SECS = 600
 
 
 def word_ok(w):
-    """A console word that may be sent: the storage words by their grammar, every other by WORD."""
-    if w.split(" ", 1)[0] != "fs":
+    """A console word that may be sent: storage, settings and caps words by their grammar, every other by WORD."""
+    first = w.split(" ", 1)[0]
+    if first == "setting":
+        return SETTING_WORD.fullmatch(w) is not None
+    if first == "time" and "=" in w:
+        return TIME_CAPS_WORD.fullmatch(w) is not None
+    if first != "fs":
         return WORD.fullmatch(w) is not None
     m = FS_WORD.fullmatch(w)
     if m is None:
@@ -138,8 +148,9 @@ def pace_ok(w):
 def is_pace(w):
     return w.partition(" ")[0] in ("wait", "until")
 
-# no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it)
-SEND_GRACE_S = 3.0
+# no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it). Longer than a full boot:
+# a sys-dev kernel announces its console only about 3.6 s after the banner, and until then it looks like any other (#850)
+SEND_GRACE_S = 10.0
 # #844: a sys-dev kernel prints this before 'kernel ready' and the second line once its console reads the UART, which is
 # after 'kernel ready': the first word waits for it (a word sent earlier is lost and the retry races the next boot)
 SYSDEV_ANNOUNCE = b"sysdev: dev console follows"
@@ -189,15 +200,15 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "fs"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
 # line `svckill service=...`; `c6link ev=...` events and every other line are not a reply. An `err` token ends it as err.
-# The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
+# The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`, `time` `time ...`,
 # and a word the console cannot parse `err reason=<x>`.
-LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "fs"}
-SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting "}
+LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
+SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
