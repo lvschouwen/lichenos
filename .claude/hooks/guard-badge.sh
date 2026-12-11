@@ -83,7 +83,7 @@ if [ -n "$agent_id" ]; then
     while [[ $wcmd =~ $timere ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #836 (owner 12-11: the bench owner may format the development badge's card): the sys-dev storage words; never on
     # air, compiled out of prod. Whole quoted value only; capture.py and remote.rs own the path rules
-    fsre=' --send "fs (check( deep)?|abort|format (blank|foreign|corrupt|ok)|(sum|upload) (/[a-z0-9._-]+)+)" '
+    fsre=' --send "fs (check( deep)?|abort|(format|wipe) (blank|foreign|corrupt)|format ok|(sum|upload) (/[a-z0-9._-]+)+)" '
     while [[ $wcmd =~ $fsre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air

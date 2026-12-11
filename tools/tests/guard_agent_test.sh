@@ -241,6 +241,8 @@ expect deny "$W $slot/k.bin --send \"time get\""
 # #836: the sys-dev storage words, whole quoted value only
 expect pass "$B 836 load-ram PORT $slot/k.bin --send \"fs check deep\" --send \"fs format foreign\" --send \"fs abort\""
 expect pass "$B 836 load-ram PORT $slot/k.bin --send \"fs sum /apps/hello/app.elf\" --send \"fs upload /data/x/f_1\""
+expect pass "$B 836 load-ram PORT $slot/k.bin --send \"fs wipe foreign\" --send \"fs format ok\""
+expect deny "$B 836 load-ram PORT $slot/k.bin --send \"fs wipe ok\""
 expect deny "$B 836 load-ram PORT $slot/k.bin --send \"fs format all\""
 expect deny "$B 836 load-ram PORT $slot/k.bin --send \"fs sum /a;ver\""
 expect deny "$B 836 load-ram PORT $slot/k.bin --send \"fs check; ver\""
