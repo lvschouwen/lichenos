@@ -49,6 +49,7 @@ pub mod launch;
 pub mod life;
 pub mod logsafe;
 pub mod mailbox;
+pub mod netlinksvc;
 pub mod nor;
 pub mod objects;
 pub mod p4up;

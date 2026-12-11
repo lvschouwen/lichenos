@@ -13,6 +13,7 @@ pub mod fs;
 pub mod gfx;
 pub mod input;
 pub mod net;
+pub mod netlink;
 pub mod proc;
 pub mod rng;
 pub mod system;
@@ -38,6 +39,9 @@ pub mod id {
     /// The net system process (#770): TCP and UDP sockets and DNS over IPv4 and IPv6 (`svc::net`, SDK `net`). Ops need
     /// `cap::NET` (`manifest::op_needs`); incoming sockets also `cap::NET_LISTEN`.
     pub const NET: u16 = 11;
+    /// The kernel's Ethernet frame side (link channel 7), served to the net system process only (#770): no app manifest can
+    /// name it. (12 is the audio service.)
+    pub const NETLINK: u16 = 13;
     /// Bench-only (#782): the service id of the `rogue-svc` stand-in, outside every real role so that #630's fs, gfx or
     /// net can never collide with it. It has no protocol (no `versions` entry) and no `services` manifest bit, so no
     /// client can connect to it; the table, not a manifest, is what binds it. Never use it in a prod table.
@@ -59,6 +63,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::ENTROPY => Some((entropy::VERSION_MIN, entropy::VERSION)),
         id::RNG => Some((rng::VERSION_MIN, rng::VERSION)),
         id::NET => Some((net::VERSION_MIN, net::VERSION)),
+        id::NETLINK => Some((netlink::VERSION_MIN, netlink::VERSION)),
         _ => None,
     }
 }
@@ -119,7 +124,8 @@ mod tests {
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
         assert_eq!(versions(0), None);
-        assert_eq!(versions(12), None);
+        assert_eq!(versions(12), None, "audio's");
+        assert_eq!(versions(14), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }
