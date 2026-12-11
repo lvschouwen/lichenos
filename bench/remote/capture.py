@@ -772,7 +772,33 @@ def wait_out_c6_write(ser, sender, mirror):
         sender.step(chunk)
 
 
-def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=None, sender=None):
+class BaudFallback:
+    """A load-ram capture reads at the download rate; a reset during it (the watchdog) boots the ROM, the stage and the flash
+    kernel at the console rate, which reads as garbage at the faster one (#739, #745). `feed` returns the rate to switch to
+    once, when a window of the last bytes is mostly not text; the capture then keeps reading at it."""
+
+    WINDOW = 64
+    MIN_BYTES = 32
+    GARBAGE = 0.4
+
+    def __init__(self, current, console):
+        self.current, self.console = current, console
+        self.tail = b""
+
+    def feed(self, chunk):
+        if self.current == self.console:
+            return None
+        self.tail = (self.tail + chunk)[-self.WINDOW :]
+        if len(self.tail) < self.MIN_BYTES:
+            return None
+        bad = sum(1 for b in self.tail if not (b in (9, 10, 13) or 32 <= b < 127))
+        if bad / len(self.tail) < self.GARBAGE:
+            return None
+        self.current, self.tail = self.console, b""
+        return self.console
+
+
+def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=None, sender=None, fallback=None):
     """Read the UART; returns the exit code. No exit but the sender's own while a c6 write waits (#732)."""
     buf = bytearray()
     start = time.monotonic()
@@ -796,6 +822,14 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
         if gone and not writing():
             return 6
         chunk = ser.read(max(1, ser.in_waiting))
+        if chunk and fallback is not None and (rate := fallback.feed(chunk)):
+            ser.baudrate = rate
+            note = f"capture: garbled bytes: a reset, the boot prints at {rate} baud, reading at it now"
+            say("\n" + note)
+            if mirror:
+                mirror.marker(note)
+            ser.reset_input_buffer()
+            continue
         if chunk:
             buf += chunk
             seen_ready = times.ready is not None
@@ -873,7 +907,8 @@ def main() -> int:
                 mirror.feed(b)
 
         sender = Sender(ser, words, reply_secs, out) if words else None
-        rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller, sender)
+        fallback = BaudFallback(baud, console_baud) if mode == "load-ram" else None
+        rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller, sender, fallback)
         emit(("\n" + times.line() + "\n").encode())
         if mirror:
             mirror.feed(("\n" + times.line() + "\n").encode())

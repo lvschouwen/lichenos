@@ -1195,5 +1195,52 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(reply.feed("fs sum err errno=-2 "), "err")
 
 
+
+class BaudFallbackTests(unittest.TestCase):
+    """#739, #745: after a reset the boot prints at the console rate and reads as garbage at the download rate."""
+
+    GARBLE = bytes([0xF8, 0x00, 0x9E, 0xE0, 0x1C, 0x80, 0xFE, 0x06] * 8)
+
+    def test_clean_text_never_switches(self):
+        f = capture.BaudFallback(460800, 115200)
+        for _ in range(20):
+            self.assertIsNone(f.feed(b"[   1.000000] kernel ready\r\nfw: ok\n"))
+
+    def test_a_garbage_burst_switches_once_to_the_console_rate(self):
+        f = capture.BaudFallback(460800, 115200)
+        self.assertEqual(f.feed(self.GARBLE), 115200)
+        self.assertIsNone(f.feed(self.GARBLE))
+
+    def test_a_capture_already_at_the_console_rate_is_left_alone(self):
+        f = capture.BaudFallback(115200, 115200)
+        self.assertIsNone(f.feed(self.GARBLE))
+
+    def test_read_until_follows_the_boot_after_a_reset(self):
+        class Ser:
+            def __init__(self):
+                self.baudrate, self.in_waiting = 460800, 0
+                self.chunks = [b"[   1.0] END\n"[:0] + b"lichen-v3 x\n", self.__class__.G, b"boot: readable line\n"]
+                self.reset = 0
+
+            def read(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def reset_input_buffer(self):
+                self.reset += 1
+
+        Ser.G = BaudFallbackTests.GARBLE
+        ser = Ser()
+        f = capture.BaudFallback(460800, 115200)
+        out = io.BytesIO()
+        old = capture.emit
+        capture.emit = out.write
+        try:
+            capture.read_until(ser, 1, 5, True, 0, None, capture.Times(), None, None, f)
+        finally:
+            capture.emit = old
+        self.assertEqual(ser.baudrate, 115200)
+        self.assertIn(b"boot: readable line", out.getvalue())
+        self.assertNotIn(bytes([0xF8]), out.getvalue())
+
 if __name__ == "__main__":
     unittest.main()
