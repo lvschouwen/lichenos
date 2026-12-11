@@ -22,7 +22,10 @@ record but a corrupt one. It never switches slots on its own: a selected slot th
 too, and the P4 decides (P4 slot i pairs with C6 slot i). Each record carries a state, GOOD or TRIAL (final decision
 2026-12-11): the P4 selects a new pair's C6 slot as TRIAL and confirms it with a GOOD record only once the C6 shows the
 expected firmware identity, protocol compatibility and health, or undoes it with a GOOD record for the old slot; the
-stage boots a TRIAL slot like a GOOD one and only reports the state. Only the P4 writes C6 flash, through the ROM loader, slot
+stage boots a TRIAL slot like a GOOD one and only reports the state. Contract for every writer of a TRIAL record (the updater, #640): it
+also sets `good_pending` in the P4's C6 install record (`lichen_kcore::c6mgr::record`, sysdata `C6_INSTALL`), so the
+P4's C6 manager writes the GOOD record after the P4's own GOOD even when the boot gives it no UART ID line to see
+`sel=trial` in. Only the P4 writes C6 flash, through the ROM loader, slot
 data first and the selector last (the sector not in use, `c6sel::next_write`). The stage prints
 `sel <r0> <r1> -> <slot> <good|trial>` (`-` absent, `!` corrupt, `<slot>:<seq>`), the kernel
 `slot a|b (record n|no record, good|trial)` on its boot line, the ID line ends in `slot=a|b sel=good|trial`, and
