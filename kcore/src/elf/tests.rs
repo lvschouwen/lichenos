@@ -537,3 +537,38 @@ fn a_data_window_smaller_than_the_stack_reserve_refuses_instead_of_wrapping() {
     let mut out = std::vec![0u8; s.len];
     assert!(load(&f, &s, Origin::System, &mut out).is_err());
 }
+
+/// #634/#838: the admission of an installed image. What the kernel vouches for afterwards (the id) is what this checks.
+#[test]
+fn an_installed_image_is_admitted_only_as_its_own_id_at_an_sd_place() {
+    let mut out = std::vec![0u8; slot8().len];
+    let (place, app) = load_installed(HELLO, b"hello", &mut out).unwrap();
+    assert_eq!((place, app.grant.origin), (8, Origin::Sd));
+    assert_eq!(&out[..app.image_len], HELLO_BIN);
+    for other in [&b"hell"[..], b"hello2", b"settings", b""] {
+        assert_eq!(load_installed(HELLO, other, &mut out).map(|_| ()), Err(CardError::Name), "{other:?}");
+    }
+    // linked for a core app's place or a service's: no card app goes there
+    for i in [0, 3, 4, 7] {
+        let f = good(&link_slot(i).unwrap()).bytes();
+        assert_eq!(load_installed(&f, b"x", &mut out).map(|_| ()), Err(CardError::Place), "{i}");
+    }
+    let system = good(&system_slot(0).unwrap()).bytes();
+    assert_eq!(load_installed(&system, b"x", &mut out).map(|_| ()), Err(CardError::Place));
+    let group = good(&crate::life::link_group(8, 1).unwrap()).bytes();
+    assert_eq!(
+        load_installed(&group, b"x", &mut out).map(|_| ()),
+        Err(CardError::App(AppError::Image(LoadError::PlaceLen)))
+    );
+    assert_eq!(load_installed(b"not an elf", b"x", &mut out).map(|_| ()), Err(CardError::Place));
+}
+
+#[test]
+fn an_installed_image_never_gets_more_than_the_sd_ceiling() {
+    let s = slot8();
+    let f = good(&s).bytes();
+    let mut out = std::vec![0u8; s.len];
+    let name = load(&f, &s, Origin::Sd, &mut out).unwrap().manifest.name.as_bytes().to_vec();
+    let (_, app) = load_installed(&f, &name, &mut out).unwrap();
+    assert_eq!(app.grant.caps, cap::SPAWN, "POWER was asked for and is above the ceiling");
+}

@@ -625,8 +625,7 @@ impl core::fmt::Write for Text<'_> {
     }
 }
 
-/// An app from the card (#634): its ELF says which place it is linked for, it runs at SD origin whatever it says of
-/// itself, and its manifest must carry the id it is installed as.
+/// An app from the card (#634): admitted by `elf::load_installed`, the check a launch and an install share.
 #[inline(always)]
 fn cold_card(c: &mut ColdLoad) -> i32 {
     // SAFETY: as `cold_load`; `want` is the caller's id of `want_len` bytes.
@@ -637,15 +636,12 @@ fn cold_card(c: &mut ColdLoad) -> i32 {
             core::slice::from_raw_parts(c.want, c.want_len),
         )
     };
-    let place = elf::text_base(file).ok().and_then(elf::sd_place_of);
-    let Some((place, slot)) = place.and_then(|p| Some((p, lichen_kcore::life::link_slot(p)?))) else {
-        return COLD_PLACE;
+    let (place, app) = match elf::load_installed(file, want, out) {
+        Ok(a) => a,
+        Err(elf::CardError::Place) => return COLD_PLACE,
+        Err(elf::CardError::App(_)) => return COLD_ELF,
+        Err(elf::CardError::Name) => return COLD_MANIFEST,
     };
-    let Some(out) = out.get_mut(..slot.len) else { return COLD_PLACE };
-    let Ok(app) = elf::load(file, &slot, Origin::Sd, out) else { return COLD_ELF };
-    if app.manifest.name.as_bytes() != want {
-        return COLD_MANIFEST;
-    }
     (c.place, c.image_len) = (place, app.image_len);
     c.grant.write(app.grant);
     COLD_OK

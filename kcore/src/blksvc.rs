@@ -15,8 +15,9 @@
 //!   `Failed`, at most once per `RESET_MIN_MS` and `RESET_MAX` times per boot (the rev-630 L5 rate limit), so a dead card
 //!   costs the serve loop at most `FAULT_LIMIT` stalls per reset, a few resets a minute at worst.
 //! - **Storage jobs (#836):** the kernel cannot call a U-mode service, so fs asks here for what the kernel wants of it
-//!   (JOB, JOB_READ, JOB_DONE over `crate::ingress`). Only a kernel with a job source answers (`Host::jobs`); the rest
-//!   say ENOTSUP, and fs stops asking. The jobs touch no hardware here and say nothing about the medium (#831).
+//!   (JOB, JOB_READ, JOB_DONE over `crate::ingress`). A kernel with a job source answers (`Host::jobs`: every image
+//!   with the card, since a card app's image comes this way); one without says ENOTSUP, and fs stops asking. The jobs
+//!   touch no hardware here and say nothing about the medium (#831).
 //!   JOB_WRITE carries an app image back (#634), and WHOIS names the installed app behind a pid.
 //! - **No card is a state, not an error of the service:** INFO says `Absent`, transfers answer ENODEV, and the kernel's
 //!   own probe goes on retrying. Nothing here depends on a card being present, so the boot and GOOD never do either.

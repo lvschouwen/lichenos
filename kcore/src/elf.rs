@@ -392,5 +392,33 @@ pub fn load<'a>(f: &'a [u8], s: &Slot, origin: Origin, out: &mut [u8]) -> Result
     Ok(App { entry, heap, image_len: n, manifest: m, grant: crate::grant::Grant::of(&m, origin) })
 }
 
+/// Why an installed app's image is not started.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CardError {
+    /// Not an ELF linked for a place an app from the card may have.
+    Place,
+    /// The file is refused (`load`): its ELF, image header or manifest.
+    App(AppError),
+    /// The manifest names another app than the one it is installed as.
+    Name,
+}
+
+/// Admits the image installed as `id` (#634): the one check a launch and an install both make. The ELF says which
+/// place it is linked for, which must be an SD place of one 64 KiB block each of text and data; it is loaded at SD
+/// origin whatever it says of itself; and its manifest must name `id`, which is the identity the kernel then vouches for
+/// (#838). The flat image goes into `out`; returns the place and the app.
+// inline(always): the kernel's one caller is cold code, and out of line this would be in the loaded image
+#[inline(always)]
+pub fn load_installed<'a>(f: &'a [u8], id: &[u8], out: &mut [u8]) -> Result<(usize, App<'a>), CardError> {
+    let place = text_base(f).ok().and_then(sd_place_of).ok_or(CardError::Place)?;
+    let slot = crate::life::link_slot(place).ok_or(CardError::Place)?;
+    let out = out.get_mut(..slot.len).ok_or(CardError::App(AppError::Elf(ElfError::Dest)))?;
+    let app = load(f, &slot, Origin::Sd, out).map_err(CardError::App)?;
+    if app.manifest.name.as_bytes() != id {
+        return Err(CardError::Name);
+    }
+    Ok((place, app))
+}
+
 #[cfg(test)]
 mod tests;

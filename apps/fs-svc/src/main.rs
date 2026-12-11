@@ -8,8 +8,9 @@
 //! - It starts and stays up with no card, a bad card or no block service at all: it answers ENODEV or EIO per request.
 //!   Nothing here exits on a card's account, so the health window (#783) sees a running service whatever the card does.
 //! - Clients are told apart by the kernel-attested IPC badge and `recv::SYSTEM`, never by anything in a message.
-//! - Between requests it asks the kernel for a storage job (#836: format, check, upload); a kernel with no job source
-//!   (prod today) says so once and is not asked again.
+//! - Between requests it asks the kernel for a storage job, every `JOB_POLL_US`: an app image to send (#634), and in
+//!   a dev image the console's format, check and upload (#836). The kernel cannot call a service, so this poll is how it
+//!   reaches fs; a kernel with no job source says ENOTSUP once and is not asked again.
 #![no_std]
 #![no_main]
 
