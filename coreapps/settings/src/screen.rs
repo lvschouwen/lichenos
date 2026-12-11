@@ -36,6 +36,7 @@ pub fn change_failure(e: ChangeError) -> Line {
         ChangeError::Store(StoreError::Denied) => "Could not save: Settings is not allowed to change this.",
         ChangeError::Store(StoreError::ReadOnly) => "This one is set by the radio, not here.",
         ChangeError::Store(StoreError::Full) => "Could not save: the settings store is full.",
+        ChangeError::Store(StoreError::Busy) => "Too many changes at once: wait a few seconds.",
         ChangeError::Store(StoreError::NotSet) | ChangeError::NotApplied => "Could not save: the change did not stick.",
     });
     l

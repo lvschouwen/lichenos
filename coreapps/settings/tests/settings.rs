@@ -172,6 +172,7 @@ fn the_system_store_maps_the_services_answers() {
                 error(&h, lichen_sdk::abi::err::EROFS)
             }
             system::Request::SettingSet { key: "audio.volume", .. } => error(&h, lichen_sdk::abi::err::EPERM),
+            system::Request::SettingSet { key: "input.kbd_backlight", .. } => error(&h, lichen_sdk::abi::err::EAGAIN),
             system::Request::SettingSet { key, value } => {
                 held.retain(|(k, _)| k != key);
                 held.push((key.to_string(), value.to_vec()));
@@ -186,6 +187,8 @@ fn the_system_store_maps_the_services_answers() {
     s.reload();
     assert_eq!(s.value(BRIGHTNESS), 70);
     assert_eq!(s.change(2, Dir::Up, false), Err(ChangeError::Store(StoreError::Denied)), "no capability");
+    assert_eq!(s.change(3, Dir::Up, false), Err(ChangeError::Store(StoreError::Busy)), "the rate limit");
+    assert!(s.available(), "a refused change is not a missing store");
     assert_eq!(get(s.store(), "radio.wifi"), None);
     assert_eq!(s.store().set("radio.wifi", b"1"), Err(StoreError::ReadOnly));
 }

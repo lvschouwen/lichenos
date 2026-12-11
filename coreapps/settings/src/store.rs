@@ -15,6 +15,8 @@ pub enum StoreError {
     ReadOnly,
     /// The store is full.
     Full,
+    /// Too many changes in a short time: the same one works in a moment.
+    Busy,
     /// No service, no answer, or an answer that makes no sense.
     Unavailable,
 }
@@ -26,6 +28,7 @@ impl From<Error> for StoreError {
             err::EPERM => StoreError::Denied,
             err::EROFS => StoreError::ReadOnly,
             err::ENOSPC => StoreError::Full,
+            err::EAGAIN => StoreError::Busy,
             _ => StoreError::Unavailable,
         }
     }
