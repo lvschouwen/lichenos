@@ -191,5 +191,5 @@ fn protocol_errors_and_closing() {
     call(&mut s, &NET, &Request::TxPart { total: 500, offset: 0, data: &[0; 200] }).unwrap();
     s.closed(id::NETLINK, &NET);
     assert_eq!(call(&mut s, &NET, &Request::TxPart { total: 500, offset: 200, data: &[0; 200] }), Err(err::EINVAL));
-    assert!(lichen_abi::manifest::SD_SERVICES & (1 << id::NETLINK) == 0, "no SD app can name the frame link");
+    const { assert!(lichen_abi::manifest::SD_SERVICES & (1 << id::NETLINK) == 0, "no SD app can name the frame link") };
 }

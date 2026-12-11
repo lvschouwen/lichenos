@@ -72,7 +72,7 @@ impl Request<'_> {
 /// The part lies inside a legal frame and is not empty.
 fn part_ok(total: u16, offset: u16, len: usize) -> WireResult<()> {
     let (t, o) = (usize::from(total), usize::from(offset));
-    if (FRAME_MIN..=FRAME_MAX).contains(&t) && len >= 1 && len <= CHUNK && o + len <= t {
+    if (FRAME_MIN..=FRAME_MAX).contains(&t) && (1..=CHUNK).contains(&len) && o + len <= t {
         Ok(())
     } else {
         Err(WireError::BadValue)
