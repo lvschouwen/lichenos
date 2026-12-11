@@ -147,7 +147,7 @@ fn prepare_placed(
     svc: bool,
 ) -> Result<Prepared, StartError> {
     let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
-    let block = heap::block_len(grant.limits.heap_max).map_err(|_| StartError::Heap)?;
+    let block = heap::block_len_for(grant.limits.heap_max, svc).map_err(|_| StartError::Heap)?;
     if !heap::sd_fits(grant.limits.heap_max, grant.origin) {
         return Err(StartError::HeapBudget);
     }
@@ -157,7 +157,7 @@ fn prepare_placed(
     let viewed = (|| {
         // the heap block first: a start it refuses (`Dirty`, its range waits for the scrub) takes nothing else
         let heaped = match block {
-            Some(len) => Some(heap_block(i, len, &grant)?),
+            Some(len) => Some(heap_block(i, len, &grant, svc)?),
             None => None,
         };
         let (hx, _) = psram::alloc_at(i, blocks[0].0, blocks[0].1, blocks[0].2)?;
@@ -193,13 +193,20 @@ fn prepare_placed(
 /// Process `i`'s heap block of `len` bytes for `grant` (#750): first-fit in its origin's half of the band (#755: an SD
 /// app that finds no room there is refused `HeapBudget`), zeroing at most one chunk now (`Dirty` otherwise, #750 L3:
 /// retry the start). On an error the caller's reap frees it.
-fn heap_block(i: usize, len: usize, grant: &Grant) -> Result<(lichen_kcore::palloc::Handle, Heap), StartError> {
+fn heap_block(
+    i: usize,
+    len: usize,
+    grant: &Grant,
+    svc: bool,
+) -> Result<(lichen_kcore::palloc::Handle, Heap), StartError> {
     let (req, within) = (grant.limits.heap_max as usize, heap::band(grant.origin));
     let (hh, b) = match psram::alloc_scrubbed(i, Kind::Data, req, Purpose::AppHeap, Life::Process, within) {
         Err(Error::NoSpace) if grant.origin == lichen_abi::manifest::Origin::Sd => return Err(StartError::HeapBudget),
         r => r?,
     };
-    if b.len != len || !heap::in_band(b.off, b.len, grant.origin) {
+    if b.len != len
+        || !heap::in_band_min(b.off, b.len, grant.origin, if svc { heap::SVC_BLOCK_MIN } else { heap::BLOCK_MIN })
+    {
         return Err(StartError::Heap);
     }
     // the U range is the block's cached alias, the region its grant (and so the view) carries (`palloc::u_region`)

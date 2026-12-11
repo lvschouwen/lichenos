@@ -21,7 +21,9 @@
 //! - **Freed with the process:** the block belongs to the process's palloc owner, so the reap's `release_owner` frees
 //!   and zeroes it on every end (exit, fault, kill, a refused start) with the text and data blocks.
 use crate::palloc::{CACHED_BASE, DATA_LINK, GUARD, PAGE, PSRAM_BYTES};
-use lichen_abi::manifest::{heap_block, Origin, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_HEAP_MAX, SD_LIMITS};
+use lichen_abi::manifest::{
+    heap_block, service_heap_block, Origin, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_HEAP_MAX, SD_LIMITS, SVC_HEAP_BLOCK_MIN,
+};
 use lichen_abi::{err, Errno};
 
 /// The heap a process gets without a grant above it: in place.
@@ -70,11 +72,34 @@ pub const fn block_len(heap_max: u32) -> Result<Option<usize>, Errno> {
     }
 }
 
+/// The smallest block of a system service (#770).
+pub const SVC_BLOCK_MIN: usize = SVC_HEAP_BLOCK_MIN as usize;
+const _: () = assert!(SVC_BLOCK_MIN.is_power_of_two() && SVC_BLOCK_MIN >= PAGE && BAND.is_multiple_of(SVC_BLOCK_MIN));
+
+/// The heap block a start needs, for a system *service* (`svc`) or any other process: a service's grant from
+/// `SVC_BLOCK_MIN` up gets a block of the service class (`manifest::service_heap_block`), everything else is
+/// `block_len`. Services reach the same PMP budget as an app with a block: text, data and the heap are three entries.
+pub const fn block_len_for(heap_max: u32, svc: bool) -> Result<Option<usize>, Errno> {
+    if svc && heap_max >= SVC_HEAP_BLOCK_MIN {
+        return match service_heap_block(heap_max) {
+            Some(len) => Ok(Some(len as usize)),
+            None => Err(err::EINVAL),
+        };
+    }
+    block_len(heap_max)
+}
+
 /// Is a heap block at physical `off` of `len` bytes where a heap block of `origin` belongs (its half of the band)? The
 /// reaper refuses one that is not.
 pub const fn in_band(off: usize, len: usize, origin: Origin) -> bool {
+    in_band_min(off, len, origin, BLOCK_MIN)
+}
+
+/// `in_band` for a block class whose smallest block is `min` (`BLOCK_MIN` for apps, `SVC_BLOCK_MIN` for services). A
+/// service block below `BLOCK_MIN` is never in the SD half: services are system origin.
+pub const fn in_band_min(off: usize, len: usize, origin: Origin, min: usize) -> bool {
     let (lo, hi) = band(origin);
-    off >= lo && len >= BLOCK_MIN && off.is_multiple_of(len) && len <= hi && off <= hi - len
+    off >= lo && len >= min && off.is_multiple_of(len) && len <= hi && off <= hi - len
 }
 
 /// The cached-alias U address of the physical heap block at `off` (`palloc::u_region`'s base).
@@ -166,6 +191,56 @@ mod tests {
         assert_eq!(block_len(HEAP_GRANT_MAX), Ok(Some(8 << 20)));
         assert_eq!(block_len(HEAP_GRANT_MAX + 1), Err(err::EINVAL), "over the kernel cap");
         assert_eq!(block_len(u32::MAX), Err(err::EINVAL));
+    }
+
+    #[test]
+    fn a_service_grant_from_64_kib_gets_a_block_of_its_class() {
+        assert_eq!(block_len_for(0, true), Ok(None), "a service without a grant stays in place");
+        assert_eq!(block_len_for(SVC_HEAP_BLOCK_MIN - 1, true), Ok(None));
+        assert_eq!(block_len_for(SVC_HEAP_BLOCK_MIN, true), Ok(Some(64 << 10)));
+        assert_eq!(block_len_for(200 << 10, true), Ok(Some(256 << 10)));
+        assert_eq!(block_len_for(512 << 10, true), Ok(Some(512 << 10)));
+        assert_eq!(block_len_for(HEAP_GRANT_MAX + 1, true), Err(err::EINVAL));
+        // a core app with the same grant keeps its in-place heap (home-app asks 256 KiB), and big grants are alike
+        assert_eq!(block_len_for(256 << 10, false), Ok(None));
+        assert_eq!(block_len_for(3 << 20, true), block_len(3 << 20));
+    }
+
+    #[test]
+    fn service_blocks_are_aligned_in_the_system_half_and_never_overlap() {
+        let mut a = palloc();
+        // net-like (256 KiB), a second 64 KiB service, a 512 KiB one: each at its own alignment, all in SYS_BAND
+        let mut seen: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+        for (owner, grant) in [(8usize, 256u32 << 10), (9, 64 << 10), (10, 512 << 10), (11, 200 << 10)] {
+            a.set_quota(owner, 1 << 20).unwrap();
+            let b = heap_in(&mut a, owner, grant, Origin::System).unwrap();
+            assert_eq!(Some(b.len), block_len_for(grant, true).unwrap());
+            assert!(in_band_min(b.off, b.len, Origin::System, SVC_BLOCK_MIN), "{b:?}");
+            assert!(!in_band(b.off, b.len, Origin::System), "below an app block, so only the service class accepts it");
+            assert!(b.off >= BAND, "never under the link windows");
+            assert!(seen.iter().all(|&(o, l)| b.off + b.len <= o || o + l <= b.off), "{b:?} overlaps {seen:?}");
+            seen.push((b.off, b.len));
+        }
+        for owner in 8..12 {
+            end(&mut a, owner);
+        }
+        assert_eq!(a.usage(8), 0);
+    }
+
+    /// PMP: a service's view with a block is text + data + heap = 3 entries, leaving 5 of 8 (net uses four SHM windows).
+    #[test]
+    fn a_service_view_with_a_block_leaves_room_for_four_shm_windows() {
+        let mut a = palloc();
+        let s = link_slot(8).unwrap();
+        a.set_quota(8, QUOTA + (256 << 10)).unwrap();
+        a.alloc_at(8, Kind::Exec, s.text - CACHED_BASE, s.len, &mut Zero).unwrap();
+        a.alloc_at(8, Kind::Data, s.data - CACHED_BASE, s.len, &mut Zero).unwrap();
+        heap_in(&mut a, 8, 256 << 10, Origin::System).unwrap();
+        let regions: std::vec::Vec<_> = a.blocks().filter(|b| b.owner == 8).map(|b| u_region(&b)).collect();
+        assert_eq!(regions.len(), 3);
+        let p = crate::pmp::plan(&regions, 128).unwrap();
+        assert_eq!(p.used(), 3);
+        assert!(p.used() + 4 <= 8, "four shm windows still fit");
     }
 
     #[test]

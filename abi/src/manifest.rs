@@ -195,6 +195,21 @@ pub const fn heap_block(heap_max: u32) -> Option<u32> {
     Some(if len < HEAP_BLOCK_MIN { HEAP_BLOCK_MIN } else { len })
 }
 
+/// The smallest heap block of a system *service* (#770): below it the heap stays in the service's own (small) data place.
+/// A service whose scalable memory (socket buffers, frame rings) does not fit its fixed place asks for a grant of
+/// `SVC_HEAP_BLOCK_MIN` or more and gets a block of its own: a power of two, one NAPOT PMP entry, placed first-fit in the
+/// system half of the heap band. Apps keep `HEAP_BLOCK_MIN`; the band and the cap are the same.
+pub const SVC_HEAP_BLOCK_MIN: u32 = 64 << 10;
+
+/// The heap block of a system service's grant (#770): None below `SVC_HEAP_BLOCK_MIN` (in place) or over
+/// `HEAP_GRANT_MAX`; otherwise the grant rounded up to a power of two, at least `SVC_HEAP_BLOCK_MIN`.
+pub const fn service_heap_block(heap_max: u32) -> Option<u32> {
+    if heap_max < SVC_HEAP_BLOCK_MIN || heap_max > HEAP_GRANT_MAX {
+        return None;
+    }
+    Some(heap_max.next_power_of_two())
+}
+
 /// The quotas an app gets: what it asks for, cut to its origin's ceiling (System has none beyond the manifest's
 /// own validation); heap_max is the manifest's own for both (#750, O5: a grant, at most `HEAP_GRANT_MAX` by
 /// validation). For heap_max and shm_max, 0 means none. Quotas MUST come only from here and `spawn_limits`, never
@@ -400,6 +415,13 @@ mod tests {
         assert_eq!(heap_block(3 << 20), Some(4 << 20));
         assert_eq!(heap_block(HEAP_GRANT_MAX), Some(HEAP_GRANT_MAX));
         assert_eq!(heap_block(HEAP_GRANT_MAX + 1), None);
+        // a system service's class starts lower (#770); apps and the in-place default are untouched
+        assert_eq!(service_heap_block(SVC_HEAP_BLOCK_MIN - 1), None);
+        assert_eq!(service_heap_block(SVC_HEAP_BLOCK_MIN), Some(64 << 10));
+        assert_eq!(service_heap_block(200 << 10), Some(256 << 10));
+        assert_eq!(service_heap_block(512 << 10), Some(512 << 10));
+        assert_eq!(service_heap_block(HEAP_GRANT_MAX), Some(HEAP_GRANT_MAX));
+        assert_eq!(service_heap_block(HEAP_GRANT_MAX + 1), None);
     }
 
     #[test]
