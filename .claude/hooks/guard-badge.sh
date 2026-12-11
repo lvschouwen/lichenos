@@ -77,6 +77,10 @@ if [ -n "$agent_id" ]; then
     while [[ $wcmd =~ $setre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     powre=' --send "power (off|reboot)" '
     while [[ $wcmd =~ $powre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #764 (main 12-11): the sys-dev clock words `time get` and `time set <unix> manual|net|netauth` (optional caps=<hex>);
+    # never on air, compiled out of prod. Whole quoted value only
+    timere=' --send "time (get|set [0-9]{1,10} (manual|net|netauth))( caps=(0x)?[0-9a-fA-F]{1,8})?" '
+    while [[ $wcmd =~ $timere ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'

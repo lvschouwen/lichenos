@@ -232,6 +232,12 @@ expect deny "$B 822 load-ram PORT $slot/k.bin --send \"setting set a b c d\""
 expect deny "$B 631 load-ram PORT $slot/k.bin --send \"power sleep\""
 expect deny "$B 631 load-ram PORT $slot/k.bin --send \"power off now\""
 expect deny "$W $slot/k.bin --send \"power off\""
+# #764 (main 12-11): the sys-dev clock words, whole quoted value only
+expect pass "$B 764 load-ram PORT $slot/k.bin --send \"time get\" --send \"time set 1797000000 manual\""
+expect pass "$B 764 load-ram PORT $slot/k.bin --send \"time set 1797000000 netauth caps=200\""
+expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time set now manual\""
+expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time get; ver\""
+expect deny "$W $slot/k.bin --send \"time get\""
 # #844: the sys-dev key injection words
 expect pass "$B 844 load-ram PORT $slot/k.bin --send \"key enter\" --send \"key esc down\" --send \"key k61 up\""
 expect pass "$B 844 run PORT --reset-only --send \"keys left left enter\" --send \"keys a b c d e f g h\""
