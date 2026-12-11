@@ -183,6 +183,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         // to instantiate first ends in the bare suffix (`<&u8 as Debug>::fmt`), and resident formatting uses it: it must stay resident.
         g.extend([
             ".text.*12lichen_kcore6updsig*",
+            // #875: the signature domain and the app package check call the same Ed25519 and are reached from cold code only
+            ".text.*12lichen_kcore9sigdomain*",
+            ".text.*12lichen_kcore6apppkg*",
             ".text.*15ed25519_compact[1-9]*",
             ".rodata.*15ed25519_compact[1-9]*",
         ]);
