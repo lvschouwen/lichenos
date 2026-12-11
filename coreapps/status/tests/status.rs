@@ -53,6 +53,7 @@ fn serve_system(os: &MockOs) {
                     cpu_mhz: 360,
                     psram_bytes: 32 << 20,
                     flash_bytes: 16 << 20,
+                    slot: 1,
                 }),
             ),
             system::Request::Health => reply(
@@ -65,6 +66,15 @@ fn serve_system(os: &MockOs) {
                     temp_mc: 42_500,
                     battery_mv: 3750,
                     storage_degraded: false,
+                }),
+            ),
+            system::Request::TimeGet => reply(
+                &h,
+                &system::Reply::Time(system::TimeInfo {
+                    state: system::ClockState::Estimated,
+                    source: system::TimeSource::Manual,
+                    utc_us: 1_796_997_780_000_000,
+                    uncertainty_us: 1_000_000,
                 }),
             ),
             system::Request::C6Status => {
@@ -96,7 +106,8 @@ fn the_sdk_platform_reads_what_answers_and_shows_the_rest_unavailable() {
     assert_eq!(find(&t, "Uptime"), "1 h 2 min");
     assert_eq!(find(&t, "CPU"), "360 MHz");
     assert_eq!(find(&t, "PSRAM free"), "20 of 32 MiB");
-    assert_eq!(find(&t, "Internal RAM free"), "not reported");
+    assert_eq!(find(&t, "Boot slot"), "B");
+    assert_eq!(find(&t, "Clock"), "2026-12-11 14:03 UTC");
     assert_eq!(find(&t, "Temperature"), "42.5 C");
     assert_eq!(find(&t, "Battery"), "50% (3750 mV)");
     assert_eq!(find(&t, "C6 radio chip"), "up, c6-1, 2 resets");

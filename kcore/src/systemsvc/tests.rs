@@ -53,7 +53,15 @@ impl<'a> Host for TestHost<'a> {
         &mut self.nor
     }
     fn sysinfo(&self) -> SysInfo<'static> {
-        SysInfo { build: "fw-test", abi: 2, uptime_us: 5, cpu_mhz: 360, psram_bytes: 32 << 20, flash_bytes: 16 << 20 }
+        SysInfo {
+            build: "fw-test",
+            abi: 2,
+            uptime_us: 5,
+            cpu_mhz: 360,
+            psram_bytes: 32 << 20,
+            flash_bytes: 16 << 20,
+            slot: 0,
+        }
     }
     fn health(&self) -> Health {
         Health {

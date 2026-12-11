@@ -174,7 +174,10 @@ pub struct TimeInfo {
     pub uncertainty_us: u64,
 }
 
-/// Wire: build (str), abi u32, uptime_us u64, cpu_mhz u16, psram_bytes u32, flash_bytes u32.
+/// `SysInfo::slot` of a boot without a slot (a RAM load).
+pub const NO_SLOT: u8 = 0xFF;
+
+/// Wire: build (str), abi u32, uptime_us u64, cpu_mhz u16, psram_bytes u32, flash_bytes u32, slot u8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysInfo<'a> {
     pub build: &'a str,
@@ -183,6 +186,8 @@ pub struct SysInfo<'a> {
     pub cpu_mhz: u16,
     pub psram_bytes: u32,
     pub flash_bytes: u32,
+    /// The kernel slot the badge booted: 0 = A, 1 = B, `NO_SLOT` without one.
+    pub slot: u8,
 }
 
 /// Wire: internal_free u32, psram_free u32, procs u16, faults u32, temp_mc i32, battery_mv u16, storage_degraded bool.
@@ -362,7 +367,8 @@ impl<'a> Reply<'a> {
                 w.u64(s.uptime_us)?;
                 w.u16(s.cpu_mhz)?;
                 w.u32(s.psram_bytes)?;
-                w.u32(s.flash_bytes)
+                w.u32(s.flash_bytes)?;
+                w.u8(s.slot)
             }
             Reply::Health(h) => {
                 w.u32(h.internal_free)?;
@@ -415,6 +421,7 @@ impl<'a> Reply<'a> {
                 cpu_mhz: r.u16()?,
                 psram_bytes: r.u32()?,
                 flash_bytes: r.u32()?,
+                slot: r.u8()?,
             }),
             op::HEALTH => Reply::Health(Health {
                 internal_free: r.u32()?,
@@ -499,6 +506,7 @@ mod tests {
                     cpu_mhz: 360,
                     psram_bytes: 32 << 20,
                     flash_bytes: 16 << 20,
+                    slot: 1,
                 }),
                 Reply::Health(Health {
                     internal_free: 100_000,

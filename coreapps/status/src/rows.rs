@@ -2,15 +2,16 @@
 use crate::platform::{Snapshot, Storage};
 use core::fmt::{self, Write};
 use lichen_home::home::Line;
-use lichen_sdk::system::{LinkState, RadioState, UpdateState, WifiState};
+use lichen_sdk::system::{LinkState, RadioState, UpdateState, WallTime, WifiState, NO_SLOT};
 
-pub const LABELS: [&str; 16] = [
+pub const LABELS: [&str; 17] = [
     "Build",
+    "Boot slot",
+    "Clock",
     "Uptime",
     "CPU",
     "Flash",
     "PSRAM free",
-    "Internal RAM free",
     "Apps running",
     "App faults",
     "Temperature",
@@ -40,6 +41,25 @@ fn free_mem(l: &mut Line, free: u32) -> fmt::Result {
     }
 }
 
+/// The year, month and day of a count of days since 1970-01-01 (the proleptic Gregorian calendar, by 400-year eras
+/// starting at 1 March so that the leap day ends a year).
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(month <= 2), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn clock(l: &mut Line, t: &WallTime) -> fmt::Result {
+    let Some(us) = t.utc_us() else { return l.write_str("not set") };
+    let s = us / 1_000_000;
+    let (y, m, d) = civil(s / 86_400);
+    write!(l, "{y}-{m:02}-{d:02} {:02}:{:02} UTC", s / 3600 % 24, s / 60 % 60)
+}
+
 pub fn uptime(l: &mut Line, us: u64) -> fmt::Result {
     let s = us / 1_000_000;
     let (d, h, m) = (s / 86_400, s / 3600 % 24, s / 60 % 60);
@@ -65,42 +85,47 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             None => l.write_str(NA),
         },
         1 => match &s.info {
-            Some(v) => uptime(l, v.uptime_us),
+            Some(v) if v.slot == NO_SLOT => l.write_str("none (loaded into RAM)"),
+            Some(v) => l.write_str(if v.slot == 0 { "A" } else { "B" }),
             None => l.write_str(NA),
         },
-        2 => match &s.info {
-            Some(v) => write!(l, "{} MHz", v.cpu_mhz),
+        2 => match &s.time {
+            Some(t) => clock(l, t),
             None => l.write_str(NA),
         },
         3 => match &s.info {
+            Some(v) => uptime(l, v.uptime_us),
+            None => l.write_str(NA),
+        },
+        4 => match &s.info {
+            Some(v) => write!(l, "{} MHz", v.cpu_mhz),
+            None => l.write_str(NA),
+        },
+        5 => match &s.info {
             Some(v) => mib(l, v.flash_bytes),
             None => l.write_str(NA),
         },
-        4 => match (&s.health, &s.info) {
+        6 => match (&s.health, &s.info) {
             (Some(h), Some(i)) if h.psram_free != 0 => {
                 write!(l, "{} of {} MiB", h.psram_free / (1 << 20), i.psram_bytes / (1 << 20))
             }
             (Some(h), _) => free_mem(l, h.psram_free),
             _ => l.write_str(NA),
         },
-        5 => match &s.health {
-            Some(h) => free_mem(l, h.internal_free),
-            None => l.write_str(NA),
-        },
-        6 => match &s.health {
+        7 => match &s.health {
             Some(h) => write!(l, "{}", h.procs),
             None => l.write_str(NA),
         },
-        7 => match &s.health {
+        8 => match &s.health {
             Some(h) => write!(l, "{}", h.faults),
             None => l.write_str(NA),
         },
-        8 => match &s.health {
+        9 => match &s.health {
             Some(h) if h.temp_mc != 0 => write!(l, "{}.{} C", h.temp_mc / 1000, (h.temp_mc.abs() % 1000) / 100),
             Some(_) => l.write_str("not reported"),
             None => l.write_str(NA),
         },
-        9 => match &s.health {
+        10 => match &s.health {
             Some(h) if h.battery_mv != 0 => {
                 let pct = lichen_home::platform::battery_percent(h.battery_mv).unwrap_or(0);
                 write!(l, "{pct}% ({} mV)", h.battery_mv)
@@ -108,29 +133,29 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(_) => l.write_str("not reported"),
             None => l.write_str(NA),
         },
-        10 => match &s.c6 {
+        11 => match &s.c6 {
             Some(c) => c6(l, c.state, c.fw.as_str(), c.resets),
             None => l.write_str(NA),
         },
-        11 => match &s.net {
+        12 => match &s.net {
             Some(n) => wifi(l, n.wifi, n.rssi, n.has_ip),
             None => l.write_str(NA),
         },
-        12 => match &s.radio {
+        13 => match &s.radio {
             Some(r) => lora(l, r.lora, r.freq_khz, r.airplane),
             None => l.write_str(NA),
         },
-        13 => match &s.update {
+        14 => match &s.update {
             Some(u) => update(l, u.state, u.progress, u.staged.as_str()),
             None => l.write_str(NA),
         },
-        14 => match s.storage {
+        15 => match s.storage {
             Some(Storage::Ready { capacity }) => write!(l, "ready, {} MiB", capacity >> 20),
             Some(Storage::Missing) => l.write_str("no card"),
             Some(Storage::Unreadable) => l.write_str("not readable"),
             None => l.write_str(NA),
         },
-        15 => match &s.health {
+        16 => match &s.health {
             // #831: fs failed for good after it reached the medium; GOOD did not wait for it
             Some(h) if h.storage_degraded => l.write_str("failed, the OS runs without storage"),
             Some(_) => l.write_str("ok"),
@@ -142,7 +167,7 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
 
 fn c6(l: &mut Line, st: LinkState, fw: &str, resets: u32) -> fmt::Result {
     l.write_str(match st {
-        LinkState::Off => "off",
+        LinkState::Off => "link off",
         LinkState::Booting => "starting",
         LinkState::Up => "up",
         LinkState::Fault => "fault",
@@ -191,5 +216,19 @@ fn update(l: &mut Line, st: UpdateState, pct: u8, staged: &str) -> fmt::Result {
         UpdateState::Staged => write!(l, "ready to install {staged}"),
         UpdateState::Applying => write!(l, "installing, {pct}%"),
         UpdateState::Failed => l.write_str("last update failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::civil;
+
+    #[test]
+    fn days_turn_into_dates_across_leap_years() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        assert_eq!(civil(19_783), (2024, 3, 1));
+        assert_eq!(civil(20_818), (2026, 12, 31));
+        assert_eq!(civil(20_819), (2027, 1, 1));
     }
 }

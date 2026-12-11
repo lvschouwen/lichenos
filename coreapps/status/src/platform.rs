@@ -1,6 +1,6 @@
 //! What Status reads, as one seam: a snapshot where every part is `None` when its service did not answer.
 use lichen_sdk::fs::Fs;
-use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, System, UpdateStatus};
+use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, System, UpdateStatus, WallTime};
 use lichen_sdk::Os;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct Snapshot {
     pub radio: Option<Radio>,
     pub update: Option<UpdateStatus>,
     pub storage: Option<Storage>,
+    pub time: Option<WallTime>,
 }
 
 pub trait Platform {
@@ -53,6 +54,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
             s.net = sys.net_status().ok();
             s.radio = sys.radio_status().ok();
             s.update = sys.update_status().ok();
+            s.time = sys.time().ok();
         }
         s.storage = self.fs.as_mut().and_then(|f| f.card().ok()).map(|c| match c {
             c if !c.present => Storage::Missing,

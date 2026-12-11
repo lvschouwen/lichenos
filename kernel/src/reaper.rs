@@ -656,7 +656,7 @@ pub fn settled() -> bool {
     book().settled()
 }
 
-/// Places whose process runs (started and not ended): the status screen's app count (#684 stage 6).
+/// Places whose process runs (started and not ended): the status screen's app count (#684 stage 6) and health's.
 #[cfg_attr(feature = "check", allow(dead_code))]
 pub fn running() -> usize {
     book().count(Phase::Running)

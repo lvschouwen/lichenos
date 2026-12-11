@@ -9,7 +9,7 @@ use crate::os::{Error, Os, Result, Sys};
 
 pub use crate::abi::svc::system::{
     ClockState, Health, Level, LinkState, Net, PowerOp, Radio, RadioState, TimeInfo, TimeSource, UpdateOp, UpdateState,
-    WifiState,
+    WifiState, NO_SLOT,
 };
 
 /// The wall clock (#764). UTC is `None` while the clock is unknown: uptime is never offered in its place.
@@ -67,6 +67,8 @@ pub struct Info {
     pub cpu_mhz: u16,
     pub psram_bytes: u32,
     pub flash_bytes: u32,
+    /// The kernel slot booted: 0 = A, 1 = B, `NO_SLOT` without one.
+    pub slot: u8,
 }
 
 /// The update state: what the Updater shows.
@@ -126,6 +128,7 @@ impl<O: Os> System<O> {
             cpu_mhz: i.cpu_mhz,
             psram_bytes: i.psram_bytes,
             flash_bytes: i.flash_bytes,
+            slot: i.slot,
         })
     }
     pub fn health(&mut self) -> Result<Health> {
@@ -304,6 +307,7 @@ mod tests {
                         cpu_mhz: 360,
                         psram_bytes: 1,
                         flash_bytes: 2,
+                        slot: 1,
                     }),
                     None,
                 ),

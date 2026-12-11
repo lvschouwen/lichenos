@@ -59,8 +59,8 @@ their origin grants:
   needs SETTINGS_READ_SECRET. ENOENT for a key that is not set.
 - **SETTING_SET:** needs SETTINGS_WRITE, which is outside the SD ceiling. `radio.*` keys are read-only for every
   caller (EROFS).
-- **SYSINFO, HEALTH, C6_STATUS, LOG:** need no cap. Health reports 0 where v3 has no reader yet (internal free,
-  temperature, battery), and the C6 reports Off until the manager (#734) is wired into prod.
+- **SYSINFO, HEALTH, C6_STATUS, LOG:** need no cap. SYSINFO names the booted slot; HEALTH counts the running processes and reports 0 where v3 has no reader yet (internal free,
+  battery), and the C6 reports Off until the manager (#734) is wired into prod.
 - **POWER:** needs POWER. Reboot is booked and carried out 300 ms after the reply. Power-off and sleep are ENOTSUP
   until #631 adds the hardware path.
 - **UPDATE_STATUS, UPDATE, NET_STATUS, RADIO_STATUS:** ENOTSUP (after the cap check: UPDATE without the cap is EPERM).

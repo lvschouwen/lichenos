@@ -8,7 +8,6 @@
 //! is an RWDT system reset; a power-off runs `poweroff::drive` (the sequencer of `kcore::power`). The stronger op wins:
 //! power-off replaces a booked reboot, and a reboot asked after a power-off is EBUSY (v2 #292). Sleep is ENOTSUP.
 use super::poweroff;
-use super::procmgr::APPS;
 use super::BUILD_ID;
 use crate::global::Global;
 use crate::kprintln;
@@ -18,7 +17,7 @@ use boot_core::flash::FlashRead;
 use boot_core::layout;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lichen_abi::svc::id;
-use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6, VALUE_MAX};
+use lichen_abi::svc::system::{Health, Level, LinkState, PowerOp, SysInfo, C6, NO_SLOT, VALUE_MAX};
 use lichen_abi::{err, Errno, ABI_VERSION};
 use lichen_kcore::backlight;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
@@ -93,6 +92,7 @@ impl Host for Badge {
             cpu_mhz: CPU_MHZ,
             psram_bytes: crate::psram::stats().detected as u32,
             flash_bytes: layout::FLASH_SIZE,
+            slot: crate::bootstate::booted_slot().unwrap_or(NO_SLOT),
         }
     }
     fn health(&self) -> Health {
@@ -101,7 +101,7 @@ impl Host for Badge {
         Health {
             internal_free: 0,
             psram_free: crate::psram::stats().free as u32,
-            procs: APPS.len() as u16,
+            procs: crate::reaper::running() as u16,
             faults: FAULTS.load(Ordering::Relaxed),
             temp_mc: super::temp::millicelsius(),
             battery_mv: 0,
