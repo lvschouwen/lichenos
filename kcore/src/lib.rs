@@ -90,3 +90,4 @@ pub mod tsens;
 pub mod updsig;
 pub mod view;
 pub mod wifipolicy;
+pub mod wificmd;

@@ -4,9 +4,11 @@
 //!
 //! No SSID, passphrase, BSSID or MAC is ever printed (bench logs are quoted in public issues): the state, channel, RSSI,
 //! counters and the driver's reason code only.
+use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicI8, AtomicU8, Ordering::Relaxed};
 use lichen_abi::svc::system::{Net, WifiState};
+use lichen_kcore::wifipolicy::{self as wp, Act, Policy};
 use lichen_link::wifi::{Request, StaState, Status};
 use lichen_link_host::Session;
 
@@ -37,6 +39,32 @@ fn wanted() -> Request {
     Request::Leave
 }
 
+/// The P4's policy (#871): the wish, the resend at link-up, the give-up after repeated auth failures.
+static POLICY: Global<Policy> = Global::new(Policy::new());
+static WISH_SET: AtomicU8 = AtomicU8::new(0);
+
+fn policy() -> &'static mut Policy {
+    // SAFETY: core 0's serve loop only (prodlink's cold step and the console's cold command, one at a time).
+    unsafe { POLICY.get() }
+}
+
+/// What the policy decided, sent to the C6.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn apply(s: &mut Session, act: Act) {
+    if !s.wifi_on() {
+        return;
+    }
+    match act {
+        Act::Nothing => {}
+        Act::Join => {
+            let _ = s.request_wifi(&wanted());
+        }
+        Act::Leave => {
+            let _ = s.request_wifi(&Request::Leave);
+        }
+    }
+}
+
 /// The link came up: tell the C6 what is wanted (it may have rebooted, or still hold an earlier image's network).
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn link_up(s: &mut Session) {
@@ -44,19 +72,31 @@ pub fn link_up(s: &mut Session) {
         kprintln!("c6 wifi: no channel (older c6 image)");
         return;
     }
-    let _ = s.request_wifi(&wanted());
+    if WISH_SET.swap(1, Relaxed) == 0 {
+        policy().want(matches!(wanted(), Request::Join(_)));
+    }
+    let act = policy().link_up();
+    apply(s, act);
+}
+
+/// Every serve pass: a radio that could not start is asked again when its backoff is over.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn tick(s: &mut Session, now_ms: u32) {
+    let act = policy().tick(now_ms);
+    apply(s, act);
 }
 
 /// The link went down: the station's state is unknown until the next report.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn link_down() {
+    policy().link_down();
     STATE.store(StaState::Off as u8, Relaxed);
     RSSI.store(0, Relaxed);
 }
 
 /// A STATUS from the C6.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub fn status(st: Status) {
+pub fn status(s: &mut Session, st: Status, now_ms: u32) {
     STATE.store(st.state as u8, Relaxed);
     #[cfg(feature = "c6-mgr")]
     for (a, b) in MAC.iter().zip(st.mac) {
@@ -78,6 +118,22 @@ pub fn status(st: Status) {
         st.fails,
         st.reason
     );
+    let sta = match st.state {
+        StaState::Off => wp::Sta::Off,
+        StaState::Joining => wp::Sta::Joining,
+        StaState::Up => wp::Sta::Up,
+        StaState::Retry => wp::Sta::Retry,
+        StaState::Fault => wp::Sta::Fault,
+    };
+    let before = policy().halted();
+    let act = policy().status(sta, st.reason, st.fails, now_ms);
+    if policy().halted() != before {
+        kprintln!(
+            "c6 wifi: giving up: the passphrase or security mode keeps failing (kind={}); `wifi join` tries again",
+            wp::FailKind::Auth.name()
+        );
+    }
+    apply(s, act);
 }
 
 /// NET_STATUS's answer: no IP stack yet (#770 increment 3), so `has_ip` is false.
@@ -108,4 +164,67 @@ pub fn station_mac() -> [u8; 6] {
         *d = a.load(Relaxed);
     }
     m
+}
+
+/// The Wi-Fi bench words (#871): `wifi scan|list|status|join|leave`. Never takes or prints a secret; the lists carry the
+/// neighbours' SSIDs and BSSIDs on purpose, for the person at the bench.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn word(line: &str) {
+    use crate::kreplyln;
+    use lichen_kcore::wificmd::{self, Wifi};
+    let cmd = match wificmd::parse(line) {
+        Ok(c) => c,
+        Err(reason) => return kreplyln!("wifi err reason={reason}"),
+    };
+    let Some(()) = super::super::prodlink::with_session(|s| run(s, cmd)) else {
+        return kreplyln!("wifi err reason=no_link");
+    };
+    fn run(s: &mut Session, cmd: Wifi) {
+        match cmd {
+            Wifi::Scan => match s.request_scan() {
+                Ok(()) => kreplyln!("wifi scan asked"),
+                Err(_) => kreplyln!("wifi err reason=busy"),
+            },
+            Wifi::List => {
+                kreplyln!("wifi list n={}", s.scan().len());
+                for (i, e) in s.scan().iter().enumerate() {
+                    let b = e.bssid;
+                    kreplyln!(
+                        "wifi ap i={i} ssid={} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={} auth={:?}",
+                        core::str::from_utf8(e.ssid()).unwrap_or("<binary>"),
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        b[4],
+                        b[5],
+                        e.channel,
+                        e.rssi,
+                        e.auth
+                    );
+                }
+            }
+            Wifi::Status => {
+                let st = STATE.load(Relaxed);
+                kreplyln!(
+                    "wifi status state={} rssi={} kind={} halted={}",
+                    st,
+                    RSSI.load(Relaxed),
+                    policy().last_failure().name(),
+                    policy().halted().is_some()
+                );
+            }
+            Wifi::Join => {
+                let act = policy().want(matches!(wanted(), Request::Join(_)));
+                apply(s, act);
+                kreplyln!("wifi join sent={}", act == Act::Join);
+            }
+            Wifi::Leave => {
+                let act = policy().want(false);
+                apply(s, act);
+                kreplyln!("wifi leave sent");
+            }
+        }
+    }
 }
