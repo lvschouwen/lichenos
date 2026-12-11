@@ -47,6 +47,7 @@ pub mod keymap;
 pub mod l2;
 pub mod launch;
 pub mod life;
+pub mod life_state;
 pub mod logsafe;
 pub mod mailbox;
 pub mod netlinksvc;

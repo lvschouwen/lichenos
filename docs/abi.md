@@ -182,6 +182,25 @@ The rules each row implies, which wave 2 implements and tests:
 - Bulk data goes through shared memory, not messages: a gfx surface's pixels come as an SHM handle with SURFACE_CREATE's reply (created by the service). fs moves at most `IO_MAX` = 224 bytes inline per call. Paths are at most `PATH_MAX` = 116 bytes, so that RENAME's two paths fit in one message; this stays for the Core Release (decision 2).
 - Status messages carry state and numbers only: no address, MAC, SSID or key.
 
+## Unfocused apps (#880): the lifecycle policy
+
+An app that loses the keyboard focus **keeps running** at a reduced share; it is not suspended. Pure rules: `kcore::life_state`
+(transition table, share, proptests); the scheduler, the focus owner and the SDK follow in slices.
+
+- **States.** FOREGROUND (has the focus: its whole grant). BACKGROUND (the default on focus loss: alive, sockets, timers and authorized
+  events go on, no keys, at most `BG_PERMILLE` = 250 of the CPU for an SD app; a flash core app keeps its grant). SUSPENDED (not
+  scheduled, timers held, suspended time not charged; **only** the kernel on memory pressure or thermal, or the user through the shell
+  (`cap::SHELL`); only a Background app, never a focused one, never by the app itself). TERMINATED (final).
+- **Transitions.** Only the kernel and the shell move focus, suspend or resume; an app's own request for any of them is refused.
+  Gaining focus lifts a suspension. A repeated transition is accepted and changes nothing.
+- **What an app does about it.** Apps written now must not assume full CPU while unfocused. A game pauses itself when told it is in the
+  background (the lifecycle event, appended as event tags 4+ with a feature bit when slice 3 lands). Audio plays for the focused app only unless
+  an app is approved for background audio. The compositor keeps composing an unfocused surface at a limited damage rate.
+- **Background apps** (MeshCore, IRC, MQTT) hold `cap::BACKGROUND`, granted at install by the user; an app without it is still not
+  suspended, only held to the background share.
+- **ABI.** Append-only: new events, a feature bit and a capability; no existing call changes. Open: the measured share (bench), the
+  background damage rate, and who approves `cap::BACKGROUND` at install.
+
 ## Decided, for the kernel-dispatch wave (#624 decisions; the brief for wave 2 holds the details)
 
 1. `kcore::image::validate` uses `version::accepts`. `apps/app.ld.in` stops hard-coding `LONG(1)`: the version is generated from `abi` at build time, or checked against it.
