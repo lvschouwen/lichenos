@@ -41,6 +41,11 @@ const OP_CLOSED: u32 = 1;
 const OP_POLL: u32 = 2;
 /// The entropy service's call (#773) rides the same KCOLD entry: one more op, no second trampoline.
 const OP_ENTROPY: u32 = 3;
+/// The Ethernet frame link (#770) rides it too: a call and a closed connection, one more op each (c6-mgr images).
+#[cfg(feature = "c6-mgr")]
+const OP_NETLINK: u32 = 4;
+#[cfg(feature = "c6-mgr")]
+const OP_NETLINK_CLOSED: u32 = 5;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -54,6 +59,10 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
             }
             OP_CLOSED => svc().closed(id::BLK, &*c),
             OP_ENTROPY => *out = entropydrv::svc().call(id::ENTROPY, &*c, &mut *buf, len, Moved::NONE, false),
+            #[cfg(feature = "c6-mgr")]
+            OP_NETLINK => *out = crate::c6::cold::netlink::call(&*c, &mut *buf, len),
+            #[cfg(feature = "c6-mgr")]
+            OP_NETLINK_CLOSED => crate::c6::cold::netlink::closed(&*c),
             _ => {
                 poll_driver();
                 entropydrv::poll();
@@ -76,7 +85,10 @@ pub fn new() -> ColdBlk {
 
 impl Services for ColdBlk {
     fn exists(&self, service: u16) -> bool {
-        service == id::BLK || service == id::ENTROPY || (service == id::PROC && super::plaunch::exists())
+        service == id::BLK
+            || service == id::ENTROPY
+            || (cfg!(feature = "c6-mgr") && service == id::NETLINK)
+            || (service == id::PROC && super::plaunch::exists())
     }
     fn call(
         &mut self,
@@ -99,6 +111,13 @@ impl Services for ColdBlk {
         }
         let mut out = SvcOut::Fail(err::ENODEV);
         // not installed (a load-ram boot, a refused blob): no card to serve
+        #[cfg(feature = "c6-mgr")]
+        let op = match s {
+            id::ENTROPY => OP_ENTROPY,
+            id::NETLINK => OP_NETLINK,
+            _ => OP_CALL,
+        };
+        #[cfg(not(feature = "c6-mgr"))]
         let op = if s == id::ENTROPY { OP_ENTROPY } else { OP_CALL };
         let _ = cold(op, c, buf, len, &mut out);
         out
@@ -111,6 +130,11 @@ impl Services for ColdBlk {
     }
     fn closed(&mut self, s: u16, c: &ConnInfo) {
         if s == id::PROC {
+            return;
+        }
+        #[cfg(feature = "c6-mgr")]
+        if s == id::NETLINK {
+            let _ = cold(OP_NETLINK_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
             return;
         }
         let _ = cold(OP_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
@@ -144,4 +168,16 @@ pub(super) fn rng_started(pid: u32) {
 /// rng ended: its pid has no access any more.
 pub(super) fn rng_ended() {
     entropydrv::RNG_PID.store(0, Release);
+}
+
+/// The net system process (pid `pid`) is bound and running: it, and only it, is served the frame link (#770).
+#[cfg(feature = "c6-mgr")]
+pub(super) fn net_started(pid: u32) {
+    crate::c6::cold::netlink::NET_PID.store(pid, Release);
+}
+
+/// net ended: its pid has no access any more.
+#[cfg(feature = "c6-mgr")]
+pub(super) fn net_ended() {
+    crate::c6::cold::netlink::NET_PID.store(0, Release);
 }

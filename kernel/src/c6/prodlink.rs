@@ -95,7 +95,11 @@ fn step(want: Levels) {
     let n = net();
     let asking = n.session.is_up() && n.light.due(want).is_some();
     let now = now_us();
-    if n.session.is_up() && !asking && now < n.next_us {
+    #[cfg(feature = "c6-mgr")]
+    let hot = super::cold::netlink::hot((now / 1000) as u32);
+    #[cfg(not(feature = "c6-mgr"))]
+    let hot = false;
+    if n.session.is_up() && !asking && !hot && now < n.next_us {
         return;
     }
     n.next_us = now.saturating_add(IDLE_POLL_US);
@@ -115,6 +119,8 @@ fn step(want: Levels) {
     while let Some(e) = n.session.pop_event() {
         on_event(n, e);
     }
+    #[cfg(feature = "c6-mgr")]
+    super::cold::netlink::pump(&mut n.session, (now / 1000) as u32);
     DARK.store(n.light.dark(), Relaxed);
 }
 

@@ -24,6 +24,9 @@ static WIFI_BENCH_MARKER: &str = "LICHEN-WIFI-BENCH-BUILD";
 /// The station's last report (`StaState` as u8) and RSSI; Off while the link is down (nothing is known then).
 static STATE: AtomicU8 = AtomicU8::new(StaState::Off as u8);
 static RSSI: AtomicI8 = AtomicI8::new(0);
+/// The station's MAC from its last report (the C6's own address; never printed). Zero until one was seen.
+#[cfg(feature = "c6-mgr")]
+static MAC: [core::sync::atomic::AtomicU8; 6] = [const { AtomicU8::new(0) }; 6];
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn wanted() -> Request {
@@ -55,6 +58,10 @@ pub fn link_down() {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn status(st: Status) {
     STATE.store(st.state as u8, Relaxed);
+    #[cfg(feature = "c6-mgr")]
+    for (a, b) in MAC.iter().zip(st.mac) {
+        a.store(b, Relaxed);
+    }
     RSSI.store(st.rssi, Relaxed);
     let name = match st.state {
         StaState::Off => "off",
@@ -83,4 +90,22 @@ pub fn net() -> Net {
     };
     let rssi = if wifi == WifiState::Connected { RSSI.load(Relaxed) } else { 0 };
     Net { wifi, rssi, has_ip: false }
+}
+
+/// Whether the station is associated (the Ethernet channel carries frames only then).
+#[cfg(feature = "c6-mgr")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn station_up() -> bool {
+    STATE.load(Relaxed) == StaState::Up as u8
+}
+
+/// The station's MAC as last reported (zero before any report).
+#[cfg(feature = "c6-mgr")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn station_mac() -> [u8; 6] {
+    let mut m = [0u8; 6];
+    for (d, a) in m.iter_mut().zip(MAC.iter()) {
+        *d = a.load(Relaxed);
+    }
+    m
 }

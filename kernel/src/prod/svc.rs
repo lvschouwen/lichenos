@@ -274,6 +274,10 @@ fn end(e: Ended, name: &str) {
         Ended::Restarting(lichen_abi::svc::id::RNG) | Ended::Failed { service: lichen_abi::svc::id::RNG, .. } => {
             super::blk::rng_ended()
         }
+        #[cfg(feature = "c6-mgr")]
+        Ended::Restarting(lichen_abi::svc::id::NET) | Ended::Failed { service: lichen_abi::svc::id::NET, .. } => {
+            super::blk::net_ended()
+        }
         _ => {}
     }
     match e {
@@ -339,6 +343,10 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
         }
         if service == lichen_abi::svc::id::RNG {
             super::blk::rng_started(pid);
+        }
+        #[cfg(feature = "c6-mgr")]
+        if service == lichen_abi::svc::id::NET {
+            super::blk::net_started(pid);
         }
         if let Some(v) = svc() {
             v.staged = None;

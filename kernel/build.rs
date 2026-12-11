@@ -150,6 +150,8 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*sdmmc*", ".text.*sdcard*", ".text.*blksvc*", ".text.*4prod6blkdrv*", ".text.*3svc3blk*"]);
         g.extend([".text.*entropysvc*", ".text.*4prod10entropydrv*", ".text.*3svc7entropy*", ".text.*esp32p43rng*"]);
         g.extend([".text.*lichen_abi4wipe*", ".text.*6sdhost*"]);
+        // #770: the Ethernet frame link service (`kcore::netlinksvc`, `svc::netlink`); its glue is `c6::cold::netlink` (the `cold` rule).
+        g.extend([".text.*10netlinksvc*", ".text.*3svc7netlink*"]);
         // #841: the proc service (`kcore::procsvc`), the launch and ELF load paths, the jobs; entry in prod/plaunch.rs.
         g.extend([".text.*7procsvc*", ".text.*12lichen_kcore6launch*", ".text.*10lichen_abi3svc4proc*"]);
         g.extend([".text.*4prod4jobs*", ".text.*4prod6jobcmd*", ".text.*12lichen_kcore3elf4load*"]);

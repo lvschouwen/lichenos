@@ -35,7 +35,7 @@ c6-link = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
 # flip and the c6rec recovery image through the C6's ROM loader on UART1, the GOOD record after the P4's own GOOD.
 # Prod, wifi-bench and sys-dev-prod (all cold code since #852). Prod has no console word for it (owner Q1); the
 # sys-dev-prod image's `c6up` words start the full-image install (#734), the updater (#640) will in prod.
-c6-mgr = ["blk", "c6-link", "boot-core/c6img", "boot-core/loader"]
+c6-mgr = ["blk", "c6-link", "boot-core/c6img", "boot-core/loader", "lichen-link-host/net"]
 # The #831 SD fault injection (bench images only, never prod; one per image): the card driver fakes a missing card, a card
 # that never answers during init, or one that stops answering after the mount, so the real boot, block service, fs service
 # and health window run over it. check.sh keeps the marker text out of every other image.

@@ -2,6 +2,7 @@
   {"elf": "sys-gfx-svc.elf", "role": "service", "service": 4, "window": "system", "place": 1, "restart": "backoff"},
   {"elf": "sys-fs-svc.elf", "role": "service", "service": 3, "window": "system", "place": 0, "restart": "backoff"},
   {"elf": "sys-rng-svc.elf", "role": "service", "service": 10, "window": "system", "place": 3, "restart": "backoff"},
+  {"elf": "sys-net-svc.elf", "role": "service", "service": 11, "window": "system", "place": 7, "restart": "backoff"},
   {"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "app", "place": 0, "restart": "never"},
   {"elf": "sys-lichen-settings-app.elf", "role": "coreapp", "window": "app", "place": 1, "restart": "never"},
   {"elf": "sys-lichen-status-app.elf", "role": "coreapp", "window": "app", "place": 2, "restart": "never"}

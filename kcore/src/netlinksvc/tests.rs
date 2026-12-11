@@ -2,6 +2,7 @@ extern crate std;
 use super::*;
 use lichen_abi::msg::{decode as dec, encode, Header};
 use lichen_abi::svc::netlink::{Reply, Request, CHUNK};
+use std::boxed::Box;
 
 struct H(u32);
 impl Host for H {
@@ -201,4 +202,35 @@ fn the_station_mac_is_reported_and_survives_a_link_loss() {
     s.set_link_mac(false, [2, 0, 0, 0, 0, 9]);
     s.set_link(true);
     assert!(call(&mut s, &NET, &Request::Status).unwrap().contains("mac: [2, 0, 0, 0, 0, 9]"));
+}
+
+struct Zst;
+impl Host for Zst {
+    fn is_net(&self, pid: u32) -> bool {
+        pid == 7
+    }
+}
+
+/// The kernel takes the service's memory as a zeroed PSRAM block and uses it as it is: an all-zero value must be a fresh one.
+#[test]
+fn an_all_zero_service_is_a_fresh_one() {
+    type Z = NetLinkSvc<Zst, 8, 4>;
+    let mut zeroed: Box<Z> = unsafe { Box::new(core::mem::MaybeUninit::<Z>::zeroed().assume_init()) };
+    let mut fresh: Box<Z> = Box::new(Z::new(Zst));
+    for s in [&mut zeroed, &mut fresh] {
+        s.set_link_mac(true, [2, 0, 0, 0, 0, 3]);
+        assert!(s.deliver(&frame(60, 1)));
+        assert_eq!(s.take_tx(), None);
+    }
+    let mut b = [0u8; MSG_MAX];
+    let n = encode(&Request::Status, 1, &mut b).unwrap();
+    let mut out = [[0u8; MSG_MAX]; 2];
+    let mut lens = [0; 2];
+    for (i, s) in [&mut zeroed, &mut fresh].into_iter().enumerate() {
+        out[i][..n].copy_from_slice(&b[..n]);
+        if let SvcOut::Reply { len, .. } = s.call(id::NETLINK, &NET, &mut out[i], n, Moved::NONE, false) {
+            lens[i] = len as usize;
+        }
+    }
+    assert!(lens[0] > 0 && lens[0] == lens[1] && out[0][..lens[0]] == out[1][..lens[1]], "same answers from both");
 }
