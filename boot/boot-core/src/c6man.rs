@@ -1,0 +1,143 @@
+//! The C6 manifest (#734, main's decision 2026-12-11): what a P4 kernel slot expects on its paired C6 slot. No C6
+//! image sits on the P4; the slot carries this record instead, inside its kernel image (so the image's SHA-256 covers
+//! it), and the P4's C6 manager verifies C6 slot i against it through the C6's ROM loader (MD5 of the stage and of the
+//! kernel in slot i) before it flips the selector to slot i. Pure, shared by the packer (`lichen-bench c6img
+//! manifest`), the P4 kernel and the updater (#640).
+//!
+//! Layout, little-endian, `LEN` bytes:
+//!
+//! | off | size | field |
+//! |---|---|---|
+//! | 0 | 4 | magic `LC6M` |
+//! | 4 | 1 | version (1) |
+//! | 5 | 1 | link major the C6 kernel speaks |
+//! | 6 | 2 | reserved, 0 |
+//! | 8 | 4 | fw_id (the C6 kernel's build id: its ID line's `fw=`, its HELLO build_id) |
+//! | 12 | 24 | the stage: length, CRC-32 (`crc32_le`), MD5 (what the ROM's SPI_FLASH_MD5 gives for C6 0..length) |
+//! | 36 | 24 | the kernel: length, CRC-32, MD5 (slot-relative: the same image in either C6 slot) |
+//! | 60 | 4 | CRC-32 over bytes 0..60 |
+use crate::crc::crc32_le;
+
+pub const LEN: usize = 64;
+pub const MAGIC: u32 = 0x4D36_434C; // "LC6M" little-endian
+pub const VERSION: u8 = 1;
+
+/// One image as the ROM sees it on the C6's flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Image {
+    pub len: u32,
+    pub crc32: u32,
+    pub md5: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Manifest {
+    pub fw_id: u32,
+    pub link_major: u8,
+    pub stage: Image,
+    pub kernel: Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestError {
+    /// No manifest: a build without one embeds zeros (the manager then only releases and reports).
+    Absent,
+    Version,
+    Crc,
+    /// A length of 0, not whole words, or over its C6 region (the stage's 32 KiB, a kernel slot).
+    Length,
+}
+
+fn put_image(b: &mut [u8], i: &Image) {
+    b[0..4].copy_from_slice(&i.len.to_le_bytes());
+    b[4..8].copy_from_slice(&i.crc32.to_le_bytes());
+    b[8..24].copy_from_slice(&i.md5);
+}
+
+fn get_image(b: &[u8]) -> Image {
+    let mut md5 = [0u8; 16];
+    md5.copy_from_slice(&b[8..24]);
+    Image {
+        len: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        crc32: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        md5,
+    }
+}
+
+impl Manifest {
+    pub fn encode(&self) -> [u8; LEN] {
+        let mut b = [0u8; LEN];
+        b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[4] = VERSION;
+        b[5] = self.link_major;
+        b[8..12].copy_from_slice(&self.fw_id.to_le_bytes());
+        put_image(&mut b[12..36], &self.stage);
+        put_image(&mut b[36..60], &self.kernel);
+        let crc = crc32_le(0, &b[..60]);
+        b[60..64].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
+        if b.len() < LEN || u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != MAGIC {
+            return Err(ManifestError::Absent);
+        }
+        if u32::from_le_bytes([b[60], b[61], b[62], b[63]]) != crc32_le(0, &b[..60]) {
+            return Err(ManifestError::Crc);
+        }
+        if b[4] != VERSION || b[6] != 0 || b[7] != 0 {
+            return Err(ManifestError::Version);
+        }
+        let m = Manifest {
+            fw_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            link_major: b[5],
+            stage: get_image(&b[12..36]),
+            kernel: get_image(&b[36..60]),
+        };
+        let fits = |i: &Image, room: u32| i.len != 0 && i.len.is_multiple_of(4) && i.len <= room;
+        if !fits(&m.stage, crate::c6::STAGE_SLOT) || !fits(&m.kernel, crate::c6sel::SLOT_LEN) {
+            return Err(ManifestError::Length);
+        }
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Manifest {
+        Manifest {
+            fw_id: 0x9a6a_9865,
+            link_major: 1,
+            stage: Image { len: 16_336, crc32: 0x1111_2222, md5: [3; 16] },
+            kernel: Image { len: 543_184, crc32: 0x4444_5555, md5: [6; 16] },
+        }
+    }
+
+    #[test]
+    fn a_manifest_round_trips_and_every_flipped_byte_is_refused() {
+        let b = sample().encode();
+        assert_eq!(Manifest::decode(&b), Ok(sample()));
+        for i in 0..LEN {
+            let mut d = b;
+            d[i] ^= 0x01;
+            assert!(Manifest::decode(&d).is_err(), "byte {i}");
+        }
+        assert_eq!(Manifest::decode(&[0; LEN]), Err(ManifestError::Absent), "a build without one");
+        assert_eq!(Manifest::decode(&b[..LEN - 1]), Err(ManifestError::Absent));
+    }
+
+    #[test]
+    fn lengths_must_be_words_that_fit_their_c6_region() {
+        let reseal = |mut m: Manifest, f: &dyn Fn(&mut Manifest)| {
+            f(&mut m);
+            Manifest::decode(&m.encode())
+        };
+        assert_eq!(reseal(sample(), &|m| m.stage.len = 0), Err(ManifestError::Length));
+        assert_eq!(reseal(sample(), &|m| m.stage.len = 0x8004), Err(ManifestError::Length), "over the stage's 32 KiB");
+        assert_eq!(reseal(sample(), &|m| m.kernel.len = 543_185), Err(ManifestError::Length), "not whole words");
+        assert_eq!(reseal(sample(), &|m| m.kernel.len = crate::c6sel::SLOT_LEN + 4), Err(ManifestError::Length));
+        assert!(reseal(sample(), &|m| m.kernel.len = crate::c6sel::SLOT_LEN).is_ok());
+    }
+}

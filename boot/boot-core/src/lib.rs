@@ -28,6 +28,8 @@ pub mod c6clock;
 pub mod c6flash;
 // The C6 slot selector (#734): which kernel slot the stage boots.
 pub mod c6sel;
+// The C6 manifest a P4 kernel slot carries (#734): what its paired C6 slot must hold.
+pub mod c6man;
 pub mod c6xip;
 pub mod console;
 pub mod crashloop;

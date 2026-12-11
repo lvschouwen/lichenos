@@ -227,6 +227,23 @@ pub fn pack_lichen(stage: &[u8], kernel: &[u8], label: &str, slot: u8) -> Result
     )
 }
 
+/// `c6img manifest <stage.bin> <kernel.bin> --label L --link-major N -o <file>` (#734): the 64-byte C6 manifest a P4
+/// kernel slot embeds (`boot_core::c6man`): the fw_id from the label, the link major, and each image's length, CRC-32
+/// and MD5 as the C6 ROM reports them for its flash range. The images are checked as `pack_lichen` checks them (from
+/// slot a; one image runs from either slot), so a manifest never names an image the stage would refuse.
+pub fn manifest(stage: &[u8], kernel: &[u8], label: &str, link_major: u8) -> Result<[u8; boot_core::c6man::LEN]> {
+    use boot_core::c6man::{Image, Manifest};
+    pack_lichen(stage, kernel, label, 0)?;
+    let Some(fw_id) = (label.len() == 8).then(|| u32::from_str_radix(label, 16).ok()).flatten() else {
+        return refused(format!("label {label:?}: the manifest needs the fw_id as 8 hex digits"));
+    };
+    let image = |d: &[u8]| Image { len: d.len() as u32, crc32: boot_core::crc::crc32_le(0, d), md5: md5(d) };
+    let m = Manifest { fw_id, link_major, stage: image(stage), kernel: image(kernel) };
+    let bytes = m.encode();
+    Manifest::decode(&bytes).map_err(|e| BenchError::Refused(format!("manifest: {e:?}")))?;
+    Ok(bytes)
+}
+
 /// boot-core's image check with the SHA-256 required, as the ROM and the stage read it.
 fn verify_image(data: &[u8]) -> std::result::Result<boot_core::image::Verified, boot_core::image::ImageError> {
     struct Bytes<'a>(&'a [u8]);
@@ -308,6 +325,18 @@ mod tests {
         assert!(pack_lichen(&s, &image(4_898, 1, CHIP_ID_C6), "x", 0).is_err());
         assert!(pack_lichen(&s, &[0u8; 16], "x", 0).is_err());
         assert!(pack_lichen(&s, &k, "x", 2).is_err());
+    }
+
+    #[test]
+    fn the_manifest_names_both_images_as_the_rom_hashes_them() {
+        use boot_core::c6man::Manifest;
+        let (s, k) = (stage_img(), kernel_img());
+        let m = Manifest::decode(&manifest(&s, &k, "9a6a9865", 1).unwrap()).unwrap();
+        assert_eq!((m.fw_id, m.link_major), (0x9a6a_9865, 1));
+        assert_eq!((m.stage.len as usize, m.stage.md5), (s.len(), md5(&s)));
+        assert_eq!((m.kernel.len as usize, m.kernel.crc32), (k.len(), boot_core::crc::crc32_le(0, &k)));
+        assert!(manifest(&s, &k, "not-hex!", 1).is_err(), "the fw_id comes from the label");
+        assert!(manifest(&k, &s, "9a6a9865", 1).is_err(), "swapped images are refused as by pack-lichen");
     }
 
     #[test]

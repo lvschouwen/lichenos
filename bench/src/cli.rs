@@ -301,6 +301,21 @@ fn def_c6img() -> Command {
             .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
             .arg(Arg::new("label").long("label").help("label (default: project_version of project_description.json)")),
     ).subcommand(
+        Command::new("manifest")
+            .about("the 64-byte C6 manifest a P4 kernel slot embeds (#734): fw_id, link major, stage and kernel length, CRC-32, MD5")
+            .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("kernel").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("out").short('o').long("out").required(true).value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("label").long("label").required(true).help("the C6 kernel's fw_id (its commit, 8 hex)"))
+            .arg(
+                Arg::new("link-major")
+                    .long("link-major")
+                    .required(true)
+                    .value_parser(value_parser!(u8))
+                    .help("lichen_link::VERSION_MAJOR the C6 kernel was built with"),
+            ),
+    )
+    .subcommand(
         Command::new("pack-lichen")
             .about("pack the Lichen C6 layout (#735, #734): the C6 stage@0x0, a selector naming the slot, and the kernel in slot a (0x10000) or b (0x400000), into a c6img bundle")
             .arg(Arg::new("stage").required(true).value_parser(value_parser!(PathBuf)).help("boot/target/c6stage/stage-c6.bin"))
@@ -322,6 +337,15 @@ fn cmd_c6img(m: &ArgMatches) -> Result<i32> {
         Some(("pack", s)) => {
             let dir = s.get_one::<PathBuf>("build-dir").expect("required");
             (s, c6img::pack_build(dir, s.get_one::<String>("label").map(String::as_str))?)
+        }
+        Some(("manifest", s)) => {
+            let stage = read_file(s.get_one::<PathBuf>("stage").expect("required"))?;
+            let kernel = read_file(s.get_one::<PathBuf>("kernel").expect("required"))?;
+            let label = s.get_one::<String>("label").expect("required");
+            let major = *s.get_one::<u8>("link-major").expect("required");
+            let out = c6img::manifest(&stage, &kernel, label, major)?;
+            println!("c6 manifest: fw {label} link major {major}, stage {} B, kernel {} B", stage.len(), kernel.len());
+            (s, out.to_vec())
         }
         Some(("pack-lichen", s)) => {
             let stage = read_file(s.get_one::<PathBuf>("stage").expect("required"))?;
