@@ -32,7 +32,7 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 # the text start plus the file length (the check build.sh makes for the kernel's apps).
 pack() { # target-dir
   local out=$1/$TARGET/release
-  for app in hello graphical filesystem; do
+  for app in hello graphical filesystem counter; do
     "$SYSROOT_BIN/llvm-objcopy" -O binary "$out/$app" "$out/$app.bin"
     cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- "$out/$app" "$out/$app.bin" -o "$out/$app.manifest"
   done

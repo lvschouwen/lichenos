@@ -22,7 +22,7 @@ const SPEC: Spec = Spec {
 };
 manifest!(SPEC);
 
-const PATH: &str = "/sd/lichen-hello.txt";
+const PATH: &str = "/sd/data/lichen-hello.txt";
 
 fn main(_: Args) -> Result<()> {
     let mut fs = Fs::connect(Sys)?;
@@ -34,7 +34,8 @@ fn main(_: Args) -> Result<()> {
     let n = fs.read_file(PATH, &mut buf)?;
     log!(logger, Level::Info, "read back {} bytes", n)?;
 
-    let dir = fs.open("/sd", open::DIR)?;
+    // an installed app sees only its own directory
+    let dir = fs.open("/sd/data", open::DIR)?;
     while let Some(e) = fs.read_dir(dir)? {
         println!("{} {} bytes", e.name(), e.size);
     }

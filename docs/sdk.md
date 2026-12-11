@@ -49,9 +49,15 @@ entry!(main);
 
 ## Building and loading addresses
 
-The SDK's `build.rs` writes `lichen-app.ld` (the layout of `v3/apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 4 (text 0x48380000, data 0x48680000, 64 KiB), the first place an SD app may run at: places 0-3 are the core apps' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. Until the packager assigns places (#756) two SD apps built for one place cannot run together. The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+The SDK's `build.rs` writes `lichen-app.ld` (the layout of `v3/apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 8 (text 0x48400000, data 0x48700000, 64 KiB), the first place an SD app may run at: places 0-7 are the core apps' and the services' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. One card app runs at a time, so apps linked for one place do not clash until the packager assigns places (#756). The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
 
 After the build, `llvm-objcopy -O binary app app.bin` gives the flat image and `lichen-pack app app.bin -o app.manifest` checks it: the manifest decodes with the kernel's decoder, its ABI equals the header's, the header's image end is the text start plus the file length, and the header's place len is a power of two the image fits in.
+
+## Installing on the badge (#634, #640)
+
+An app is installed as `/apps/<name>/app.elf` on the card, `<name>` being its manifest's name, and linked for an SD place (the default). Strip the built ELF first, keeping the manifest: `llvm-objcopy --strip-all --keep-section=.lichen.manifest <built elf> <name>.elf`.
+
+On a development image (`sys-dev-prod`) the file goes over the USB console as an upload to that path (the bench tool's upload option, or the console's `fs put`, `fs data`, `fs commit` lines). It is checked as a launch would check it before it replaces an installed one, and the app then appears on Home. `fs rm` of `app.elf` and then of its directory uninstalls it; `/data/<name>` stays. The app sees its private directory as `/sd/data` and nothing else of the card (`sdk/examples/src/bin/counter.rs`).
 
 ## The manifest
 
