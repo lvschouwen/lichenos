@@ -85,6 +85,11 @@ and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that 
 | `sram_static` | 250,112 of 452,112 | |
 | kernel image | 540,576 of the 2,031,616 B slot | flash |
 
+- **Measured on the badge (bench 2026-12-11, 9279c5e8, a scan every 30 s):** Wi-Fi up in 63 ms; a passive scan of
+  13 channels 1,583 ms; heap low-water 37,460 B free of 73,728 (36 KB used at peak); esp-radio asked two threads,
+  `wifi` (6,656 B, prio 13) and `timer` (8,192 B, prio 5), pool peak 2 of 3; stack free at s=50: radio thread 6,656 of
+  8,192, wifi 6,736, timer 7,792; 9 wait queues; `deferred` 715 calls by s=35; load 30 % (the load thread's own
+  duty), wdt_miss 0. A Wi-Fi join (WPA2) will need more heap and stack: resize from its run, not from these.
 - **How it runs.** `esp_hal::init` (esp-hal `rt`, for the clock tree esp-radio reads; 160 MHz explicitly, its
   default is 80) runs first in `kmain`; esp-riscv-rt's entry and trap sections are discarded in `link.ld`, and
   esp-hal's PMP, stack-guard and stack-range features are off (`c6/.cargo/config.toml`): they would lock PMP entries
