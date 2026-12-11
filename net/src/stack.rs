@@ -208,6 +208,11 @@ impl<'a, L: Link> NetStack<'a, L> {
         s
     }
 
+    /// The link, for the caller that drives it (the kernel link adapter's `refresh`).
+    pub fn dev_link(&mut self) -> &mut L {
+        &mut self.dev.link
+    }
+
     pub fn dropped_tx(&self) -> u32 {
         self.dev.tx_dropped
     }

@@ -15,6 +15,7 @@ extern crate std;
 
 mod dev;
 mod dnsq;
+mod kernellink;
 mod ra;
 mod server;
 mod socks;
@@ -26,6 +27,7 @@ mod types;
 mod tests;
 
 pub use dev::{Link, FRAME_MAX};
+pub use kernellink::{KernelLink, Transport};
 pub use server::{caps_of, errno, Server};
 pub use stack::{Config, NetStack, V4Mode, OWNERS};
 pub use storage::{empty_slots, Aux, Class, Slots, DNS_SLOTS, MAX_SLOTS, MAX_TCP, MAX_UDP, SERVICE_OVERHEAD, UDP_PKTS};

@@ -153,6 +153,7 @@ mod classes;
 mod dual;
 mod ipv4;
 mod ipv6;
+mod kernel;
 mod life;
 mod ra_unit;
 mod server;
