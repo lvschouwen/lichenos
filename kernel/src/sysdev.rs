@@ -106,7 +106,7 @@ pub fn console_poll() {
 fn is_word(l: &str) -> bool {
     setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
         // resident: a prefix test, the parser itself is cold (#734)
-        || (cfg!(feature = "c6-mgr") && (l.starts_with("c6up ") || l.starts_with("p4up ")))
+        || (cfg!(feature = "c6-mgr") && (l.starts_with("c6up ") || l.starts_with("p4up ") || l.starts_with("wifi ")))
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -143,6 +143,11 @@ fn command(line: &str) {
     #[cfg(feature = "c6-mgr")]
     if lichen_kcore::c6upcmd::is_c6up(line) {
         return crate::c6::install_word(line);
+    }
+    // #871: the Wi-Fi bench words
+    #[cfg(feature = "c6-mgr")]
+    if lichen_kcore::wificmd::is_wifi(line) {
+        return crate::c6::cold::wifi::word(line);
     }
     // #640: the P4 slot update's words
     #[cfg(feature = "c6-mgr")]

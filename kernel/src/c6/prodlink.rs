@@ -119,6 +119,7 @@ fn step(want: Levels) {
     while let Some(e) = n.session.pop_event() {
         on_event(n, e);
     }
+    super::cold::wifi::tick(&mut n.session, (now / 1000) as u32);
     #[cfg(feature = "c6-mgr")]
     super::cold::netlink::pump(&mut n.session, (now / 1000) as u32);
     DARK.store(n.light.dark(), Relaxed);
@@ -144,7 +145,9 @@ fn on_event(n: &mut Net, e: HostEvent) {
             n.light.lost();
             super::cold::wifi::link_down();
         }
-        HostEvent::Wifi(st) => super::cold::wifi::status(st),
+        HostEvent::Wifi(st) => super::cold::wifi::status(&mut n.session, st, (now_us() / 1000) as u32),
+        #[cfg(feature = "sys-dev")]
+        HostEvent::WifiScan(st) => kprintln!("c6 wifi: scan {st:?} n={}", n.session.scan().len()),
         // [op, status, screen %, keyboard %]: status 0 is done, and the levels are the PWM's read back
         HostEvent::Backlight([op, status, screen, keyboard]) => {
             if status == 0 && op & !0x80 != BL_GET {
@@ -168,4 +171,14 @@ fn reason(w: DownWhy) -> &'static str {
         DownWhy::BadFrame => "bad frame",
         DownWhy::Stuck => "stuck",
     }
+}
+
+/// Runs `f` on the session (the Wi-Fi bench words); None before the link's first pass has set it up.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
+    if !NET_SET.load(Relaxed) {
+        return None;
+    }
+    Some(f(&mut net().session))
 }
