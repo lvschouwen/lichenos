@@ -193,7 +193,9 @@ enum Phase {
     CheckRom,
     ReadSel,
     Md5Stage,
+    Md5StageRescue,
     Md5Kernel,
+    Md5KernelRescue,
     Rescue,
     Begin,
     TryRom,
@@ -229,6 +231,8 @@ pub struct Manager {
     todo: u8,
     /// The slot holds the recovery image (found or written).
     rescue_in_slot: bool,
+    /// `pair_good` ran this boot (one ROM entry per boot at most).
+    good_tried: bool,
     sel: Sel,
     session: u8,
     total: u8,
@@ -273,6 +277,7 @@ impl Manager {
             verified: 0,
             todo: 0,
             rescue_in_slot: false,
+            good_tried: false,
             sel: None,
             session: 0,
             total: 0,
@@ -332,8 +337,10 @@ impl Manager {
             (Phase::UartId, Event::UartId(u)) => self.on_uart(u),
             (Phase::CheckRom, Event::Rom(r)) => self.on_rom(r),
             (Phase::ReadSel, Event::Selector(r)) => self.on_sel(r),
-            (Phase::Md5Stage, Event::Md5(r)) => self.on_md5_stage(r),
-            (Phase::Md5Kernel, Event::Md5(r)) => self.on_md5_kernel(r),
+            (Phase::Md5Stage, Event::Md5(r)) => self.on_md5_stage(r, false),
+            (Phase::Md5StageRescue, Event::Md5(r)) => self.on_md5_stage(r, true),
+            (Phase::Md5Kernel, Event::Md5(r)) => self.on_md5_kernel(r, false),
+            (Phase::Md5KernelRescue, Event::Md5(r)) => self.on_md5_kernel(r, true),
             (Phase::Rescue, Event::Parts(r)) => self.on_rescue(r),
             (Phase::Begin, Event::Record(ok)) => self.on_begin(ok),
             (Phase::TryRom, Event::Rom(r)) => self.on_try_rom(r),
@@ -363,9 +370,10 @@ impl Manager {
     /// between the two leaves TRIAL and the next boot's `pair_good` finishes it). Some(action) to carry out; None when
     /// nothing is due or the manager is busy. A ROM entry: the C6 resets, the link goes down and comes back.
     pub fn pair_good(&mut self) -> Option<Action> {
-        if self.phase != Phase::Running || !self.diag.good_due || self.target.is_none() {
+        if self.phase != Phase::Running || !self.diag.good_due || self.target.is_none() || self.good_tried {
             return None;
         }
+        self.good_tried = true;
         self.diag.rom_entries = self.diag.rom_entries.saturating_add(1);
         Some(self.go(Phase::GoodRom, Action::Rom { reset: true, baud: ROM_BAUD }))
     }
@@ -486,27 +494,41 @@ impl Manager {
         }
     }
 
-    fn on_md5_stage(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
-        let Some(t) = self.target else { return self.refused("no_target") };
-        match r {
-            Err(e) => self.failed(e),
-            Ok(m) => {
-                let ok = m == t.stage.md5 || self.rescue.is_some_and(|x| m == x.stage.md5);
-                self.mark(STAGE, ok);
-                self.go(Phase::Md5Kernel, Action::Md5(t.kernel))
-            }
-        }
-    }
-
-    fn on_md5_kernel(&mut self, r: Result<[u8; 16], &'static str>) -> Action {
+    /// The stage's MD5 over the manifest's length; when it differs and the recovery bundle's stage has another length,
+    /// a second MD5 over that one (the ROM's MD5 covers exactly the range asked: c6rec is only recognised by its own).
+    fn on_md5_stage(&mut self, r: Result<[u8; 16], &'static str>, rescue_pass: bool) -> Action {
         let Some(t) = self.target else { return self.refused("no_target") };
         let m = match r {
             Err(e) => return self.failed(e),
             Ok(m) => m,
         };
-        let rescue = self.rescue.is_some_and(|x| m == x.kernel.md5);
+        let want = if rescue_pass { self.rescue.map(|x| x.stage.md5) } else { Some(t.stage.md5) };
+        let same_len = self.rescue.is_none_or(|x| x.stage.len == t.stage.len);
+        let ok = want == Some(m) || (!rescue_pass && same_len && self.rescue.is_some_and(|x| m == x.stage.md5));
+        self.mark(STAGE, ok);
+        match (ok, rescue_pass, self.rescue) {
+            (false, false, Some(x)) if !same_len => self.go(Phase::Md5StageRescue, Action::Md5(x.stage)),
+            _ => self.go(Phase::Md5Kernel, Action::Md5(t.kernel)),
+        }
+    }
+
+    /// The target's slot: its MD5 over the target's length, then (if that differs) over the recovery kernel's.
+    fn on_md5_kernel(&mut self, r: Result<[u8; 16], &'static str>, rescue_pass: bool) -> Action {
+        let Some(t) = self.target else { return self.refused("no_target") };
+        let m = match r {
+            Err(e) => return self.failed(e),
+            Ok(m) => m,
+        };
+        let same_len = self.rescue.is_none_or(|x| x.kernel.len == t.kernel.len);
+        let target = !rescue_pass && m == t.kernel.md5;
+        let rescue = self.rescue.is_some_and(|x| m == x.kernel.md5 && (rescue_pass || same_len));
+        if !target && !rescue && !rescue_pass && !same_len {
+            if let Some(x) = self.rescue {
+                return self.go(Phase::Md5KernelRescue, Action::Md5(x.kernel));
+            }
+        }
         self.rescue_in_slot = rescue;
-        self.mark(KERNEL, m == t.kernel.md5 || rescue);
+        self.mark(KERNEL, target || rescue);
         self.todo = ALL & !self.verified;
         if self.tries > 0 {
             return self.after_recheck();

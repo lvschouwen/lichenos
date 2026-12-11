@@ -218,3 +218,37 @@ fn the_diag_line_names_slot_rescue_and_good_due() {
     assert!(line.starts_with("c6mgr state=running via=installed fw=0x0000a0a0 slot=b seen="), "{line}");
     assert!(line.contains(" rescue=1 ") && line.contains(" good_due=0 "), "{line}");
 }
+
+/// The ROM check recognises the recovery image by an MD5 over its own length (the target's is longer): a slot and stage
+/// holding c6rec, with no HELLO or ID, is the right image hung, not one to rewrite.
+#[test]
+fn the_recovery_image_is_recognised_by_its_own_length_and_not_rewritten() {
+    let mut s = Sim::new(Cell::Whole(O), Cell::Whole(R), Some(1), 1);
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    s.power_on();
+    (s.hello_ok, s.uart_ok) = (false, false);
+    let (m, _) = boot(&mut s, true);
+    assert_eq!((s.boot_resets, s.boot_writes.len()), (1, 0), "one ROM check, nothing written");
+    assert!(m.diag().hung && m.diag().rescue);
+    // and a flip to a slot holding c6rec writes only the selector
+    let mut s = Sim::new(Cell::Whole(O), Cell::Whole(R), Some(0), 1);
+    s.stage = Cell::Whole(u32::from(STAGE_REC));
+    s.power_on();
+    let (_, _) = boot(&mut s, true);
+    assert_eq!(s.boot_writes, [0x9000]);
+}
+
+/// A failed GOOD step is tried once per boot: every attempt is a ROM entry and a C6 reset.
+#[test]
+fn the_good_step_runs_at_most_once_per_boot() {
+    let mut s = Sim::new(Cell::Whole(O), Cell::Whole(T), Some(0), 1);
+    s.p4_trial = true;
+    let (mut m, _) = boot(&mut s, false);
+    s.rom_fail_left = 1;
+    let a = m.pair_good().expect("GOOD due");
+    drive(&mut m, &mut s, a, MAX);
+    assert!(m.diag().good_due, "still due: the ROM refused");
+    assert!(m.pair_good().is_none(), "not again this boot");
+    let (m, _) = boot(&mut s, true);
+    assert!(!m.diag().good_due, "the next boot finished it");
+}

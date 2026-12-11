@@ -17,6 +17,8 @@ pub const O: u32 = 0xB0B0;
 /// The stage generations: the one the manifest names (= the recovery bundle's), and an old or foreign one.
 pub const STAGE_OK: u8 = 1;
 pub const STAGE_OLD: u8 = 9;
+/// The recovery bundle's own stage build (another length than the manifest's; any stage boots the selected slot).
+pub const STAGE_REC: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cell {
@@ -43,8 +45,11 @@ pub enum Mode {
     Dead,
 }
 
-pub fn md5_of(c: Cell, salt: u8) -> [u8; 16] {
+/// The ROM's MD5 of `len` bytes holding `c`: like the real one it depends on the range's length, so the recovery
+/// image (shorter than the target) is only recognised by an MD5 over its own length.
+pub fn md5_of(c: Cell, salt: u8, len: u32) -> [u8; 16] {
     let mut m = [0u8; 16];
+    m[8..12].copy_from_slice(&len.to_le_bytes());
     match c {
         Cell::Whole(v) => m[..4].copy_from_slice(&v.to_le_bytes()),
         Cell::Erased => m[0] = 0xEE,
@@ -54,18 +59,45 @@ pub fn md5_of(c: Cell, salt: u8) -> [u8; 16] {
     m
 }
 
-fn part(offset: u32, c: Cell) -> Part {
-    Part { offset, len: 0x1000, crc32: 0, md5: md5_of(c, (offset >> 16) as u8) }
+/// Lengths: the target's stage and kernel, and the recovery bundle's (its kernel is the short radio-less one, its
+/// stage a build of another length).
+pub const STAGE_LEN_T: u32 = 0x3F00;
+pub const STAGE_LEN_R: u32 = 0x3E00;
+pub const KERNEL_LEN_T: u32 = 0x8_0000;
+pub const KERNEL_LEN_R: u32 = 0x1_1000;
+
+fn part(offset: u32, c: Cell, len: u32) -> Part {
+    Part { offset, len, crc32: 0, md5: md5_of(c, (offset >> 16) as u8, len) }
+}
+
+/// What a C6 cell reads as over `len` bytes: a whole image only over its own length.
+fn reads(c: Cell, len: u32) -> Cell {
+    match c {
+        Cell::Whole(v) if len == len_of(v) => c,
+        Cell::Whole(_) => Cell::Torn,
+        x => x,
+    }
+}
+
+fn len_of(v: u32) -> u32 {
+    match v {
+        R => KERNEL_LEN_R,
+        x if x == u32::from(STAGE_REC) => STAGE_LEN_R,
+        x if x < 0x100 => STAGE_LEN_T,
+        _ => KERNEL_LEN_T,
+    }
 }
 
 pub fn target(slot: u8) -> Target {
     let at = SLOT_AT[usize::from(slot)];
-    Target::new(slot, T, MAJOR, part(0, Cell::Whole(u32::from(STAGE_OK))), part(at, Cell::Whole(T))).unwrap()
+    let stage = part(0, Cell::Whole(u32::from(STAGE_OK)), STAGE_LEN_T);
+    Target::new(slot, T, MAJOR, stage, part(at, Cell::Whole(T), KERNEL_LEN_T)).unwrap()
 }
 
 pub fn rescue(slot: u8) -> Rescue {
     let at = SLOT_AT[usize::from(slot)];
-    Rescue::new(slot, R, part(0, Cell::Whole(u32::from(STAGE_OK))), part(at, Cell::Whole(R))).unwrap()
+    let stage = part(0, Cell::Whole(u32::from(STAGE_REC)), STAGE_LEN_R);
+    Rescue::new(slot, R, stage, part(at, Cell::Whole(R), KERNEL_LEN_R)).unwrap()
 }
 
 #[derive(Clone, Debug)]
@@ -294,15 +326,18 @@ impl Edges for Sim {
     fn md5(&mut self, p: Part) -> Result<[u8; 16], &'static str> {
         assert_eq!(self.mode, Mode::Rom);
         if p.offset == 0 {
-            let m = md5_of(self.stage, 0);
-            self.verified[0] = m == p.md5 || Some(m) == (!self.no_rescue).then(|| rescue(self.slot).stage.md5);
+            let m = md5_of(reads(self.stage, p.len), 0, p.len);
+            if m == p.md5 {
+                self.verified[0] = true;
+            }
             return Ok(m);
         }
         let i = SLOT_AT.iter().position(|&a| a == p.offset).unwrap();
         assert_eq!(i, usize::from(self.slot), "a check of the slot that is not the target's");
-        let m = md5_of(self.slots[i], (p.offset >> 16) as u8);
-        let r = (!self.no_rescue).then(|| rescue(self.slot).kernel.md5);
-        self.verified[1] = m == p.md5 || Some(m) == r;
+        let m = md5_of(reads(self.slots[i], p.len), (p.offset >> 16) as u8, p.len);
+        if m == p.md5 {
+            self.verified[1] = true;
+        }
         Ok(m)
     }
 
@@ -340,8 +375,7 @@ impl Edges for Sim {
             self.verified[bit] = false;
             return Err("write");
         }
-        // the recovery bundle's stage is the manifest's generation; its kernel is the recovery image
-        *cell = if p.offset == 0 { Cell::Whole(u32::from(STAGE_OK)) } else { Cell::Whole(R) };
+        *cell = if p.offset == 0 { Cell::Whole(u32::from(STAGE_REC)) } else { Cell::Whole(R) };
         self.verified[bit] = true;
         Ok(())
     }
