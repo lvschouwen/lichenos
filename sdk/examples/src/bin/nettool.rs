@@ -2,9 +2,16 @@
 //! addresses, router, DNS servers, duplicate address detection), resolves a name and runs a TCP echo against it.
 //!
 //! **Nothing about the target is in the app.** The host and port come from `/sd/data/target` (the app's own directory, the
-//! card's `/data/nettool/target`): one line, `<host> <port>`, written before the run by the dev console's fs words. A missing
-//! file is a usage line and the interface report, nothing else. The echo target is a service the bench owner runs on the lab
-//! network (an echo server, port 7 or any), never a public host.
+//! card's `/data/nettool/target`): one line, `<host> <port> [cases]`, written before the run by the dev console's fs words.
+//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` (default `any`); each is its own acceptance case: the
+//! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
+//! A missing file is a usage line and the interface report, then `RESULT NOT RUN` and an error exit.
+//!
+//! **A case passes only on the complete payload**: every byte sent (partial sends are continued), every byte echoed back
+//! and equal, an early end of stream is a failure, and so is a datagram from another peer or of another length. The run
+//! ends with one line, `nettool: RESULT PASS` or `nettool: RESULT FAIL`, and exits with an error unless every case passed.
+//! The echo target is a service the bench owner runs on the lab network (an echo server, port 7 or any, TCP and UDP),
+//! never a public host.
 //!
 //! The output carries the addresses of the lab network. Read it on the bench; do not paste it into a public issue.
 //! Needs `cap::NET`, which an SD app may hold.
@@ -16,6 +23,7 @@ use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::manifest::{services, Spec};
+use core::net::IpAddr;
 use lichen_sdk::net::{Family, Net, Socket, StatusExt};
 use lichen_sdk::rt::Args;
 use lichen_sdk::time::Clock;
@@ -38,6 +46,9 @@ const PAYLOAD: &[u8] = b"lichen nettool echo 0123456789";
 /// Waiting: 20 ms between polls, so 500 polls are 10 s.
 const POLL: Duration = Duration::from_millis(20);
 const TRIES: u32 = 500;
+/// A datagram echo: the request is sent up to three times, each waiting 3 s.
+const UDP_ATTEMPTS: u32 = 3;
+const UDP_TRIES: u32 = 150;
 
 fn wait() {
     let _ = Clock(Sys).sleep(POLL);
@@ -47,16 +58,24 @@ fn now_ms() -> u64 {
     Clock(Sys).now().map_or(0, |t| t.as_micros() / 1000)
 }
 
-/// `<host> <port>` from the target file.
-fn target(buf: &mut [u8; 160]) -> Result<(&str, u16)> {
+/// What the target file asks for: `<host> <port> [cases]`.
+struct Target<'a> {
+    host: &'a str,
+    port: u16,
+    cases: &'a str,
+}
+
+fn target(buf: &mut [u8; 160]) -> Result<Target<'_>> {
     let n = Fs::connect(Sys)?.read_file(TARGET, buf)?;
     let text = core::str::from_utf8(&buf[..n]).map_err(|_| Error::INVAL)?.trim();
-    let (host, port) = text.split_once(' ').ok_or(Error::INVAL)?;
-    let port = port.trim().parse::<u16>().map_err(|_| Error::INVAL)?;
-    if host.is_empty() || port == 0 {
+    let mut it = text.split_whitespace();
+    let host = it.next().ok_or(Error::INVAL)?;
+    let port = it.next().ok_or(Error::INVAL)?.parse::<u16>().map_err(|_| Error::INVAL)?;
+    let cases = it.next().unwrap_or("any");
+    if it.next().is_some() || port == 0 {
         return Err(Error::INVAL);
     }
-    Ok((host, port))
+    Ok(Target { host, port, cases })
 }
 
 fn report(net: &mut Net) -> Result<()> {
@@ -83,45 +102,140 @@ fn report(net: &mut Net) -> Result<()> {
     Ok(())
 }
 
-fn echo(net: &mut Net, host: &str, port: u16) -> Result<()> {
-    let s: Socket = net.tcp(Family::Any)?;
-    let t0 = now_ms();
-    let r = echo_on(net, s, host, port, t0);
-    let _ = net.release(s);
-    r
+/// One acceptance case: the transport and the family the name must resolve in.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Tcp,
+    Udp,
 }
 
-fn echo_on(net: &mut Net, s: Socket, host: &str, port: u16, t0: u64) -> Result<()> {
-    net.connect_host(s, host, port)?;
-    let st = net.wait_for(TRIES, wait, |n| {
-        let st = n.status(s)?;
-        if let Some(e) = st.failed() {
-            return Err(e);
+fn case_of(name: &str) -> Option<(Kind, Family)> {
+    Some(match name {
+        "any" => (Kind::Tcp, Family::Any),
+        "v4" => (Kind::Tcp, Family::V4),
+        "v6" => (Kind::Tcp, Family::V6),
+        "udp4" => (Kind::Udp, Family::V4),
+        "udp6" => (Kind::Udp, Family::V6),
+        _ => return None,
+    })
+}
+
+/// Every byte of `data` sent: a send takes what the socket has room for, the rest waits for the next poll.
+fn send_all(net: &mut Net, s: Socket, data: &[u8]) -> Result<()> {
+    let mut at = 0;
+    net.wait_for(TRIES, wait, |net| {
+        match net.send(s, &data[at..]) {
+            Ok(k) => at += k,
+            Err(Error::AGAIN) => {}
+            Err(e) => return Err(e),
         }
-        Ok(st.established().then_some(st))
-    })?;
-    if let Some((ip, p)) = st.peer {
-        println!("nettool: connected to {ip} port {p} in {} ms", now_ms() - t0);
-    }
-    let sent = net.send(s, PAYLOAD)?;
+        Ok((at >= data.len()).then_some(()))
+    })
+}
+
+/// Exactly `want.len()` bytes back, equal to `want`. The stream ending first is `PROTO` (an echo that stopped short),
+/// bytes that differ are `PROTO`, no answer in time is `TIMEDOUT`.
+fn recv_all(net: &mut Net, s: Socket, want: &[u8]) -> Result<()> {
     let mut got = [0u8; 64];
     let mut n = 0;
-    net.wait_for(TRIES, wait, |net| match net.recv(s, &mut got[n..]) {
-        Ok(0) => Ok(Some(())),
+    if want.len() > got.len() {
+        return Err(Error::INVAL);
+    }
+    net.wait_for(TRIES, wait, |net| match net.recv(s, &mut got[n..want.len()]) {
+        Ok(0) => Err(Error::PROTO),
         Ok(k) => {
             n += k;
-            Ok((n >= sent).then_some(()))
+            Ok((n >= want.len()).then_some(()))
         }
         Err(Error::AGAIN) => Ok(None),
         Err(e) => Err(e),
     })?;
-    let ok = got.get(..sent) == PAYLOAD.get(..sent);
-    println!("nettool: echo {} ({} of {} bytes, {} ms)", if ok { "PASS" } else { "FAIL" }, n, sent, now_ms() - t0);
-    let _ = net.close(s);
-    if ok {
+    if got.get(..want.len()) == Some(want) {
         Ok(())
     } else {
         Err(Error::PROTO)
+    }
+}
+
+fn tcp_case(net: &mut Net, addr: IpAddr, port: u16, family: Family, t0: u64) -> Result<()> {
+    let s: Socket = net.tcp(family)?;
+    let r = tcp_on(net, s, addr, port, t0);
+    let _ = net.close(s);
+    let _ = net.release(s);
+    r
+}
+
+fn tcp_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16, t0: u64) -> Result<()> {
+    net.connect_addr(s, addr, port)?;
+    net.wait_for(TRIES, wait, |n| {
+        let st = n.status(s)?;
+        if let Some(e) = st.failed() {
+            return Err(e);
+        }
+        Ok(st.established().then_some(()))
+    })?;
+    println!("nettool:   connected to {addr} port {port} in {} ms", now_ms() - t0);
+    send_all(net, s, PAYLOAD)?;
+    recv_all(net, s, PAYLOAD)
+}
+
+/// A datagram echo: the request is repeated (a datagram may be lost), the answer must come from the address and port
+/// asked and carry exactly the payload.
+fn udp_case(net: &mut Net, addr: IpAddr, port: u16, family: Family) -> Result<()> {
+    let s: Socket = net.udp(family)?;
+    let r = udp_on(net, s, addr, port);
+    let _ = net.close(s);
+    let _ = net.release(s);
+    r
+}
+
+fn udp_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
+    let mut last = Error::TIMEDOUT;
+    for _ in 0..UDP_ATTEMPTS {
+        net.send_to(s, addr, port, PAYLOAD)?;
+        let mut got = [0u8; 64];
+        let r = net.wait_for(UDP_TRIES, wait, |net| match net.recv_from(s, &mut got) {
+            Ok((k, from, from_port)) => {
+                // another peer's datagram, or another length, is not the echo
+                if from == addr && from_port == port && got.get(..k) == Some(PAYLOAD) {
+                    Ok(Some(()))
+                } else {
+                    Err(Error::PROTO)
+                }
+            }
+            Err(Error::AGAIN) => Ok(None),
+            Err(e) => Err(e),
+        });
+        match r {
+            Ok(()) => return Ok(()),
+            Err(Error::TIMEDOUT) => last = Error::TIMEDOUT,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// One named case from resolution to the echo. Any failure is an `Err` with the reason; there is no soft outcome.
+fn run_case(net: &mut Net, t: &Target<'_>, kind: Kind, family: Family) -> Result<()> {
+    let t0 = now_ms();
+    let addrs = net.lookup(t.host, family, TRIES, wait)?;
+    let mut chosen = None;
+    for a in addrs.iter() {
+        println!("nettool:   dns {a}");
+        let fits = match family {
+            Family::V4 => a.is_ipv4(),
+            Family::V6 => a.is_ipv6(),
+            _ => true,
+        };
+        if chosen.is_none() && fits {
+            chosen = Some(a);
+        }
+    }
+    // a name with no address of the asked family is a failed case, not a skipped one
+    let addr = chosen.ok_or(Error::NOENT)?;
+    match kind {
+        Kind::Tcp => tcp_case(net, addr, t.port, family, t0),
+        Kind::Udp => udp_case(net, addr, t.port, family),
     }
 }
 
@@ -129,29 +243,37 @@ fn main(_: Args) -> Result<()> {
     let mut net = Net::connect(Sys)?;
     report(&mut net)?;
     let mut buf = [0u8; 160];
-    let (host, port) = match target(&mut buf) {
+    let t = match target(&mut buf) {
         Ok(t) => t,
         Err(_) => {
-            println!("nettool: no target; write '<host> <port>' to /data/nettool/target on the card, then run again");
-            return Ok(());
+            println!("nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6]' to /data/nettool/target on the card");
+            println!("nettool: RESULT NOT RUN");
+            return Err(Error::INVAL);
         }
     };
-    println!("nettool: target port {port}");
-    match net.lookup(host, Family::Any, TRIES, wait) {
-        Ok(addrs) => {
-            for a in addrs.iter() {
-                println!("nettool: dns {a}");
+    println!("nettool: target port {}", t.port);
+    let (mut run, mut failed) = (0u32, 0u32);
+    for name in t.cases.split(',') {
+        run += 1;
+        let Some((kind, family)) = case_of(name) else {
+            println!("nettool: case {name} FAIL unknown case");
+            failed += 1;
+            continue;
+        };
+        let t0 = now_ms();
+        match run_case(&mut net, &t, kind, family) {
+            Ok(()) => println!("nettool: case {name} PASS ({} ms)", now_ms() - t0),
+            Err(e) => {
+                println!("nettool: case {name} FAIL {e}");
+                failed += 1;
             }
         }
-        Err(e) => {
-            println!("nettool: dns FAIL {e}");
-            return Ok(());
-        }
     }
-    if let Err(e) = echo(&mut net, host, port) {
-        println!("nettool: echo FAIL {e}");
+    if run == 0 || failed != 0 {
+        println!("nettool: RESULT FAIL ({failed} of {run} cases failed)");
+        return Err(Error::PROTO);
     }
-    println!("nettool: done");
+    println!("nettool: RESULT PASS ({run} cases)");
     Ok(())
 }
 entry!(main);
