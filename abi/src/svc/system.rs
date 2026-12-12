@@ -1,7 +1,9 @@
 //! The system service, protocol version 1 (#624): log, system information, health, settings, power, updates and
 //! the state of the C6, the network and the radio. Every op is checked against the caller's manifest; POWER, UPDATE
 //! and SETTING_SET are for system apps (settings, updater) only, and radio keys are read-only (the registry's rule).
-//! Nothing here carries an address, a MAC, an SSID or a key: status is state and numbers only.
+//! Status carries state and numbers only: no address, MAC, SSID or key. The Wi-Fi ops (#863) are the one exception, and
+//! they are for system apps (`SETTINGS_WRITE`, outside the SD ceiling): a scan entry names a neighbour's SSID, and JOIN
+//! carries a passphrase from the app to the kernel, which keeps it in RAM for the session and never logs it.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
@@ -73,6 +75,43 @@ pub mod op {
     pub const TIME_GET: u16 = 12;
     /// Set or correct the wall clock (#764): needs `cap::TIME_SET`.
     pub const TIME_SET: u16 = 13;
+    /// Ask the C6 for a scan (#863): needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_SCAN: u16 = 14;
+    /// The station's and the last scan's state (#863): any caller, numbers only.
+    pub const WIFI_STATUS: u16 = 15;
+    /// One network of the last scan by index (#863): needs `cap::SETTINGS_WRITE` (the neighbours' names are not for every app).
+    pub const WIFI_AP: u16 = 16;
+    /// Join a network, SSID and passphrase (#863): needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_JOIN: u16 = 17;
+    /// Leave the network and forget its credentials (#863): needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_LEAVE: u16 = 18;
+}
+
+/// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
+pub const WIFI_SSID_MAX: usize = 32;
+pub const WIFI_PSK_MIN: usize = 8;
+pub const WIFI_PSK_MAX: usize = 64;
+
+/// Whether a JOIN's SSID and passphrase are well formed: an SSID of 1..=32 bytes and a passphrase that is empty (an open
+/// network), 8..=63 bytes or 64 hex digits. The kernel checks the same (`lichen_link::wifi::Creds::new`).
+pub fn wifi_creds_ok(ssid: &[u8], psk: &[u8]) -> bool {
+    !ssid.is_empty()
+        && ssid.len() <= WIFI_SSID_MAX
+        && match psk.len() {
+            0 => true,
+            WIFI_PSK_MAX => psk.iter().all(u8::is_ascii_hexdigit),
+            n => (WIFI_PSK_MIN..WIFI_PSK_MAX).contains(&n),
+        }
+}
+
+/// A passphrase on the wire: `Debug` shows its length only, so a request that is logged or asserted never prints it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Psk<'a>(pub &'a [u8]);
+
+impl core::fmt::Debug for Psk<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Psk({} B)", self.0.len())
+    }
 }
 
 wire_enum! {
@@ -174,6 +213,82 @@ pub struct TimeInfo {
     pub uncertainty_us: u64,
 }
 
+wire_enum! {
+    /// The Wi-Fi station's state as the C6 reports it (#863).
+    pub enum WifiSta {
+        Off = 0,
+        Joining = 1,
+        Up = 2,
+        /// The last attempt failed; the next is scheduled.
+        Retry = 3,
+        /// The radio could not be brought up.
+        Fault = 4,
+    }
+}
+
+wire_enum! {
+    /// Why the last attempt failed, in the terms a person acts on (`kcore::wifipolicy::FailKind`).
+    pub enum WifiFail {
+        None = 0,
+        /// The passphrase or the security mode is wrong.
+        Auth = 1,
+        NoAp = 2,
+        Lost = 3,
+        Other = 4,
+    }
+}
+
+wire_enum! {
+    /// Where the last scan stands.
+    pub enum ScanState {
+        Idle = 0,
+        Scanning = 1,
+        Done = 2,
+        /// Refused: a join is in progress (the radio does not scan during one).
+        Busy = 3,
+        Fault = 4,
+    }
+}
+
+wire_enum! {
+    /// How a scanned network protects itself (`lichen_link::wifi::Auth`).
+    pub enum WifiAuth {
+        Open = 0,
+        Wep = 1,
+        Wpa = 2,
+        Wpa2 = 3,
+        Wpa3 = 4,
+        Wpa2Wpa3 = 5,
+        /// 802.1X: this station cannot join it.
+        Enterprise = 6,
+        Other = 7,
+    }
+}
+
+/// Wire: sta u8, fail u8, halted bool, wanted bool, rssi i8, channel u8, scan u8, scan_count u8. `halted`: the policy
+/// gave up on the passphrase; `wanted`: a network is held to be joined (credentials in the kernel); rssi and channel are 0
+/// unless up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiStatus {
+    pub sta: WifiSta,
+    pub fail: WifiFail,
+    pub halted: bool,
+    pub wanted: bool,
+    pub rssi: i8,
+    pub channel: u8,
+    pub scan: ScanState,
+    pub scan_count: u8,
+}
+
+/// Wire: ssid (bytes, 0..=32), rssi i8, channel u8, auth u8. No BSSID: the app has no use for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiAp<'a> {
+    pub ssid: &'a [u8],
+    pub rssi: i8,
+    pub channel: u8,
+    pub auth: WifiAuth,
+}
+
 /// `SysInfo::slot` of a boot without a slot (a RAM load).
 pub const NO_SLOT: u8 = 0xFF;
 
@@ -254,6 +369,11 @@ pub enum Request<'a> {
     RadioStatus,
     TimeGet,
     TimeSet { utc_us: u64, source: TimeSource, uncertainty_us: u64 },
+    WifiScan,
+    WifiStatus,
+    WifiAp { index: u8 },
+    WifiJoin { ssid: &'a [u8], psk: Psk<'a> },
+    WifiLeave,
 }
 
 impl<'a> Request<'a> {
@@ -272,6 +392,11 @@ impl<'a> Request<'a> {
             Request::RadioStatus => op::RADIO_STATUS,
             Request::TimeGet => op::TIME_GET,
             Request::TimeSet { .. } => op::TIME_SET,
+            Request::WifiScan => op::WIFI_SCAN,
+            Request::WifiStatus => op::WIFI_STATUS,
+            Request::WifiAp { .. } => op::WIFI_AP,
+            Request::WifiJoin { .. } => op::WIFI_JOIN,
+            Request::WifiLeave => op::WIFI_LEAVE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -289,6 +414,12 @@ impl<'a> Request<'a> {
             Request::Update { op } => op.put(w),
             Request::SysInfo | Request::Health | Request::UpdateStatus => Ok(()),
             Request::C6Status | Request::NetStatus | Request::RadioStatus | Request::TimeGet => Ok(()),
+            Request::WifiScan | Request::WifiStatus | Request::WifiLeave => Ok(()),
+            Request::WifiAp { index } => w.u8(index),
+            Request::WifiJoin { ssid, psk } => {
+                w.bytes(ssid, WIFI_SSID_MAX)?;
+                w.bytes(psk.0, WIFI_PSK_MAX)
+            }
             Request::TimeSet { utc_us, source, uncertainty_us } => {
                 w.u64(utc_us)?;
                 source.put(w)?;
@@ -313,6 +444,13 @@ impl<'a> Request<'a> {
             op::TIME_SET => {
                 Request::TimeSet { utc_us: r.u64()?, source: TimeSource::get(r)?, uncertainty_us: r.u64()? }
             }
+            op::WIFI_SCAN => Request::WifiScan,
+            op::WIFI_STATUS => Request::WifiStatus,
+            op::WIFI_AP => Request::WifiAp { index: r.u8()? },
+            op::WIFI_JOIN => {
+                Request::WifiJoin { ssid: r.bytes(WIFI_SSID_MAX)?, psk: Psk(r.bytes(WIFI_PSK_MAX)?) }
+            }
+            op::WIFI_LEAVE => Request::WifiLeave,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -338,6 +476,13 @@ pub enum Reply<'a> {
     /// TIME_GET's reading, and TIME_SET's reading after the correction.
     Time(TimeInfo),
     TimeSet(TimeInfo),
+    /// WIFI_SCAN was taken: the answer is `WifiStatus::scan` and WIFI_AP.
+    WifiScanAsked,
+    Wifi(WifiStatus),
+    WifiAp(WifiAp<'a>),
+    /// WIFI_JOIN was taken (the station reports through WIFI_STATUS) and WIFI_LEAVE was done.
+    WifiJoined,
+    WifiLeft,
 }
 
 impl<'a> Reply<'a> {
@@ -356,11 +501,33 @@ impl<'a> Reply<'a> {
             Reply::Radio(_) => op::RADIO_STATUS,
             Reply::Time(_) => op::TIME_GET,
             Reply::TimeSet(_) => op::TIME_SET,
+            Reply::WifiScanAsked => op::WIFI_SCAN,
+            Reply::Wifi(_) => op::WIFI_STATUS,
+            Reply::WifiAp(_) => op::WIFI_AP,
+            Reply::WifiJoined => op::WIFI_JOIN,
+            Reply::WifiLeft => op::WIFI_LEAVE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
+            Reply::WifiScanAsked | Reply::WifiJoined | Reply::WifiLeft => Ok(()),
+            Reply::Wifi(s) => {
+                s.sta.put(w)?;
+                s.fail.put(w)?;
+                w.bool(s.halted)?;
+                w.bool(s.wanted)?;
+                w.i8(s.rssi)?;
+                w.u8(s.channel)?;
+                s.scan.put(w)?;
+                w.u8(s.scan_count)
+            }
+            Reply::WifiAp(a) => {
+                w.bytes(a.ssid, WIFI_SSID_MAX)?;
+                w.i8(a.rssi)?;
+                w.u8(a.channel)?;
+                a.auth.put(w)
+            }
             Reply::SysInfo(s) => {
                 w.str(s.build, LABEL_MAX)?;
                 w.u32(s.abi)?;
@@ -450,6 +617,25 @@ impl<'a> Reply<'a> {
             }
             op::TIME_GET => Reply::Time(get_time(r)?),
             op::TIME_SET => Reply::TimeSet(get_time(r)?),
+            op::WIFI_SCAN => Reply::WifiScanAsked,
+            op::WIFI_STATUS => Reply::Wifi(WifiStatus {
+                sta: WifiSta::get(r)?,
+                fail: WifiFail::get(r)?,
+                halted: r.bool()?,
+                wanted: r.bool()?,
+                rssi: r.i8()?,
+                channel: r.u8()?,
+                scan: ScanState::get(r)?,
+                scan_count: r.u8()?,
+            }),
+            op::WIFI_AP => Reply::WifiAp(WifiAp {
+                ssid: r.bytes(WIFI_SSID_MAX)?,
+                rssi: r.i8()?,
+                channel: r.u8()?,
+                auth: WifiAuth::get(r)?,
+            }),
+            op::WIFI_JOIN => Reply::WifiJoined,
+            op::WIFI_LEAVE => Reply::WifiLeft,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -488,9 +674,14 @@ mod tests {
                     source: TimeSource::Manual,
                     uncertainty_us: 1_000_000,
                 },
+                Request::WifiScan,
+                Request::WifiStatus,
+                Request::WifiAp { index: 7 },
+                Request::WifiJoin { ssid: b"lab", psk: Psk(b"correct horse") },
+                Request::WifiLeave,
             ]
         );
-        assert!((op::LOG..=op::TIME_SET).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::WIFI_LEAVE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -537,9 +728,24 @@ mod tests {
                     utc_us: 0,
                     uncertainty_us: u64::MAX,
                 }),
+                Reply::WifiScanAsked,
+                Reply::Wifi(WifiStatus {
+                    sta: WifiSta::Retry,
+                    fail: WifiFail::Auth,
+                    halted: true,
+                    wanted: false,
+                    rssi: -70,
+                    channel: 6,
+                    scan: ScanState::Done,
+                    scan_count: 12,
+                }),
+                Reply::WifiAp(WifiAp { ssid: b"lab", rssi: -55, channel: 11, auth: WifiAuth::Wpa2Wpa3 }),
+                Reply::WifiAp(WifiAp { ssid: b"", rssi: -90, channel: 1, auth: WifiAuth::Open }),
+                Reply::WifiJoined,
+                Reply::WifiLeft,
             ]
         );
-        assert!((op::LOG..=op::TIME_SET).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::WIFI_LEAVE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -572,5 +778,39 @@ mod tests {
         ] {
             assert_eq!(key_class(k), KeyClass::Secret, "{k}");
         }
+    }
+
+    #[test]
+    fn wifi_creds_follow_the_802_11i_rules() {
+        assert!(wifi_creds_ok(b"lab", b""));
+        assert!(wifi_creds_ok(b"lab", b"12345678"));
+        assert!(wifi_creds_ok(&[b'x'; 32], &[b'p'; 63]));
+        assert!(wifi_creds_ok(b"lab", &[b'a'; 64]));
+        assert!(!wifi_creds_ok(b"", b"12345678"));
+        assert!(!wifi_creds_ok(&[b'x'; 33], b""));
+        assert!(!wifi_creds_ok(b"lab", b"1234567"));
+        assert!(!wifi_creds_ok(b"lab", &[b'g'; 64]));
+        assert!(!wifi_creds_ok(b"lab", &[b'a'; 65]));
+    }
+
+    #[test]
+    fn a_psk_never_prints() {
+        let r = Request::WifiJoin { ssid: b"lab", psk: Psk(b"correct horse") };
+        let text = std::format!("{r:?}");
+        assert!(!text.contains("horse") && text.contains("13 B"), "{text}");
+    }
+
+    #[test]
+    fn wifi_join_rejects_long_fields() {
+        let mut buf = [0u8; MSG_MAX];
+        let long = [b'a'; WIFI_PSK_MAX + 1];
+        assert_eq!(
+            encode(&Request::WifiJoin { ssid: b"lab", psk: Psk(&long) }, 1, &mut buf),
+            Err(WireError::TooLong)
+        );
+        assert_eq!(
+            encode(&Request::WifiJoin { ssid: &long[..WIFI_SSID_MAX + 1], psk: Psk(b"") }, 1, &mut buf),
+            Err(WireError::TooLong)
+        );
     }
 }

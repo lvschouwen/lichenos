@@ -114,6 +114,14 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::UPDATE) => cap::UPDATE,
         (id::SYSTEM, svc::system::op::SETTING_SET) => cap::SETTINGS_WRITE,
         (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
+        // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
+        (
+            id::SYSTEM,
+            svc::system::op::WIFI_SCAN
+            | svc::system::op::WIFI_AP
+            | svc::system::op::WIFI_JOIN
+            | svc::system::op::WIFI_LEAVE,
+        ) => cap::SETTINGS_WRITE,
         (id::PROC, _) => cap::SPAWN,
         (id::SECRET, _) => cap::APP_SECRETS,
         (id::NET, svc::net::op::INFO | svc::net::op::ADDRS | svc::net::op::NTP_SERVERS) => 0,
@@ -495,6 +503,13 @@ mod tests {
         assert_eq!(permits(0, id::PROC, 1, None), Err(err::EPERM));
         assert_eq!(permits(0, id::FS, 1, Some("net.wifi.psk")), Ok(()), "a key only matters to SETTING_GET");
         assert_eq!(SD_CEILING_HAS_NO_SECRET, 0);
+        // #863: an SD app is refused every Wi-Fi configuration op and may read the station's numbers
+        let sd = effective_caps(cap::ALL, Origin::Sd);
+        for o in [op::WIFI_SCAN, op::WIFI_AP, op::WIFI_JOIN, op::WIFI_LEAVE] {
+            assert_eq!(permits(sd, id::SYSTEM, o, None), Err(err::EPERM), "op {o}");
+            assert_eq!(permits(cap::SETTINGS_WRITE, id::SYSTEM, o, None), Ok(()), "op {o}");
+        }
+        assert_eq!(permits(0, id::SYSTEM, op::WIFI_STATUS, None), Ok(()));
         assert!(M.may_connect(id::FS) && !M.may_connect(id::SYSTEM) && !M.may_connect(40));
     }
 
