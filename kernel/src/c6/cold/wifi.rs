@@ -211,7 +211,8 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
     apply(s, act);
 }
 
-/// NET_STATUS's answer: no IP stack yet (#770 increment 3), so `has_ip` is false.
+/// NET_STATUS's answer: the radio's state. `has_ip` is reserved and always false: the IP stack is the net service's (a U-mode
+/// process), the kernel never sees an address, and its consumers ask the net service (`svc::net` INFO).
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn net() -> Net {
     let wifi = match StaState::from_u8(STATE.load(Relaxed)) {

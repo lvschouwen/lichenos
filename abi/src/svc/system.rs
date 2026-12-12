@@ -378,7 +378,9 @@ pub struct C6<'a> {
     pub resets: u32,
 }
 
-/// Wire: wifi u8, rssi i8 (dBm, 0 when not connected), has_ip bool.
+/// Wire: wifi u8, rssi i8 (dBm, 0 when not connected), has_ip bool. `has_ip` is reserved and always false: the kernel runs
+/// no IP stack and cannot know (#770). Addresses are the net service's (`svc::net` INFO and ADDRS); a consumer that wants
+/// "connected and addressed" asks it (Status does).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Net {
     pub wifi: WifiState,

@@ -271,4 +271,4 @@ clears status and notifies it.
   start, and `kernel: backlight: applied screen=<n> keyboard=<n>` is the C6's PWM read back. A key that wakes a screen the
   C6 reported off is dropped. Radio channels and the C6 manager (#734) take the same session: the Wi-Fi station's
   reports print as `c6 wifi: <state> ch=<n> rssi=<dBm> joins=<n> fails=<n> reason=<code>` and answer SYSTEM's
-  NET_STATUS (`has_ip` stays false until the network service, #770 increment 3).
+  NET_STATUS (`has_ip` is reserved and always false: addresses are the net service's, `svc::net` INFO; Status asks it).

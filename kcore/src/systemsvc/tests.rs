@@ -519,6 +519,7 @@ fn net_status_answers_the_station_state_where_the_kernel_has_wifi() {
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = svc(&mut ram);
     assert_eq!(call(&mut s, SD, Request::NetStatus, |_| {}), Err(err::ENOTSUP), "no Wi-Fi in this kernel");
+    // `has_ip` is reserved: the kernel does not know addresses, whatever its host reports (the net service's job)
     let up = Net { wifi: WifiState::Connected, rssi: -58, has_ip: false };
     s.host().net = Some(up);
     call(&mut s, SD, Request::NetStatus, |r| assert_eq!(r, Reply::Net(up))).unwrap();
