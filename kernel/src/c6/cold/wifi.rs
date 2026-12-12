@@ -7,9 +7,13 @@
 use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicI8, AtomicU8, Ordering::Relaxed};
-use lichen_abi::svc::system::{Net, WifiState};
+use lichen_abi::svc::system::{
+    Net, ScanState, WifiAuth, WifiFail, WifiSta, WifiState, WifiStatus, WIFI_PSK_MAX, WIFI_SSID_MAX,
+};
+use lichen_abi::{err, wipe, Errno};
+use lichen_kcore::systemsvc::ApRow;
 use lichen_kcore::wifipolicy::{self as wp, Act, Policy};
-use lichen_link::wifi::{Request, StaState, Status};
+use lichen_link::wifi::{Auth, Creds, Request, ScanStatus, StaState, Status};
 use lichen_link_host::Session;
 
 #[cfg(feature = "wifi-bench")]
@@ -30,8 +34,66 @@ static RSSI: AtomicI8 = AtomicI8::new(0);
 #[cfg(feature = "c6-mgr")]
 static MAC: [core::sync::atomic::AtomicU8; 6] = [const { AtomicU8::new(0) }; 6];
 
+/// The network a person asked for through the system service (#863): kept in kernel RAM for the session because the
+/// JOIN is sent again at every link-up (a rebooted C6 knows nothing). Plain arrays, wiped on leave; nothing here is ever
+/// printed.
+struct Wish {
+    ssid: [u8; WIFI_SSID_MAX],
+    ssid_len: u8,
+    psk: [u8; WIFI_PSK_MAX],
+    psk_len: u8,
+    set: bool,
+}
+
+impl Wish {
+    const fn none() -> Self {
+        Wish { ssid: [0; WIFI_SSID_MAX], ssid_len: 0, psk: [0; WIFI_PSK_MAX], psk_len: 0, set: false }
+    }
+
+    fn set(&mut self, c: &Creds) {
+        self.wipe();
+        for (d, b) in self.ssid.iter_mut().zip(c.ssid()) {
+            *d = *b;
+        }
+        for (d, b) in self.psk.iter_mut().zip(c.psk()) {
+            *d = *b;
+        }
+        self.ssid_len = c.ssid().len() as u8;
+        self.psk_len = c.psk().len() as u8;
+        self.set = true;
+    }
+
+    fn creds(&self) -> Option<Creds> {
+        if !self.set {
+            return None;
+        }
+        Creds::new(self.ssid.get(..usize::from(self.ssid_len))?, self.psk.get(..usize::from(self.psk_len))?)
+    }
+
+    fn wipe(&mut self) {
+        wipe(&mut self.ssid);
+        wipe(&mut self.psk);
+        *self = Wish::none();
+    }
+}
+
+static WISH: Global<Wish> = Global::new(Wish::none());
+
+fn wish() -> &'static mut Wish {
+    // SAFETY: core 0's serve loop only (the system service's cold entry and prodlink's cold step, one at a time), and
+    // no caller holds the borrow across another call into this module.
+    unsafe { WISH.get() }
+}
+
+/// The scan's state for WIFI_STATUS (`ScanState` as u8) and the associated channel (0 unless up).
+static SCAN: AtomicU8 = AtomicU8::new(ScanState::Idle as u8);
+static CHANNEL: AtomicU8 = AtomicU8::new(0);
+
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn wanted() -> Request {
+    if let Some(c) = wish().creds() {
+        return Request::Join(c);
+    }
     #[cfg(feature = "wifi-bench")]
     if let Some(c) = lichen_link::wifi::Creds::new(creds::SSID, creds::PSK) {
         return Request::Join(c);
@@ -92,6 +154,9 @@ pub fn link_down() {
     policy().link_down();
     STATE.store(StaState::Off as u8, Relaxed);
     RSSI.store(0, Relaxed);
+    CHANNEL.store(0, Relaxed);
+    // a scan asked on the lost link will not be answered
+    SCAN.store(ScanState::Idle as u8, Relaxed);
 }
 
 /// A STATUS from the C6.
@@ -103,6 +168,7 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
         a.store(b, Relaxed);
     }
     RSSI.store(st.rssi, Relaxed);
+    CHANNEL.store(st.channel, Relaxed);
     let name = match st.state {
         StaState::Off => "off",
         StaState::Joining => "joining",
@@ -226,5 +292,121 @@ pub fn word(line: &str) {
                 kreplyln!("wifi leave sent");
             }
         }
+    }
+}
+
+/// A scan finished or was refused (`HostEvent::WifiScan`).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn scan_done(st: ScanStatus) {
+    let s = match st {
+        ScanStatus::Done => ScanState::Done,
+        ScanStatus::Busy => ScanState::Busy,
+        ScanStatus::Fault => ScanState::Fault,
+    };
+    SCAN.store(s as u8, Relaxed);
+}
+
+/// The system service's WIFI_SCAN: ask the C6 for a scan. ENODEV without a link to a C6 that speaks Wi-Fi, EBUSY while the
+/// previous ask has not left.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn scan() -> Result<(), Errno> {
+    super::super::prodlink::with_session(|s| {
+        if !s.is_up() || !s.wifi_on() {
+            return Err(err::ENODEV);
+        }
+        s.request_scan().map_err(|_| err::EBUSY)?;
+        SCAN.store(ScanState::Scanning as u8, Relaxed);
+        Ok(())
+    })
+    .unwrap_or(Err(err::ENODEV))
+}
+
+/// WIFI_AP: network `index` of the last scan, its SSID into `ssid`. `None` past the end, and while a scan runs (its list
+/// is being replaced).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn ap(index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<ApRow>, Errno> {
+    if SCAN.load(Relaxed) != ScanState::Done as u8 {
+        return Ok(None);
+    }
+    let row = super::super::prodlink::with_session(|s| {
+        let e = s.scan().iter().nth(usize::from(index))?;
+        for (d, b) in ssid.iter_mut().zip(e.ssid()) {
+            *d = *b;
+        }
+        Some(ApRow { ssid_len: e.ssid().len() as u8, rssi: e.rssi, channel: e.channel, auth: wire_auth(e.auth) })
+    });
+    Ok(row.flatten())
+}
+
+fn wire_auth(a: Auth) -> WifiAuth {
+    match a {
+        Auth::Open => WifiAuth::Open,
+        Auth::Wep => WifiAuth::Wep,
+        Auth::Wpa => WifiAuth::Wpa,
+        Auth::Wpa2 => WifiAuth::Wpa2,
+        Auth::Wpa3 => WifiAuth::Wpa3,
+        Auth::Wpa2Wpa3 => WifiAuth::Wpa2Wpa3,
+        Auth::Enterprise => WifiAuth::Enterprise,
+        Auth::Other => WifiAuth::Other,
+    }
+}
+
+/// WIFI_JOIN: want this network from now on. The credentials stay in `WISH` until `leave`; the JOIN goes out now when the
+/// link is up, and at every later link-up.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
+    let c = Creds::new(ssid, psk).ok_or(err::EINVAL)?;
+    wish().set(&c);
+    WISH_SET.store(1, Relaxed);
+    let act = policy().want(true);
+    let _ = super::super::prodlink::with_session(|s| apply(s, act));
+    Ok(())
+}
+
+/// WIFI_LEAVE: drop the wish, wipe the credentials and tell the C6.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn leave() -> Result<(), Errno> {
+    wish().wipe();
+    WISH_SET.store(1, Relaxed);
+    let act = policy().want(false);
+    let _ = super::super::prodlink::with_session(|s| apply(s, act));
+    Ok(())
+}
+
+/// WIFI_STATUS: state and numbers only.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn report() -> WifiStatus {
+    let up = STATE.load(Relaxed) == StaState::Up as u8;
+    let sta = match StaState::from_u8(STATE.load(Relaxed)) {
+        Some(StaState::Joining) => WifiSta::Joining,
+        Some(StaState::Up) => WifiSta::Up,
+        Some(StaState::Retry) => WifiSta::Retry,
+        Some(StaState::Fault) => WifiSta::Fault,
+        _ => WifiSta::Off,
+    };
+    let fail = match policy().last_failure() {
+        wp::FailKind::None => WifiFail::None,
+        wp::FailKind::Auth => WifiFail::Auth,
+        wp::FailKind::NoAp => WifiFail::NoAp,
+        wp::FailKind::Lost => WifiFail::Lost,
+        wp::FailKind::Other => WifiFail::Other,
+    };
+    let scan = match SCAN.load(Relaxed) {
+        1 => ScanState::Scanning,
+        2 => ScanState::Done,
+        3 => ScanState::Busy,
+        4 => ScanState::Fault,
+        _ => ScanState::Idle,
+    };
+    let count = super::super::prodlink::with_session(|s| s.scan().len()).unwrap_or(0);
+    WifiStatus {
+        sta,
+        fail,
+        halted: policy().halted().is_some(),
+        wanted: wish().set,
+        rssi: if up { RSSI.load(Relaxed) } else { 0 },
+        channel: if up { CHANNEL.load(Relaxed) } else { 0 },
+        scan,
+        scan_count: if scan == ScanState::Done { count.min(255) as u8 } else { 0 },
     }
 }

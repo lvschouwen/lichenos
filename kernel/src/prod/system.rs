@@ -123,6 +123,36 @@ impl Host for Badge {
     fn net(&self) -> Option<lichen_abi::svc::system::Net> {
         Some(crate::c6::cold::wifi::net())
     }
+    // The Wi-Fi ops (#863), cold with the rest of the service: only the cold entry reaches them.
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_scan(&mut self) -> Result<(), Errno> {
+        crate::c6::cold::wifi::scan()
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_status(&self) -> Option<lichen_abi::svc::system::WifiStatus> {
+        Some(crate::c6::cold::wifi::report())
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_ap(
+        &self,
+        index: u8,
+        ssid: &mut [u8; lichen_abi::svc::system::WIFI_SSID_MAX],
+    ) -> Result<Option<lichen_kcore::systemsvc::ApRow>, Errno> {
+        crate::c6::cold::wifi::ap(index, ssid)
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_join(&mut self, ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
+        crate::c6::cold::wifi::join(ssid, psk)
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_leave(&mut self) -> Result<(), Errno> {
+        crate::c6::cold::wifi::leave()
+    }
     fn now_ms(&self) -> u32 {
         now_ms()
     }

@@ -29,7 +29,7 @@ kcold = ["esp32p4", "lichen-kcore/kcold", "lichen-platform-esp32p4/kcold"]
 blk = ["kcold", "c6-link"]
 # #794, #825: the C6 link in prod (SDMMC slot 1 beside the card's slot 0), cold code like the card driver. Comes with
 # `blk`, whose host it shares.
-c6-link = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
+c6-link = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link", "lichen-link-host/wifi-scan"]
 # #734: the C6 manager in prod (`boot-core/loader`: the verify of the other slot's image before a full C6 install trusts its
 # manifest) (cold code, KCOLD): the boot check of the C6 against this slot's manifest, the selector
 # flip and the c6rec recovery image through the C6's ROM loader on UART1, the GOOD record after the P4's own GOOD.

@@ -447,9 +447,7 @@ impl<'a> Request<'a> {
             op::WIFI_SCAN => Request::WifiScan,
             op::WIFI_STATUS => Request::WifiStatus,
             op::WIFI_AP => Request::WifiAp { index: r.u8()? },
-            op::WIFI_JOIN => {
-                Request::WifiJoin { ssid: r.bytes(WIFI_SSID_MAX)?, psk: Psk(r.bytes(WIFI_PSK_MAX)?) }
-            }
+            op::WIFI_JOIN => Request::WifiJoin { ssid: r.bytes(WIFI_SSID_MAX)?, psk: Psk(r.bytes(WIFI_PSK_MAX)?) },
             op::WIFI_LEAVE => Request::WifiLeave,
             _ => return Err(WireError::UnknownOp),
         })
@@ -804,10 +802,7 @@ mod tests {
     fn wifi_join_rejects_long_fields() {
         let mut buf = [0u8; MSG_MAX];
         let long = [b'a'; WIFI_PSK_MAX + 1];
-        assert_eq!(
-            encode(&Request::WifiJoin { ssid: b"lab", psk: Psk(&long) }, 1, &mut buf),
-            Err(WireError::TooLong)
-        );
+        assert_eq!(encode(&Request::WifiJoin { ssid: b"lab", psk: Psk(&long) }, 1, &mut buf), Err(WireError::TooLong));
         assert_eq!(
             encode(&Request::WifiJoin { ssid: &long[..WIFI_SSID_MAX + 1], psk: Psk(b"") }, 1, &mut buf),
             Err(WireError::TooLong)
