@@ -189,6 +189,18 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*15ed25519_compact[1-9]*",
             ".rodata.*15ed25519_compact[1-9]*",
         ]);
+        // #863: the saved Wi-Fi networks (kcore `wifistore`) and the ChaCha20-Poly1305 they are sealed with, reached from the
+        // cold Wi-Fi code only. The crates' own items carry a path after the name (as `ed25519_compact` above).
+        g.extend([
+            ".text.*12lichen_kcore9wifistore*",
+            ".text.*18chacha20poly1305*",
+            ".text.*8chacha20[1-9]*",
+            ".text.*9poly1305[1-9]*",
+            ".text.*6cipher[1-9]*",
+            ".text.*13universal_hash*",
+            ".text.*10UhfBackend*",
+            ".text.*13UniversalHash*",
+        ]);
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {

@@ -125,6 +125,20 @@ pub(super) fn poll() {
     }
 }
 
+/// Key material for the saved Wi-Fi networks (#863): `wifistore::KEY_WORDS` raw noise words from the live source, conditioned
+/// by SHA-256. False when the source is not up or stops. Core 0's serve path only, at most once in the badge's life.
+pub(crate) fn key_material(out: &mut [u8; 32]) -> bool {
+    let mut host = Board;
+    let key = lichen_kcore::wifistore::key_from_words(&mut || host.sample().ok());
+    match key {
+        Some(k) => {
+            *out = k;
+            true
+        }
+        None => false,
+    }
+}
+
 pub(super) struct Board;
 
 impl Host for Board {

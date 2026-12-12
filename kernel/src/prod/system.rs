@@ -153,6 +153,25 @@ impl Host for Badge {
     fn wifi_leave(&mut self) -> Result<(), Errno> {
         crate::c6::cold::wifi::leave()
     }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_saved(
+        &mut self,
+        index: u8,
+        ssid: &mut [u8; lichen_abi::svc::system::WIFI_SSID_MAX],
+    ) -> Result<Option<(u8, bool)>, Errno> {
+        crate::c6::cold::wifi::saved_name(index, ssid)
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_forget(&mut self, ssid: &[u8]) -> Result<(), Errno> {
+        crate::c6::cold::wifi::forget(ssid)
+    }
+    #[cfg(feature = "c6-link")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn wifi_join_saved(&mut self, ssid: &[u8]) -> Result<(), Errno> {
+        crate::c6::cold::wifi::join_saved(ssid)
+    }
     fn now_ms(&self) -> u32 {
         now_ms()
     }

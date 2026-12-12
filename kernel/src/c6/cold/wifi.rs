@@ -13,6 +13,7 @@ use lichen_abi::svc::system::{
 use lichen_abi::{err, wipe, Errno};
 use lichen_kcore::systemsvc::ApRow;
 use lichen_kcore::wifipolicy::{self as wp, Act, Policy};
+use lichen_kcore::wifistore::{self, DeviceKey, WifiStore};
 use lichen_link::wifi::{Auth, Creds, Request, ScanStatus, StaState, Status};
 use lichen_link_host::Session;
 
@@ -43,11 +44,13 @@ struct Wish {
     psk: [u8; WIFI_PSK_MAX],
     psk_len: u8,
     set: bool,
+    /// The saved list holds this network (it came from there, or was written after its first successful join).
+    persisted: bool,
 }
 
 impl Wish {
     const fn none() -> Self {
-        Wish { ssid: [0; WIFI_SSID_MAX], ssid_len: 0, psk: [0; WIFI_PSK_MAX], psk_len: 0, set: false }
+        Wish { ssid: [0; WIFI_SSID_MAX], ssid_len: 0, psk: [0; WIFI_PSK_MAX], psk_len: 0, set: false, persisted: false }
     }
 
     fn set(&mut self, c: &Creds) {
@@ -61,6 +64,7 @@ impl Wish {
         self.ssid_len = c.ssid().len() as u8;
         self.psk_len = c.psk().len() as u8;
         self.set = true;
+        self.persisted = false;
     }
 
     fn creds(&self) -> Option<Creds> {
@@ -135,6 +139,8 @@ pub fn link_up(s: &mut Session) {
         return;
     }
     if WISH_SET.swap(1, Relaxed) == 0 {
+        // a reboot: the network joined last time comes back from the sealed list, with no one at the badge (#863)
+        restore();
         policy().want(matches!(wanted(), Request::Join(_)));
     }
     let act = policy().link_up();
@@ -191,6 +197,9 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
         StaState::Retry => wp::Sta::Retry,
         StaState::Fault => wp::Sta::Fault,
     };
+    if st.state == StaState::Up {
+        persist_first_join();
+    }
     let before = policy().halted();
     let act = policy().status(sta, st.reason, st.fails, now_ms);
     if policy().halted() != before {
@@ -367,6 +376,8 @@ pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn leave() -> Result<(), Errno> {
     wish().wipe();
+    // Disconnect: the network stays saved but is no longer joined by itself at the next boot
+    saved::deactivate();
     WISH_SET.store(1, Relaxed);
     let act = policy().want(false);
     let _ = super::super::prodlink::with_session(|s| apply(s, act));
@@ -409,4 +420,187 @@ pub fn report() -> WifiStatus {
         scan,
         scan_count: if scan == ScanState::Done { count.min(255) as u8 } else { 0 },
     }
+}
+
+/// The saved networks (#863): the sealed list in sysdata (`kcore::wifistore`). Cold code, core 0 only. Nothing here prints a
+/// name or a passphrase: the log lines say what happened, never to what.
+mod saved {
+    use super::*;
+    use boot_core::bootstate_write::FlashWrite;
+    use boot_core::flash::FlashRead;
+    use boot_core::layout;
+    use lichen_kcore::settings::{Error as FlashError, Flash};
+    use lichen_kcore::sysdata::{self, Place};
+    use lichen_kcore::wifistore::Error as StoreError;
+
+    /// A window over one sysdata place, as the settings store gets one.
+    struct PlaceFlash(Place);
+
+    impl PlaceFlash {
+        fn at(&self, offset: u32, len: usize) -> Result<u32, FlashError> {
+            let end = offset.checked_add(len as u32).ok_or(FlashError::Flash)?;
+            if end > self.0.bytes() {
+                return Err(FlashError::Flash);
+            }
+            Ok(layout::SYSDATA.offset + self.0.offset() + offset)
+        }
+        fn with<T>(
+            f: impl FnOnce(&mut crate::platform::hw::flash::SpiFlash) -> Result<T, boot_core::flash::FlashError>,
+        ) -> Result<T, FlashError> {
+            let mut spi = crate::platform::hw::flash::SpiFlash::take().ok_or(FlashError::Flash)?;
+            f(&mut spi).map_err(|_| FlashError::Flash)
+        }
+    }
+
+    impl Flash for PlaceFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            let at = self.at(offset, buf.len())?;
+            Self::with(|f| f.read(at, buf))
+        }
+        fn erase(&mut self, offset: u32) -> Result<(), FlashError> {
+            let at = self.at(offset, lichen_kcore::settings::SECTOR as usize)?;
+            Self::with(|f| f.erase_sector(at))
+        }
+        fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            let at = self.at(offset, data.len())?;
+            Self::with(|f| f.program(at, data))
+        }
+    }
+
+    static SCRATCH: Global<wifistore::Scratch> = Global::new(wifistore::new_scratch());
+
+    /// Runs `f` on the store with the device key. `make`: create the key when there is none (a save); otherwise a missing
+    /// key means an empty list (`Ok(None)`). A list that does not open is replaced by an empty one under a new key.
+    fn with_store<T>(
+        make: bool,
+        mut f: impl FnMut(&mut WifiStore<'_, PlaceFlash>, &DeviceKey) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let mut key_flash = PlaceFlash(sysdata::WIFI_KEY);
+        let key = match wifistore::load_key(&mut key_flash) {
+            Ok(k) => k,
+            Err(StoreError::NoKey) if make => new_key(&mut key_flash)?,
+            Err(StoreError::NoKey) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut nets = PlaceFlash(sysdata::WIFI_NETS);
+        // SAFETY: core 0's serve loop only, one operation at a time; the borrow ends with this call.
+        let scratch = unsafe { SCRATCH.get() };
+        let mut store = WifiStore::new(&mut nets, scratch);
+        match f(&mut store, &key) {
+            Err(StoreError::Corrupt) if make => {
+                // the sealed list is lost (a flipped bit, a key from before): start over under a new key
+                kprintln!("c6 wifi: saved networks lost, starting a new list");
+                store.erase_all()?;
+                drop(store);
+                let key = new_key(&mut key_flash)?;
+                let mut store = WifiStore::new(&mut nets, scratch);
+                f(&mut store, &key).map(Some)
+            }
+            r => r.map(Some),
+        }
+    }
+
+    fn new_key(f: &mut PlaceFlash) -> Result<DeviceKey, StoreError> {
+        wifistore::make_key(f, &mut crate::prod::key_material)
+    }
+
+    fn errno(e: StoreError) -> Errno {
+        match e {
+            StoreError::Full => err::ENOSPC,
+            StoreError::BadCreds => err::EINVAL,
+            _ => err::EIO,
+        }
+    }
+
+    pub fn name(index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<(u8, bool)>, Errno> {
+        let r = with_store(false, |s, k| s.name(k, usize::from(index), ssid)).map_err(errno)?;
+        Ok(r.flatten().map(|n| (n.ssid_len, n.active)))
+    }
+
+    /// The saved passphrase of `ssid` into `psk` (the network becomes the active one): its length, `None` if not saved.
+    pub fn select(ssid: &[u8], psk: &mut [u8; WIFI_PSK_MAX]) -> Result<Option<usize>, Errno> {
+        Ok(with_store(false, |s, k| s.select(k, ssid, psk)).map_err(errno)?.flatten())
+    }
+
+    pub fn forget(ssid: &[u8]) -> Result<bool, Errno> {
+        Ok(with_store(false, |s, k| s.forget(k, ssid)).map_err(errno)?.unwrap_or(false))
+    }
+
+    pub fn deactivate() {
+        if with_store(false, |s, k| s.deactivate(k)).is_err() {
+            kprintln!("c6 wifi: could not clear the saved network's auto-join");
+        }
+    }
+
+    pub fn save(ssid: &[u8], psk: &[u8]) -> Result<(), StoreError> {
+        with_store(true, |s, k| s.save(k, ssid, psk)).map(|_| ())
+    }
+
+    /// The active network into the buffers: `(ssid length, psk length)`.
+    pub fn active(ssid: &mut [u8; WIFI_SSID_MAX], psk: &mut [u8; WIFI_PSK_MAX]) -> Option<(usize, usize)> {
+        with_store(false, |s, k| s.active(k, ssid, psk)).ok().flatten().flatten()
+    }
+}
+
+/// A reboot: join the network that was active when the badge went down, from the sealed list.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn restore() {
+    if wish().set {
+        return;
+    }
+    let (mut ssid, mut psk) = ([0u8; WIFI_SSID_MAX], [0u8; WIFI_PSK_MAX]);
+    if let Some((sl, pl)) = saved::active(&mut ssid, &mut psk) {
+        if let Some(c) = Creds::new(&ssid[..sl], &psk[..pl]) {
+            wish().set(&c);
+            wish().persisted = true;
+        }
+    }
+    wipe(&mut ssid);
+    wipe(&mut psk);
+}
+
+/// The first time a typed network is up, it is saved: a join that never worked is not remembered.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn persist_first_join() {
+    let w = wish();
+    if !w.set || w.persisted {
+        return;
+    }
+    w.persisted = true; // one try per join: a full list or a dead flash is not hammered at every status
+    let r = saved::save(&w.ssid[..usize::from(w.ssid_len)], &w.psk[..usize::from(w.psk_len)]);
+    match r {
+        Ok(()) => kprintln!("c6 wifi: network saved"),
+        Err(e) => kprintln!("c6 wifi: network not saved ({e:?})"),
+    }
+}
+
+/// WIFI_SAVED: network `index` of the saved list.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn saved_name(index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<(u8, bool)>, Errno> {
+    saved::name(index, ssid)
+}
+
+/// WIFI_FORGET: delete the saved network; leave it too when it is the one wanted.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn forget(ssid: &[u8]) -> Result<(), Errno> {
+    if !saved::forget(ssid)? {
+        return Err(err::ENOENT);
+    }
+    let w = wish();
+    if w.set && &w.ssid[..usize::from(w.ssid_len)] == ssid {
+        return leave();
+    }
+    Ok(())
+}
+
+/// WIFI_JOIN_SAVED: join the saved network with the passphrase kept in the sealed list.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn join_saved(ssid: &[u8]) -> Result<(), Errno> {
+    let mut psk = [0u8; WIFI_PSK_MAX];
+    let r = match saved::select(ssid, &mut psk)? {
+        None => Err(err::ENOENT),
+        Some(n) => join(ssid, &psk[..n]).map(|()| wish().persisted = true),
+    };
+    wipe(&mut psk);
+    r
 }

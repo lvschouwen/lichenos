@@ -298,6 +298,7 @@ impl<H: Host> Services for SystemSvc<H> {
         service == id::SYSTEM
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn call(
         &mut self,
         svc: u16,
@@ -307,8 +308,8 @@ impl<H: Host> Services for SystemSvc<H> {
         moved: Moved,
         oneway: bool,
     ) -> SvcOut {
-        let join = matches!(decode::<Request>(&buf[..len.min(MSG_MAX)]), Ok((h, _)) if h.op == lichen_abi::svc::system::op::WIFI_JOIN);
-        let out = self.call_inner(svc, c, buf, len, moved, oneway);
+        let mut join = false;
+        let out = self.call_inner(svc, c, buf, len, moved, oneway, &mut join);
         if join {
             // a passphrase came in this buffer: what the reply does not overwrite is wiped, on every path
             let keep = match out {
@@ -341,6 +342,7 @@ impl<H: Host> SystemSvc<H> {
         len: usize,
         moved: Moved,
         oneway: bool,
+        join: &mut bool,
     ) -> SvcOut {
         // Every request has a reply and the service never takes a handle: a failure hands it back to the caller.
         if oneway {
@@ -356,6 +358,7 @@ impl<H: Host> SystemSvc<H> {
                 Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
                 _ => return SvcOut::Fail(err::EINVAL),
             };
+            *join = h.op == lichen_abi::svc::system::op::WIFI_JOIN;
             let key = match req {
                 Request::SettingGet { key } | Request::SettingSet { key, .. } => Some(key),
                 _ => None,

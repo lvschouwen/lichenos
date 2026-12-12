@@ -59,6 +59,7 @@ pub enum Error {
 }
 
 impl From<FlashError> for Error {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn from(_: FlashError) -> Self {
         Error::Flash
     }
@@ -71,10 +72,12 @@ pub struct DeviceKey {
 }
 
 impl DeviceKey {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn wipe(&mut self) {
         wipe(&mut self.bytes);
         self.live = false;
     }
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn cipher(&self) -> Result<ChaCha20Poly1305, Error> {
         if !self.live {
             return Err(Error::NoKey);
@@ -84,26 +87,31 @@ impl DeviceKey {
 }
 
 impl Drop for DeviceKey {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn drop(&mut self) {
         self.wipe();
     }
 }
 
 impl core::fmt::Debug for DeviceKey {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("DeviceKey(..)")
     }
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn le32(b: &[u8]) -> u32 {
     b.get(..4).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn creds_ok(ssid: &[u8], psk: &[u8]) -> bool {
     lichen_abi::svc::system::wifi_creds_ok(ssid, psk)
 }
 
 /// Reads the key record of `sector` (0 or 1): `(seq, key)` when it is whole.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn read_key_slot<F: Flash>(f: &mut F, sector: u32) -> Option<(u32, [u8; 32])> {
     let mut r = [0u8; KEY_REC];
     f.read(sector * SECTOR, &mut r).ok()?;
@@ -114,6 +122,7 @@ fn read_key_slot<F: Flash>(f: &mut F, sector: u32) -> Option<(u32, [u8; 32])> {
 }
 
 /// The device key, or `NoKey` when none was ever made.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn load_key<F: Flash>(f: &mut F) -> Result<DeviceKey, Error> {
     let best = [read_key_slot(f, 0), read_key_slot(f, 1)].into_iter().flatten().max_by_key(|(seq, _)| *seq);
     match best {
@@ -124,6 +133,7 @@ pub fn load_key<F: Flash>(f: &mut F) -> Result<DeviceKey, Error> {
 
 /// Makes a device key from `entropy` (it fills the 32 bytes and says whether it could) and writes it to the sector the
 /// other record does not hold, replacing an older key. The key of a record that fails its read-back is not kept.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn make_key<F: Flash>(f: &mut F, entropy: &mut dyn FnMut(&mut [u8; 32]) -> bool) -> Result<DeviceKey, Error> {
     let old = [read_key_slot(f, 0).map(|(s, _)| s), read_key_slot(f, 1).map(|(s, _)| s)];
     let seq = old.iter().flatten().max().map_or(1, |s| s.wrapping_add(1));
@@ -174,6 +184,7 @@ pub struct WifiStore<'a, F: Flash> {
 }
 
 impl<F: Flash> Drop for WifiStore<'_, F> {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn drop(&mut self) {
         wipe(&mut self.scratch[..]);
     }
@@ -187,11 +198,13 @@ pub struct Named {
 }
 
 impl<'a, F: Flash> WifiStore<'a, F> {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn new(flash: &'a mut F, scratch: &'a mut Scratch) -> Self {
         WifiStore { flash, scratch }
     }
 
     /// The valid record with the higher seq: its header and CRC check, nothing decrypted yet; its bytes are in the scratch.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn read_best(&mut self) -> Result<Option<(u32, u32, usize)>, Error> {
         let mut best: Option<(u32, u32, usize)> = None;
         let mut seen = false;
@@ -223,6 +236,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Opens the newest record into the scratch (plaintext at `HEADER..`); an empty list when none was ever written.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn open(&mut self, key: &DeviceKey) -> Result<Opened, Error> {
         let cipher = key.cipher()?;
         let Some((seq, sector, len)) = self.read_best()? else {
@@ -253,6 +267,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Seals the plaintext in `scratch[HEADER..HEADER + len]` as the next record and swaps it in.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn commit(&mut self, key: &DeviceKey, was: &Opened, len: usize) -> Result<(), Error> {
         let cipher = key.cipher()?;
         let seq = was.seq.wrapping_add(1).max(1);
@@ -290,6 +305,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
         Ok(())
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn run<T>(&mut self, key: &DeviceKey, f: impl FnOnce(&mut Self, &Opened) -> Result<T, Error>) -> Result<T, Error> {
         let r = self.open(key).and_then(|o| f(self, &o));
         wipe(&mut self.scratch[..]);
@@ -297,6 +313,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Network `index` of the list in order: its SSID into `ssid`; `None` past the end.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn name(&mut self, key: &DeviceKey, index: usize, ssid: &mut [u8; SSID_MAX]) -> Result<Option<Named>, Error> {
         self.run(key, |s, o| {
             let p = &s.scratch[HEADER..HEADER + o.len];
@@ -309,6 +326,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// The active network (the one to join at link-up): SSID and passphrase into the buffers, their lengths.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn active(
         &mut self,
         key: &DeviceKey,
@@ -323,6 +341,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// The passphrase saved for `ssid` (an exact match), with it made the active network.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn select(&mut self, key: &DeviceKey, ssid: &[u8], psk: &mut [u8; PSK_MAX]) -> Result<Option<usize>, Error> {
         self.run(key, |s, o| {
             let found =
@@ -338,6 +357,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Saves `ssid` with `psk` (replacing the passphrase of a saved network of that name) and makes it the active one.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn save(&mut self, key: &DeviceKey, ssid: &[u8], psk: &[u8]) -> Result<(), Error> {
         if !creds_ok(ssid, psk) {
             return Err(Error::BadCreds);
@@ -366,6 +386,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// No network is joined by itself from now on (Disconnect); the list stays.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn deactivate(&mut self, key: &DeviceKey) -> Result<(), Error> {
         self.run(key, |s, o| {
             if o.sector.is_none() || s.scratch[HEADER + 1] == NONE {
@@ -377,6 +398,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Deletes the saved network named `ssid`; false when there was none. Its record leaves the flash with the write.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn forget(&mut self, key: &DeviceKey, ssid: &[u8]) -> Result<bool, Error> {
         self.run(key, |s, o| {
             let Some(i) = entries(&s.scratch[HEADER..HEADER + o.len]).find(|(_, (n, _))| *n == ssid).map(|(i, _)| i)
@@ -398,6 +420,7 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 
     /// Erases every record (a corrupt list is replaced by an empty one, under a new key made by the caller).
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn erase_all(&mut self) -> Result<(), Error> {
         self.flash.erase(0)?;
         self.flash.erase(SECTOR)?;
@@ -405,12 +428,40 @@ impl<'a, F: Flash> WifiStore<'a, F> {
     }
 }
 
+/// Raw noise words into 32 key bytes: SHA-256 over a domain tag and `WORDS` words. `None` when a word is missing or the
+/// words are degenerate (all equal: a stuck source). No health testing beyond that: the key is made once, on a source the
+/// rng process characterised (#773), from far more words than 256 bits need.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn key_from_words(next: &mut dyn FnMut() -> Option<u32>) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"lichen wifi device key v1");
+    let (mut first, mut varied) = (None, false);
+    for _ in 0..KEY_WORDS {
+        let w = next()?;
+        let b = w.to_le_bytes();
+        h.update(b);
+        match first {
+            None => first = Some(b),
+            Some(f) if f != b => varied = true,
+            _ => {}
+        }
+    }
+    let out: [u8; 32] = h.finalize().into();
+    varied.then_some(out)
+}
+
+/// Words read for a key.
+pub const KEY_WORDS: usize = 256;
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn nonce(seq: u32) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[..4].copy_from_slice(&seq.to_le_bytes());
     n
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn copy_out(n: &[u8], k: &[u8], ssid: &mut [u8; SSID_MAX], psk: &mut [u8; PSK_MAX]) -> (usize, usize) {
     ssid[..n.len()].copy_from_slice(n);
     psk[..k.len()].copy_from_slice(k);
@@ -418,6 +469,7 @@ fn copy_out(n: &[u8], k: &[u8], ssid: &mut [u8; SSID_MAX], psk: &mut [u8; PSK_MA
 }
 
 /// The entries of a plaintext: `(index, (ssid, psk))`. A malformed plaintext ends the walk (`plain_ok` refuses those).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn entries(p: &[u8]) -> impl Iterator<Item = (usize, (&[u8], &[u8]))> {
     let count = usize::from(p.get(2).copied().unwrap_or(0));
     let mut at = 3;
@@ -432,6 +484,7 @@ fn entries(p: &[u8]) -> impl Iterator<Item = (usize, (&[u8], &[u8]))> {
 }
 
 /// A plaintext that parses whole: version, active mark inside the count, every entry's creds well formed, no stray bytes.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn plain_ok(p: &[u8]) -> bool {
     if p.len() < 3 || p[0] != VERSION || usize::from(p[2]) > NETS_MAX {
         return false;
@@ -449,6 +502,7 @@ fn plain_ok(p: &[u8]) -> bool {
 }
 
 /// Removes entry `index` from the plaintext in `p` (length `len`), decrementing the count; the new length.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn remove(p: &mut [u8], len: usize, index: usize) -> usize {
     let mut at = 3;
     for _ in 0..index {

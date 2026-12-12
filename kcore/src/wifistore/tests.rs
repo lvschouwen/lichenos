@@ -255,3 +255,30 @@ fn a_corrupt_list_is_reported_and_erase_all_starts_over() {
     assert_eq!(with(&mut r, |s| s.name(&k, 0, &mut n)).unwrap(), None);
     with(&mut r, |s| s.save(&k, b"lab", PSK)).unwrap();
 }
+
+#[test]
+fn the_key_conditioner_refuses_a_missing_or_stuck_source_and_depends_on_every_word() {
+    let mut n = 0u32;
+    let a = key_from_words(&mut || {
+        n += 1;
+        Some(n.wrapping_mul(2_654_435_761))
+    })
+    .unwrap();
+    let mut m = 0u32;
+    let b = key_from_words(&mut || {
+        m += 1;
+        Some(if m == 200 { 7 } else { m.wrapping_mul(2_654_435_761) })
+    })
+    .unwrap();
+    assert_ne!(a, b, "one different word changes the key");
+    assert_eq!(key_from_words(&mut || Some(5)), None, "a stuck source");
+    let mut k = 0;
+    assert_eq!(
+        key_from_words(&mut || {
+            k += 1;
+            (k < 100).then_some(k)
+        }),
+        None,
+        "a source that stops"
+    );
+}

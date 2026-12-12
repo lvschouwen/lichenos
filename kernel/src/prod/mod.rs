@@ -37,6 +37,19 @@ mod blkdrv;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 mod entropydrv;
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+pub(crate) use entropydrv::key_material;
+/// An image without the noise source cannot make a key (the saved Wi-Fi networks are then not kept).
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+pub(crate) fn key_material(_: &mut [u8; 32]) -> bool {
+    false
+}
 /// Only prod (the `blk` feature, which brings `kcold`) has the card driver and the block service, as cold code. The images that start no services (the load-ram ones, ADR-001 Q6) and c6-dev, which gives the
 /// SDMMC host to the C6 link, carry neither: their router answers SVC_CONNECT(BLK) as for any absent service.
 #[cfg(not(all(
