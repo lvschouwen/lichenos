@@ -523,6 +523,8 @@ mod tests {
         // #757: the install record (sectors 0-1) and the settings log (2-3) of sysdata
         assert!(write_allowed(0xC1_0000, 0x2000) && write_allowed(0xC1_2000, 0x2000) && write_allowed(0xC1_3FFF, 1));
         assert!(erase_allowed(0xC1_2000) && program_allowed(0xC1_3F00, 64));
+        // #863: the Wi-Fi key (sectors 6-7) and the sealed networks (8-9)
+        assert!(write_allowed(0xC1_6000, 0x2000) && write_allowed(0xC1_8000, 0x2000) && write_allowed(0xC1_9FFF, 1));
         for (o, l) in [
             (0x8FFF, 1),         // the partition table's last byte
             (0x8000, 0x1000),    // the partition table
@@ -534,7 +536,8 @@ mod tests {
             (0x1_0000, 0x100),   // kernel_a
             (0x1_1000, 0x1000),  // v2 phy_init
             (0xC1_4000, 0x1000), // sysdata's crash log place: closed
-            (0xC1_6000, 0x1000), // sysdata's free sectors
+            (0xC1_A000, 0x1000), // sysdata's free sectors
+            (0xC1_5000, 0x2000), // from the crash log into the Wi-Fi key place
             (0xC4_F000, 0x1000), // sysdata's last sector
             (0xC1_1000, 0x2000), // across the install record and the settings
             (0xC0_F000, 0x2000), // from kernel_b into sysdata
