@@ -9,7 +9,9 @@
 //! Nothing here waits (invariant 12): the kernel calls [`session::Session::poll`] every pass of core 0's serve loop
 //! with the time, and every bus operation inside is one bounded CMD52 or CMD53 sequence.
 #![no_std]
-#![forbid(unsafe_code)]
+// The one exception: `Session::init_in_place` (and its two helpers), which write a multi-KB session straight into a
+// static so the kernel's cold link entry needs no stack for a by-value one (stack-depth check). Everything else is safe.
+#![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(

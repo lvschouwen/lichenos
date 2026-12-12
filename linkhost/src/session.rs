@@ -186,6 +186,26 @@ enum Kept {
 }
 
 impl Results {
+    /// `new` in place (see `Session::init_in_place`).
+    ///
+    /// # Safety
+    /// `dst` is valid for writes and aligned; every field is written.
+    #[allow(unsafe_code)]
+    unsafe fn init_in_place(dst: *mut Results) {
+        use core::ptr::addr_of_mut as f;
+        f!((*dst).line).write_bytes(0, 1);
+        f!((*dst).line_len).write(0);
+        f!((*dst).echo).write_bytes(0, 1);
+        f!((*dst).echo_len).write(0);
+        let ev = f!((*dst).events) as *mut Option<HostEvent>;
+        for i in 0..EVENTS {
+            ev.add(i).write(None);
+        }
+        f!((*dst).head).write(0);
+        f!((*dst).count).write(0);
+        f!((*dst).lost).write(0);
+    }
+
     const fn new() -> Self {
         Results {
             line: [0; LINE_MAX],
@@ -340,8 +360,32 @@ pub struct ScanList {
 
 #[cfg(feature = "wifi-scan")]
 impl ScanList {
+    /// `new` in place (see `Session::init_in_place`).
+    ///
+    /// # Safety
+    /// `dst` is valid for writes and aligned; every field is written.
+    #[allow(unsafe_code)]
+    unsafe fn init_in_place(dst: *mut ScanList) {
+        use core::ptr::addr_of_mut as f;
+        let e = f!((*dst).entries) as *mut Option<ScanEntry>;
+        for i in 0..SCAN_MAX_APS {
+            e.add(i).write(None);
+        }
+        f!((*dst).n).write(0);
+        f!((*dst).pages).write(0);
+        f!((*dst).next).write(0);
+    }
+
     const fn new() -> Self {
         ScanList { entries: [None; SCAN_MAX_APS], n: 0, pages: 0, next: 0 }
+    }
+
+    /// Forgets the list in place: the entries past `n` are never read, and a fresh `ScanList` built by value would put
+    /// its whole array on the kernel's stack (4.5 KB, over core 0's 16 KB with the cold link entry's frame).
+    fn reset(&mut self) {
+        self.n = 0;
+        self.pages = 0;
+        self.next = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ScanEntry> {
@@ -359,15 +403,15 @@ impl ScanList {
     /// Takes one page; the scan's end when it was the last (or a refusal).
     fn add(&mut self, p: &ScanPage) -> Option<ScanStatus> {
         if p.status != ScanStatus::Done {
-            *self = ScanList::new();
+            self.reset();
             return Some(p.status);
         }
         // pages come in order: a page that is not the next starts the list over from it only when it is page 0
         if p.page == 0 {
-            *self = ScanList::new();
+            self.reset();
             self.pages = p.pages;
         } else if p.page != self.next || p.pages != self.pages {
-            *self = ScanList::new();
+            self.reset();
             return None;
         }
         for e in p.entries() {
@@ -382,6 +426,48 @@ impl ScanList {
 }
 
 impl Session {
+    /// `new`, written field by field into `dst`: a `Session` is several KB of buffers, and one built by value is a frame
+    /// on the caller's stack (the kernel's cold link entry runs on core 0's 16 KB, stack-depth check). Keep it in step
+    /// with `new` (the test `init_in_place_matches_new` compares them).
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes and suitably aligned; the session is initialised on return.
+    #[allow(unsafe_code)]
+    pub unsafe fn init_in_place(dst: *mut Session, build_id: u32) {
+        use core::ptr::addr_of_mut as f;
+        f!((*dst).link).write(Link::new(Role::Host, host_config(build_id)));
+        f!((*dst).phase).write(Phase::WaitReady);
+        f!((*dst).ctr).write(Counters::new());
+        f!((*dst).stats).write(Stats::new());
+        f!((*dst).nonce).write(0);
+        f!((*dst).tx).write_bytes(0, 1);
+        f!((*dst).out_len).write(0);
+        f!((*dst).out_since).write(0);
+        f!((*dst).last_len).write(0);
+        f!((*dst).rx).write_bytes(0, 1);
+        f!((*dst).diag).write_bytes(0, 1);
+        f!((*dst).diag_len).write(0);
+        f!((*dst).bl).write([0; 4]);
+        f!((*dst).bl_len).write(0);
+        f!((*dst).wifi).write_bytes(0, 1);
+        f!((*dst).wifi_len).write(0);
+        f!((*dst).burst).write(0);
+        Results::init_in_place(f!((*dst).res));
+        f!((*dst).last_poll).write(0);
+        #[cfg(feature = "net")]
+        {
+            f!((*dst).net_tx).write_bytes(0, 1);
+            f!((*dst).net_tx_len).write(0);
+            f!((*dst).net_rx).write_bytes(0, 1);
+            f!((*dst).net_rx_len).write(0);
+        }
+        #[cfg(feature = "wifi-scan")]
+        {
+            f!((*dst).scan_ask).write(false);
+            ScanList::init_in_place(f!((*dst).scan));
+        }
+    }
+
     pub const fn new(build_id: u32) -> Self {
         Session {
             link: Link::new(Role::Host, host_config(build_id)),
@@ -501,7 +587,7 @@ impl Session {
             return Err(ReqError::Busy);
         }
         self.scan_ask = true;
-        self.scan = ScanList::new();
+        self.scan.reset();
         Ok(())
     }
 

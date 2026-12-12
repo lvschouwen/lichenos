@@ -74,13 +74,14 @@ fn net() -> &'static mut Net {
     unsafe {
         let n = NET.get();
         if !NET_SET.load(Relaxed) {
-            n.write(Net {
-                session: Session::new(BUILD_ID),
-                card: wire::Card::new(FIRST_PROBE_US),
-                bufs: wire::bufs(),
-                light: Delivery::new(),
-                next_us: 0,
-            });
+            // Field by field into the static: a `Net` built by value is a 5-9 KB frame under the cold entry, on core 0's
+            // 16 KB stack (stack-depth check).
+            let p = n.as_mut_ptr();
+            Session::init_in_place(core::ptr::addr_of_mut!((*p).session), BUILD_ID);
+            core::ptr::addr_of_mut!((*p).card).write(wire::Card::new(FIRST_PROBE_US));
+            core::ptr::addr_of_mut!((*p).bufs).write(wire::bufs());
+            core::ptr::addr_of_mut!((*p).light).write(Delivery::new());
+            core::ptr::addr_of_mut!((*p).next_us).write(0);
             // Slot 1's pads; the card probe routes them again with its bus width.
             let _ = crate::platform::hw::sdio::route_pins(crate::platform::hw::sdmmc::Width::One);
             STATE.store(1, Relaxed);
@@ -180,5 +181,8 @@ pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     if !NET_SET.load(Relaxed) {
         return None;
     }
-    Some(f(&mut net().session))
+    // Not `net()`: its first-time construction builds the whole `Net` on the stack (7.8 KB), which would sit under the
+    // console word's frames and overrun core 0's 16 KB (the stack-depth check, sys-dev-prod).
+    // SAFETY: NET_SET is true, so `net()` wrote it; core 0's serve loop only, one pass at a time, as `net()`.
+    Some(f(unsafe { &mut NET.get().assume_init_mut().session }))
 }

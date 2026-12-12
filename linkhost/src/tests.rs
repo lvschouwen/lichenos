@@ -599,3 +599,25 @@ fn a_radio_fault_is_reported_and_the_list_is_empty() {
     r.until("fault", 300, |r| r.count(|e| *e == HostEvent::WifiScan(ScanStatus::Fault)) == 1);
     assert!(r.h.scan().is_empty());
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn init_in_place_matches_new() {
+    // A session written into dirty memory must equal one built by value, field for field as far as it shows.
+    let mut slot: Box<core::mem::MaybeUninit<Session>> = Box::new(core::mem::MaybeUninit::uninit());
+    // SAFETY: the slot is valid, aligned and written whole by init_in_place before any read.
+    let placed = unsafe {
+        slot.as_mut_ptr().cast::<u8>().write_bytes(0xA5, core::mem::size_of::<Session>());
+        Session::init_in_place(slot.as_mut_ptr(), 0x4C4B_0001);
+        slot.assume_init_ref()
+    };
+    let built = Session::new(0x4C4B_0001);
+    assert_eq!(placed.phase(), built.phase());
+    assert_eq!(placed.is_up(), built.is_up());
+    assert_eq!(placed.line(), built.line());
+    assert_eq!(placed.echo(), built.echo());
+    assert_eq!(placed.stats(), built.stats());
+    assert_eq!(placed.counters(), built.counters());
+    #[cfg(feature = "wifi-scan")]
+    assert!(placed.scan().is_empty());
+}
