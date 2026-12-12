@@ -66,6 +66,12 @@ pub(crate) enum Why {
     /// `pkg app info`.
     #[cfg(feature = "sys-dev")]
     Info,
+    /// `pkg app remove`: the tombstone is written from this record.
+    #[cfg(feature = "sys-dev")]
+    Remove,
+    /// `pkg app forget`.
+    #[cfg(feature = "sys-dev")]
+    Forget,
     /// The updater's signed manifest (#640): read whole into the staging memory, which the update keeps until it has
     /// verified it (`p4up::manifest_arrived`).
     #[cfg(feature = "c6-mgr")]

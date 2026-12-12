@@ -32,10 +32,31 @@ fn fs_server(os: &MockOs, files: Files) {
                 handles.push((path.to_string(), 0));
                 reply(&h, &FsReply::Opened { file: handles.len() as u32 }, None)
             }
-            FsReq::Open { path, .. } if fs.contains_key(path) => {
+            FsReq::Open { path, flags } if fs.contains_key(path) || flags & open::CREATE != 0 => {
+                if flags & open::TRUNC != 0 || !fs.contains_key(path) {
+                    fs.insert(path.to_string(), Vec::new());
+                }
                 handles.push((path.to_string(), 0));
                 reply(&h, &FsReply::Opened { file: handles.len() as u32 }, None)
             }
+            FsReq::Write { file, data } => {
+                let (p, _) = &handles[file as usize - 1];
+                fs.get_mut(p.as_str()).unwrap().extend_from_slice(data);
+                reply(&h, &FsReply::Written { len: data.len() as u16 }, None)
+            }
+            FsReq::StatFs { .. } => reply(
+                &h,
+                &FsReply::StatFs(crate::abi::svc::fs::FsStat { block_size: 512, blocks: 1000, free: 1000 }),
+                None,
+            ),
+            FsReq::Sync => reply(&h, &FsReply::Synced, None),
+            FsReq::Rename { from, to } => match fs.remove(from) {
+                Some(d) => {
+                    fs.insert(to.to_string(), d);
+                    reply(&h, &FsReply::Renamed, None)
+                }
+                None => error(&h, crate::abi::err::ENOENT),
+            },
             FsReq::Open { .. } => error(&h, crate::abi::err::ENOENT),
             FsReq::Read { file, len } => {
                 let (p, pos) = &mut handles[file as usize - 1];
@@ -109,6 +130,13 @@ fn card() -> Files {
     m.insert("/apps/hand/app.elf".to_string(), vec![0u8; 10]);
     // a cut remove
     m.insert("/apps/dangling/app.rec".to_string(), record(Phase::Installed, "1.0", 9));
+    // L2: a record that does not decode, and one too long to be one, each with an ELF
+    m.insert("/apps/corrupt/app.elf".to_string(), vec![0u8; 10]);
+    m.insert("/apps/corrupt/app.rec".to_string(), vec![0xAB; 40]);
+    m.insert("/apps/huge/app.elf".to_string(), vec![0u8; 10]);
+    m.insert("/apps/huge/app.rec".to_string(), vec![0xAB; MAX_LEN + 50]);
+    // M2: a removed app: the tombstone, no ELF
+    m.insert("/apps/gone/app.rec".to_string(), record(Phase::Removed, "2.0", 9));
     Rc::new(RefCell::new(m))
 }
 
@@ -121,18 +149,22 @@ fn list_reports_each_apps_health_and_grants() {
     let mut out = [AppInfo::default(); 8];
     let n = list(&mut fs, &mut out).unwrap();
     let got: Vec<(&str, Health)> = out[..n].iter().map(|a| (a.id(), a.health)).collect();
+    // a tombstone ("gone") is not an app; a corrupt or oversize record is listed as unstartable (L2)
     assert_eq!(
         got,
         [
+            ("corrupt", Health::BadRecord),
             ("dangling", Health::Dangling),
             ("hand", Health::Unregistered),
+            ("huge", Health::BadRecord),
             ("tetris", Health::Ready),
             ("torn", Health::Torn),
         ]
     );
-    let t = out[2].record().unwrap();
+    let t = out[4].record().unwrap();
     assert_eq!((t.title, t.version, t.grants.caps), ("Tetris", "1.2", cap::NET));
-    assert!(out[1].record().is_none());
+    assert!(out[2].record().is_none());
+    assert!(out[0].record().is_none() && out[3].record().is_none());
     // a short list is cut, not an error
     assert_eq!(list(&mut fs, &mut out[..2]).unwrap(), 2);
 }
@@ -147,12 +179,16 @@ fn launch_only_what_is_whole() {
     assert_eq!(launch(&mut fs, &mut p, "hand"), Ok(5));
     assert_eq!(launch(&mut fs, &mut p, "torn"), Err(Error::BUSY));
     assert_eq!(launch(&mut fs, &mut p, "dangling"), Err(Error::BUSY));
+    // L2: the kernel refuses these, so the client does not offer them
+    for id in ["corrupt", "huge", "gone"] {
+        assert_eq!(launch(&mut fs, &mut p, id), Err(Error::BUSY), "{id}");
+    }
     assert_eq!(launch(&mut fs, &mut p, "nothing"), Err(Error::NOENT));
     assert_eq!(terminate(&mut p, 5), Ok(Status::Killed(EndReason::Killed)));
 }
 
 #[test]
-fn remove_deletes_both_files_and_not_a_running_app() {
+fn remove_leaves_a_tombstone_that_keeps_the_floor_and_not_a_running_app() {
     let os = MockOs::new();
     let files = card();
     fs_server(&os, files.clone());
@@ -160,9 +196,22 @@ fn remove_deletes_both_files_and_not_a_running_app() {
     assert_eq!(remove(&mut fs, "tetris", true), Err(Error::BUSY));
     assert!(files.borrow().contains_key("/apps/tetris/app.elf"));
     assert_eq!(remove(&mut fs, "tetris", false), Ok(()));
-    assert!(!files.borrow().keys().any(|k| k.starts_with("/apps/tetris/")));
-    // a cut remove is finished by removing again
+    // M2: the ELF is gone, the record stays as a tombstone with the floor
+    assert!(!files.borrow().contains_key("/apps/tetris/app.elf"));
+    let i = info(&mut fs, "tetris").unwrap();
+    assert_eq!(i.health, Health::Removed);
+    let r = i.record().unwrap();
+    assert_eq!((r.phase, r.floor, r.version), (Phase::Removed, "1.2", "1.2"));
+    assert_eq!(list(&mut fs, &mut [AppInfo::default(); 1]).map(|_| ()), Ok(()));
+    // removing again, or finishing a cut remove, changes nothing more
+    assert_eq!(remove(&mut fs, "tetris", false), Ok(()));
     assert_eq!(remove(&mut fs, "dangling", false), Ok(()));
-    assert_eq!(info(&mut fs, "dangling").unwrap_err(), Error::NOENT);
+    assert_eq!(info(&mut fs, "dangling").unwrap().health, Health::Removed);
+    // an app placed by hand has no floor to keep: its ELF goes and nothing is left
+    assert_eq!(remove(&mut fs, "hand", false), Ok(()));
+    assert_eq!(info(&mut fs, "hand").unwrap_err(), Error::NOENT);
+    // a record that does not decode is refused, the dev console's `forget` clears it
+    assert_eq!(remove(&mut fs, "corrupt", false), Err(Error::INVAL));
+    assert!(files.borrow().contains_key("/apps/corrupt/app.elf"));
     assert_eq!(remove(&mut fs, "a/b", false), Err(Error::INVAL));
 }

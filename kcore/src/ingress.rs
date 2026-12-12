@@ -75,6 +75,8 @@ pub struct Ingress {
     record: bool,
     /// The upload in progress waits for the kernel's check after its commit (`begin_put_checked`).
     check: bool,
+    /// The job is one of the kernel's own steps (an install's put, a removal's remove): `abort` leaves it, like a load.
+    step: bool,
 }
 
 impl Ingress {
@@ -89,6 +91,7 @@ impl Ingress {
             path_len: 0,
             record: false,
             check: false,
+            step: false,
         }
     }
 
@@ -100,7 +103,14 @@ impl Ingress {
         slot.copy_from_slice(path.as_bytes());
         self.path_len = path.len() as u8;
         (self.job, self.arg, self.got, self.got_max, self.phase) = (job, arg, 0, arg, phase);
-        (self.record, self.check) = (false, false);
+        (self.record, self.check, self.step) = (false, false, false);
+        Ok(())
+    }
+
+    /// A job of the kernel's own multi-step work (a removal): like `request`, but `abort` leaves it.
+    pub fn request_step(&mut self, job: Job, path: &str) -> Result<(), Refusal> {
+        self.open(job, 0, path, Phase::Pending)?;
+        self.step = true;
         Ok(())
     }
 
@@ -131,7 +141,7 @@ impl Ingress {
     /// `appinstall::Flow`): open and complete, so `commit` still checks its digest before fs sees it.
     pub fn begin_staged(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
         self.begin_upload(Job::Put, len, room, path)?;
-        self.got = len;
+        (self.got, self.step) = (len, true);
         Ok(())
     }
 
@@ -293,7 +303,8 @@ impl Ingress {
         }
         let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
         slot.copy_from_slice(path.as_bytes());
-        self.phase = Phase::Pending;
+        // once checked and sent on, the put is the install's own first step
+        (self.phase, self.step) = (Phase::Pending, true);
         (self.path_len, self.arg, self.got, self.got_max) = (path.len() as u8, len, len, len);
         Ok(())
     }
@@ -307,7 +318,8 @@ impl Ingress {
     /// fs is on the job, or it is the kernel's own (`Load`, `Window`).
     pub fn abort(&mut self) -> bool {
         let kernels = matches!(self.job, Job::Load | Job::Window);
-        let kept = matches!(self.phase, Phase::Taken | Phase::Held) || (kernels && self.phase != Phase::Idle);
+        let kept =
+            matches!(self.phase, Phase::Taken | Phase::Held) || ((kernels || self.step) && self.phase != Phase::Idle);
         if !kept {
             self.phase = Phase::Idle;
         }
@@ -600,5 +612,40 @@ mod tests {
         q.push(&mut staging, &[1; 4]).unwrap();
         q.commit(&staging, &d, hash).unwrap();
         assert_eq!(q.checking(), None, "an ordinary put is not held");
+    }
+
+    /// #864 review M1: the kernel's own steps (an install's puts, a removal's removes) survive `abort`, so a console
+    /// `fs abort` cannot leave a half-run install or removal waiting for an unrelated job.
+    #[test]
+    fn a_kernel_step_is_not_abortable_but_a_console_upload_and_a_checked_package_are() {
+        let mut q = Ingress::new();
+        let mut staging = [0u8; 16];
+        let d = hash(&staging[..4]);
+        // the install's staged put: pending, then taken
+        q.begin_staged(4, staging.len(), "/apps/a/app.elf").unwrap();
+        q.commit(&staging, &d, hash).unwrap();
+        assert!(!q.abort(), "pending, kernel's own");
+        q.take();
+        assert!(!q.abort(), "taken");
+        q.done(true);
+        // the first put of an install: a checked package is abortable until it is retargeted
+        q.begin_put_checked(4, staging.len(), "/apps/a/app.pkg").unwrap();
+        q.push(&mut staging, &[0; 4]).unwrap();
+        q.commit(&staging, &d, hash).unwrap();
+        q.retarget("/apps/a/app.rec", 2).unwrap();
+        assert!(!q.abort(), "after the check it is the install's");
+        q.take();
+        q.done(true);
+        // a removal's remove
+        q.request_step(Job::Remove, "/apps/a/app.elf").unwrap();
+        assert!(!q.abort());
+        q.take();
+        q.done(true);
+        // the console's own jobs still abort, and the flag does not outlive the job
+        q.begin_put(4, staging.len(), "/x").unwrap();
+        assert!(q.abort());
+        q.request(Job::Remove, 0, "/x").unwrap();
+        assert!(q.abort());
+        assert_eq!(q.take().0, Job::None);
     }
 }

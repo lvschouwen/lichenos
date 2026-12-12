@@ -114,6 +114,35 @@ pub fn launch_gate(rec: Option<&[u8]>, elf: &[u8]) -> Result<(), LaunchRefusal> 
     Ok(())
 }
 
+/// Whether `path` is `/apps/<id>/<the file of part>`: the job that finished is the step the kernel started (#864 review M1),
+/// not some other job of the console's.
+pub fn is_step(path: &str, id: &str, part: Part) -> bool {
+    let mut b = [0u8; 96];
+    let file = if part == Part::Elf { apprec::ELF_FILE } else { apprec::REC_FILE };
+    apprec::path(id, file, &mut b).and_then(|n| core::str::from_utf8(&b[..n]).ok()) == Some(path)
+}
+
+/// What a remove does with the app's record file (`old`: its bytes, None when there is none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tombstone {
+    /// Write the tombstone (its length is in `out`), then delete the ELF.
+    Write(usize),
+    /// No record, or already a tombstone: only the ELF goes.
+    ElfOnly,
+    /// The record does not decode: refused (the dev console's `pkg app forget` clears what is broken).
+    BadRecord,
+}
+
+/// The tombstone for remove (`apprec::removed`, the floor and publisher kept), encoded into `out`.
+pub fn tombstone(old: Option<&[u8]>, out: &mut [u8; MAX_LEN]) -> Tombstone {
+    let Some(bytes) = old else { return Tombstone::ElfOnly };
+    let Ok(rec) = AppRecord::decode(bytes) else { return Tombstone::BadRecord };
+    if rec.phase == Phase::Removed {
+        return Tombstone::ElfOnly;
+    }
+    apprec::removed(&rec).encode(out).map_or(Tombstone::BadRecord, Tombstone::Write)
+}
+
 /// Where the ELF waits in the staging memory while the first record is written from its start.
 pub const ELF_AT: usize = 256;
 

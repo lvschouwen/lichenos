@@ -5,7 +5,7 @@
 //! Installing is not here: a package passes the kernel's signature check on its way to the card (the console's `fs put`
 //! of `app.pkg`), and an app never writes a record itself. The record is display data (`apprec` module doc); the
 //! launch cuts the real caps from the ELF's own manifest.
-use crate::abi::apprec::{self, AppRecord, Health, RemoveRefusal, ELF_FILE, MAX_LEN, REC_FILE};
+use crate::abi::apprec::{self, AppRecord, Health, RecFile, RemoveRefusal, ELF_FILE, MAX_LEN, REC_FILE};
 use crate::abi::svc::fs::{open, FileKind};
 use crate::abi::svc::proc::NAME_MAX;
 use crate::fs::Fs;
@@ -22,17 +22,28 @@ pub struct AppInfo {
     pub health: Health,
     rec: [u8; MAX_LEN],
     rec_len: u8,
+    /// The record file exists but is too long to be one (`MAX_LEN`): kept apart because no bytes are held for it.
+    oversize: bool,
 }
 
 impl AppInfo {
-    const EMPTY: AppInfo =
-        AppInfo { id: [0; NAME_MAX], id_len: 0, health: Health::Absent, rec: [0; MAX_LEN], rec_len: 0 };
+    const EMPTY: AppInfo = AppInfo {
+        id: [0; NAME_MAX],
+        id_len: 0,
+        health: Health::Absent,
+        rec: [0; MAX_LEN],
+        rec_len: 0,
+        oversize: false,
+    };
     pub fn id(&self) -> &str {
         core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
     }
     /// The record (publisher, versions, title, grants), None for an unregistered app or an unreadable record.
     pub fn record(&self) -> Option<AppRecord<'_>> {
         AppRecord::decode(&self.rec[..self.rec_len as usize]).ok()
+    }
+    fn rec_bytes(&self) -> Option<&[u8]> {
+        (self.rec_len > 0 || self.oversize).then(|| &self.rec[..self.rec_len as usize])
     }
 }
 
@@ -61,11 +72,18 @@ pub fn info<O: Os>(fs: &mut Fs<O>, id: &str) -> Result<AppInfo> {
     };
     match fs.read_file(path(id, REC_FILE, &mut buf)?, &mut me.rec) {
         Ok(len) => me.rec_len = len as u8,
-        // a missing or oversize file is "no record"; a card error is an error
-        Err(Error::NOENT | Error::TOO_BIG) => {}
+        // a record too long to be one is a bad record, as for the kernel (it refuses to launch it); a missing file is none
+        Err(Error::TOO_BIG) => me.oversize = true,
+        Err(Error::NOENT) => {}
         Err(e) => return Err(e),
     }
-    me.health = apprec::health(me.record().as_ref(), elf);
+    let decoded = me.record();
+    let file = match (&decoded, me.rec_bytes()) {
+        (Some(r), _) => RecFile::Ok(r),
+        (None, Some(_)) => RecFile::Bad,
+        (None, None) => RecFile::None,
+    };
+    me.health = apprec::health(file, elf);
     if me.health == Health::Absent {
         return Err(Error::NOENT);
     }
@@ -89,6 +107,8 @@ pub fn list<O: Os>(fs: &mut Fs<O>, out: &mut [AppInfo]) -> Result<usize> {
             continue;
         }
         match info(fs, entry.name()) {
+            // a tombstone only holds a floor: the app is gone
+            Ok(i) if i.health == Health::Removed => {}
             Ok(i) => {
                 out[n] = i;
                 n += 1;
@@ -105,7 +125,7 @@ pub fn list<O: Os>(fs: &mut Fs<O>, out: &mut [AppInfo]) -> Result<usize> {
 pub fn launch<O: Os>(fs: &mut Fs<O>, proc: &mut Proc<O>, id: &str) -> Result<u32> {
     match info(fs, id)?.health {
         Health::Ready | Health::Unregistered => proc.spawn(id, 0),
-        Health::Torn | Health::Dangling | Health::Absent => Err(Error::BUSY),
+        Health::Torn | Health::Dangling | Health::BadRecord | Health::Removed | Health::Absent => Err(Error::BUSY),
     }
 }
 
@@ -114,19 +134,32 @@ pub fn terminate<O: Os>(proc: &mut Proc<O>, pid: u32) -> Result<Status> {
     proc.stop(pid)
 }
 
-/// Removes app `id`: the ELF, then the record (`apprec::REMOVE_ORDER`). `running` is the caller's own knowledge of
-/// whether it still has the app's process (a running app is BUSY: end it first). Data under `/data/<id>` is not touched.
+/// Removes app `id`: first the record written again as a tombstone (the version floor stays, `apprec` module doc), then
+/// the ELF. `running` is the caller's own knowledge of whether it still has the app's process (a running app is BUSY:
+/// end it first). A record that does not decode is refused (INVAL: only the dev console's `pkg app forget` clears it);
+/// an app with no record (placed by hand) only loses its ELF. Data under `/data/<id>` is not touched.
 pub fn remove<O: Os>(fs: &mut Fs<O>, id: &str, running: bool) -> Result<()> {
     apprec::may_remove(running).map_err(|RemoveRefusal::Running| Error::BUSY)?;
     let mut buf = [0u8; PATH_CAP];
-    for part in apprec::REMOVE_ORDER {
-        let file = if part == apprec::Part::Elf { ELF_FILE } else { REC_FILE };
-        match fs.remove(path(id, file, &mut buf)?) {
-            Ok(()) | Err(Error::NOENT) => {}
-            Err(e) => return Err(e),
+    let me = match info(fs, id) {
+        Ok(i) => Some(i),
+        Err(Error::NOENT) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(me) = me {
+        if me.health == Health::BadRecord {
+            return Err(Error::INVAL);
+        }
+        if let Some(old) = me.record().filter(|r| r.phase != apprec::Phase::Removed) {
+            let mut out = [0u8; MAX_LEN];
+            let n = apprec::removed(&old).encode(&mut out).map_err(|_| Error::INVAL)?;
+            fs.save_atomic(path(id, REC_FILE, &mut buf)?, &out[..n])?;
         }
     }
-    Ok(())
+    match fs.remove(path(id, ELF_FILE, &mut buf)?) {
+        Ok(()) | Err(Error::NOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

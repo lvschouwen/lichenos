@@ -123,7 +123,7 @@ fn recorded(why: Why, status: i32) {
         #[cfg(feature = "c6-mgr")]
         Why::Updater => crate::p4up::manifest_arrived(status),
         #[cfg(feature = "sys-dev")]
-        Why::Install | Why::Info => super::jobcmd::record_arrived(why, status),
+        Why::Install | Why::Info | Why::Remove | Why::Forget => super::jobcmd::record_arrived(why, status),
     }
 }
 

@@ -6,7 +6,8 @@
 //! - `pkg remove <16 hex>`: stop trusting publisher `<id>`;
 //! - `pkg clear`: trust nobody.
 //! - `pkg app info <id>`: the installed app's record (versions, publisher, grants) and its ELF's length and CRC;
-//! - `pkg app remove <id>`: remove the ELF, then the record (refused while the app runs).
+//! - `pkg app remove <id>`: write the tombstone record (the version floor stays), then remove the ELF (refused while the
+//!   app runs); `pkg app forget <id>` clears a tombstone, and with it the floor.
 //!
 //! Installing is `fs put <len> /apps/<id>/app.pkg` (then data, commit): the signature, version floor and publisher rule
 //! decide, and the grants are printed before the install's first write.
@@ -23,6 +24,8 @@ pub enum PkgCmd<'a> {
     Clear,
     AppInfo(&'a str),
     AppRemove(&'a str),
+    /// Clears a removed app's tombstone (and with it the version floor): the dev console only.
+    AppForget(&'a str),
 }
 
 pub fn is_pkg(line: &str) -> bool {
@@ -65,6 +68,7 @@ pub fn parse(line: &str) -> Result<PkgCmd<'_>, &'static str> {
         [Some("remove"), Some(i), None, None] => hex_bytes::<ID_LEN>(i).map(PkgCmd::Remove).ok_or("bad_id"),
         [Some("app"), Some("info"), Some(id), None] => app_id(id).map(PkgCmd::AppInfo),
         [Some("app"), Some("remove"), Some(id), None] => app_id(id).map(PkgCmd::AppRemove),
+        [Some("app"), Some("forget"), Some(id), None] => app_id(id).map(PkgCmd::AppForget),
         _ => Err(BAD),
     }
 }
@@ -90,6 +94,8 @@ mod tests {
         assert_eq!(parse("pkg remove 01"), Err("bad_id"));
         assert_eq!(parse("pkg app info tetris"), Ok(PkgCmd::AppInfo("tetris")));
         assert_eq!(parse("pkg app remove tetris"), Ok(PkgCmd::AppRemove("tetris")));
+        assert_eq!(parse("pkg app forget tetris"), Ok(PkgCmd::AppForget("tetris")));
+        assert!(parse("pkg app forget").is_err());
         for bad in ["pkg app", "pkg app info", "pkg app info a b", "pkg app list", "pkg app remove"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

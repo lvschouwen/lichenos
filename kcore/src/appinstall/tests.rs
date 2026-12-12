@@ -54,7 +54,7 @@ fn a_new_app_is_installed_with_its_grants_and_two_records() {
     let p = pkg(&kp, "1.0");
     let pl = run(&p, &kp, None).unwrap();
     assert_eq!(pl.action, Action::Install);
-    assert_eq!((pl.installing.phase, pl.installing.version, pl.installing.floor), (Phase::Installing, "1.0", "1.0"));
+    assert_eq!((pl.installing.phase, pl.installing.version, pl.installing.floor), (Phase::Installing, "1.0", "0"));
     assert_eq!((pl.committed().phase, pl.committed().floor), (Phase::Installed, "1.0"));
     assert_eq!(pl.committed().elf_len as usize, HELLO.len());
     assert_eq!(&p[pl.span.elf_offset..], HELLO);
@@ -161,4 +161,35 @@ fn a_signed_name_the_elfs_own_manifest_does_not_carry_is_refused() {
     let kp = pair(1);
     let p = pkg_named(&kp, "1.0", "other");
     assert_eq!(plan(&p, "other", &store(&kp), 2, None), Err(PlanError::Package(apppkg::Error::NameMismatch)));
+}
+
+#[test]
+fn only_the_expected_job_counts_as_the_installs_step() {
+    assert!(is_step("/apps/hello/app.rec", "hello", Part::Rec));
+    assert!(is_step("/apps/hello/app.elf", "hello", Part::Elf));
+    assert!(!is_step("/apps/hello/app.elf", "hello", Part::Rec));
+    assert!(!is_step("/apps/other/app.elf", "hello", Part::Elf), "another app's put");
+    assert!(!is_step("/x", "hello", Part::Elf), "a console put elsewhere");
+    assert!(!is_step("/apps/hello/app.pkg", "hello", Part::Rec));
+}
+
+#[test]
+fn remove_keeps_the_floor_in_a_tombstone_and_a_reinstall_obeys_it() {
+    let kp = pair(1);
+    let (p2, p1, p3) = (pkg(&kp, "2.0"), pkg(&kp, "1.0"), pkg(&kp, "3.0"));
+    let pl = run(&p2, &kp, None).unwrap();
+    let (mut a, mut b) = ([0u8; MAX_LEN], [0u8; MAX_LEN]);
+    let (_, nb) = pl.encode(&mut a, &mut b).unwrap();
+    let mut t = [0u8; MAX_LEN];
+    let Tombstone::Write(n) = tombstone(Some(&b[..nb]), &mut t) else { panic!() };
+    let tomb = AppRecord::decode(&t[..n]).unwrap();
+    assert_eq!((tomb.phase, tomb.floor), (Phase::Removed, "2.0"));
+    // M2: the older signed package is refused over the tombstone, the same or a newer one installs
+    assert_eq!(run(&p1, &kp, Some(&tomb)), Err(PlanError::Refused(Refusal::Downgrade)));
+    assert_eq!(run(&p2, &kp, Some(&tomb)).unwrap().action, Action::Install);
+    assert_eq!(run(&p3, &kp, Some(&tomb)).unwrap().installing.floor, "2.0");
+    // removing again, or an app with no record, only deletes the ELF; a broken record refuses
+    assert_eq!(tombstone(Some(&t[..n]), &mut t.clone()), Tombstone::ElfOnly);
+    assert_eq!(tombstone(None, &mut t), Tombstone::ElfOnly);
+    assert_eq!(tombstone(Some(&b[..nb - 1]), &mut t), Tombstone::BadRecord);
 }

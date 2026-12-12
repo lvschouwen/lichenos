@@ -14,8 +14,14 @@
 //! (cut before 2 completes the ELF: the record says `Installing`, so the app is `Torn`, never launched as the old
 //! version) or the new pair. A torn app is repaired by installing again at a version not below the floor. The floor is
 //! the highest version ever committed; it only rises, so a signed older package can never replace a newer one.
-//! Remove deletes the ELF first and the record second, so a cut leaves a record with no ELF (`Dangling`), never an
-//! unregistered ELF that would shed the floor.
+//! A first install that is cut carries no floor (`"0"`: nothing was ever committed, so it bounds nothing).
+//!
+//! # Remove keeps the floor
+//! Remove does not delete the record: it writes it again as a tombstone (`Phase::Removed`, the floor and the publisher
+//! kept) and then deletes the ELF. Deleting the record would shed the floor, and a signed older package could then be
+//! installed over a removed newer one. An install over a tombstone obeys the floor and the publisher like any update. A
+//! cut between the two writes leaves a tombstone beside an ELF (`Torn`, never launched; removing again finishes it). Only the
+//! dev console clears a tombstone (`pkg app forget`); nothing an app can call does.
 use crate::manifest::{self, Limits, Manifest, Origin, VERSION_MAX};
 use crate::svc::proc::NAME_MAX;
 use crate::wire::{Reader, WireError, WireResult, Writer};
@@ -65,6 +71,8 @@ pub enum Phase {
     Installed = 1,
     /// An install of `version` started and has not finished; the ELF may be old, new or half there.
     Installing = 2,
+    /// The app was removed: no ELF, and the record stays so that the floor does.
+    Removed = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +141,7 @@ impl<'a> AppRecord<'a> {
         let phase = match r.u8()? {
             1 => Phase::Installed,
             2 => Phase::Installing,
+            3 => Phase::Removed,
             _ => return Err(WireError::BadValue),
         };
         let mut publisher = [0u8; ID_LEN];
@@ -232,14 +241,26 @@ pub fn decide(old: Option<&AppRecord>, publisher: &[u8; ID_LEN], version: &str) 
     }
     match old.phase {
         Phase::Installing => Ok(Action::Repair),
+        // gone, but its floor and publisher stay: the same version again is fine, an older one is not
+        Phase::Removed => Ok(Action::Install),
         Phase::Installed if new == floor => Err(Refusal::SameVersion),
         Phase::Installed => Ok(Action::Update),
     }
 }
 
 /// The record an install writes first (step 1): the attempted version, the floor unchanged.
+/// The floor is the previous record's, or `NO_FLOOR` for a first install: a floor that was never committed must not
+/// refuse the repair of a cut install.
 pub fn installing<'a>(old: Option<&AppRecord<'a>>, new: AppRecord<'a>) -> AppRecord<'a> {
-    AppRecord { phase: Phase::Installing, floor: old.map_or(new.version, |o| o.floor), ..new }
+    AppRecord { phase: Phase::Installing, floor: old.map_or(NO_FLOOR, |o| o.floor), ..new }
+}
+
+/// The floor of an app that has never had a committed version (compares below every version).
+pub const NO_FLOOR: &str = "0";
+
+/// The tombstone that remove writes first: the same record, `Removed`, floor and publisher kept.
+pub fn removed<'a>(old: &AppRecord<'a>) -> AppRecord<'a> {
+    AppRecord { phase: Phase::Removed, ..*old }
 }
 
 /// The record that commits (step 3): the floor becomes the new version.
@@ -258,17 +279,32 @@ pub enum Health {
     Dangling,
     /// An ELF with no usable record: placed by hand (the dev console), no publisher, no floor.
     Unregistered,
+    /// A record file that does not decode (corrupt or oversize): the kernel refuses to launch it, so it is not offered.
+    BadRecord,
+    /// Removed: the tombstone holds the floor.
+    Removed,
     /// Neither.
     Absent,
 }
 
-pub fn health(rec: Option<&AppRecord>, elf_len: Option<u32>) -> Health {
+/// The record file as the reader found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecFile<'a, 'r> {
+    None,
+    /// There is a file and it does not decode.
+    Bad,
+    Ok(&'r AppRecord<'a>),
+}
+
+pub fn health(rec: RecFile<'_, '_>, elf_len: Option<u32>) -> Health {
     match (rec, elf_len) {
-        (None, None) => Health::Absent,
-        (None, Some(_)) => Health::Unregistered,
-        (Some(_), None) => Health::Dangling,
-        (Some(r), Some(n)) if r.phase == Phase::Installed && r.elf_len == n => Health::Ready,
-        (Some(_), Some(_)) => Health::Torn,
+        (RecFile::None, None) => Health::Absent,
+        (RecFile::None, Some(_)) => Health::Unregistered,
+        (RecFile::Bad, _) => Health::BadRecord,
+        (RecFile::Ok(r), None) if r.phase == Phase::Removed => Health::Removed,
+        (RecFile::Ok(_), None) => Health::Dangling,
+        (RecFile::Ok(r), Some(n)) if r.phase == Phase::Installed && r.elf_len == n => Health::Ready,
+        (RecFile::Ok(_), Some(_)) => Health::Torn,
     }
 }
 
@@ -279,8 +315,8 @@ pub enum Part {
     Elf,
 }
 
-/// Remove's order (see the module doc): the ELF, then the record.
-pub const REMOVE_ORDER: [Part; 2] = [Part::Elf, Part::Rec];
+/// Remove's order (see the module doc): the tombstone record, then the ELF.
+pub const REMOVE_ORDER: [Part; 2] = [Part::Rec, Part::Elf];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoveRefusal {

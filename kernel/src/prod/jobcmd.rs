@@ -15,7 +15,7 @@ use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::apprec::{self, Action, AppRecord, Part, MAX_LEN};
 use lichen_abi::svc::blk::Job;
 use lichen_abi::svc::fs::Volume;
-use lichen_kcore::appinstall::{self, Flow, Next, Put};
+use lichen_kcore::appinstall::{self, Flow, Next, Put, Tombstone};
 use lichen_kcore::apppkg::{self, TrustStore};
 use lichen_kcore::fscmd::{self, FsCmd};
 use lichen_kcore::ingress::{Ingress, Refusal};
@@ -99,7 +99,7 @@ fn install_package(
     let path = core::str::from_utf8(&dest[..n]).map_err(|_| "pkg_path")?;
     q.retarget(path, put.len).map_err(|_| "pkg_order")?;
     (ins.flow, ins.active) = (flow, true);
-    ins.action = action;
+    (ins.action, ins.last) = (action, Part::Rec);
     ins.id[..id.len()].copy_from_slice(id.as_bytes());
     ins.id_len = id.len() as u8;
     Ok(())
@@ -189,6 +189,8 @@ struct Install {
     id: [u8; lichen_abi::svc::blk::APP_MAX],
     id_len: u8,
     action: Action,
+    /// The part the put in flight writes (`step_done` checks the finished job's path against it).
+    last: Part,
 }
 
 static INSTALL: Global<Install> = Global::new(Install {
@@ -199,9 +201,10 @@ static INSTALL: Global<Install> = Global::new(Install {
     id: [0; lichen_abi::svc::blk::APP_MAX],
     id_len: 0,
     action: Action::Install,
+    last: Part::Rec,
 });
 
-/// A remove in progress: which file goes next (the ELF, then the record), and the last job's status.
+/// A remove in progress: the tombstone record, then the ELF (or `pkg app forget`'s one remove).
 struct Removal {
     next: Todo,
     id: [u8; lichen_abi::svc::blk::APP_MAX],
@@ -212,8 +215,14 @@ struct Removal {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Todo {
     None,
+    /// The record is being read for `pkg app remove` / `pkg app forget`.
+    ReadRemove,
+    ReadForget,
+    /// The tombstone's put is in flight, then the ELF's remove.
+    Tomb,
     Elf,
-    Rec,
+    /// `pkg app forget`'s remove of the record.
+    Forget,
 }
 
 static REMOVAL: Global<Removal> =
@@ -237,10 +246,18 @@ static WAITING: Global<Waiting> =
 fn step_done(job: Job, status: i32) -> bool {
     // SAFETY: as `install_package`.
     let (ins, rem) = unsafe { (INSTALL.get(), REMOVAL.get()) };
-    if job == Job::Put && ins.active {
+    // the finished job must be the step the kernel started: its path says (a console job that slipped in is not ours)
+    let path = queue().path();
+    let mine = |id: &[u8], n: u8, part| {
+        core::str::from_utf8(&id[..n as usize]).is_ok_and(|id| lichen_kcore::appinstall::is_step(path, id, part))
+    };
+    if job == Job::Put && ins.active && mine(&ins.id, ins.id_len, ins.last) {
         install_step(status == 0);
         true
-    } else if job == Job::Remove && rem.next != Todo::None {
+    } else if job == Job::Put && rem.next == Todo::Tomb && mine(&rem.id, rem.id_len, Part::Rec)
+        || job == Job::Remove && rem.next == Todo::Elf && mine(&rem.id, rem.id_len, Part::Elf)
+        || job == Job::Remove && rem.next == Todo::Forget && mine(&rem.id, rem.id_len, Part::Rec)
+    {
         remove_step(status);
         true
     } else {
@@ -270,6 +287,7 @@ pub(super) fn record_arrived(why: Why, status: i32) {
     let missing = status as isize == lichen_abi::err::ENOENT;
     match why {
         Why::Info => info_reply(status, missing),
+        Why::Remove | Why::Forget => removal_start(why, status, missing),
         _ => put_ready(status, missing),
     }
 }
@@ -317,7 +335,11 @@ fn info_reply(status: i32, missing: bool) {
         Some(Ok(r)) => kreplyln!(
             "pkg app info id={id} phase={} version={} floor={} title={} elf_len={} caps={:#x} services={:#x} heap={} \
              heap_block={} shm={} handles={} cpu_permille={}",
-            if r.phase == apprec::Phase::Installed { "installed" } else { "installing" },
+            match r.phase {
+                apprec::Phase::Installed => "installed",
+                apprec::Phase::Installing => "installing",
+                apprec::Phase::Removed => "removed",
+            },
             r.version,
             r.floor,
             r.title,
@@ -356,6 +378,7 @@ fn install_step(ok: bool) {
     let id = core::str::from_utf8(&ins.id[..ins.id_len as usize]).unwrap_or("");
     match next {
         Next::Put(put) => {
+            ins.last = put.part;
             if let Err(why) = start_put(id, put) {
                 ins.active = false;
                 kreplyln!("pkg install err reason={why} id={id}");
@@ -373,7 +396,7 @@ fn install_step(ok: bool) {
     }
 }
 
-/// A removal's previous remove finished with `status`.
+/// A removal's previous step finished with `status`.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
 fn remove_step(status: i32) {
@@ -381,18 +404,75 @@ fn remove_step(status: i32) {
     let rem = unsafe { REMOVAL.get() };
     let next = rem.next;
     let id = core::str::from_utf8(&rem.id[..rem.id_len as usize]).unwrap_or("");
-    // a file that was not there is as good as removed (a remove that was cut is finished by running it again)
-    if status != 0 && status as isize != lichen_abi::err::ENOENT {
+    // a file that was not there is as good as removed (a remove that was cut is finished by running it again); the
+    // tombstone's own write has to work
+    let gone = status as isize == lichen_abi::err::ENOENT && next != Todo::Tomb;
+    if status != 0 && !gone {
         rem.next = Todo::None;
         return kreplyln!("pkg app remove err errno={status} id={id}");
     }
-    if next == Todo::Elf {
-        rem.next = Todo::Rec;
-        remove_part(id, Part::Rec);
+    if next == Todo::Tomb {
+        rem.next = Todo::Elf;
+        remove_part(id, Part::Elf);
     } else {
         rem.next = Todo::None;
-        kreplyln!("pkg app remove ok id={id}");
+        let verb = if next == Todo::Forget { "forget" } else { "remove" };
+        kreplyln!("pkg app {verb} ok id={id}");
     }
+}
+
+/// The record `pkg app remove` / `forget` asked for arrived. Remove writes the tombstone first (the floor must outlive
+/// the app) and then deletes the ELF; forget clears a tombstone (or a record nothing can read) from the dev console.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn removal_start(why: Why, status: i32, missing: bool) {
+    // SAFETY: as `install_package`.
+    let rem = unsafe { REMOVAL.get() };
+    let id = core::str::from_utf8(&rem.id[..rem.id_len as usize]).unwrap_or("");
+    let verb = if why == Why::Forget { "forget" } else { "remove" };
+    rem.next = Todo::None;
+    if status != 0 && !missing {
+        return kreplyln!("pkg app {verb} err reason=rec_read id={id}");
+    }
+    let rec = super::jobs::record();
+    if why == Why::Forget {
+        // a record that reads and says anything but Removed is an app: remove it first
+        let is_tomb = rec.map(AppRecord::decode).is_none_or(|r| r.map_or(true, |r| r.phase == apprec::Phase::Removed));
+        if missing || !is_tomb {
+            return kreplyln!("pkg app forget err reason=not_removed id={id}");
+        }
+        rem.next = Todo::Forget;
+        return remove_part(id, Part::Rec);
+    }
+    let mut t = [0u8; MAX_LEN];
+    match lichen_kcore::appinstall::tombstone(rec, &mut t) {
+        Tombstone::BadRecord => kreplyln!("pkg app remove err reason=rec_bad id={id}: pkg app forget clears it"),
+        Tombstone::ElfOnly => {
+            rem.next = Todo::Elf;
+            remove_part(id, Part::Elf);
+        }
+        Tombstone::Write(n) => {
+            rem.next = Todo::Tomb;
+            if let Err(why) = put_tombstone(id, &t[..n]) {
+                rem.next = Todo::None;
+                kreplyln!("pkg app remove err reason={why} id={id}");
+            }
+        }
+    }
+}
+
+/// Stage the tombstone record and start its put.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn put_tombstone(id: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
+    let n = apprec::path(id, apprec::REC_FILE, &mut dest).ok_or("pkg_path")?;
+    let path = core::str::from_utf8(&dest[..n]).map_err(|_| "pkg_path")?;
+    staging().get_mut(..bytes.len()).ok_or("notready")?.copy_from_slice(bytes);
+    let q = queue();
+    q.begin_staged(bytes.len() as u32, STAGE_LEN, path).map_err(Refusal::name)?;
+    q.commit(staging(), &lichen_kcore::sha::sha256_parts(&[bytes]), |d| lichen_kcore::sha::sha256_parts(&[d]))
+        .map_err(Refusal::name)?;
+    Ok(())
 }
 
 /// The committed package waits in the queue: judge it, then let its first write go to fs, or drop it. Runs in the serve
@@ -442,7 +522,7 @@ fn remove_part(id: &str, part: Part) {
         Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
     };
     let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).unwrap_or("");
-    if let Err(e) = queue().request(Job::Remove, 0, path) {
+    if let Err(e) = queue().request_step(Job::Remove, path) {
         // SAFETY: as `install_package`.
         unsafe { REMOVAL.get() }.next = Todo::None;
         kreplyln!("pkg app remove err reason={} id={id}", e.name());
@@ -470,11 +550,18 @@ fn app_word(cmd: PkgCmd<'_>) {
             rem.id_len = id.len() as u8;
         }
         PkgCmd::AppRemove(id) if super::sdapps::running(id) => kreplyln!("pkg app remove err reason=running id={id}"),
-        PkgCmd::AppRemove(id) => {
+        PkgCmd::AppRemove(id) | PkgCmd::AppForget(id) => {
+            let (why, next) = if matches!(cmd, PkgCmd::AppForget(_)) {
+                (Why::Forget, Todo::ReadForget)
+            } else {
+                (Why::Remove, Todo::ReadRemove)
+            };
+            if let Err(e) = super::jobs::read_record(id, why) {
+                return kreplyln!("pkg app err reason={}", e.name());
+            }
             rem.id[..id.len()].copy_from_slice(id.as_bytes());
             rem.id_len = id.len() as u8;
-            rem.next = Todo::Elf;
-            remove_part(id, Part::Elf);
+            rem.next = next;
         }
         _ => {}
     }
@@ -522,7 +609,7 @@ pub(crate) fn pkg_word(line: &str) {
             *store = TrustStore::new();
             kreplyln!("pkg clear ok");
         }
-        Ok(cmd @ (PkgCmd::AppInfo(_) | PkgCmd::AppRemove(_))) => app_word(cmd),
+        Ok(cmd @ (PkgCmd::AppInfo(_) | PkgCmd::AppRemove(_) | PkgCmd::AppForget(_))) => app_word(cmd),
     }
 }
 
