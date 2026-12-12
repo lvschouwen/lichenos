@@ -632,23 +632,23 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
 done
 # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
 # prod's is exactly seven entries (84 bytes each after the 12-byte header: 600 bytes, count 7): the gfx service, the fs
-# service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822); roles service (1) or core app (0), no stand-in.
+# service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822), Updater (#640); roles service (1) or core app (0), no stand-in.
 if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
   echo "the empty system image table is not empty" >&2
   exit 1
 fi
 prod_table=target/lichen/esp32p4/sysimg-prod.bin
 prod_ok=1
-if [ "$(stat -c %s $prod_table)" -ne 600 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\7\0'); then prod_ok=0; fi
+if [ "$(stat -c %s $prod_table)" -ne 684 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\10\0'); then prod_ok=0; fi
 k=0
-for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 Home:0 Settings:0 Status:0; do
+for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 Home:0 Settings:0 Status:0 Updater:0; do
   off=$((12 + 84 * k)); name=${want%:*}; role=${want#*:}
   if ! cmp -s <(tail -c +$((off + 1)) $prod_table | head -c $((${#name} + 1))) <(printf '%s\0' "$name") ||
     [ "$(od -An -tu1 -j$((off + 56)) -N1 $prod_table | tr -d ' ')" != "$role" ]; then prod_ok=0; fi
   k=$((k + 1))
 done
 if [ $prod_ok -ne 1 ]; then
-  echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, then the core apps Home, Settings and Status" >&2
+  echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, then the core apps Home, Settings, Status and Updater" >&2
   exit 1
 fi
 # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
