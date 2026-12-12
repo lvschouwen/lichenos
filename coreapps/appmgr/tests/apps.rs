@@ -177,3 +177,146 @@ fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
     assert_eq!(p.list().map(|a| a.len()), Err(Error::NODEV));
     assert_eq!(p.remove("x"), Err(Error::NODEV));
 }
+
+mod card {
+    //! A scripted fs service: files by path, for the real platform.
+    use lichen_appmgr::platform::Platform;
+    use lichen_appmgr::SdkPlatform;
+    use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
+    use lichen_sdk::abi::manifest::Limits;
+    use lichen_sdk::abi::msg::{self, Payload};
+    use lichen_sdk::abi::svc::fs::{open, DirEntry, FileKind, Reply, Request};
+    use lichen_sdk::abi::svc::id;
+    use lichen_sdk::mock::{Answer, MockOs};
+    use lichen_sdk::Error;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    type Files = Rc<RefCell<BTreeMap<String, Vec<u8>>>>;
+
+    fn reply<'a, P: Payload<'a>>(h: &msg::Header, p: &P) -> Answer {
+        let mut out = [0u8; msg::MSG_MAX];
+        let n = msg::encode_at(p, h.version, h.txn, &mut out).unwrap();
+        out[..n].to_vec().into()
+    }
+
+    fn error(h: &msg::Header, code: isize) -> Answer {
+        let mut out = [0u8; msg::MSG_MAX];
+        let h = msg::Header { kind: msg::Kind::Request, ..*h };
+        let n = msg::encode_error(&h, code, &mut out).unwrap();
+        out[..n].to_vec().into()
+    }
+
+    fn serve(os: &MockOs, files: Files) {
+        let mut handles: Vec<(String, usize)> = Vec::new();
+        os.serve(id::FS, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let mut fs = files.borrow_mut();
+            match req.unwrap() {
+                Request::Open { path, flags } => {
+                    if flags & open::DIR == 0 && !fs.contains_key(path) && flags & open::CREATE == 0 {
+                        return error(&h, lichen_sdk::abi::err::ENOENT);
+                    }
+                    if flags & open::TRUNC != 0 {
+                        fs.insert(path.into(), Vec::new());
+                    }
+                    handles.push((path.into(), 0));
+                    reply(&h, &Reply::Opened { file: handles.len() as u32 })
+                }
+                Request::Read { file, len } => {
+                    let (p, at) = &mut handles[file as usize - 1];
+                    let d = &fs[p.as_str()];
+                    let end = (*at + len as usize).min(d.len());
+                    let chunk = &d[*at..end];
+                    *at = end;
+                    reply(&h, &Reply::Data { data: chunk })
+                }
+                Request::Write { file, data } => {
+                    let p = handles[file as usize - 1].0.clone();
+                    fs.get_mut(&p).unwrap().extend_from_slice(data);
+                    reply(&h, &Reply::Written { len: data.len() as u16 })
+                }
+                Request::ReadDir { dir } => {
+                    let mut ids: Vec<&str> =
+                        fs.keys().filter_map(|k| k.strip_prefix("/apps/")?.split('/').next()).collect();
+                    ids.dedup();
+                    let (_, at) = &mut handles[dir as usize - 1];
+                    let e = ids.get(*at).map(|n| DirEntry { name: n, kind: FileKind::Dir, size: 0, truncated: false });
+                    *at += 1;
+                    reply(&h, &Reply::Entry(e))
+                }
+                Request::Remove { path } => match fs.remove(path) {
+                    Some(_) => reply(&h, &Reply::Removed),
+                    None => error(&h, lichen_sdk::abi::err::ENOENT),
+                },
+                Request::Close { .. } => reply(&h, &Reply::Closed),
+                _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+            }
+        });
+    }
+
+    fn record(phase: Phase) -> Vec<u8> {
+        let r = AppRecord {
+            phase,
+            publisher: [1; 8],
+            elf_len: 10,
+            elf_sha256: [2; 32],
+            grants: Grants {
+                caps: 0,
+                services: 0,
+                limits: Limits { heap_max: 1 << 20, shm_max: 1 << 18, handles: 16, cpu_permille: 500 },
+                heap_block: 0,
+            },
+            floor: "1.0",
+            version: "1.0",
+            title: "Tetris",
+        };
+        let mut b = [0u8; MAX_LEN];
+        let n = r.encode(&mut b).unwrap();
+        b[..n].to_vec()
+    }
+
+    #[test]
+    fn the_real_platform_lists_by_record_and_removes_keeping_the_floor() {
+        let files: Files = Rc::default();
+        {
+            let mut f = files.borrow_mut();
+            for (id, rec) in [
+                ("a-ok", Some(record(Phase::Installed))),
+                ("b-cut", Some(record(Phase::Installing))),
+                ("c-gone", Some(record(Phase::Removed))),
+                ("d-bad", Some(vec![0xAB; 40])),
+                ("e-hand", None),
+            ] {
+                f.insert(format!("/apps/{id}/app.elf"), vec![0; 10]);
+                if let Some(r) = rec {
+                    f.insert(format!("/apps/{id}/app.rec"), r);
+                }
+            }
+        }
+        let os = MockOs::new();
+        serve(&os, files.clone());
+        let mut p = SdkPlatform::connect(&os);
+        let got: Vec<(String, Health)> =
+            p.list().unwrap().iter().map(|a| (a.id.as_str().to_string(), a.health)).collect();
+        let want = [
+            ("a-ok", Health::Ready),
+            ("b-cut", Health::Torn),
+            ("d-bad", Health::BadRecord),
+            ("e-hand", Health::Unregistered),
+        ];
+        assert_eq!(got, want.map(|(i, h)| (i.to_string(), h)));
+        assert_eq!(p.list().unwrap()[0].title.as_str(), "Tetris");
+
+        p.remove("a-ok").unwrap();
+        assert!(!files.borrow().contains_key("/apps/a-ok/app.elf"));
+        let tomb = files.borrow()["/apps/a-ok/app.rec"].clone();
+        let t = AppRecord::decode(&tomb).unwrap();
+        assert_eq!((t.phase, t.floor), (Phase::Removed, "1.0"), "the floor stays");
+        assert_eq!(p.remove("d-bad"), Err(Error::INVAL), "a damaged record is for the console");
+        p.remove("e-hand").unwrap();
+        assert!(!files.borrow().keys().any(|k| k.starts_with("/apps/e-hand/")));
+        assert_eq!(p.list().unwrap().len(), 2);
+    }
+}

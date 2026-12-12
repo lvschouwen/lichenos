@@ -1,11 +1,13 @@
 //! Updater as an app image: the running slot, the trial state, the C6 pair and the install of a signed update from the SD
 //! card. The logic is in `lichen_updater` (host-tested); this is only the event loop over the SDK's gfx and input
-//! services. Back ends the app, which hands the screen back to Home.
+//! services. The installed apps page (`lichen_appmgr`: list, details, remove) opens from it. Back returns from that
+//! page, and from the update screen ends the app, which hands the screen back to Home.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use lichen_appmgr::{AppsScreen, SdkPlatform as AppsPlatform};
 use lichen_home::keys::Presses;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::cap;
@@ -24,7 +26,7 @@ const SPEC: Spec = Spec {
     version: "0.1.0",
     // UPDATE: the system service refuses UPDATER_INSTALL and UPDATER_ABORT without it; POWER: Restart now
     caps: cap::UPDATE | cap::POWER,
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,
@@ -47,8 +49,10 @@ fn main(_: Args) -> Result<()> {
     input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut app = Updater::new(SdkPlatform::connect(Sys));
+    // the installed apps page replaces the update screen while it is open
+    let mut apps: Option<Apps> = None;
     loop {
-        if draw(&mut app, &mut gfx, &mut surface, None)? {
+        if show(&mut app, &mut apps, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
         let every = if app.busy() { BUSY_US } else { IDLE_US };
@@ -58,7 +62,10 @@ fn main(_: Args) -> Result<()> {
         if input.ready(bits) {
             input.drain(|e| match e {
                 Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
-                Event::FocusGained => app.invalidate(),
+                Event::FocusGained => match &mut apps {
+                    Some(a) => a.invalidate(),
+                    None => app.invalidate(),
+                },
                 Event::FocusLost | Event::Key(_) => {}
             })?;
         }
@@ -66,33 +73,63 @@ fn main(_: Args) -> Result<()> {
             app.refresh();
         }
         for key in keys.iter() {
-            if draw(&mut app, &mut gfx, &mut surface, key)? {
+            if show(&mut app, &mut apps, &mut gfx, &mut surface, key)? {
                 return Ok(());
             }
         }
     }
 }
 
-/// One frame; true when Back was pressed.
-fn draw(
+type Apps = AppsScreen<AppsPlatform<Sys>>;
+
+/// One frame of the page that is open; true when Back ended the app. A key that opens or leaves the apps page is
+/// followed by a frame of the page that follows.
+fn show(
     app: &mut Updater<SdkPlatform<Sys>>,
+    apps: &mut Option<Apps>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
     key: Option<Key>,
 ) -> Result<bool> {
+    let (mut back, mut left) = (false, false);
+    present(gfx, surface, &mut |s| match apps {
+        Some(a) => {
+            let f = a.frame(s, key);
+            left = f.exit;
+            f.damage
+        }
+        None => {
+            let out = app.frame(s, key);
+            back = out.back;
+            out.damage
+        }
+    })?;
+    if left {
+        *apps = None;
+        app.invalidate();
+        return show(app, apps, gfx, surface, None);
+    }
+    if apps.is_none() && app.take_apps() {
+        *apps = Some(AppsScreen::new(AppsPlatform::connect(Sys)));
+        return show(app, apps, gfx, surface, None);
+    }
+    Ok(back)
+}
+
+/// Draws one frame into the surface and presents what changed. Not generic, so the pages share one copy.
+fn present(
+    gfx: &mut Gfx,
+    surface: &mut lichen_sdk::gfx::Surface,
+    frame: &mut dyn FnMut(&mut lichen_ui::Surface) -> Option<lichen_ui::Rect>,
+) -> Result<()> {
     let (w, h) = surface.size();
     let mut map = surface.map()?;
-    let mut back = false;
-    let damage = render_with(map.as_u16_mut()?, w, h, |s| {
-        let out = app.frame(s, key);
-        back = out.back;
-        out.damage
-    });
+    let damage = render_with(map.as_u16_mut()?, w, h, |s| frame(s));
     drop(map);
     if let Some(d) = damage {
         gfx.damage(surface, d)?;
         gfx.present(surface)?;
     }
-    Ok(back)
+    Ok(())
 }
 entry!(main);

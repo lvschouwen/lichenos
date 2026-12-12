@@ -226,3 +226,19 @@ fn the_sdk_platform_reaches_the_service_and_shows_its_refusal() {
     assert!(p.status().is_none());
     assert_eq!(p.install(), Err(Error::NODEV));
 }
+
+/// The Installed apps button is below the update button, there in every state, and opens the page once.
+#[test]
+fn the_apps_button_opens_the_apps_page_once() {
+    let log = Rc::new(RefCell::new(Log { status: Some(st(Phase::Idle)), ..Log::default() }));
+    let mut u = Updater::new(Fake(log.clone()));
+    let mut px = vec![0u16; (N as usize) * (N as usize)];
+    enter_action(&mut u, &mut px);
+    log.borrow_mut().calls.clear();
+    assert!(!u.take_apps());
+    press(&mut u, &mut px, Some(Key::Down));
+    press(&mut u, &mut px, Some(Key::Enter));
+    assert!(u.take_apps(), "below the update button");
+    assert!(!u.take_apps());
+    assert!(log.borrow().calls.is_empty(), "the update flow was not touched");
+}

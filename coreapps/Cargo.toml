@@ -14,5 +14,12 @@ panic = "abort"
 lto = true
 codegen-units = 1
 
+# The Updater hosts the installed apps page (#863, #864) and is near its 64 KiB text place: the page and the ABI codecs
+# are built for size (measured 2026-12-12: without this the image is 68076 B, with it 65148 B).
+[profile.release.package.lichen-appmgr]
+opt-level = "z"
+[profile.release.package.lichen-abi]
+opt-level = "z"
+
 [profile.dev]
 panic = "abort"
