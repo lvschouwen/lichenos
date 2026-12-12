@@ -1,0 +1,15 @@
+[package]
+name = "lichen-appmgr"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Installed apps (#863, #864): list, details and remove, over the SDK's apps client. A page hosted by a core app."
+
+[dependencies]
+lichen-home = { path = "../home" }
+lichen-sdk = { path = "../../sdk/lichen-sdk" }
+lichen-ui = { path = "../../ui" }
+
+[dev-dependencies]
+lichen-sdk = { path = "../../sdk/lichen-sdk", features = ["mock"] }

@@ -17,11 +17,11 @@ step "rustfmt"
 cargo fmt --all -- --check
 
 step "host tests"
-cargo test --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater --target $HOST
+cargo test --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater -p lichen-appmgr --target $HOST
 
 step "clippy -D warnings"
-cargo clippy --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater --all-targets --target $HOST --target-dir target/clippy -- -D warnings
-cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app -p lichen-updater -p lichen-updater-app --target $TARGET --target-dir target/clippy -- -D warnings
+cargo clippy --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater -p lichen-appmgr --all-targets --target $HOST --target-dir target/clippy -- -D warnings
+cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app -p lichen-updater -p lichen-updater-app -p lichen-appmgr --target $TARGET --target-dir target/clippy -- -D warnings
 
 step "app images, checked by lichen-pack"
 cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app -p lichen-updater-app
