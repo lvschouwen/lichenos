@@ -247,3 +247,14 @@ fn trial_follows_only_the_install_of_the_same_slot_and_firmware() {
     assert_eq!(pair_ok(Ok((0x9999, 1)), 0x1234, 1), Err("c6_pair"));
     assert_eq!(pair_ok(Err("upload_timeout"), 0x1234, 1), Err("upload_timeout"));
 }
+
+/// #864 review MEDIUM-1: an abort during the manifest read never blanks a slot (none was chosen).
+#[test]
+fn an_abort_blanks_a_slot_only_when_this_update_wrote_to_it() {
+    assert_eq!(abort_plan(Stage::Manifest), Abort::Drop);
+    assert_eq!(abort_plan(Stage::Writing { touched: false }), Abort::Drop);
+    assert_eq!(abort_plan(Stage::Writing { touched: true }), Abort::Blank);
+    assert_eq!(abort_plan(Stage::Written), Abort::Blank);
+    assert_eq!(abort_plan(Stage::Idle), Abort::Refuse("idle"));
+    assert_eq!(abort_plan(Stage::Pairing), Abort::Refuse("c6_installing"));
+}

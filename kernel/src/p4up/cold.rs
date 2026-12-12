@@ -271,7 +271,8 @@ fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
         return Err("busy");
     }
     // the gate: no signed manifest, no erase (the writer and the flash driver's arm come after it)
-    let signed = u.s.verified.ok_or("no_manifest")?;
+    // one start per announcement: a refusal below consumes it too, so a later file never runs against an earlier digest
+    let signed = u.s.verified.take().ok_or("no_manifest")?;
     let expect = signed.p4_expect();
     if !crate::health::good_settled() {
         return Err("not_confirmed");
@@ -301,16 +302,21 @@ fn writable_slot() -> Result<u8, &'static str> {
 }
 
 fn abort(u: &mut Up) -> Result<(), &'static str> {
-    match u.s.phase {
-        Phase::Idle => Err("idle"),
-        Phase::Pairing { .. } => Err("c6_installing"), // `c6up abort` ends the C6 install, then this
-        // nothing erased yet: the slot keeps its old image
-        Phase::Writing if !u.s.writer.as_ref().is_some_and(|w| w.touched()) => {
+    use lichen_kcore::p4up::{abort_plan, Abort, Stage};
+    let stage = match u.s.phase {
+        Phase::Idle => Stage::Idle,
+        Phase::Manifest => Stage::Manifest,
+        Phase::Writing => Stage::Writing { touched: u.s.writer.as_ref().is_some_and(|w| w.touched()) },
+        Phase::Verify | Phase::Written { .. } => Stage::Written,
+        Phase::Pairing { .. } => Stage::Pairing,
+    };
+    match abort_plan(stage) {
+        Abort::Refuse(why) => Err(why),
+        Abort::Drop => {
             end(u, Err("aborted"));
             Ok(())
         }
-        // whatever the writer got to, the header goes: a stopped write is never found later
-        _ => {
+        Abort::Blank => {
             blank(u.s.slot)?;
             end(u, Err("aborted"));
             Ok(())
@@ -325,8 +331,8 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
         queue().release();
     }
     (u.s.phase, u.s.src, u.s.writer, u.s.asked) = (Phase::Idle, None, None, None);
-    u.s.active = None;
-    u.s.auto = None;
+    // no verified manifest outlives an update: a later `p4up sd` needs its own
+    (u.s.active, u.s.auto, u.s.verified) = (None, None, None);
     match r {
         Ok(()) => kreplyln!("p4up ok"),
         Err(e) => {
@@ -422,14 +428,12 @@ fn auto_pair(u: &mut Up) {
 pub(crate) fn abort_install() -> Result<(), lichen_abi::Errno> {
     use lichen_abi::err;
     let u = up().ok_or(err::ENOENT)?;
-    match u.s.phase {
-        Phase::Idle => Err(err::ENOENT),
-        Phase::Manifest => {
-            end(u, Err("aborted"));
-            Ok(())
-        }
-        _ => abort(u).map_err(|e| if e == "c6_installing" { err::EBUSY } else { err::EIO }),
-    }
+    // the one decision the words share (`abort`): the manifest read and an untouched write end without erasing anything
+    abort(u).map_err(|e| match e {
+        "idle" => err::ENOENT,
+        "c6_installing" => err::EBUSY,
+        _ => err::EIO,
+    })
 }
 
 /// What the updater app shows: the update's phase and how the last one ended, the running slot, its version and the

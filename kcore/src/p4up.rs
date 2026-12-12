@@ -279,5 +279,44 @@ pub fn pair_ok(install: Result<(u32, u8), &'static str>, fw_id: u32, slot: u8) -
     }
 }
 
+/// Where the update is, as far as an abort cares (the kernel maps its own phase onto this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Idle,
+    /// The signed manifest is being read or verified: no slot is chosen, nothing is armed or erased.
+    Manifest,
+    /// The writer runs; `touched` once it erased or programmed anything.
+    Writing {
+        touched: bool,
+    },
+    /// Written, verifying, or written and waiting for the C6 pair.
+    Written,
+    Pairing,
+}
+
+/// What an abort does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Abort {
+    /// Refused, with the reason.
+    Refuse(&'static str),
+    /// End the update; no slot was touched.
+    Drop,
+    /// End the update and erase the slot's header, so a stopped write is never found later.
+    Blank,
+}
+
+/// The decision of `p4up abort` and the app's abort (#864 review): a slot is blanked only when this update chose one and
+/// wrote to it. In `Manifest` there is none (the slot field is whatever an earlier update left), so blanking there would
+/// erase an unrelated, possibly GOOD slot.
+pub const fn abort_plan(s: Stage) -> Abort {
+    match s {
+        Stage::Idle => Abort::Refuse("idle"),
+        // `c6up abort` ends the C6 install, then this
+        Stage::Pairing => Abort::Refuse("c6_installing"),
+        Stage::Manifest | Stage::Writing { touched: false } => Abort::Drop,
+        Stage::Writing { touched: true } | Stage::Written => Abort::Blank,
+    }
+}
+
 #[cfg(test)]
 mod tests;
