@@ -47,6 +47,7 @@ pub(crate) use entropydrv::key_material;
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 )))]
+#[allow(dead_code, reason = "only the images that carry the Wi-Fi store call it; the others build this stub unused")]
 pub(crate) fn key_material(_: &mut [u8; 32]) -> bool {
     false
 }
