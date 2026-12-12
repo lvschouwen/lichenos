@@ -46,11 +46,24 @@ fn heard(s: &mut LoraSvc, pid: u32, after: u32) -> Option<(u32, u32, std::vec::V
 }
 
 #[test]
+fn a_radio_that_goes_off_fails_what_was_queued_or_pending() {
+    let mut s = ready();
+    let queued = send(&mut s, 1, Prio::Message, &[1]).unwrap();
+    let sent = send(&mut s, 1, Prio::Message, &[2]).unwrap();
+    s.took_tx(sent);
+    s.on_status(Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
+    for id in [queued, sent] {
+        assert_eq!(s.handle(1, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(TxState::Refused(Refusal::Off))));
+    }
+    assert!(s.peek_tx().is_none(), "nothing queued is sent once the radio is off");
+}
+
+#[test]
 fn a_frame_in_one_part_is_queued_for_the_c6_with_its_priority_and_an_id() {
     let mut s = ready();
     let id = send(&mut s, 1, Prio::Message, &[1, 2, 3]).unwrap();
     let t = s.peek_tx().unwrap();
-    assert_eq!((t.id, t.prio, t.frame()), (id, Prio::Message, &[1, 2, 3][..]));
+    assert_eq!((t.id, t.prio(), t.frame()), (id, Prio::Message, &[1, 2, 3][..]));
     assert_eq!(s.handle(1, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(TxState::Pending)));
     s.took_tx(id);
     assert!(s.peek_tx().is_none());
@@ -226,4 +239,141 @@ fn a_part_offset_past_the_end_of_a_heard_frame_is_invalid() {
     s.on_rx(-80, 4, &[1, 2, 3]);
     assert_eq!(s.handle(1, 0, &Request::Rx { after: 0, off: 3 }), Err(err::EINVAL));
     assert!(matches!(s.handle(1, 0, &Request::Rx { after: 0, off: 2 }), Ok(Reply::Frame { part: [3], .. })));
+}
+
+// ---- the router's side (`Services::call`) ----
+
+mod wire {
+    extern crate std;
+    use super::*;
+    use lichen_abi::msg::{decode as dec, encode};
+    use std::boxed::Box;
+
+    fn conn(caps: u32) -> ConnInfo {
+        ConnInfo { conn: 1, client: 1, pid: 5, badge: 0, caps }
+    }
+
+    /// One call; `Ok(Some(id))` for a queued frame, `Ok(None)` for any other reply.
+    fn call(s: &mut LoraSvc, caps: u32, r: &Request<'_>) -> Result<Option<u16>, isize> {
+        let mut b = [0u8; MSG_MAX];
+        let n = encode(r, 1, &mut b).unwrap();
+        match s.call(id::LORA, &conn(caps), &mut b, n, Moved::NONE, false) {
+            SvcOut::Reply { len, .. } => match dec::<Reply>(&b[..len as usize]).unwrap().1.unwrap() {
+                Reply::TxQueued { id } => Ok(Some(id)),
+                _ => Ok(None),
+            },
+            SvcOut::Fail(e) => Err(e),
+            SvcOut::Hold => panic!("held"),
+        }
+    }
+
+    fn tx(frame: &'static [u8]) -> Request<'static> {
+        Request::Tx { prio: Prio::Message, total: frame.len() as u8, off: 0, part: frame }
+    }
+
+    #[test]
+    fn sending_needs_the_capability_and_a_refused_send_queues_nothing() {
+        let mut s = ready();
+        for caps in [0, cap::NET | cap::SPAWN, cap::RADIO_TX] {
+            assert_eq!(call(&mut s, caps, &tx(b"hi")), Err(err::EPERM), "caps {caps:#x}");
+            assert!(s.peek_tx().is_none(), "nothing is queued for the radio");
+        }
+        assert!(matches!(call(&mut s, cap::LORA, &tx(b"hi")), Ok(Some(_))));
+        assert_eq!(s.peek_tx().map(|t| t.frame().to_vec()), Some(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn info_rx_and_status_need_no_capability() {
+        let mut s = ready();
+        assert_eq!(call(&mut s, 0, &Request::Info), Ok(None));
+        assert_eq!(call(&mut s, 0, &Request::Rx { after: 0, off: 0 }), Err(err::EAGAIN));
+        assert_eq!(call(&mut s, 0, &Request::TxStatus { id: 1 }), Err(err::ENOENT));
+    }
+
+    #[test]
+    fn calls_that_are_not_requests_are_refused() {
+        let mut s = ready();
+        let mut b = [0u8; MSG_MAX];
+        let n = encode(&Request::Info, 1, &mut b).unwrap();
+        let c = conn(cap::LORA);
+        assert_eq!(s.call(id::LORA, &c, &mut b, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
+        assert_eq!(s.call(id::LORA, &c, &mut b, MSG_MAX + 1, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
+        assert_eq!(s.call(id::LORA, &c, &mut b, 0, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
+    }
+
+    #[test]
+    fn a_closed_connection_drops_its_half_assembled_frame() {
+        let mut s = ready();
+        let part = Request::Tx { prio: Prio::Message, total: 255, off: 0, part: &[1; CHUNK] };
+        assert_eq!(call(&mut s, cap::LORA, &part), Ok(None));
+        s.closed(id::LORA, &conn(cap::LORA));
+        // the rest of that frame now has nothing to continue
+        let rest = Request::Tx { prio: Prio::Message, total: 255, off: CHUNK as u8, part: &[2; 55] };
+        assert_eq!(call(&mut s, cap::LORA, &rest), Err(err::EINVAL));
+        assert!(s.peek_tx().is_none());
+    }
+
+    /// Arbitrary bytes and lengths, with every capability: no panic, and nothing queued unless a whole valid frame came in.
+    #[test]
+    fn arbitrary_requests_never_panic_and_never_overrun() {
+        let mut s = ready();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..30_000u32 {
+            let mut b = [0u8; MSG_MAX];
+            // start from a valid header and body of a random request so the decoder is reached, then flip bytes
+            let req = match next() % 4 {
+                0 => Request::Info,
+                1 => Request::Rx { after: next() as u32, off: next() as u8 },
+                2 => Request::TxStatus { id: next() as u16 },
+                _ => Request::Tx { prio: Prio::Path, total: 255, off: (next() % 56) as u8, part: &[3; 100] },
+            };
+            let n = encode(&req, i, &mut b).unwrap_or(0);
+            for _ in 0..(next() % 4) {
+                let at = (next() as usize) % MSG_MAX;
+                b[at] = next() as u8;
+            }
+            let len = if next() % 3 == 0 { (next() as usize) % (MSG_MAX + 8) } else { n };
+            let _ = s.call(id::LORA, &conn(u32::MAX), &mut b, len, Moved::NONE, false);
+            if let Some(t) = s.peek_tx() {
+                let id = t.id;
+                assert!(!t.frame().is_empty());
+                s.took_tx(id);
+            }
+        }
+    }
+
+    /// The kernel takes the service's memory as a zeroed PSRAM block and uses it as it is: an all-zero value must be a fresh one.
+    #[test]
+    fn an_all_zero_service_is_a_fresh_one() {
+        let mut zeroed: Box<LoraSvc> = unsafe { Box::new(core::mem::MaybeUninit::<LoraSvc>::zeroed().assume_init()) };
+        let mut fresh: Box<LoraSvc> = Box::default();
+        for s in [&mut zeroed, &mut fresh] {
+            s.set_link(true);
+            s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 1 });
+            assert!(s.on_rx(-90, 4, &[9, 9, 9]));
+        }
+        for s in [&mut zeroed, &mut fresh] {
+            assert_eq!(call(s, cap::LORA, &tx(b"abc")), Ok(Some(1)), "ids start at 1 from either");
+            assert_eq!(heard(s, 1, 0), Some((1, 0, std::vec![9, 9, 9])));
+            assert_eq!(
+                s.peek_tx().map(|t| (t.id, t.prio(), t.frame().to_vec())),
+                Some((1, Prio::Message, b"abc".to_vec()))
+            );
+            assert_eq!(s.handle(1, 0, &Request::TxStatus { id: 1 }), Ok(Reply::TxStatus(TxState::Pending)));
+        }
+    }
+
+    /// The size of the PSRAM block the kernel takes for it.
+    #[test]
+    fn the_service_fits_a_small_psram_block() {
+        let n = core::mem::size_of::<LoraSvc>();
+        std::println!("lorasvc: {n} bytes");
+        assert!(n <= 8192, "{n}");
+    }
 }

@@ -97,7 +97,7 @@ fn step(want: Levels) {
     let asking = n.session.is_up() && n.light.due(want).is_some();
     let now = now_us();
     #[cfg(feature = "c6-mgr")]
-    let hot = super::cold::netlink::hot((now / 1000) as u32);
+    let hot = super::cold::netlink::hot((now / 1000) as u32) || super::cold::lora::hot((now / 1000) as u32);
     #[cfg(not(feature = "c6-mgr"))]
     let hot = false;
     if n.session.is_up() && !asking && !hot && now < n.next_us {
@@ -123,6 +123,8 @@ fn step(want: Levels) {
     super::cold::wifi::tick(&mut n.session, (now / 1000) as u32);
     #[cfg(feature = "c6-mgr")]
     super::cold::netlink::pump(&mut n.session, (now / 1000) as u32);
+    #[cfg(feature = "c6-mgr")]
+    super::cold::lora::pump(&mut n.session, (now / 1000) as u32);
     DARK.store(n.light.dark(), Relaxed);
 }
 
@@ -160,6 +162,10 @@ fn on_event(n: &mut Net, e: HostEvent) {
             } else {
                 kprintln!("kernel: backlight: refused by the c6, status={status}");
             }
+        }
+        #[cfg(feature = "c6-mgr")]
+        e @ (HostEvent::LoraAck { .. } | HostEvent::LoraDone { .. } | HostEvent::LoraAirtime(_)) => {
+            super::cold::lora::on_event(e)
         }
         _ => {}
     }

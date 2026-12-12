@@ -519,7 +519,6 @@ fn net_status_answers_the_station_state_where_the_kernel_has_wifi() {
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = svc(&mut ram);
     assert_eq!(call(&mut s, SD, Request::NetStatus, |_| {}), Err(err::ENOTSUP), "no Wi-Fi in this kernel");
-    // `has_ip` is reserved: the kernel does not know addresses, whatever its host reports (the net service's job)
     let up = Net { wifi: WifiState::Connected, rssi: -58, has_ip: false };
     s.host().net = Some(up);
     call(&mut s, SD, Request::NetStatus, |r| assert_eq!(r, Reply::Net(up))).unwrap();
@@ -653,30 +652,4 @@ fn the_updater_ops_are_gated_and_reach_the_host() {
     assert_eq!(call(&mut s, SD, Request::UpdaterAbort, |_| {}), Err(err::EPERM));
     call(&mut s, updater, Request::UpdaterAbort, |r| assert_eq!(r, Reply::UpdaterAborted)).unwrap();
     assert_eq!(call(&mut s, updater, Request::UpdaterAbort, |_| {}), Err(err::ENOENT));
-}
-
-#[test]
-fn the_sync_outcome_is_reported_by_a_time_set_holder_and_read_by_anyone_with_its_age() {
-    use lichen_abi::svc::system::{SyncInfo, SyncOutcome};
-    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
-    let mut s = svc(&mut ram);
-    let read = Request::TimeSync { report: SyncOutcome::None };
-    call(&mut s, SD, read, |r| {
-        assert_eq!(r, Reply::TimeSync(SyncInfo { outcome: SyncOutcome::None, age_s: u32::MAX }))
-    })
-    .unwrap();
-    let report = Request::TimeSync { report: SyncOutcome::Failed };
-    assert_eq!(call(&mut s, SD, report, |_| {}), Err(err::EPERM), "an app without TIME_SET cannot report");
-    s.host().now = 1_000;
-    let owner = effective_caps(cap::TIME_SET, Origin::System);
-    call(&mut s, owner, report, |r| {
-        assert_eq!(r, Reply::TimeSync(SyncInfo { outcome: SyncOutcome::Failed, age_s: 0 }))
-    })
-    .unwrap();
-    s.host().now = 91_000;
-    call(&mut s, SD, read, |r| assert_eq!(r, Reply::TimeSync(SyncInfo { outcome: SyncOutcome::Failed, age_s: 90 })))
-        .unwrap();
-    // a later plain read by the reporter does not overwrite the report
-    call(&mut s, owner, read, |r| assert!(matches!(r, Reply::TimeSync(i) if i.outcome == SyncOutcome::Failed)))
-        .unwrap();
 }

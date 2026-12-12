@@ -2,5 +2,7 @@
 //! to resident text (#852 moves the KCOLD globs; this module does not depend on them). Only cold callers (`prodlink`, the
 //! system service) reach it, and no `kcold_fn!` trampoline lives here (a trampoline must stay resident).
 #[cfg(feature = "c6-mgr")]
+pub mod lora;
+#[cfg(feature = "c6-mgr")]
 pub mod netlink;
 pub mod wifi;
