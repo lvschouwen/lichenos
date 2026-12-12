@@ -184,6 +184,22 @@ impl Host for Badge {
     fn setting_changed(&mut self, key: &str, value: &[u8]) {
         super::light::changed(key, value);
     }
+    // The updater's ops (#640): the P4 slot update's state and its start from the card. Cold like the update itself.
+    #[cfg(feature = "c6-mgr")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn updater_status(&self) -> Option<lichen_abi::svc::updater::Status<'static>> {
+        Some(crate::p4up::status())
+    }
+    #[cfg(feature = "c6-mgr")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn updater_install(&mut self, i: &lichen_abi::svc::updater::Install<'_>) -> Result<(), Errno> {
+        crate::p4up::start_sd(i.manifest, i.image, i.c6)
+    }
+    #[cfg(feature = "c6-mgr")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn updater_abort(&mut self) -> Result<(), Errno> {
+        crate::p4up::abort_install()
+    }
     // Cold with the rest of the service (#842): only the cold entry reaches it.
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn power(&mut self, op: PowerOp) -> Result<(), Errno> {

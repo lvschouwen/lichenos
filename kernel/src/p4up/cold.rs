@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
 use lichen_kcore::p4up::{Head, IoError, SlotIo, Step, Writer, SECTOR};
+#[cfg(feature = "sys-dev")]
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::sigdomain::FirmwareKey;
@@ -68,13 +69,20 @@ const WINDOW_TRIES: u8 = 3;
 
 #[derive(Clone, Copy)]
 enum Source {
-    Sd { path: [u8; JOB_PATH_MAX], len: u8 },
+    Sd {
+        path: [u8; JOB_PATH_MAX],
+        len: u8,
+    },
+    /// The dev words' upload (the updater app reads the card).
+    #[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
     Usb,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
+    /// The app's install is reading the signed manifest from the card (`start_sd`).
+    Manifest,
     Writing,
     Verify,
     /// The slot holds a verified image (its sha256[0..8], the C6 fw_id its manifest names); the C6 bundle is next.
@@ -102,6 +110,29 @@ struct State {
     since: u64,
     got: u32,
     lost: u8,
+    /// An install started by the updater app (`start_sd`): the image and C6 paths still to use.
+    auto: Option<Auto>,
+    /// How the last install ended (`status`).
+    outcome: Outcome,
+    /// The C6 firmware id of the last pair that reached TRIAL.
+    c6_fw: u32,
+}
+
+/// The card paths of an install the updater app started.
+#[derive(Clone, Copy)]
+struct Auto {
+    image: [u8; JOB_PATH_MAX],
+    image_len: u8,
+    c6: [u8; JOB_PATH_MAX],
+    c6_len: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    None,
+    /// TRIAL is set: reboot to try it.
+    Staged,
+    Failed(&'static str),
 }
 
 /// The update's PSRAM block: the state, then sector 0's copy (never on the core 0 stack).
@@ -142,6 +173,9 @@ fn alloc() -> Result<&'static mut Up, &'static str> {
         since: 0,
         got: 0,
         lost: 0,
+        auto: None,
+        outcome: Outcome::None,
+        c6_fw: 0,
     };
     // SAFETY: `p` starts a fresh kernel block of at least `size` bytes, mapped while PSRAM is up and held by nothing
     // else; both fields are written before the reference is made (`write` reads nothing old).
@@ -162,6 +196,7 @@ fn slot_name(s: u8) -> &'static str {
 }
 
 /// One `p4up ...` line of the dev console.
+#[cfg(feature = "sys-dev")]
 #[inline(never)]
 pub(crate) fn word(line: &str) {
     if let Err(reason) = run(line) {
@@ -169,6 +204,7 @@ pub(crate) fn word(line: &str) {
     }
 }
 
+#[cfg(feature = "sys-dev")]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = p4upcmd::parse(line)?;
     let u = alloc()?;
@@ -219,6 +255,7 @@ fn run(line: &str) -> Result<(), &'static str> {
     }
 }
 
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
 fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err("nofs");
@@ -230,7 +267,7 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
 
 /// Start writing the other slot: every refusal comes before the flash driver arms it.
 fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
-    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() {
+    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. } | Phase::Manifest) || queue().window_open() {
         return Err("busy");
     }
     // the gate: no signed manifest, no erase (the writer and the flash driver's arm come after it)
@@ -289,9 +326,168 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
     }
     (u.s.phase, u.s.src, u.s.writer, u.s.asked) = (Phase::Idle, None, None, None);
     u.s.active = None;
+    u.s.auto = None;
     match r {
         Ok(()) => kreplyln!("p4up ok"),
-        Err(e) => kreplyln!("p4up err reason={e}"),
+        Err(e) => {
+            u.s.outcome = Outcome::Failed(e);
+            kreplyln!("p4up err reason={e}");
+        }
+    }
+}
+
+// ---- the updater app's way in (#640): the same steps the words take, driven from the card ----
+
+/// Start the install the updater app asked for: read the signed manifest at `manifest`, and then, as the words would,
+/// write `image` into the other slot and install `c6` as its pair. `Ok` only means it started; the manifest's verdict
+/// and every later refusal arrive through `status`.
+pub(crate) fn start_sd(manifest: &str, image: &str, c6: &str) -> Result<(), lichen_abi::Errno> {
+    use lichen_abi::err;
+    let u = alloc().map_err(|_| err::EAGAIN)?;
+    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() {
+        return Err(err::EBUSY);
+    }
+    if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return Err(err::ENODEV);
+    }
+    if !stage_ready() {
+        return Err(err::EAGAIN);
+    }
+    let (mut a, mut b) = ([0u8; JOB_PATH_MAX], [0u8; JOB_PATH_MAX]);
+    let fit = |dst: &mut [u8; JOB_PATH_MAX], p: &str| dst.get_mut(..p.len()).map(|d| d.copy_from_slice(p.as_bytes()));
+    if fit(&mut a, image).is_none() || fit(&mut b, c6).is_none() {
+        return Err(err::EINVAL);
+    }
+    crate::prod::jobs::read_file(manifest, crate::prod::jobs::Why::Updater).map_err(|e| match e {
+        Refusal::Busy => err::EBUSY,
+        _ => err::EINVAL,
+    })?;
+    u.s.gather.clear();
+    (u.s.verified, u.s.outcome, u.s.phase) = (None, Outcome::None, Phase::Manifest);
+    u.s.auto = Some(Auto { image: a, image_len: image.len() as u8, c6: b, c6_len: c6.len() as u8 });
+    Ok(())
+}
+
+/// The manifest file arrived (`status` 0, its bytes in the staging memory) or could not be read: verify it, then start
+/// the write of the image. Every refusal ends the install with its reason (`no_key`, `sig_bad`, `sig_rollback`, ...).
+#[inline(never)]
+pub(crate) fn manifest_arrived(status: i32) {
+    let Some(u) = up() else { return };
+    let q = queue();
+    let held = q.held_record();
+    let r = if u.s.phase != Phase::Manifest {
+        Ok(()) // aborted meanwhile: the file is dropped below
+    } else if status != 0 {
+        Err("manifest_read")
+    } else {
+        held.ok_or("manifest_read").and_then(|n| verify_manifest(u, &staging()[..n as usize]))
+    };
+    if held.is_some() {
+        q.release();
+    }
+    if let Err(e) = r {
+        end(u, Err(e));
+    }
+}
+
+/// `bytes` is the signed manifest: against the trusted keys and the installed version, then the write begins.
+#[inline(never)]
+fn verify_manifest(u: &mut Up, bytes: &[u8]) -> Result<(), &'static str> {
+    let auto = u.s.auto.ok_or("no_plan")?;
+    u.s.gather.clear();
+    u.s.gather.push(bytes).map_err(|e| e.name())?;
+    let v = u.s.gather.take_verified(&TRUSTED_KEYS, INSTALLED_VERSION).map_err(|e| e.name())?;
+    kreplyln!("p4up verified key={} version={} link={}", v.key_id(), v.version(), v.link_major());
+    u.s.verified = Some(v);
+    let path = core::str::from_utf8(&auto.image[..usize::from(auto.image_len)]).map_err(|_| "bad_path")?;
+    let src = sd_source(path)?;
+    u.s.phase = Phase::Idle; // `open` starts from idle
+    open(u, src)
+}
+
+/// The written slot of an app-started install: on to the C6 bundle.
+fn auto_pair(u: &mut Up) {
+    let Some(auto) = u.s.auto else { return };
+    let Some(path) = core::str::from_utf8(&auto.c6[..usize::from(auto.c6_len)]).ok() else {
+        return end(u, Err("bad_path"));
+    };
+    if let Err(e) = pair(u, InstallSource::Sd(path)) {
+        u.s.phase = Phase::Idle;
+        end(u, Err(e));
+    }
+}
+
+/// End the install the app started: nothing erased yet (the manifest, or a write before its first erase) keeps the old
+/// slot, and once anything was erased the slot's header goes (`abort`). ENOENT when none runs, EBUSY during the C6 step.
+pub(crate) fn abort_install() -> Result<(), lichen_abi::Errno> {
+    use lichen_abi::err;
+    let u = up().ok_or(err::ENOENT)?;
+    match u.s.phase {
+        Phase::Idle => Err(err::ENOENT),
+        Phase::Manifest => {
+            end(u, Err("aborted"));
+            Ok(())
+        }
+        _ => abort(u).map_err(|e| if e == "c6_installing" { err::EBUSY } else { err::EIO }),
+    }
+}
+
+/// What the updater app shows: the update's phase and how the last one ended, the running slot, its version and the
+/// boot record's slot states (read from the flash now; `Unknown` while the flash driver is busy with the update).
+pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
+    use lichen_abi::svc::updater::{Phase as P, SlotState as S, Status, NO_SLOT};
+    let state = |s: SlotState| match s {
+        SlotState::Empty => S::Empty,
+        SlotState::Trial => S::Trial,
+        SlotState::Good => S::Good,
+        SlotState::Bad => S::Bad,
+    };
+    let (mut running, mut other, mut preferred) = (S::Unknown, S::Unknown, NO_SLOT);
+    let slot = crate::bootstate::booted_slot();
+    if let (Some(slot), Some(mut f)) = (slot, SpiFlash::take()) {
+        if let Some(r) = bw::read_current(&mut f).ok().and_then(|c| c.rec) {
+            (running, other, preferred) = (
+                state(r.slots[usize::from(slot & 1)].state),
+                state(r.slots[usize::from(!slot & 1)].state),
+                r.preferred,
+            );
+        }
+    }
+    let (phase, progress, reason, c6_fw) = match up() {
+        None => (P::Idle, 0, "", 0),
+        Some(u) => {
+            let p = match u.s.phase {
+                Phase::Manifest => P::Manifest,
+                Phase::Writing => P::Writing,
+                Phase::Verify | Phase::Written { .. } => P::Verifying,
+                Phase::Pairing { .. } => P::Pairing,
+                Phase::Idle => match u.s.outcome {
+                    Outcome::Staged => P::Staged,
+                    Outcome::Failed(_) => P::Failed,
+                    Outcome::None => P::Idle,
+                },
+            };
+            let reason = if let Outcome::Failed(e) = u.s.outcome { e } else { "" };
+            let progress = u.s.writer.as_ref().map_or(
+                if matches!(p, P::Verifying | P::Pairing | P::Staged) { 1000 } else { 0 },
+                |w| {
+                    let total = u64::from(w.expect().len.max(1));
+                    (u64::from(w.taken()) * 1000 / total).min(1000) as u16
+                },
+            );
+            (p, progress, reason, u.s.c6_fw)
+        }
+    };
+    Status {
+        phase,
+        slot: slot.unwrap_or(NO_SLOT),
+        version: INSTALLED_VERSION,
+        running,
+        other,
+        preferred,
+        c6_fw,
+        progress,
+        reason,
     }
 }
 
@@ -299,7 +495,9 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
 pub(super) fn poll() {
     let Some(u) = up() else { return };
     match u.s.phase {
-        Phase::Idle | Phase::Written { .. } => {}
+        Phase::Idle | Phase::Manifest => {}
+        // the app's install goes on to the C6 pair; the words' install waits for `p4up c6`
+        Phase::Written { .. } => auto_pair(u),
         Phase::Writing => write_pass(u, now_us()),
         Phase::Verify => verify(u),
         Phase::Pairing { sha8, fw_id } => paired(u, sha8, fw_id),
@@ -524,7 +722,8 @@ fn paired(u: &mut Up, sha8: [u8; 8], fw_id: u32) {
     let slot = u.s.slot;
     match lichen_kcore::p4up::pair_ok(r, fw_id, slot).and_then(|()| trial(slot, sha8)) {
         Ok(seq) => {
-            (u.s.phase, u.s.active) = (Phase::Idle, None);
+            (u.s.phase, u.s.active, u.s.auto) = (Phase::Idle, None, None);
+            (u.s.outcome, u.s.c6_fw) = (Outcome::Staged, fw_id);
             let s8 = hex8(&sha8);
             kreplyln!(
                 "p4up trial slot={} sha8={} c6fw={fw_id:08x} seq={seq}: reboot to try it",
@@ -535,6 +734,10 @@ fn paired(u: &mut Up, sha8: [u8; 8], fw_id: u32) {
         Err(e) => {
             u.s.phase = Phase::Written { sha8, fw_id };
             kreplyln!("p4up err reason={e}");
+            // the app's install ends here: the slot holds a verified image nothing selects
+            if u.s.auto.take().is_some() {
+                (u.s.phase, u.s.active, u.s.outcome) = (Phase::Idle, None, Outcome::Failed(e));
+            }
         }
     }
 }
@@ -564,9 +767,11 @@ fn trial(slot: u8, sha8: [u8; 8]) -> Result<u32, &'static str> {
     }
 }
 
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
 fn phase_name(p: Phase) -> &'static str {
     match p {
         Phase::Idle => "idle",
+        Phase::Manifest => "manifest",
         Phase::Writing => "writing",
         Phase::Verify => "verify",
         Phase::Written { .. } => "written",

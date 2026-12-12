@@ -66,6 +66,10 @@ pub(crate) enum Why {
     /// `pkg app info`.
     #[cfg(feature = "sys-dev")]
     Info,
+    /// The updater's signed manifest (#640): read whole into the staging memory, which the update keeps until it has
+    /// verified it (`p4up::manifest_arrived`).
+    #[cfg(feature = "c6-mgr")]
+    Updater,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +97,12 @@ pub(crate) fn read_record(id: &str, why: Why) -> Result<(), lichen_kcore::ingres
     let mut path = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = apprec::path(id, apprec::REC_FILE, &mut path).ok_or(Refusal::Path)?;
     let path = core::str::from_utf8(&path[..n]).map_err(|_| Refusal::Path)?;
+    read_file(path, why)
+}
+
+/// Ask fs for the small file at `path` (read whole into the staging memory); the answer comes through `record_done`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn read_file(path: &str, why: Why) -> Result<(), lichen_kcore::ingress::Refusal> {
     queue().request_record(path)?;
     // SAFETY: core 0 only, as `queue`; the reference ends with this call.
     let st = unsafe { STASH.get() };
@@ -118,6 +128,11 @@ pub(crate) fn record_done() -> Option<(Why, i32)> {
     let st = unsafe { STASH.get() };
     let Read::Done(why, status) = st.read else { return None };
     st.read = Read::Idle;
+    #[cfg(feature = "c6-mgr")]
+    if why == Why::Updater {
+        // the file stays held in the staging memory until its reader has used it
+        return Some((why, status));
+    }
     if status == 0 {
         // a record file that read fine exists, whatever the slot says next: never "no record" by accident
         st.exists = true;

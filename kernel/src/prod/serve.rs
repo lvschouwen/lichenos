@@ -40,7 +40,7 @@ pub(super) fn serve(l: &mut Link) -> ! {
         #[cfg(feature = "c6-mgr")]
         crate::c6::mgr_poll();
         // The P4 slot update (#640): a few bounded flash steps per pass while one runs.
-        #[cfg(all(feature = "c6-mgr", feature = "sys-dev"))]
+        #[cfg(feature = "c6-mgr")]
         crate::p4up::poll();
         // The display service after the router's poll: a flip that landed, the diagnostics frame when due (#790).
         super::dispsvc::poll();

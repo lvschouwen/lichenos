@@ -110,6 +110,7 @@ fn request(id: &str) {
 
 /// The record read finished: go on to the image, or hand the record to the dev console's word that asked.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
 fn recorded(why: Why, status: i32) {
     match why {
         Why::Launch if status == 0 || status as isize == err::ENOENT => {
@@ -119,8 +120,10 @@ fn recorded(why: Why, status: i32) {
         }
         // an unreadable record is no reason to run the image unchecked
         Why::Launch => super::plaunch::load_refused(err::EIO),
+        #[cfg(feature = "c6-mgr")]
+        Why::Updater => crate::p4up::manifest_arrived(status),
         #[cfg(feature = "sys-dev")]
-        _ => super::jobcmd::record_arrived(why, status),
+        Why::Install | Why::Info => super::jobcmd::record_arrived(why, status),
     }
 }
 

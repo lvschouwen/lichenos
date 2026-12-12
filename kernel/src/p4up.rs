@@ -8,8 +8,8 @@
 //! the write) -> TRIAL for the P4 slot only on that install's Ok. GOOD and rollback are the boot path's, as for any
 //! trial: the stage's attempts, the 10 s confirm behind the service window and the C6 gate.
 //!
-//! All of it is cold code (`cold`) behind one entry; images with the C6 manager and the dev words only (the words
-//! start it; prod has no caller yet).
+//! All of it is cold code (`cold`) behind one entry; images with the C6 manager. The dev words and the updater app's
+//! system ops (`start_sd`, `status`, `abort_install`) start it.
 mod cold;
 
 /// The version this image is built as, as bytes an update can find in the verified image (#886: the signed version must
@@ -17,7 +17,9 @@ mod cold;
 pub static VERSION_RECORD: [u8; lichen_kcore::updsig::VERSION_RECORD_LEN] =
     lichen_kcore::updsig::version_record(lichen_kcore::updsig::IMAGE_VERSION);
 
+#[cfg(feature = "sys-dev")]
 pub(crate) use cold::word;
+pub(crate) use cold::{abort_install, manifest_arrived, start_sd, status};
 
 // The one cold entry: resident trampoline, everything behind it in KCOLD.
 crate::kcold_fn!(16, __kcold_entry_16, p4up_cold() -> () { cold::poll() });
