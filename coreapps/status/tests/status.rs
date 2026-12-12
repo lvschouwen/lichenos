@@ -86,7 +86,21 @@ fn serve_system(os: &MockOs) {
             system::Request::RadioStatus => {
                 reply(&h, &system::Reply::Radio(Radio { lora: RadioState::Rx, freq_khz: 869_525, airplane: false }))
             }
-            // the update path is not built yet: ENOTSUP
+            system::Request::UpdaterStatus => reply(
+                &h,
+                &system::Reply::UpdaterStatus(lichen_sdk::abi::svc::updater::Status {
+                    phase: lichen_sdk::abi::svc::updater::Phase::Writing,
+                    slot: 1,
+                    version: 7,
+                    running: lichen_sdk::abi::svc::updater::SlotState::Trial,
+                    other: lichen_sdk::abi::svc::updater::SlotState::Empty,
+                    preferred: 1,
+                    c6_fw: 0,
+                    progress: 420,
+                    reason: "",
+                }),
+            ),
+            // the old update op has no server: ENOTSUP
             _ => error(&h, lichen_sdk::abi::err::ENOTSUP),
         }
     });
@@ -106,14 +120,14 @@ fn the_sdk_platform_reads_what_answers_and_shows_the_rest_unavailable() {
     assert_eq!(find(&t, "Uptime"), "1 h 2 min");
     assert_eq!(find(&t, "CPU"), "360 MHz");
     assert_eq!(find(&t, "PSRAM free"), "20 of 32 MiB");
-    assert_eq!(find(&t, "Boot slot"), "B");
+    assert_eq!(find(&t, "Boot slot"), "B, on trial");
     assert_eq!(find(&t, "Clock"), "2026-12-11 14:03 UTC");
     assert_eq!(find(&t, "Temperature"), "42.5 C");
     assert_eq!(find(&t, "Battery"), "50% (3750 mV)");
     assert_eq!(find(&t, "C6 radio chip"), "up, c6-1, 2 resets");
     assert_eq!(find(&t, "Wi-Fi"), "connected, -61 dBm");
     assert_eq!(find(&t, "LoRa"), "receiving, 869.525 MHz");
-    assert_eq!(find(&t, "Updates"), "unavailable");
+    assert_eq!(find(&t, "Updates"), "writing, 42%");
     assert_eq!(find(&t, "SD card"), "ready, 8192 MiB");
 }
 

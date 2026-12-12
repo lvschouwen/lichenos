@@ -21,13 +21,68 @@ fn error(h: &msg::Header, code: isize) -> Answer {
     out[..n].to_vec().into()
 }
 
+/// The record the scripted card holds for app `name`: none for a hand-placed app, else by the name's story.
+fn record_of(name: &str) -> Option<Vec<u8>> {
+    use lichen_sdk::abi::apprec::{AppRecord, Grants, Phase};
+    use lichen_sdk::abi::manifest::Limits;
+    let phase = match name {
+        "Fine" => Phase::Installed,
+        "Half" => Phase::Installing,
+        "Gone" => Phase::Removed,
+        _ => return None,
+    };
+    let r = AppRecord {
+        phase,
+        publisher: [1; 8],
+        elf_len: 100,
+        elf_sha256: [2; 32],
+        grants: Grants {
+            caps: 0,
+            services: 0,
+            limits: Limits { heap_max: 1 << 20, shm_max: 1 << 18, handles: 16, cpu_permille: 500 },
+            heap_block: 0,
+        },
+        floor: "1.0",
+        version: "1.0",
+        title: name,
+    };
+    let mut b = [0u8; lichen_sdk::abi::apprec::MAX_LEN];
+    let n = r.encode(&mut b).unwrap();
+    Some(b[..n].to_vec())
+}
+
+/// A card with `/apps/<dir>/app.elf` (100 bytes; none for "Gone") and the record `record_of` says.
 fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
     let mut pos = 0;
+    let mut open_files: Vec<(String, usize)> = Vec::new();
     os.serve(id::FS, move |_, bytes| {
         let (h, req) = msg::decode::<fs::Request>(bytes).unwrap();
+        let app_of = |p: &str| p.strip_prefix("/apps/").and_then(|r| r.split('/').next()).map(str::to_string);
         match req.unwrap() {
             fs::Request::Card => reply(&h, &fs::Reply::Card(card)),
-            fs::Request::Open { .. } => reply(&h, &fs::Reply::Opened { file: 1 }),
+            fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "Gone") => {
+                reply(&h, &fs::Reply::Stat(fs::Stat { kind: FileKind::File, size: 100, mtime: 0 }))
+            }
+            fs::Request::Stat { .. } => error(&h, lichen_sdk::abi::err::ENOENT),
+            fs::Request::Open { path, flags } if flags & fs::open::DIR != 0 => {
+                open_files.push((path.to_string(), 0));
+                reply(&h, &fs::Reply::Opened { file: open_files.len() as u32 })
+            }
+            fs::Request::Open { path, .. } => match app_of(path).and_then(|a| record_of(&a)) {
+                Some(_) if path.ends_with("/app.rec") => {
+                    open_files.push((path.to_string(), 0));
+                    reply(&h, &fs::Reply::Opened { file: open_files.len() as u32 })
+                }
+                _ => error(&h, lichen_sdk::abi::err::ENOENT),
+            },
+            fs::Request::Read { file, len } => {
+                let (p, at) = &mut open_files[file as usize - 1];
+                let rec = app_of(p).and_then(|a| record_of(&a)).unwrap_or_default();
+                let end = (*at + len as usize).min(rec.len());
+                let chunk = rec[*at..end].to_vec();
+                *at = end;
+                reply(&h, &fs::Reply::Data { data: &chunk })
+            }
             fs::Request::ReadDir { .. } => {
                 let e = dirs.get(pos).map(|n| DirEntry { name: n, kind: FileKind::Dir, size: 0, truncated: false });
                 pos += 1;
@@ -78,12 +133,13 @@ const READY: Card = Card { present: true, mounted: true, read_only: false, capac
 #[test]
 fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
     let os = MockOs::new();
-    serve_fs(&os, READY, &["Doom", "Status", "Notes"]);
+    serve_fs(&os, READY, &["Doom", "Status", "Notes", "Fine", "Half", "Gone"]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
     p.list_apps(&mut l);
     let names: Vec<_> = (0..l.len()).map(|i| l.get(i).unwrap()).collect();
-    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], "Doom", "Notes"]);
+    // a torn install ("Half") and a removed app ("Gone") are not offered; a signed one ("Fine") and a hand-placed one are
+    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], "Doom", "Notes", "Fine"]);
 }
 
 #[test]

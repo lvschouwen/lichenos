@@ -1,9 +1,11 @@
 //! What Home needs from the system, as one seam: the app list, the status strip and the launch request. `SdkPlatform`
 //! is the real thing over the public SDK clients (fs, system, proc); host tests use a scripted one, or `MockOs`.
 use crate::apps::AppList;
+use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::msg::MSG_MAX;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::{id, proc};
+use lichen_sdk::apps;
 use lichen_sdk::client::Client;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::system::System;
@@ -11,8 +13,8 @@ use lichen_sdk::{Error, Os};
 
 /// The apps in flash: always there, whatever the SD card does (storage policy: flash holds the core apps only).
 pub const CORE_APPS: [&str; 3] = ["Status", "Settings", "Updater"];
-/// Where SD apps live, one directory per app.
-pub const SD_APPS_DIR: &str = "/sd/apps";
+/// Where installed apps live, one directory per app (`/apps/<id>/app.elf` and its record, #640).
+pub const APPS_DIR: &str = "/apps";
 
 /// The SD card as Home shows it. Never fatal: Home works without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +122,15 @@ impl<O: Os> SdkPlatform<O> {
         c.call_plain::<_, proc::Reply>(req, &mut buf)
     }
 
-    fn list_sd(fs: &mut Fs<O>, out: &mut AppList) {
-        let Ok(dir) = fs.open(SD_APPS_DIR, open::DIR) else { return };
+    /// The installed apps: only those that can start. A torn install, a removed app and a corrupt record are left out
+    /// (the kernel would refuse the launch, `apps::launch`); an ELF placed by hand has no record and is listed.
+    fn list_installed(fs: &mut Fs<O>, out: &mut AppList) {
+        let Ok(dir) = fs.open(APPS_DIR, open::DIR) else { return };
         while let Ok(Some(e)) = fs.read_dir(dir) {
-            if e.kind == FileKind::Dir {
+            if e.kind != FileKind::Dir || e.truncated {
+                continue;
+            }
+            if matches!(apps::info(fs, e.name()), Ok(i) if matches!(i.health, Health::Ready | Health::Unregistered)) {
                 out.push(e.name());
             }
         }
@@ -139,7 +146,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
         }
         if self.card_state() == Sd::Ready {
             if let Some(fs) = self.fs.as_mut() {
-                Self::list_sd(fs, out);
+                Self::list_installed(fs, out);
             }
         }
     }

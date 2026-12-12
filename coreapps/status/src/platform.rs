@@ -1,6 +1,7 @@
 //! What Status reads, as one seam: a snapshot where every part is `None` when its service did not answer.
 use lichen_sdk::fs::Fs;
 use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, System, UpdateStatus, WallTime};
+use lichen_sdk::updater::UpdaterStatus;
 use lichen_sdk::Os;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct Snapshot {
     pub net: Option<Net>,
     pub radio: Option<Radio>,
     pub update: Option<UpdateStatus>,
+    /// The P4 slot update's state and the boot record's slots (#640): the real figures behind "Boot slot" and "Updates".
+    pub updater: Option<UpdaterStatus>,
     pub storage: Option<Storage>,
     pub time: Option<WallTime>,
 }
@@ -54,6 +57,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
             s.net = sys.net_status().ok();
             s.radio = sys.radio_status().ok();
             s.update = sys.update_status().ok();
+            s.updater = sys.updater_status().ok();
             s.time = sys.time().ok();
         }
         s.storage = self.fs.as_mut().and_then(|f| f.card().ok()).map(|c| match c {

@@ -3,6 +3,7 @@ use crate::platform::{Snapshot, Storage};
 use core::fmt::{self, Write};
 use lichen_home::home::Line;
 use lichen_sdk::system::{LinkState, RadioState, UpdateState, WallTime, WifiState, NO_SLOT};
+use lichen_sdk::updater::{Phase, SlotState, UpdaterStatus};
 
 pub const LABELS: [&str; 17] = [
     "Build",
@@ -86,7 +87,13 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
         },
         1 => match &s.info {
             Some(v) if v.slot == NO_SLOT => l.write_str("none (loaded into RAM)"),
-            Some(v) => l.write_str(if v.slot == 0 { "A" } else { "B" }),
+            Some(v) => {
+                l.write_str(if v.slot == 0 { "A" } else { "B" })?;
+                match &s.updater {
+                    Some(u) => write!(l, ", {}", slot_state(u.running)),
+                    None => Ok(()),
+                }
+            }
             None => l.write_str(NA),
         },
         2 => match &s.time {
@@ -145,9 +152,10 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(r) => lora(l, r.lora, r.freq_khz, r.airplane),
             None => l.write_str(NA),
         },
-        14 => match &s.update {
-            Some(u) => update(l, u.state, u.progress, u.staged.as_str()),
-            None => l.write_str(NA),
+        14 => match (&s.updater, &s.update) {
+            (Some(u), _) => updater(l, u),
+            (None, Some(u)) => update(l, u.state, u.progress, u.staged.as_str()),
+            (None, None) => l.write_str(NA),
         },
         15 => match s.storage {
             Some(Storage::Ready { capacity }) => write!(l, "ready, {} MiB", capacity >> 20),
@@ -206,6 +214,29 @@ fn lora(l: &mut Line, st: RadioState, khz: u32, airplane: bool) -> fmt::Result {
         write!(l, ", {}.{:03} MHz", khz / 1000, khz % 1000)?;
     }
     Ok(())
+}
+
+fn slot_state(s: SlotState) -> &'static str {
+    match s {
+        SlotState::Empty => "empty",
+        SlotState::Trial => "on trial",
+        SlotState::Good => "confirmed",
+        SlotState::Bad => "failed to start",
+        SlotState::Unknown => "state unknown",
+    }
+}
+
+/// The update as the kernel reports it (#640): where it is, and what it needs from the owner (ui-standard 4, 5).
+fn updater(l: &mut Line, u: &UpdaterStatus) -> fmt::Result {
+    match u.phase {
+        Phase::Idle => write!(l, "up to date, version {}", u.version),
+        Phase::Manifest => l.write_str("checking the signature"),
+        Phase::Writing => write!(l, "writing, {}%", u.progress / 10),
+        Phase::Verifying => l.write_str("verifying"),
+        Phase::Pairing => l.write_str("installing the C6 software"),
+        Phase::Staged => l.write_str("ready, restart to try it"),
+        Phase::Failed => write!(l, "last update failed ({})", u.reason.as_str()),
+    }
 }
 
 fn update(l: &mut Line, st: UpdateState, pct: u8, staged: &str) -> fmt::Result {
