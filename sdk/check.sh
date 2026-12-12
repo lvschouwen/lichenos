@@ -78,6 +78,12 @@ fout=$PWD/target/fresh/$TARGET/release
 cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- "$fout/extapp" "$fout/extapp.bin" -o "$fout/extapp.manifest"
 (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
   "sdk/target/fresh/$TARGET/release/extapp" "sdk/target/fresh/$TARGET/release/extapp.bin")
+# the signed package an app is installed from (#875), with a throwaway publisher seed: the packer checks what it wrote
+# with the kernel's own signature check, so these instructions (docs/sdk.md) cannot rot
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$fresh/publisher.seed"
+cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- package "$fout/extapp" "$fout/extapp.bin" \
+  --seed-file "$fresh/publisher.seed" --title "External app" -o "$fout/extapp.pkg"
+cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- publisher-id --seed-file "$fresh/publisher.seed"
 bash -n new-app.sh
 
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"

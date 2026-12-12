@@ -152,6 +152,20 @@ meet it. The bench fps row is open.
 
 `lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
 
+## Packaging an app for install (#875)
+The badge installs a signed package, `app.pkg`: a package manifest (title, icon, publisher id, minimum ABI, the ELF's length and SHA-256; the name and version are the ELF manifest's own), the publisher's Ed25519 signature, then the ELF. From an app's own directory:
+
+```sh
+cargo build --release
+llvm-objcopy -O binary target/riscv32imac-unknown-none-elf/release/myapp myapp.bin
+od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > ~/myapp.seed      # once: your publisher seed; keep it out of the repository
+lichen-pack publisher-id --seed-file ~/myapp.seed               # prints the key the badge's owner trusts (`pkg add <key>`)
+lichen-pack package target/riscv32imac-unknown-none-elf/release/myapp myapp.bin \
+    --seed-file ~/myapp.seed --title "My app" [--icon icon.bin] [--min-abi 2] -o app.pkg
+```
+
+Strip the ELF first when its size matters (keep the manifest section, see above). On a `sys-dev` badge the owner trusts the publisher once (`pkg add <key>`, kept until reboot) and sends the package with `fs put <len> /apps/<name>/app.pkg`. A package grants nothing by itself: the capabilities are those of the ELF's manifest, cut to what an SD app may have.
+
 ## Installed apps (`lichen_sdk::apps`, #640, #864)
 `apps::list`, `info`, `launch`, `terminate` and `remove` read `/apps/<id>/app.rec` (the install's record, `lichen_abi::apprec`) and the ELF beside it. A record holds the publisher id, the version and the version floor (the highest ever committed; a first install that is cut carries none, `"0"`), the ELF's signed length and SHA-256, the title, and the grants shown at install (caps cut to the SD ceiling, services, quotas, heap block). Launch and terminate are the proc service's SPAWN and KILL. Listing and removing are fs calls: the fs policy gives a system-origin (flash) peer the whole card and an SD app only `/data/<id>`, so Home and Settings can do both and no new op was needed; a third-party app can neither list `/apps` nor write a record or an ELF.
 
