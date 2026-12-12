@@ -11,9 +11,8 @@ struct Fake {
     joined: Option<(Vec<u8>, Vec<u8>)>,
     join_err: Option<PortError>,
     left: u32,
-    kept: Option<Saved>,
-    keep_works: bool,
-    forgot: u32,
+    saved_list: Vec<(Vec<u8>, bool)>,
+    forgot: Vec<Vec<u8>>,
 }
 
 fn st(sta: WifiSta, scan: ScanState, count: u8, wanted: bool) -> WifiStatus {
@@ -52,18 +51,27 @@ impl WifiPort for Fake {
     fn addresses(&mut self) -> Addresses {
         Addresses { v4: Some((Ipv4Addr::new(192, 168, 1, 20), 24)), v6: None }
     }
-    fn recall(&mut self) -> Option<Saved> {
-        self.kept.clone()
+    fn saved(&mut self, i: u8) -> Result<Option<SavedNetwork>, PortError> {
+        Ok(self.saved_list.get(usize::from(i)).and_then(|(n, a)| SavedNetwork::new(n, *a)))
     }
-    fn keep(&mut self, s: &Saved) -> bool {
-        if self.keep_works {
-            self.kept = Some(s.clone());
+    fn forget(&mut self, ssid: &[u8]) -> Result<(), PortError> {
+        self.saved_list.retain(|(n, _)| n != ssid);
+        self.forgot.push(ssid.to_vec());
+        if let Some(s) = self.status.as_mut() {
+            s.wanted = false;
         }
-        self.keep_works
+        Ok(())
     }
-    fn forget(&mut self) {
-        self.forgot += 1;
-        self.kept = None;
+    fn join_saved(&mut self, ssid: &[u8]) -> Result<(), PortError> {
+        self.saved_list.iter().find(|(n, _)| n == ssid).ok_or(PortError::Failed)?;
+        self.joined = Some((ssid.to_vec(), Vec::new()));
+        for (n, a) in self.saved_list.iter_mut() {
+            *a = n == ssid;
+        }
+        if let Some(s) = self.status.as_mut() {
+            s.wanted = true;
+        }
+        Ok(())
     }
 }
 
@@ -80,7 +88,6 @@ fn scanned() -> Fake {
             (b"".to_vec(), -40, WifiAuth::Open),
             (b"cafe".to_vec(), -60, WifiAuth::Wpa2),
         ],
-        keep_works: true,
         ..Fake::default()
     }
 }
@@ -145,9 +152,14 @@ fn a_secured_network_asks_for_the_password_then_joins_and_wipes_it() {
     assert_eq!(w.mode(), Mode::List);
     assert_eq!(w.port().joined, Some((b"lab".to_vec(), b"hunter42x".to_vec())));
     assert!(w.typed().is_empty() && w.pass.iter().all(|&b| b == 0), "the typed password is gone");
-    assert!(w.remembered());
-    assert_eq!(w.name().unwrap().as_str(), "lab");
-    assert_eq!((w.row(1), w.row(2)), (Some(Row::Disconnect), Some(Row::Forget)));
+    assert_eq!(w.name().unwrap().as_str(), "lab", "the typed name shows until the kernel lists it");
+    assert_eq!((w.row(1), w.row(2)), (Some(Row::Disconnect), Some(Row::Net(0))));
+    // the kernel saves the network at its first success: the page lists it when the station comes up
+    w.port().saved_list.push((b"lab".to_vec(), true));
+    w.port().status = Some(st(WifiSta::Up, ScanState::Done, 4, true));
+    w.poll(1_300);
+    assert_eq!((w.row(2), w.row(3)), (Some(Row::Saved(0)), Some(Row::Net(0))), "lab left the scanned list");
+    assert_eq!(w.nets().iter().map(|n| n.ssid()).collect::<Vec<_>>(), vec![&b"cafe"[..]]);
 }
 
 #[test]
@@ -183,21 +195,6 @@ fn an_open_network_joins_at_once_and_an_enterprise_one_is_refused() {
 }
 
 #[test]
-fn without_a_secret_service_the_page_says_the_network_is_not_remembered() {
-    let mut f = scanned();
-    f.keep_works = false;
-    let mut w = Wifi::new(f, 0);
-    w.poll(600);
-    w.activate(1, 700);
-    for c in "correct horse".chars() {
-        w.entry_key(In::Char(c));
-    }
-    w.entry_key(In::Enter);
-    assert!(w.notice().contains("not remembered") && !w.remembered());
-    assert_eq!(w.name().unwrap().as_str(), "lab", "the name still shows for this run");
-}
-
-#[test]
 fn join_refusals_are_told_in_words() {
     for (e, word) in
         [(PortError::Invalid, "not valid"), (PortError::Denied, "may not"), (PortError::Unavailable, "not ready")]
@@ -214,20 +211,42 @@ fn join_refusals_are_told_in_words() {
 }
 
 #[test]
-fn forget_leaves_and_drops_the_remembered_network_and_reconnect_uses_it() {
+fn a_saved_network_joins_by_name_and_delete_forgets_it_on_the_second_press() {
     let mut f = scanned();
-    f.kept = Saved::new(b"lab", b"hunter42x");
+    f.saved_list = vec![(b"lab".to_vec(), true), (b"home".to_vec(), false)];
     f.status = Some(st(WifiSta::Off, ScanState::Done, 0, false));
     let mut w = Wifi::new(f, 0);
-    assert_eq!((w.row(1), w.row(2)), (Some(Row::Reconnect), Some(Row::Forget)));
-    w.activate(1, 0);
-    assert_eq!(w.port().joined, Some((b"lab".to_vec(), b"hunter42x".to_vec())));
+    assert_eq!((w.row(1), w.row(2)), (Some(Row::Saved(0)), Some(Row::Saved(1))));
+    w.activate(2, 0);
+    assert_eq!(w.port().joined, Some((b"home".to_vec(), Vec::new())), "the kernel joins it with its own passphrase");
+    assert_eq!(w.row(1), Some(Row::Disconnect));
+    assert_eq!(w.saved().iter().map(|s| s.active).collect::<Vec<_>>(), vec![false, true]);
+    // Delete asks first, and any other key drops the question
+    let home = 3; // Scan, Disconnect, lab, home
+    w.delete_key(home);
+    assert!(w.notice().contains("again") && w.port().forgot.is_empty());
+    w.clear_notice();
+    w.delete_key(home);
+    assert!(w.port().forgot.is_empty(), "the question was dropped by the other key");
+    w.delete_key(home);
+    assert_eq!(w.port().forgot, vec![b"home".to_vec()]);
+    assert!(w.notice().contains("Forgot"));
+    assert_eq!(w.saved().len(), 1);
+    // Delete on a row that is no saved network does nothing
+    w.delete_key(0);
+    assert_eq!(w.port().forgot.len(), 1);
+}
+
+#[test]
+fn disconnect_keeps_the_saved_networks_and_says_it_is_not_joined_at_start() {
+    let mut f = scanned();
+    f.saved_list = vec![(b"lab".to_vec(), true)];
+    f.status = Some(st(WifiSta::Up, ScanState::Done, 0, true));
+    let mut w = Wifi::new(f, 0);
     assert_eq!(w.row(1), Some(Row::Disconnect));
     w.activate(1, 0);
-    assert!(w.port().left == 1 && w.remembered(), "disconnect keeps the network");
-    w.activate(2, 0);
-    assert!(!w.remembered() && w.port().forgot == 1 && w.port().left == 2);
-    assert_eq!(w.rows(), 1);
+    assert!(w.notice().contains("not joined at the next start") && w.port().left == 1);
+    assert_eq!(w.saved().len(), 1);
 }
 
 #[test]
@@ -267,10 +286,4 @@ fn the_state_line_and_addresses_in_words() {
 #[test]
 fn ssids_show_as_ascii_and_saved_records_round_trip() {
     assert_eq!(ssid_text(b"caf\xc3\xa9 1").as_str(), "caf?? 1");
-    let s = Saved::new(b"lab", b"hunter42x").unwrap();
-    let mut rec = [0u8; 1 + WIFI_SSID_MAX + WIFI_PSK_MAX];
-    let n = s.to_record(&mut rec);
-    assert_eq!(Saved::from_record(&rec[..n]), Some(s));
-    assert!(Saved::from_record(&[9, 1]).is_none() && Saved::from_record(&[]).is_none());
-    assert!(!std::format!("{:?}", Saved::new(b"lab", b"hunter42x").unwrap()).contains("hunter"));
 }

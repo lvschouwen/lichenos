@@ -29,6 +29,8 @@ fn error(h: &msg::Header, code: isize) -> Answer {
 struct Radio {
     scanned: bool,
     joined: Option<(Vec<u8>, Vec<u8>)>,
+    /// The sealed list the kernel keeps: it saves a typed network the first time the station is up.
+    saved: Vec<Vec<u8>>,
 }
 
 fn kernel(os: &MockOs) -> Rc<RefCell<Radio>> {
@@ -42,19 +44,26 @@ fn kernel(os: &MockOs) -> Rc<RefCell<Radio>> {
                 r.scanned = true;
                 reply(&h, &Reply::WifiScanAsked)
             }
-            Request::WifiStatus => reply(
-                &h,
-                &Reply::Wifi(sys::WifiStatus {
-                    sta: if r.joined.is_some() { WifiSta::Up } else { WifiSta::Off },
-                    fail: WifiFail::None,
-                    halted: false,
-                    wanted: r.joined.is_some(),
-                    rssi: -52,
-                    channel: 6,
-                    scan: if r.scanned { ScanState::Done } else { ScanState::Idle },
-                    scan_count: 2,
-                }),
-            ),
+            Request::WifiStatus => {
+                if let Some((n, _)) = r.joined.clone() {
+                    if !r.saved.contains(&n) {
+                        r.saved.push(n);
+                    }
+                }
+                reply(
+                    &h,
+                    &Reply::Wifi(sys::WifiStatus {
+                        sta: if r.joined.is_some() { WifiSta::Up } else { WifiSta::Off },
+                        fail: WifiFail::None,
+                        halted: false,
+                        wanted: r.joined.is_some(),
+                        rssi: -52,
+                        channel: 6,
+                        scan: if r.scanned { ScanState::Done } else { ScanState::Idle },
+                        scan_count: 2,
+                    }),
+                )
+            }
             Request::WifiAp { index: 0 } => {
                 reply(&h, &Reply::WifiAp(sys::WifiAp { ssid: b"lab", rssi: -50, channel: 6, auth: WifiAuth::Wpa2 }))
             }
@@ -69,6 +78,19 @@ fn kernel(os: &MockOs) -> Rc<RefCell<Radio>> {
             Request::WifiLeave => {
                 r.joined = None;
                 reply(&h, &Reply::WifiLeft)
+            }
+            Request::WifiSaved { index } => match r.saved.get(usize::from(index)) {
+                Some(n) => reply(&h, &Reply::WifiSaved { ssid: n, active: true }),
+                None => error(&h, lichen_sdk::abi::err::ENOENT),
+            },
+            Request::WifiForget { ssid } => {
+                r.saved.retain(|n| n != ssid);
+                r.joined = None;
+                reply(&h, &Reply::WifiForgotten)
+            }
+            Request::WifiJoinSaved { ssid } => {
+                r.joined = Some((ssid.to_vec(), Vec::new()));
+                reply(&h, &Reply::WifiJoinedSaved)
             }
             _ => error(&h, lichen_sdk::abi::err::ENOSYS),
         }
@@ -104,13 +126,15 @@ fn scan_choose_type_join_and_leave_over_the_wire() {
     draw(&mut sc, &mut px, Some(Press::Key(Key::Enter)), 1000);
     assert_eq!(radio.borrow().joined, Some((b"lab".to_vec(), b"correct horse".to_vec())));
     sc.poll(1600);
-    assert_eq!(sc.wifi().rows(), 5, "Scan, Disconnect, Forget and the two networks");
-    // Forget leaves the network on the radio; no secret service, so the record never existed
+    assert_eq!(sc.wifi().rows(), 4, "Scan, Disconnect, the saved network and the other scanned one");
+    // the saved network is forgotten with Delete, twice; the kernel drops the join with it
     draw(&mut sc, &mut px, Some(Press::Key(Key::Down)), 1700);
     draw(&mut sc, &mut px, Some(Press::Key(Key::Down)), 1800);
-    draw(&mut sc, &mut px, Some(Press::Key(Key::Enter)), 1900);
-    assert!(radio.borrow().joined.is_none());
-    assert!(draw(&mut sc, &mut px, Some(Press::Key(Key::Back)), 2000).1, "Back leaves the page");
+    draw(&mut sc, &mut px, Some(Press::Backspace), 1900);
+    assert!(radio.borrow().joined.is_some(), "the first Delete only asks");
+    draw(&mut sc, &mut px, Some(Press::Backspace), 2000);
+    assert!(radio.borrow().joined.is_none() && radio.borrow().saved.is_empty());
+    assert!(draw(&mut sc, &mut px, Some(Press::Key(Key::Back)), 2100).1, "Back leaves the page");
 }
 
 #[test]

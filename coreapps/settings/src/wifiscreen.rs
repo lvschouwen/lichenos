@@ -11,6 +11,7 @@ use lichen_ui::{Key, Rect, Scroll, State, Surface, TextSize, Ui};
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
 pub const LIST_HINT: &str = "Up and Down: choose. Enter: select. Back: settings.";
+pub const SAVED_HINT: &str = "Enter: join. Delete: forget. Back: settings.";
 pub const ENTRY_HINT: &str = "Type it. Enter: join. Up/Down: show. Back: clear, then cancel.";
 /// The password row shows this many of the last characters typed.
 const SHOWN: usize = 30;
@@ -47,12 +48,12 @@ pub struct WifiScreen<P: WifiPort> {
     ui: State,
     scroll: Scroll,
     /// The action rows of the last frame (`Wifi::shape`).
-    shape: (bool, bool),
+    shape: (bool, usize),
 }
 
 impl<P: WifiPort> WifiScreen<P> {
     pub fn new(port: P, now: u32) -> Self {
-        WifiScreen { wifi: Wifi::new(port, now), ui: State::new(), scroll: Scroll::default(), shape: (false, false) }
+        WifiScreen { wifi: Wifi::new(port, now), ui: State::new(), scroll: Scroll::default(), shape: (false, 0) }
     }
 
     pub fn wifi(&mut self) -> &mut Wifi<P> {
@@ -72,11 +73,14 @@ impl<P: WifiPort> WifiScreen<P> {
     pub fn frame(&mut self, s: &mut Surface, press: Option<Press>, now: u32) -> Frame {
         let mut exit = false;
         let mut ui_key = None;
-        if press.is_some() {
+        let before = self.wifi.mode();
+        // Delete keeps the notice it may have asked for (a second press answers it); any other key ends it (R5)
+        let delete = before == Mode::List && press == Some(Press::Backspace);
+        if press.is_some() && !delete {
             self.wifi.clear_notice();
         }
-        let before = self.wifi.mode();
         match (before, press) {
+            (Mode::List, Some(Press::Backspace)) => self.wifi.delete_key(usize::from(self.ui.focus())),
             (Mode::List, Some(Press::Key(k))) => ui_key = Some(k),
             (Mode::Entry, Some(p)) => self.entry(p),
             _ => {}
@@ -97,12 +101,13 @@ impl<P: WifiPort> WifiScreen<P> {
     fn render(&mut self, s: &mut Surface, key: Option<Key>, now: u32, exit: &mut bool) -> Option<Rect> {
         let b = s.bounds();
         if self.shape != self.wifi.shape() {
-            // Rows came or went: the focus index would now mean another row (an Enter must not land on Forget)
+            // Rows came or went: the focus index would now mean another row (an Enter must not land on Disconnect)
             self.shape = self.wifi.shape();
             self.ui.set_focus(0);
         }
         let w = &self.wifi;
         let entry = w.mode() == Mode::Entry;
+        let on_saved = matches!(w.row(usize::from(self.ui.focus())), Some(Row::Saved(_)));
         let area = Rect::new(MARGIN, 165, b.w - 2 * MARGIN, (b.h - 165 - 105).max(ROW_H));
         let n = w.rows();
         let up = w.status().is_some_and(|st| st.sta == lichen_sdk::system::WifiSta::Up);
@@ -140,7 +145,13 @@ impl<P: WifiPort> WifiScreen<P> {
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
             ui.label(
                 Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20),
-                if entry { ENTRY_HINT } else { LIST_HINT },
+                if entry {
+                    ENTRY_HINT
+                } else if on_saved {
+                    SAVED_HINT
+                } else {
+                    LIST_HINT
+                },
                 TextSize::Body,
                 true,
             );
@@ -195,12 +206,11 @@ fn row_text<P: WifiPort>(w: &Wifi<P>, r: Row) -> (Line, Line) {
         Row::Disconnect => {
             let _ = label.write_str("Disconnect");
         }
-        Row::Reconnect => {
-            let on = w.name().unwrap_or_default();
-            let _ = write!(label, "Connect to {}", on.as_str());
-        }
-        Row::Forget => {
-            let _ = label.write_str("Forget network");
+        Row::Saved(k) => {
+            if let Some(n) = w.saved().get(k) {
+                label = ssid_text(n.ssid());
+                let _ = value.write_str(if n.active { "Saved, joined at start" } else { "Saved" });
+            }
         }
         Row::Net(k) => {
             if let Some(n) = w.nets().get(k) {

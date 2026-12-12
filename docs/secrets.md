@@ -22,3 +22,22 @@ of the caller's name and publisher) is not built yet; this fixes the rules it mu
 Open: the system process and its attestation of the caller's `AppId` (the publisher id of an installed signed package is to be
 recorded at install, #640); persistence (needs the owner's KDF-cost decision); known_hosts trust and a secure
 input UI, which are separate from confidentiality.
+
+## Saved Wi-Fi networks (#863)
+
+The kernel keeps the networks the badge joins by itself (SSID and passphrase, at most four) in `kcore::wifistore`, outside
+service 14: they must be there at link-up, before any app runs. A saved network is written after its first successful join
+and joined again at the next boot; Settings sees names only and asks for a join, a forget or a disconnect by name
+(system ops 19 to 21), so the passphrase never goes back to an app.
+
+- **Storage.** A 32-byte device key from the hardware noise source (256 words, SHA-256), made on first use, in its own
+  sysdata sector pair (`WIFI_KEY`); the list is one ChaCha20-Poly1305 message in `WIFI_NETS` (record header as associated
+  data, the record's seq as nonce, CRC and a read-back on every write). Writing a list erases the sector that held the
+  earlier one, so a forgotten network leaves no copy. The key and the decrypted list live in RAM for one operation and are
+  wiped on every path; nothing is logged. No eFuse is read or written.
+- **Threat model.** This protects a copied SD card or a file taken from it (nothing of it is ever there) and an app that
+  reads the system service (names only). It does not protect against someone who dumps the internal flash: the key sits in
+  the same flash as the records, and there is no secure boot or eFuse-backed key on this board. It is obfuscation against
+  that attacker, and the UI makes no stronger claim.
+- **Failure.** A record that does not open (a flipped bit, a key from an earlier life) is reported and replaced by an empty
+  list under a new key at the next save; the networks must then be typed again.

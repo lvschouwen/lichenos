@@ -21,11 +21,10 @@ use lichen_settings::{Settings, SettingsScreen, SystemStore};
 const SPEC: Spec = Spec {
     name: "Settings",
     version: "0.1.0",
-    // SETTINGS_WRITE: the system service refuses SETTING_SET without it; the flash origin grants it
-    // APP_SECRETS: the remembered Wi-Fi network (#863; session only, and the service is optional for the page)
-    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE | lichen_sdk::abi::manifest::cap::APP_SECRETS,
-    // NET: addresses on the Wi-Fi page (ADDRS needs no capability); SECRET: the remembered network
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET, id::SECRET]),
+    // SETTINGS_WRITE: setting writes, and the Wi-Fi page's scan, join and saved networks
+    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE,
+    // NET: the addresses on the Wi-Fi page (ADDRS needs no capability)
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,

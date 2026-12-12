@@ -1,12 +1,11 @@
 //! The Wi-Fi page of Settings (#863): the scan list, joining with a typed password, the station's state and addresses,
 //! disconnecting and forgetting. The model here is pure: it talks to the real services through `WifiPort` (the system
-//! service's Wi-Fi ops, the net service's addresses and the app secret service), and the host tests drive it with a
-//! scripted port. The screen over it is `wifiscreen`.
+//! service's Wi-Fi ops and the net service's addresses), and the host tests drive it with a scripted port. The screen over it is `wifiscreen`.
 //!
-//! Credentials: the passphrase is typed into a buffer that is wiped as soon as the join is sent (or abandoned); the kernel
-//! keeps what it needs for the session (`WIFI_JOIN`), and the secret service keeps the remembered network when it is there
-//! (it is session-only today, #772, and not served yet on the badge: `keep` then answers `false` and the page says so).
-//! Nothing here prints or logs an SSID or a password.
+//! Credentials: the passphrase is typed into a buffer that is wiped as soon as the join is sent (or abandoned). The kernel
+//! keeps the network for the session, saves it sealed in flash after its first successful join, and joins it again by itself
+//! at the next boot; the app only ever sees saved networks' names and asks for a join by name. Nothing here prints or logs an
+//! SSID or a password.
 use core::fmt::Write;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use lichen_home::home::Line;
@@ -14,7 +13,8 @@ use lichen_sdk::abi::err;
 use lichen_sdk::abi::svc::system::wifi_creds_ok;
 use lichen_sdk::abi::wipe;
 use lichen_sdk::system::{
-    ScanState, WifiAuth, WifiFail, WifiNetwork, WifiSta, WifiStatus, WIFI_PSK_MAX, WIFI_PSK_MIN, WIFI_SSID_MAX,
+    SavedNetwork, ScanState, WifiAuth, WifiFail, WifiNetwork, WifiSta, WifiStatus, WIFI_PSK_MAX, WIFI_PSK_MIN,
+    WIFI_SSID_MAX,
 };
 use lichen_sdk::Error;
 
@@ -57,64 +57,30 @@ pub struct Addresses {
     pub v6: Option<Ipv6Addr>,
 }
 
-/// A remembered network, as the secret service holds it: SSID and passphrase. Wiped on drop.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Saved {
+/// A saved network as the kernel lists it: its name and whether it is the one joined at link-up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SavedName {
     ssid: [u8; WIFI_SSID_MAX],
-    ssid_len: u8,
-    psk: [u8; WIFI_PSK_MAX],
-    psk_len: u8,
+    len: u8,
+    pub active: bool,
 }
 
-impl core::fmt::Debug for Saved {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Saved {{ ssid: {} B, psk: {} B }}", self.ssid_len, self.psk_len)
-    }
-}
-
-impl Drop for Saved {
-    fn drop(&mut self) {
-        wipe(&mut self.ssid);
-        wipe(&mut self.psk);
-    }
-}
-
-impl Saved {
-    pub fn new(ssid: &[u8], psk: &[u8]) -> Option<Saved> {
-        if !wifi_creds_ok(ssid, psk) {
-            return None;
+impl SavedName {
+    pub const NONE: SavedName = SavedName { ssid: [0; WIFI_SSID_MAX], len: 0, active: false };
+    pub fn of(n: &SavedNetwork) -> SavedName {
+        let mut s = SavedName { ssid: [0; WIFI_SSID_MAX], len: n.ssid().len() as u8, active: n.active };
+        for (d, b) in s.ssid.iter_mut().zip(n.ssid()) {
+            *d = *b;
         }
-        let mut s = Saved {
-            ssid: [0; WIFI_SSID_MAX],
-            ssid_len: ssid.len() as u8,
-            psk: [0; WIFI_PSK_MAX],
-            psk_len: psk.len() as u8,
-        };
-        s.ssid.get_mut(..ssid.len())?.copy_from_slice(ssid);
-        s.psk.get_mut(..psk.len())?.copy_from_slice(psk);
-        Some(s)
+        s
     }
     pub fn ssid(&self) -> &[u8] {
-        self.ssid.get(..usize::from(self.ssid_len)).unwrap_or(&[])
-    }
-    pub fn psk(&self) -> &[u8] {
-        self.psk.get(..usize::from(self.psk_len)).unwrap_or(&[])
-    }
-    /// The secret service's record: ssid length, ssid, passphrase.
-    pub fn to_record(&self, out: &mut [u8; 1 + WIFI_SSID_MAX + WIFI_PSK_MAX]) -> usize {
-        out[0] = self.ssid_len;
-        let n = usize::from(self.ssid_len);
-        let m = usize::from(self.psk_len);
-        out[1..1 + n].copy_from_slice(self.ssid());
-        out[1 + n..1 + n + m].copy_from_slice(self.psk());
-        1 + n + m
-    }
-    pub fn from_record(rec: &[u8]) -> Option<Saved> {
-        let (&n, rest) = rec.split_first()?;
-        let (ssid, psk) = rest.split_at_checked(usize::from(n))?;
-        Saved::new(ssid, psk)
+        self.ssid.get(..usize::from(self.len)).unwrap_or(&[])
     }
 }
+
+/// Networks the kernel keeps (`kcore::wifistore::NETS_MAX`).
+pub const SAVED_MAX: usize = 4;
 
 /// What the page needs from the badge.
 pub trait WifiPort {
@@ -125,11 +91,12 @@ pub trait WifiPort {
     fn leave(&mut self) -> Result<(), PortError>;
     /// The interface's addresses; empty when the net service is not there.
     fn addresses(&mut self) -> Addresses;
-    /// The remembered network, if the secret service holds one.
-    fn recall(&mut self) -> Option<Saved>;
-    /// Remember the network; false when it could not be kept (no secret service).
-    fn keep(&mut self, saved: &Saved) -> bool;
-    fn forget(&mut self);
+    /// Saved network `index` (name only); `None` past the end.
+    fn saved(&mut self, index: u8) -> Result<Option<SavedNetwork>, PortError>;
+    /// Delete a saved network (and leave it when joined).
+    fn forget(&mut self, ssid: &[u8]) -> Result<(), PortError>;
+    /// Join a saved network by name; its passphrase stays in the kernel.
+    fn join_saved(&mut self, ssid: &[u8]) -> Result<(), PortError>;
 }
 
 /// One scanned network: name, signal, protection.
@@ -200,8 +167,8 @@ pub fn net_value(n: &Net) -> Line {
 pub enum Row {
     Scan,
     Disconnect,
-    Reconnect,
-    Forget,
+    /// Saved network `k`: Enter joins it, Delete forgets it.
+    Saved(usize),
     Net(usize),
 }
 
@@ -237,9 +204,15 @@ pub struct Wifi<P: WifiPort> {
     n_nets: usize,
     scanning: Scanning,
     addrs: Addresses,
-    saved: Option<Saved>,
-    /// The network joined in this app run when nothing is remembered: its name only.
+    saved: [SavedName; SAVED_MAX],
+    n_saved: usize,
+    /// The network typed in this app run, for the state line until the kernel lists it as saved: its name only.
     joined: Option<Net>,
+    /// Whether the station was up at the last poll: the saved list is read again when it comes up (the kernel saves a
+    /// network at its first success).
+    was_up: bool,
+    /// The saved row a first Delete asked about; the next Delete on it forgets it (any other key drops it).
+    forget_asked: Option<usize>,
     target: Net,
     pass: [u8; WIFI_PSK_MAX],
     pass_len: usize,
@@ -259,8 +232,11 @@ impl<P: WifiPort> Wifi<P> {
             n_nets: 0,
             scanning: Scanning::No,
             addrs: Addresses::default(),
-            saved: None,
+            saved: [SavedName::NONE; SAVED_MAX],
+            n_saved: 0,
             joined: None,
+            was_up: false,
+            forget_asked: None,
             target: Net::NONE,
             pass: [0; WIFI_PSK_MAX],
             pass_len: 0,
@@ -268,8 +244,8 @@ impl<P: WifiPort> Wifi<P> {
             notice: Line::new(),
             last_poll: now,
         };
-        w.saved = w.port.recall();
         w.refresh();
+        w.load_saved();
         w.load_nets();
         if w.status.is_some_and(|s| s.sta != WifiSta::Joining) {
             w.start_scan(now);
@@ -307,11 +283,8 @@ impl<P: WifiPort> Wifi<P> {
     pub fn scanning(&self) -> bool {
         self.scanning != Scanning::No
     }
-    /// Whether a network is remembered (the secret service holds it).
-    pub fn remembered(&self) -> bool {
-        self.saved.is_some()
-    }
     pub fn clear_notice(&mut self) {
+        self.forget_asked = None;
         self.notice = Line::new();
     }
 
@@ -320,10 +293,32 @@ impl<P: WifiPort> Wifi<P> {
         self.pass.get(..self.pass_len).unwrap_or(&[])
     }
 
-    /// The network's name for the status line: the remembered one, else the one joined in this run.
+    /// The network's name for the status line: the saved one the kernel joins, else the one typed in this run.
     pub fn name(&self) -> Option<Line> {
-        let s = self.saved.as_ref().map(|s| ssid_text(s.ssid()));
+        let s = self.saved().iter().find(|s| s.active).map(|s| ssid_text(s.ssid()));
         s.or_else(|| self.joined.as_ref().map(|n| ssid_text(n.ssid())))
+    }
+
+    pub fn saved(&self) -> &[SavedName] {
+        &self.saved[..self.n_saved]
+    }
+
+    fn load_saved(&mut self) {
+        self.n_saved = 0;
+        for i in 0..SAVED_MAX as u8 {
+            let Ok(Some(n)) = self.port.saved(i) else { break };
+            self.saved[self.n_saved] = SavedName::of(&n);
+            self.n_saved += 1;
+        }
+        // a network that is saved now is listed with the saved ones, not twice
+        let mut keep = 0;
+        for i in 0..self.n_nets {
+            if !self.saved().iter().any(|s| s.ssid() == self.nets[i].ssid()) {
+                self.nets[keep] = self.nets[i];
+                keep += 1;
+            }
+        }
+        self.n_nets = keep;
     }
 
     fn say(&mut self, text: &str) {
@@ -340,48 +335,33 @@ impl<P: WifiPort> Wifi<P> {
         }
     }
 
-    /// Whether the kernel holds a network to join (the page's Disconnect, Reconnect and Forget rows hang on it).
+    /// Whether the kernel holds a network to join (the Disconnect row hangs on it).
     fn wanted(&self) -> bool {
         self.status.is_some_and(|s| s.wanted)
     }
 
-    /// Which action rows are shown (Disconnect or Reconnect, Forget): when it changes, the rows under a remembered focus
-    /// are other rows, so the screen moves the focus to the first.
-    pub fn shape(&self) -> (bool, bool) {
-        (self.wanted(), self.saved.is_some())
+    /// Which rows come before the scanned networks (Disconnect, how many saved): when it changes, the rows under a
+    /// remembered focus are other rows, so the screen moves the focus to the first.
+    pub fn shape(&self) -> (bool, usize) {
+        (self.wanted(), self.n_saved)
     }
 
     pub fn rows(&self) -> usize {
-        self.row_list().0
+        1 + usize::from(self.wanted()) + self.n_saved + self.n_nets
     }
 
-    /// The row at `i`, in the order Scan, [Disconnect | Reconnect], [Forget], networks.
+    /// The row at `i`, in the order Scan, [Disconnect], saved networks, scanned networks.
     pub fn row(&self, i: usize) -> Option<Row> {
-        let (n, acts, k) = self.row_list();
-        if i >= n {
+        if i >= self.rows() {
             return None;
         }
-        if i < k {
-            return acts.get(i).copied().flatten();
-        }
-        Some(Row::Net(i - k))
-    }
-
-    fn row_list(&self) -> (usize, [Option<Row>; 3], usize) {
-        let mut acts = [Some(Row::Scan), None, None];
-        let mut k = 1;
-        if self.wanted() {
-            acts[k] = Some(Row::Disconnect);
-            k += 1;
-        } else if self.saved.is_some() {
-            acts[k] = Some(Row::Reconnect);
-            k += 1;
-        }
-        if self.wanted() || self.saved.is_some() {
-            acts[k] = Some(Row::Forget);
-            k += 1;
-        }
-        (k + self.n_nets, acts, k)
+        let k = 1 + usize::from(self.wanted());
+        Some(match i {
+            0 => Row::Scan,
+            1 if self.wanted() => Row::Disconnect,
+            i if i < k + self.n_saved => Row::Saved(i - k),
+            i => Row::Net(i - k - self.n_saved),
+        })
     }
 
     fn start_scan(&mut self, now: u32) {
@@ -404,7 +384,8 @@ impl<P: WifiPort> Wifi<P> {
         let count = self.status.filter(|s| s.scan == ScanState::Done).map_or(0, |s| s.scan_count);
         for i in 0..count {
             let Ok(Some(n)) = self.port.network(i) else { break };
-            if n.ssid().is_empty() {
+            // a hidden network has no name to join by; a saved one is listed with the saved networks
+            if n.ssid().is_empty() || self.saved().iter().any(|s| s.ssid() == n.ssid()) {
                 continue;
             }
             self.insert(Net::of(&n));
@@ -444,6 +425,12 @@ impl<P: WifiPort> Wifi<P> {
         }
         self.last_poll = now;
         self.refresh();
+        // the kernel saves a typed network at its first success: read the list again when the station comes up
+        let up = self.status.is_some_and(|s| s.sta == WifiSta::Up);
+        if up && !self.was_up {
+            self.load_saved();
+        }
+        self.was_up = up;
         let Scanning::Since(at) = self.scanning else { return };
         match self.status.map(|s| s.scan) {
             Some(ScanState::Done) => {
@@ -474,8 +461,7 @@ impl<P: WifiPort> Wifi<P> {
         match self.row(i) {
             Some(Row::Scan) => self.start_scan(now),
             Some(Row::Disconnect) => self.disconnect(),
-            Some(Row::Reconnect) => self.reconnect(),
-            Some(Row::Forget) => self.forget(),
+            Some(Row::Saved(k)) => self.connect_saved(k),
             Some(Row::Net(k)) => self.choose(k),
             None => {}
         }
@@ -494,24 +480,20 @@ impl<P: WifiPort> Wifi<P> {
         }
     }
 
-    /// Sends the join. A refusal is told in words; on success the page keeps the network's name, remembers it when it
-    /// can, and the state line takes over from there.
+    /// Sends the join. A refusal is told in words; on success the page keeps the network's name until the kernel lists it
+    /// as saved, and the state line takes over from there.
     fn join(&mut self, n: Net, psk: &[u8]) {
-        match self.port.join(n.ssid(), psk) {
+        let r = self.port.join(n.ssid(), psk);
+        if r.is_ok() {
+            self.joined = Some(n);
+        }
+        self.joined_note(r, "Joining the network.");
+    }
+
+    fn joined_note(&mut self, r: Result<(), PortError>, ok: &str) {
+        match r {
             Ok(()) => {
-                self.joined = Some(n);
-                let kept = Saved::new(n.ssid(), psk).is_some_and(|s| {
-                    let kept = self.port.keep(&s);
-                    if kept {
-                        self.saved = Some(s);
-                    }
-                    kept
-                });
-                self.say(if kept {
-                    "Joining the network."
-                } else {
-                    "Joining. This network is not remembered after a restart."
-                });
+                self.say(ok);
                 self.refresh();
             }
             Err(PortError::Invalid) => self.say("The name or password is not valid."),
@@ -524,35 +506,41 @@ impl<P: WifiPort> Wifi<P> {
     fn disconnect(&mut self) {
         match self.port.leave() {
             Ok(()) => {
-                self.say("Disconnected.");
+                self.say("Disconnected. It is not joined at the next start either.");
                 self.refresh();
+                self.load_saved();
             }
             Err(_) => self.say("Could not disconnect. Try again."),
         }
     }
 
-    fn reconnect(&mut self) {
-        let Some(s) = self.saved.clone() else { return };
-        match self.port.join(s.ssid(), s.psk()) {
-            Ok(()) => {
-                self.say("Joining the network.");
-                self.refresh();
-            }
-            Err(_) => self.say("Could not join. Try again."),
-        }
+    fn connect_saved(&mut self, k: usize) {
+        let Some(n) = self.saved().get(k).copied() else { return };
+        let r = self.port.join_saved(n.ssid());
+        self.joined_note(r, "Joining the saved network.");
+        self.load_saved();
     }
 
-    fn forget(&mut self) {
-        let left = self.port.leave();
-        self.port.forget();
-        self.saved = None;
-        self.joined = None;
-        self.say(if left.is_ok() {
-            "Forgot the network."
-        } else {
-            "Forgot the network, but the radio did not answer."
-        });
+    /// Delete on a saved row: the first press asks, the second forgets (R5: the notice says what happens next).
+    pub fn delete_key(&mut self, row: usize) {
+        let Some(Row::Saved(k)) = self.row(row) else { return };
+        if self.forget_asked != Some(k) {
+            self.clear_notice();
+            self.forget_asked = Some(k);
+            self.say("Press Delete again to forget this network.");
+            return;
+        }
+        self.forget_asked = None;
+        let Some(n) = self.saved().get(k).copied() else { return };
+        match self.port.forget(n.ssid()) {
+            Ok(()) => {
+                self.joined = None;
+                self.say("Forgot the network.");
+            }
+            Err(_) => self.say("Could not forget the network. Try again."),
+        }
         self.refresh();
+        self.load_saved();
     }
 
     /// A key of the entry page. Typing goes into the password whatever is focused; Enter joins; Back clears what was

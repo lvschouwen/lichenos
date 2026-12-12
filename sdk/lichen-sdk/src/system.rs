@@ -36,6 +36,31 @@ impl WifiNetwork {
     }
 }
 
+/// One saved network (#863): its name and whether it is the one joined at link-up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SavedNetwork {
+    ssid: [u8; WIFI_SSID_MAX],
+    len: u8,
+    pub active: bool,
+}
+
+impl core::fmt::Debug for SavedNetwork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SavedNetwork {{ ssid: {} B, active: {} }}", self.len, self.active)
+    }
+}
+
+impl SavedNetwork {
+    pub fn new(ssid: &[u8], active: bool) -> Option<SavedNetwork> {
+        let mut n = SavedNetwork { ssid: [0; WIFI_SSID_MAX], len: ssid.len() as u8, active };
+        n.ssid.get_mut(..ssid.len())?.copy_from_slice(ssid);
+        Some(n)
+    }
+    pub fn ssid(&self) -> &[u8] {
+        self.ssid.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
 impl core::fmt::Debug for WifiNetwork {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "WifiNetwork {{ ssid: {} B, ch {}, rssi {}, {:?} }}", self.len, self.channel, self.rssi, self.auth)
@@ -293,6 +318,37 @@ impl<O: Os> System<O> {
         crate::abi::wipe(&mut b); // the request buffer held the passphrase
         r
     }
+    /// Saved network `index` (needs SETTINGS_WRITE): its name and whether the kernel joins it by itself at link-up; `None`
+    /// past the end. The passphrase never comes back to the app.
+    pub fn wifi_saved(&mut self, index: u8) -> Result<Option<SavedNetwork>> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiSaved { index }, &mut b) {
+            Ok(Reply::WifiSaved { ssid, active }) => {
+                let mut n = [0; WIFI_SSID_MAX];
+                n.get_mut(..ssid.len()).ok_or(Error::PROTO)?.copy_from_slice(ssid);
+                Ok(Some(SavedNetwork { ssid: n, len: ssid.len() as u8, active }))
+            }
+            Ok(_) => Err(Error::PROTO),
+            Err(e) if e.0 == crate::abi::err::ENOENT => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Deletes a saved network by name and leaves it when it is the one joined (needs SETTINGS_WRITE); ENOENT if none.
+    pub fn wifi_forget(&mut self, ssid: &[u8]) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiForget { ssid }, &mut b)? {
+            Reply::WifiForgotten => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// Joins a saved network by name with the passphrase the kernel holds for it (needs SETTINGS_WRITE); ENOENT if none.
+    pub fn wifi_join_saved(&mut self, ssid: &[u8]) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiJoinSaved { ssid }, &mut b)? {
+            Reply::WifiJoinedSaved => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// Leaves the network and makes the kernel forget its credentials (needs SETTINGS_WRITE).
     pub fn wifi_leave(&mut self) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -487,6 +543,14 @@ mod tests {
                     *j2.borrow_mut() = None;
                     reply(&h, &Reply::WifiLeft, None)
                 }
+                Request::WifiSaved { index: 0 } => reply(&h, &Reply::WifiSaved { ssid: b"lab", active: true }, None),
+                Request::WifiSaved { .. } => error(&h, crate::abi::err::ENOENT),
+                Request::WifiForget { ssid: b"lab" } => reply(&h, &Reply::WifiForgotten, None),
+                Request::WifiForget { .. } => error(&h, crate::abi::err::ENOENT),
+                Request::WifiJoinSaved { ssid } => {
+                    *j2.borrow_mut() = Some((ssid.to_vec(), std::vec::Vec::new()));
+                    reply(&h, &Reply::WifiJoinedSaved, None)
+                }
                 _ => error(&h, crate::abi::err::ENOSYS),
             }
         });
@@ -502,5 +566,12 @@ mod tests {
         assert_eq!(*joined.borrow(), Some((b"lab".to_vec(), b"correct horse".to_vec())));
         assert_eq!(s.wifi_leave(), Ok(()));
         assert!(joined.borrow().is_none());
+        let saved = s.wifi_saved(0).unwrap().unwrap();
+        assert_eq!((saved.ssid(), saved.active), (&b"lab"[..], true));
+        assert_eq!(s.wifi_saved(1), Ok(None));
+        assert_eq!(s.wifi_join_saved(b"lab"), Ok(()));
+        assert_eq!(joined.borrow().as_ref().map(|j| j.0.clone()), Some(b"lab".to_vec()));
+        assert_eq!(s.wifi_forget(b"lab"), Ok(()));
+        assert_eq!(s.wifi_forget(b"other"), Err(Error(crate::abi::err::ENOENT)));
     }
 }
