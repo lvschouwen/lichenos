@@ -13,10 +13,13 @@ net = []
 # list it.
 wifi-scan = []
 
+# The LoRa channel (#637): a frame slot each way (about 0.5 KB) and the code for them. Off until the kernel serves `svc::lora`.
+lora = []
+
 [dependencies]
 lichen-link = { path = "../link" }
 
 [dev-dependencies]
-lichen-link-host = { path = ".", features = ["net", "wifi-scan"] }
+lichen-link-host = { path = ".", features = ["net", "wifi-scan", "lora"] }
 # The device end, in memory: the same engine the C6 runs (its own workspace, tests only).
 lichen-c6-sdio = { path = "../c6/sdio" }

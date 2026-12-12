@@ -56,7 +56,7 @@ struct Slave {
 impl Slave {
     fn new() -> Slave {
         Slave {
-            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, Bl::default()).with_station(),
+            eng: Engine::new(0xAABB_CCDD, [7; 16], 42, Bl::default()).with_station().with_lora(),
             bufs: Box::new(Bufs::new()),
             armed: VecDeque::new(),
             now: 1000,
@@ -83,7 +83,7 @@ impl Slave {
     fn reset_c6(&mut self, boot_ms: u32) {
         self.gen_counter += 1;
         self.boot_gen = self.gen_counter;
-        self.eng = Engine::new(0xAABB_CCDD, [7; 16], self.boot_gen, Bl::default()).with_station();
+        self.eng = Engine::new(0xAABB_CCDD, [7; 16], self.boot_gen, Bl::default()).with_station().with_lora();
         *self.bufs = Bufs::new();
         self.armed.clear();
         self.inflight = None;
@@ -203,7 +203,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        Rig { s: Slave::new(), h: Session::new(0x1234_5678), events: Vec::new() }
+        let mut h = Session::new(0x1234_5678);
+        // the kernel's PSRAM block, here a leaked box
+        h.lora_attach(Box::leak(Box::new(Slots::new())));
+        Rig { s: Slave::new(), h, events: Vec::new() }
     }
 
     fn step(&mut self) {
@@ -376,7 +379,7 @@ fn a_burst_drains_the_ring_and_it_recovers() {
     r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
     let before = r.s.host_frames;
     r.h.request_burst(40);
-    // every receive buffer (RX_BUFS, 13 since the Ethernet channel took two; a pass writes 16) goes in one pass, then the host waits for the device to arm them again
+    // every receive buffer (RX_BUFS, 14 since the LoRa channel took one; a pass writes 16) goes in one pass, then the host waits for the device to arm them again
     r.until("burst done", 500, |r| r.h.stats().burst_frames == 40);
     assert!(r.h.stats().token_stalls > 0, "the ring ran dry: {:?}", r.h.stats());
     assert_eq!(r.s.host_frames - before, 40);
@@ -621,3 +624,5 @@ fn init_in_place_matches_new() {
     #[cfg(feature = "wifi-scan")]
     assert!(placed.scan().is_empty());
 }
+
+mod lora;

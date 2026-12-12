@@ -33,6 +33,8 @@ pub mod session;
 mod tests;
 
 pub use counters::Counters;
+#[cfg(feature = "lora")]
+pub use session::{Heard, Slots};
 pub use session::{HostEvent, Phase, ReqError, Session, Stats};
 
 /// Diag channel body kinds (docs/c6-boot.md): the device sends 1 and 3, the host only 2; any other kind is refused by

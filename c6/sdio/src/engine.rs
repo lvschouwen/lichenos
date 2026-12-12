@@ -14,6 +14,7 @@
 //! - **Priority.** The next frame to build is chosen as late as possible (one frame queued behind the one on the wire),
 //!   by `lichen_link::Scheduler`: control first, so bulk traffic cannot delay it by more than one frame.
 use crate::fifo::Fifo;
+use crate::lora::LoraPath;
 use crate::rx::{Ready, RxPath};
 use crate::stats::Stats;
 use crate::tx::{TxPath, TxStart};
@@ -28,11 +29,12 @@ use lichen_link::{
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
 pub const FRAME_BUF: usize = MAX_FRAME;
-pub const RX_BUFS: usize = 13;
+pub const RX_BUFS: usize = 14;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
 /// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
-pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 0, 1, 0, 0, NET_Q as u16];
+/// LoRa (#637) takes one: a TX is copied out and answered at once, and its credit returns with the TX_ACK.
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 1, 1, 0, 0, NET_Q as u16];
 /// Ethernet frames (#870) the P4 may have outstanding, each held in its receive buffer until the radio takes it; and frames
 /// queued toward the P4 (copied: the radio thread hands them over with `put_net`).
 pub const NET_Q: usize = 2;
@@ -62,7 +64,8 @@ const ECHO_Q: usize = CREDITS[1] as usize;
 const BL_Q: usize = CREDITS[2] as usize;
 // frames that can be waiting for a reply never exceed the credits that were granted for them, and the DMA list
 // keeps two buffers beyond them for the P4's credit-free frames (handshake, carriers, heartbeats)
-const _: () = assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[4] + CREDITS[7] + 2 <= RX_BUFS as u16);
+const _: () =
+    assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[3] + CREDITS[4] + CREDITS[7] + 2 <= RX_BUFS as u16);
 const _: () = assert!(TX_BUFS >= 4);
 const _: () = assert!(FRAME_BUF.is_multiple_of(4) && FRAME_BUF <= 16383, "a descriptor takes a 14-bit size, in words");
 const _: () = assert!(LOSS_MS >= 2 * HEARTBEAT_MS);
@@ -89,10 +92,11 @@ impl Default for Bufs {
 
 /// The link configuration the device offers (the handshake intersects it with the host's). `station`: this build runs
 /// the Wi-Fi station (#770), so it offers the Wi-Fi channel; the radio-less recovery kernel does not.
-pub fn link_config(build_id: u32, station: bool) -> Config {
+pub fn link_config(build_id: u32, station: bool, lora: bool) -> Config {
     let wifi = if station { Channel::Wifi.cap() | Channel::Net.cap() } else { 0 };
+    let lora = if lora { Channel::Lora.cap() } else { 0 };
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi,
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi | lora,
         required: Channel::Control.cap(),
         max_frame: FRAME_BUF as u16,
         window: WINDOW,
@@ -172,6 +176,8 @@ enum Act {
     Ctl(Control),
     /// An Ethernet channel body (#870): a frame (kept in its buffer for the radio) or a refusal.
     Net(bool),
+    /// A LoRa body, handled when it arrived: whether the host's credit goes back at once (#637).
+    Lora(bool),
 }
 
 fn classify(ev: Event<'_>) -> Act {
@@ -249,6 +255,9 @@ pub struct Engine<B: Backlight> {
     net_notup: bool,
     /// NOT_UP was sent in this down period (one signal per transition, not per frame).
     net_notup_sent: bool,
+    /// The LoRa channel (#637): offered only by a build with the radio thread (`with_lora`).
+    lora_on: bool,
+    pub lora: LoraPath,
 }
 
 /// One Ethernet frame waiting for the host.
@@ -261,7 +270,7 @@ struct NetSlot {
 impl<B: Backlight> Engine<B> {
     pub fn new(fw_id: u32, md5: [u8; 16], boot_gen: u32, backlight: B) -> Self {
         Engine {
-            link: Link::new(Role::Device, link_config(fw_id, false)),
+            link: Link::new(Role::Device, link_config(fw_id, false, false)),
             sched: Scheduler::new(),
             rx: RxPath::new(),
             tx: TxPath::new(),
@@ -291,6 +300,8 @@ impl<B: Backlight> Engine<B> {
             net_up: false,
             net_notup: false,
             net_notup_sent: false,
+            lora_on: false,
+            lora: LoraPath::new(),
         }
     }
 
@@ -298,7 +309,15 @@ impl<B: Backlight> Engine<B> {
     /// Before the first handshake only.
     pub fn with_station(mut self) -> Self {
         self.station = true;
-        self.link = Link::new(Role::Device, link_config(self.fw_id, true));
+        self.link = Link::new(Role::Device, link_config(self.fw_id, true, self.lora_on));
+        self
+    }
+
+    /// This build runs the LoRa radio thread: offer channel 3. The radio starts `Off` and takes nothing until the thread says
+    /// `Ready` (`lora.set_state`). Before the first handshake only.
+    pub fn with_lora(mut self) -> Self {
+        self.lora_on = true;
+        self.link = Link::new(Role::Device, link_config(self.fw_id, self.station, true));
         self
     }
 
@@ -417,6 +436,7 @@ impl<B: Backlight> Engine<B> {
     /// `entropy` is a fresh 32-bit value for the session nonce.
     pub fn poll(&mut self, bufs: &mut Bufs, t: Time, entropy: u32) {
         self.link.set_nonce(entropy);
+        self.lora.tick(t.us / 1000);
         while self.handle_one(bufs) {}
         self.timers(bufs, t);
         self.build_one(bufs, t);
@@ -436,6 +456,7 @@ impl<B: Backlight> Engine<B> {
         self.net_out.clear();
         self.net_notup = false;
         self.net_notup_sent = false;
+        self.lora.session_reset();
         self.scan_ask = false;
         self.scan_out.clear();
         self.tx.drop_queued();
@@ -525,7 +546,13 @@ impl<B: Backlight> Engine<B> {
         Stats::bump(&mut self.stats.rx_frames);
         Stats::add(&mut self.stats.rx_bytes, frame.len());
         let (act, reply) = match self.link.on_frame(frame, tb) {
-            Ok(rx) => (classify(rx.event), rx.reply),
+            Ok(rx) => match rx.event {
+                // the body is copied out here, in its receive buffer's lifetime: the policy answers it
+                Event::Data { channel: Channel::Lora, payload } if self.lora_on => {
+                    (Act::Lora(self.lora.from_host(payload)), rx.reply)
+                }
+                ev => (classify(ev), rx.reply),
+            },
             Err(_) => (Act::Nothing, 0),
         };
         let payload_len = frame.len().saturating_sub(HEADER_LEN);
@@ -572,6 +599,8 @@ impl<B: Backlight> Engine<B> {
                 grant = Some(Channel::Wifi);
             }
             Act::Net(frame) => grant = self.net_from_host(frame, buf, payload_len, &mut keep),
+            Act::Lora(true) => grant = Some(Channel::Lora),
+            Act::Lora(false) => {}
             Act::Ctl(c) => grant = self.control(c),
         }
         if !keep {
@@ -781,6 +810,9 @@ impl<B: Backlight> Engine<B> {
         if self.net_notup || !self.net_out.is_empty() {
             ready |= Channel::Net.cap();
         }
+        if self.lora.has_output() {
+            ready |= Channel::Lora.cap();
+        }
         let pick = if ready == 0 { None } else { self.sched.pick(&self.link, ready) };
         // nothing to say and no ack or grant owed: take no buffer (pool use stays a measure of real traffic)
         if pick.is_none() && !self.link.needs_carrier() {
@@ -806,7 +838,7 @@ impl<B: Backlight> Engine<B> {
         if !self.link.needs_carrier() {
             return None;
         }
-        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net]
+        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net]
             .into_iter()
             .find_map(|c| self.link.carrier(c, out).ok())
     }
@@ -848,6 +880,16 @@ impl<B: Backlight> Engine<B> {
                 let n = self.link.send(Channel::Net, slot.data.get(..usize::from(slot.len))?, out).ok()?;
                 self.net_out.pop();
                 Stats::bump(&mut self.stats.net_tx);
+                Some(n)
+            }
+            Channel::Lora => {
+                let mut body = [0u8; lichen_link::lora::BODY_MAX];
+                let (pick, len) = self.lora.peek(&mut body)?;
+                let n = self.link.send(Channel::Lora, body.get(..len)?, out).ok()?;
+                if self.lora.sent(pick) {
+                    // the TX is answered: only now may the host send the next
+                    let _ = self.link.grant(Channel::Lora, 1);
+                }
                 Some(n)
             }
             _ => None,
