@@ -373,7 +373,7 @@ impl ScanList {
         for e in p.entries() {
             if let Some(slot) = self.entries.get_mut(self.n) {
                 *slot = Some(*e);
-                self.n += 1;
+                self.n = self.n.saturating_add(1);
             }
         }
         self.next = p.page.saturating_add(1);
