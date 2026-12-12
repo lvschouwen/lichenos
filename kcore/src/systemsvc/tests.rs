@@ -4,7 +4,9 @@ use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
 use lichen_abi::svc::system::VALUE_MAX;
-use lichen_abi::svc::system::{ClockState, LinkState, TimeInfo, TimeSource};
+use lichen_abi::svc::system::{
+    ClockState, LinkState, Psk, ScanState, TimeInfo, TimeSource, WifiAuth, WifiFail, WifiSta, WIFI_SSID_MAX,
+};
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
@@ -46,6 +48,16 @@ struct TestHost<'a> {
     power: Option<PowerOp>,
     now: u32,
     net: Option<lichen_abi::svc::system::Net>,
+    wifi: Option<WifiModel>,
+}
+
+/// A station that keeps what it is told, for the Wi-Fi ops.
+#[derive(Default)]
+struct WifiModel {
+    scans: u8,
+    busy: bool,
+    aps: Vec<(Vec<u8>, i8, u8, WifiAuth)>,
+    joined: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl<'a> Host for TestHost<'a> {
@@ -81,6 +93,42 @@ impl<'a> Host for TestHost<'a> {
     fn net(&self) -> Option<lichen_abi::svc::system::Net> {
         self.net
     }
+    fn wifi_scan(&mut self) -> Result<(), isize> {
+        let w = self.wifi.as_mut().ok_or(err::ENOTSUP)?;
+        if w.busy {
+            return Err(err::EBUSY);
+        }
+        w.scans += 1;
+        Ok(())
+    }
+    fn wifi_status(&self) -> Option<WifiStatus> {
+        let w = self.wifi.as_ref()?;
+        Some(WifiStatus {
+            sta: WifiSta::Off,
+            fail: WifiFail::None,
+            halted: false,
+            wanted: w.joined.is_some(),
+            rssi: 0,
+            channel: 0,
+            scan: ScanState::Done,
+            scan_count: w.aps.len() as u8,
+        })
+    }
+    fn wifi_ap(&self, index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<ApRow>, isize> {
+        let w = self.wifi.as_ref().ok_or(err::ENOTSUP)?;
+        Ok(w.aps.get(usize::from(index)).map(|(n, rssi, channel, auth)| {
+            ssid[..n.len()].copy_from_slice(n);
+            ApRow { ssid_len: n.len() as u8, rssi: *rssi, channel: *channel, auth: *auth }
+        }))
+    }
+    fn wifi_join(&mut self, ssid: &[u8], psk: &[u8]) -> Result<(), isize> {
+        self.wifi.as_mut().ok_or(err::ENOTSUP)?.joined = Some((ssid.to_vec(), psk.to_vec()));
+        Ok(())
+    }
+    fn wifi_leave(&mut self) -> Result<(), isize> {
+        self.wifi.as_mut().ok_or(err::ENOTSUP)?.joined = None;
+        Ok(())
+    }
     fn now_ms(&self) -> u32 {
         self.now
     }
@@ -113,6 +161,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         power: None,
         now: 0,
         net: None,
+        wifi: None,
     })
 }
 
@@ -233,6 +282,7 @@ fn store_errors_map_to_errnos() {
         power: None,
         now: 0,
         net: None,
+        wifi: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -421,4 +471,79 @@ fn net_status_answers_the_station_state_where_the_kernel_has_wifi() {
     let up = Net { wifi: WifiState::Connected, rssi: -58, has_ip: false };
     s.host().net = Some(up);
     call(&mut s, SD, Request::NetStatus, |r| assert_eq!(r, Reply::Net(up))).unwrap();
+}
+
+#[test]
+fn wifi_ops_scan_list_join_leave_and_the_caps_they_need() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    for r in [Request::WifiScan, Request::WifiStatus, Request::WifiAp { index: 0 }, Request::WifiLeave] {
+        assert_eq!(call(&mut s, CORE, r, |_| {}), Err(err::ENOTSUP), "{r:?}: no Wi-Fi in this kernel");
+    }
+    s.host().wifi = Some(WifiModel {
+        aps: vec![(b"lab".to_vec(), -50, 6, WifiAuth::Wpa2), (Vec::new(), -80, 11, WifiAuth::Open)],
+        ..WifiModel::default()
+    });
+    call(&mut s, CORE, Request::WifiScan, |r| assert_eq!(r, Reply::WifiScanAsked)).unwrap();
+    assert_eq!(s.host().wifi.as_ref().unwrap().scans, 1);
+    s.host().wifi.as_mut().unwrap().busy = true;
+    assert_eq!(call(&mut s, CORE, Request::WifiScan, |_| {}), Err(err::EBUSY));
+    call(&mut s, CORE, Request::WifiAp { index: 0 }, |r| {
+        assert_eq!(
+            r,
+            Reply::WifiAp(lichen_abi::svc::system::WifiAp {
+                ssid: b"lab",
+                rssi: -50,
+                channel: 6,
+                auth: WifiAuth::Wpa2
+            })
+        )
+    })
+    .unwrap();
+    call(&mut s, CORE, Request::WifiAp { index: 1 }, |r| match r {
+        Reply::WifiAp(a) => assert!(a.ssid.is_empty() && a.auth == WifiAuth::Open),
+        other => panic!("{other:?}"),
+    })
+    .unwrap();
+    assert_eq!(call(&mut s, CORE, Request::WifiAp { index: 2 }, |_| {}), Err(err::ENOENT));
+    // join: well-formed credentials only, and the host keeps what the app sent
+    let bad = Request::WifiJoin { ssid: b"lab", psk: Psk(b"short") };
+    assert_eq!(call(&mut s, CORE, bad, |_| {}), Err(err::EINVAL));
+    assert!(s.host().wifi.as_ref().unwrap().joined.is_none());
+    let ok = Request::WifiJoin { ssid: b"lab", psk: Psk(b"correct horse") };
+    call(&mut s, CORE, ok, |r| assert_eq!(r, Reply::WifiJoined)).unwrap();
+    assert_eq!(s.host().wifi.as_ref().unwrap().joined, Some((b"lab".to_vec(), b"correct horse".to_vec())));
+    call(&mut s, SD, Request::WifiStatus, |r| match r {
+        Reply::Wifi(w) => {
+            assert!(w.wanted && w.sta == WifiSta::Off && w.fail == WifiFail::None && w.scan == ScanState::Done)
+        }
+        other => panic!("{other:?}"),
+    })
+    .unwrap();
+    call(&mut s, CORE, Request::WifiLeave, |r| assert_eq!(r, Reply::WifiLeft)).unwrap();
+    assert!(s.host().wifi.as_ref().unwrap().joined.is_none());
+    // an SD app may read the numbers and change nothing
+    for r in [Request::WifiScan, Request::WifiAp { index: 0 }, ok, Request::WifiLeave] {
+        assert_eq!(call(&mut s, SD, r, |_| {}), Err(err::EPERM), "{r:?}");
+    }
+    assert!(s.host().wifi.as_ref().unwrap().joined.is_none());
+}
+
+#[test]
+fn a_join_leaves_no_passphrase_in_the_message_buffer() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    s.host().wifi = Some(WifiModel::default());
+    let psk = b"correct horse battery staple";
+    for caps in [CORE, SD] {
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&Request::WifiJoin { ssid: b"lab", psk: Psk(psk) }, 9, &mut buf).unwrap();
+        let out = s.call(id::SYSTEM, &conn(caps), &mut buf, n, Moved::NONE, false);
+        assert!(!buf.windows(psk.len()).any(|w| w == psk), "caps {caps:#x}: {out:?}");
+    }
+    // a bad join (refused before the host sees it) wipes too
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::WifiJoin { ssid: b"", psk: Psk(psk) }, 9, &mut buf).unwrap();
+    let _ = s.call(id::SYSTEM, &conn(CORE), &mut buf, n, Moved::NONE, false);
+    assert!(!buf.windows(psk.len()).any(|w| w == psk));
 }

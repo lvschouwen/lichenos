@@ -23,8 +23,10 @@ use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::system::{
-    Health, Level, Net, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, C6, VALUE_MAX,
+    wifi_creds_ok, Health, Level, Net, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, WifiAp, WifiAuth,
+    WifiStatus, C6, VALUE_MAX, WIFI_SSID_MAX,
 };
+use lichen_abi::wipe;
 use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
@@ -33,6 +35,15 @@ use lichen_abi::{err, Errno};
 /// saving its keys; sustained that is under one erase per second per pid.
 pub const SET_BUDGET: u16 = 8;
 pub const SET_WINDOW_MS: u32 = 10_000;
+
+/// One network of the last scan, as `Host::wifi_ap` reports it (its SSID went into the caller's buffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApRow {
+    pub ssid_len: u8,
+    pub rssi: i8,
+    pub channel: u8,
+    pub auth: WifiAuth,
+}
 
 /// What the kernel gives the service.
 pub trait Host {
@@ -45,6 +56,28 @@ pub trait Host {
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
+    }
+    /// Ask the C6 for a scan (#863). EBUSY while one is asked and not answered, ENODEV without the link, ENOTSUP in a
+    /// kernel without Wi-Fi.
+    fn wifi_scan(&mut self) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// The station's and the scan's state; `None` where this kernel has no Wi-Fi (ENOTSUP).
+    fn wifi_status(&self) -> Option<WifiStatus> {
+        None
+    }
+    /// Network `index` of the last scan, its SSID written into `ssid`; `None` past the end.
+    fn wifi_ap(&self, _index: u8, _ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<ApRow>, Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// Want this network from now on (`wifi_creds_ok` has passed): the kernel keeps the credentials in RAM for the
+    /// session, joins, and sends them again at every link-up. They are wiped by `wifi_leave`.
+    fn wifi_join(&mut self, _ssid: &[u8], _psk: &[u8]) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// Leave the network, drop the wish and wipe the credentials.
+    fn wifi_leave(&mut self) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
     }
     /// The uptime in ms (wrapping), the rate limit's clock.
     fn now_ms(&self) -> u32;
@@ -201,6 +234,31 @@ impl<H: Host> SystemSvc<H> {
             }
             Request::UpdateStatus | Request::Update { .. } => return Err(err::ENOTSUP),
             Request::NetStatus => Reply::Net(self.host.net().ok_or(err::ENOTSUP)?),
+            Request::WifiScan => {
+                self.host.wifi_scan()?;
+                Reply::WifiScanAsked
+            }
+            Request::WifiStatus => Reply::Wifi(self.host.wifi_status().ok_or(err::ENOTSUP)?),
+            Request::WifiAp { index } => {
+                let mut ssid = [0u8; WIFI_SSID_MAX];
+                let row = self.host.wifi_ap(index, &mut ssid)?.ok_or(err::ENOENT)?;
+                let n = usize::from(row.ssid_len).min(WIFI_SSID_MAX);
+                // `val` outlives the reply; `ssid` does not
+                let dst = val.get_mut(..n).ok_or(err::EINVAL)?;
+                dst.copy_from_slice(&ssid[..n]);
+                Reply::WifiAp(WifiAp { ssid: &val[..n], rssi: row.rssi, channel: row.channel, auth: row.auth })
+            }
+            Request::WifiJoin { ssid, psk } => {
+                if !wifi_creds_ok(ssid, psk.0) {
+                    return Err(err::EINVAL);
+                }
+                self.host.wifi_join(ssid, psk.0)?;
+                Reply::WifiJoined
+            }
+            Request::WifiLeave => {
+                self.host.wifi_leave()?;
+                Reply::WifiLeft
+            }
             Request::RadioStatus => return Err(err::ENOTSUP),
         })
     }
@@ -212,6 +270,41 @@ impl<H: Host> Services for SystemSvc<H> {
     }
 
     fn call(
+        &mut self,
+        svc: u16,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        moved: Moved,
+        oneway: bool,
+    ) -> SvcOut {
+        let join = matches!(decode::<Request>(&buf[..len.min(MSG_MAX)]), Ok((h, _)) if h.op == lichen_abi::svc::system::op::WIFI_JOIN);
+        let out = self.call_inner(svc, c, buf, len, moved, oneway);
+        if join {
+            // a passphrase came in this buffer: what the reply does not overwrite is wiped, on every path
+            let keep = match out {
+                SvcOut::Reply { len, .. } => (len as usize).min(MSG_MAX),
+                _ => 0,
+            };
+            wipe(&mut buf[keep..]);
+        }
+        out
+    }
+
+    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
+        Moved::NONE
+    }
+
+    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
+
+    fn rejected(&mut self, _svc: u16, _give: Moved) {}
+
+    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+}
+
+impl<H: Host> SystemSvc<H> {
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn call_inner(
         &mut self,
         _svc: u16,
         c: &ConnInfo,
@@ -251,16 +344,6 @@ impl<H: Host> Services for SystemSvc<H> {
             Err(_) => SvcOut::Fail(err::EINVAL),
         }
     }
-
-    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
-        Moved::NONE
-    }
-
-    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
-
-    fn rejected(&mut self, _svc: u16, _give: Moved) {}
-
-    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
 #[cfg(test)]
