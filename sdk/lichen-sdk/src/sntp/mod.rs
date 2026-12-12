@@ -302,7 +302,5 @@ pub fn apply<O: Os>(sys: &mut System<O>, policy: &mut Policy, s: &Sample, now_us
     }
 }
 
-pub mod schedule;
-
 #[cfg(test)]
 mod tests;

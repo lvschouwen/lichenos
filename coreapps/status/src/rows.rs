@@ -2,12 +2,10 @@
 use crate::platform::{Snapshot, Storage};
 use core::fmt::{self, Write};
 use lichen_home::home::Line;
-use lichen_sdk::system::{
-    LinkState, RadioState, SyncInfo, SyncOutcome, TimeSource, UpdateState, WallTime, WifiState, NO_SLOT,
-};
+use lichen_sdk::system::{LinkState, RadioState, UpdateState, WallTime, WifiState, NO_SLOT};
 use lichen_sdk::updater::{Phase, SlotState, UpdaterStatus};
 
-pub const LABELS: [&str; 18] = [
+pub const LABELS: [&str; 17] = [
     "Build",
     "Boot slot",
     "Clock",
@@ -25,10 +23,7 @@ pub const LABELS: [&str; 18] = [
     "Updates",
     "SD card",
     "Storage service",
-    "Power",
 ];
-/// The row that opens the Power screen (#859).
-pub const POWER_ROW: usize = 17;
 pub const COUNT: usize = LABELS.len();
 const NA: &str = "unavailable";
 
@@ -59,25 +54,11 @@ fn civil(days: u64) -> (u64, u64, u64) {
     (yoe + era * 400 + u64::from(month <= 2), month, doy - (153 * mp + 2) / 5 + 1)
 }
 
-/// The clock and where its time came from; an unset clock says why (R3: a missing value explains itself).
-fn clock(l: &mut Line, t: &WallTime, sync: Option<&SyncInfo>) -> fmt::Result {
-    let Some(us) = t.utc_us() else {
-        l.write_str("not set")?;
-        return match sync.map(|i| i.outcome) {
-            Some(SyncOutcome::NoNetwork) => l.write_str(": waiting for the network"),
-            Some(SyncOutcome::Failed) => l.write_str(": no time server answered"),
-            Some(SyncOutcome::Kod) => l.write_str(": the time server refused"),
-            _ => Ok(()),
-        };
-    };
+fn clock(l: &mut Line, t: &WallTime) -> fmt::Result {
+    let Some(us) = t.utc_us() else { return l.write_str("not set") };
     let s = us / 1_000_000;
     let (y, m, d) = civil(s / 86_400);
-    write!(l, "{y}-{m:02}-{d:02} {:02}:{:02} UTC", s / 3600 % 24, s / 60 % 60)?;
-    match t.source {
-        TimeSource::Manual => l.write_str(", set by hand"),
-        TimeSource::Network | TimeSource::NetworkAuth => l.write_str(", from the network"),
-        TimeSource::Rtc | TimeSource::None => Ok(()),
-    }
+    write!(l, "{y}-{m:02}-{d:02} {:02}:{:02} UTC", s / 3600 % 24, s / 60 % 60)
 }
 
 pub fn uptime(l: &mut Line, us: u64) -> fmt::Result {
@@ -116,7 +97,7 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             None => l.write_str(NA),
         },
         2 => match &s.time {
-            Some(t) => clock(l, t, s.sync.as_ref()),
+            Some(t) => clock(l, t),
             None => l.write_str(NA),
         },
         3 => match &s.info {
@@ -188,8 +169,6 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(_) => l.write_str("ok"),
             None => l.write_str(NA),
         },
-        // not a reading: the row that opens the Power screen (#859)
-        POWER_ROW => l.write_str("Restart or power off"),
         _ => Ok(()),
     }
 }
