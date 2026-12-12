@@ -8,9 +8,33 @@ use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
 pub use crate::abi::svc::system::{
-    ClockState, Health, Level, LinkState, Net, PowerOp, Radio, RadioState, TimeInfo, TimeSource, UpdateOp, UpdateState,
-    WifiState, NO_SLOT,
+    ClockState, Health, Level, LinkState, Net, PowerOp, Psk, Radio, RadioState, ScanState, TimeInfo, TimeSource,
+    UpdateOp, UpdateState, WifiAuth, WifiFail, WifiSta, WifiState, WifiStatus, NO_SLOT, WIFI_PSK_MAX, WIFI_PSK_MIN,
+    WIFI_SSID_MAX,
 };
+
+/// One network of a scan (#863): an owned copy, since the reply buffer does not outlive the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WifiNetwork {
+    ssid: [u8; WIFI_SSID_MAX],
+    len: u8,
+    pub rssi: i8,
+    pub channel: u8,
+    pub auth: WifiAuth,
+}
+
+impl WifiNetwork {
+    /// The network name as heard: up to 32 bytes, not necessarily UTF-8, empty for a hidden network.
+    pub fn ssid(&self) -> &[u8] {
+        self.ssid.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+impl core::fmt::Debug for WifiNetwork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "WifiNetwork {{ ssid: {} B, ch {}, rssi {}, {:?} }}", self.len, self.channel, self.rssi, self.auth)
+    }
+}
 
 /// The wall clock (#764). UTC is `None` while the clock is unknown: uptime is never offered in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +243,58 @@ impl<O: Os> System<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// Asks the C6 for a scan (needs SETTINGS_WRITE). The answer is `wifi_status().scan` and `wifi_ap`. EBUSY: the
+    /// previous ask has not gone out; ENODEV: no link to the C6.
+    pub fn wifi_scan(&mut self) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiScan, &mut b)? {
+            Reply::WifiScanAsked => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// The station's and the last scan's state, numbers only; any app may read it.
+    pub fn wifi_status(&mut self) -> Result<WifiStatus> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiStatus, &mut b)? {
+            Reply::Wifi(w) => Ok(w),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// Network `index` of the last scan (needs SETTINGS_WRITE); `None` past the end of the list.
+    pub fn wifi_ap(&mut self, index: u8) -> Result<Option<WifiNetwork>> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiAp { index }, &mut b) {
+            Ok(Reply::WifiAp(a)) => {
+                let mut ssid = [0; WIFI_SSID_MAX];
+                ssid.get_mut(..a.ssid.len()).ok_or(Error::PROTO)?.copy_from_slice(a.ssid);
+                Ok(Some(WifiNetwork { ssid, len: a.ssid.len() as u8, rssi: a.rssi, channel: a.channel, auth: a.auth }))
+            }
+            Ok(_) => Err(Error::PROTO),
+            Err(e) if e.0 == crate::abi::err::ENOENT => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Joins a network (needs SETTINGS_WRITE): the kernel keeps the credentials for the session and sends them again
+    /// at every link-up. An empty `psk` is an open network. EINVAL: the SSID or passphrase is malformed (see
+    /// `abi::svc::system::wifi_creds_ok`). The request buffer is wiped before this returns.
+    pub fn wifi_join(&mut self, ssid: &[u8], psk: &[u8]) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        let r = match self.call(&Request::WifiJoin { ssid, psk: Psk(psk) }, &mut b) {
+            Ok(Reply::WifiJoined) => Ok(()),
+            Ok(_) => Err(Error::PROTO),
+            Err(e) => Err(e),
+        };
+        crate::abi::wipe(&mut b); // the request buffer held the passphrase
+        r
+    }
+    /// Leaves the network and makes the kernel forget its credentials (needs SETTINGS_WRITE).
+    pub fn wifi_leave(&mut self) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::WifiLeave, &mut b)? {
+            Reply::WifiLeft => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// Needs POWER; the service answers before the badge acts.
     pub fn power(&mut self, op: PowerOp) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -365,5 +441,59 @@ mod tests {
     fn clip_never_splits_a_character() {
         assert_eq!(clip("a\u{e9}b", 2), "a");
         assert_eq!(clip("abc", 9), "abc");
+    }
+
+    #[test]
+    fn wifi_calls_scan_list_join_leave() {
+        let os = MockOs::new();
+        let joined: Rc<RefCell<Option<(std::vec::Vec<u8>, std::vec::Vec<u8>)>>> = Rc::default();
+        let j2 = joined.clone();
+        os.serve(id::SYSTEM, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::WifiScan => reply(&h, &Reply::WifiScanAsked, None),
+                Request::WifiStatus => reply(
+                    &h,
+                    &Reply::Wifi(WifiStatus {
+                        sta: WifiSta::Up,
+                        fail: WifiFail::None,
+                        halted: false,
+                        wanted: true,
+                        rssi: -60,
+                        channel: 6,
+                        scan: ScanState::Done,
+                        scan_count: 1,
+                    }),
+                    None,
+                ),
+                Request::WifiAp { index: 0 } => reply(
+                    &h,
+                    &Reply::WifiAp(system::WifiAp { ssid: b"lab", rssi: -50, channel: 6, auth: WifiAuth::Wpa2 }),
+                    None,
+                ),
+                Request::WifiAp { .. } => error(&h, crate::abi::err::ENOENT),
+                Request::WifiJoin { ssid, psk } => {
+                    *j2.borrow_mut() = Some((ssid.to_vec(), psk.0.to_vec()));
+                    reply(&h, &Reply::WifiJoined, None)
+                }
+                Request::WifiLeave => {
+                    *j2.borrow_mut() = None;
+                    reply(&h, &Reply::WifiLeft, None)
+                }
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut s = System::connect(&os).unwrap();
+        assert_eq!(s.wifi_scan(), Ok(()));
+        let st = s.wifi_status().unwrap();
+        assert_eq!((st.sta, st.scan, st.scan_count, st.channel), (WifiSta::Up, ScanState::Done, 1, 6));
+        let ap = s.wifi_ap(0).unwrap().unwrap();
+        assert_eq!((ap.ssid(), ap.rssi, ap.auth), (&b"lab"[..], -50, WifiAuth::Wpa2));
+        assert!(!std::format!("{ap:?}").contains("lab"), "Debug shows the length only");
+        assert_eq!(s.wifi_ap(1), Ok(None));
+        assert_eq!(s.wifi_join(b"lab", b"correct horse"), Ok(()));
+        assert_eq!(*joined.borrow(), Some((b"lab".to_vec(), b"correct horse".to_vec())));
+        assert_eq!(s.wifi_leave(), Ok(()));
+        assert!(joined.borrow().is_none());
     }
 }
