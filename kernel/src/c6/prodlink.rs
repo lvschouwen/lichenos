@@ -174,7 +174,7 @@ fn reason(w: DownWhy) -> &'static str {
 }
 
 /// Runs `f` on the session (the Wi-Fi bench words); None before the link's first pass has set it up.
-#[cfg(feature = "sys-dev")]
+#[cfg(all(feature = "sys-dev", feature = "c6-mgr"))]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     if !NET_SET.load(Relaxed) {

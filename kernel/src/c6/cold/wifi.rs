@@ -168,7 +168,7 @@ pub fn station_mac() -> [u8; 6] {
 
 /// The Wi-Fi bench words (#871): `wifi scan|list|status|join|leave`. Never takes or prints a secret; the lists carry the
 /// neighbours' SSIDs and BSSIDs on purpose, for the person at the bench.
-#[cfg(feature = "sys-dev")]
+#[cfg(all(feature = "sys-dev", feature = "c6-mgr"))]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn word(line: &str) {
     use crate::kreplyln;
