@@ -41,7 +41,8 @@ const SECTOR: u32 = crate::settings::SECTOR;
 /// Key record: magic, seq, key, crc.
 const KEY_REC: usize = 4 + 4 + 32 + 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum Error {
     Flash,
     /// A read-back did not show what was written.
@@ -56,6 +57,21 @@ pub enum Error {
     Full,
     /// SSID not 1..=32 bytes, or passphrase not empty / 8..=63 / 64 hex.
     BadCreds,
+}
+
+impl Error {
+    /// A word for the console (no `Debug`: its vtable would sit in resident data and point into cold code).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Error::Flash => "flash",
+            Error::Verify => "verify",
+            Error::NoKey => "no_key",
+            Error::NoEntropy => "no_entropy",
+            Error::Corrupt => "corrupt",
+            Error::Full => "full",
+            Error::BadCreds => "bad_creds",
+        }
+    }
 }
 
 impl From<FlashError> for Error {

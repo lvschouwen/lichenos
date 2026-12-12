@@ -196,7 +196,7 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*18chacha20poly1305*",
             ".text.*8chacha20[1-9]*",
             ".text.*9poly1305[1-9]*",
-            ".text.*6cipher[1-9]*",
+            ".text.*6cipher6stream7wrapper*",
             ".text.*13universal_hash*",
             ".text.*10UhfBackend*",
             ".text.*13UniversalHash*",

@@ -570,7 +570,7 @@ fn persist_first_join() {
     let r = saved::save(&w.ssid[..usize::from(w.ssid_len)], &w.psk[..usize::from(w.psk_len)]);
     match r {
         Ok(()) => kprintln!("c6 wifi: network saved"),
-        Err(e) => kprintln!("c6 wifi: network not saved ({e:?})"),
+        Err(e) => kprintln!("c6 wifi: network not saved ({})", e.name()),
     }
 }
 
