@@ -20,6 +20,7 @@ pub mod rng;
 pub mod secret;
 pub mod sensor;
 pub mod system;
+pub mod updater;
 
 /// Service ids (the header's `service`, SVC_CONNECT's a0). 0 is never a service.
 pub mod id {

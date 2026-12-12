@@ -4,7 +4,7 @@
 //! Status carries state and numbers only: no address, MAC, SSID or key. The Wi-Fi ops (#863) are the one exception, and
 //! they are for system apps (`SETTINGS_WRITE`, outside the SD ceiling): a scan entry names a neighbour's SSID, and JOIN
 //! carries a passphrase from the app to the kernel, which keeps it in RAM for the session and never logs it.
-use super::{id, payload};
+use super::{id, payload, updater};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
@@ -91,6 +91,13 @@ pub mod op {
     pub const WIFI_FORGET: u16 = 20;
     /// Join a saved network by name (#863); its passphrase never leaves the kernel: needs `cap::SETTINGS_WRITE`.
     pub const WIFI_JOIN_SAVED: u16 = 21;
+    // 14..=21 are the Wi-Fi ops (#863); 22 is left free.
+    /// The P4 slot update's state and the boot record's slots (`svc::updater::Status`, #640): any caller.
+    pub const UPDATER_STATUS: u16 = 23;
+    /// Install a signed P4 update and its C6 pair from three files on the card (`svc::updater::Install`): needs `cap::UPDATE`.
+    pub const UPDATER_INSTALL: u16 = 24;
+    /// End the install that is running (the other slot is left unbootable if anything was erased): needs `cap::UPDATE`.
+    pub const UPDATER_ABORT: u16 = 25;
 }
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
@@ -383,11 +390,17 @@ pub enum Request<'a> {
     WifiSaved { index: u8 },
     WifiForget { ssid: &'a [u8] },
     WifiJoinSaved { ssid: &'a [u8] },
+    UpdaterStatus,
+    UpdaterInstall(updater::Install<'a>),
+    UpdaterAbort,
 }
 
 impl<'a> Request<'a> {
     fn op_of(&self) -> u16 {
         match self {
+            Request::UpdaterStatus => op::UPDATER_STATUS,
+            Request::UpdaterInstall(_) => op::UPDATER_INSTALL,
+            Request::UpdaterAbort => op::UPDATER_ABORT,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -413,6 +426,8 @@ impl<'a> Request<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
+            Request::UpdaterStatus | Request::UpdaterAbort => Ok(()),
+            Request::UpdaterInstall(i) => i.put(w),
             Request::Log { level, text } => {
                 level.put(w)?;
                 w.str(text, LOG_MAX)
@@ -442,6 +457,9 @@ impl<'a> Request<'a> {
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
+            op::UPDATER_STATUS => Request::UpdaterStatus,
+            op::UPDATER_INSTALL => Request::UpdaterInstall(updater::Install::get(r)?),
+            op::UPDATER_ABORT => Request::UpdaterAbort,
             op::LOG => Request::Log { level: Level::get(r)?, text: r.str(LOG_MAX)? },
             op::SYSINFO => Request::SysInfo,
             op::HEALTH => Request::Health,
@@ -504,11 +522,18 @@ pub enum Reply<'a> {
     },
     WifiForgotten,
     WifiJoinedSaved,
+    UpdaterStatus(updater::Status<'a>),
+    /// INSTALL was accepted: the progress is in STATUS.
+    UpdaterAccepted,
+    UpdaterAborted,
 }
 
 impl<'a> Reply<'a> {
     fn op_of(&self) -> u16 {
         match self {
+            Reply::UpdaterStatus(_) => op::UPDATER_STATUS,
+            Reply::UpdaterAccepted => op::UPDATER_INSTALL,
+            Reply::UpdaterAborted => op::UPDATER_ABORT,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -534,6 +559,8 @@ impl<'a> Reply<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
+            Reply::UpdaterAccepted | Reply::UpdaterAborted => Ok(()),
+            Reply::UpdaterStatus(s) => s.put(w),
             Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
             Reply::WifiScanAsked | Reply::WifiJoined | Reply::WifiLeft => Ok(()),
             Reply::WifiForgotten | Reply::WifiJoinedSaved => Ok(()),
@@ -609,6 +636,9 @@ impl<'a> Reply<'a> {
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
+            op::UPDATER_STATUS => Reply::UpdaterStatus(updater::Status::get(r)?),
+            op::UPDATER_INSTALL => Reply::UpdaterAccepted,
+            op::UPDATER_ABORT => Reply::UpdaterAborted,
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
                 build: r.str(LABEL_MAX)?,
@@ -717,6 +747,34 @@ mod tests {
             ]
         );
         assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
+    }
+
+    /// #640: the updater's ops (23..=25) round-trip and are told apart from the rest; the mutating two need `cap::UPDATE`.
+    #[test]
+    fn the_updater_ops_round_trip_and_need_the_update_cap() {
+        let ins = updater::Install { manifest: "/u/m.sig", image: "/u/p4.bin", c6: "/u/c6.bin" };
+        let ops =
+            check_payload!(Request, &[Request::UpdaterStatus, Request::UpdaterInstall(ins), Request::UpdaterAbort]);
+        assert!((op::UPDATER_STATUS..=op::UPDATER_ABORT).all(|o| ops[o as usize]));
+        let st = updater::Status {
+            phase: updater::Phase::Staged,
+            slot: 0,
+            version: 3,
+            running: updater::SlotState::Good,
+            other: updater::SlotState::Trial,
+            preferred: 1,
+            c6_fw: 0xAB,
+            progress: 1000,
+            reason: "",
+        };
+        let ops = check_payload!(Reply, &[Reply::UpdaterStatus(st), Reply::UpdaterAccepted, Reply::UpdaterAborted]);
+        assert!((op::UPDATER_STATUS..=op::UPDATER_ABORT).all(|o| ops[o as usize]));
+        use crate::manifest::{cap, op_needs};
+        assert_eq!(op_needs(id::SYSTEM, op::UPDATER_STATUS), 0);
+        assert_eq!(op_needs(id::SYSTEM, op::UPDATER_INSTALL), cap::UPDATE);
+        assert_eq!(op_needs(id::SYSTEM, op::UPDATER_ABORT), cap::UPDATE);
+        assert_eq!(cap::SD_CEILING & cap::UPDATE, 0, "an SD app can never hold it");
+        assert_eq!(op::UPDATER_STATUS, op::WIFI_JOIN_SAVED + 2, "op 22 stays free");
     }
 
     #[test]
