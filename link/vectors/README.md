@@ -222,7 +222,7 @@ byte its kind, fields little endian, no padding, consumed exactly (bytes left ov
 | 1    | TX             | host to device | seq u16, class u8 (0 mesh, 1 bulk), prio u8 (1 message, 2 path, 3 advert), len u8 (1..=255), frame |
 | 2    | AIRTIME_REQ    | host to device | nothing |
 | 3    | RADIO          | host to device | mode u8 (0 off, 1 receive) |
-| 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued; 1 policy, 2 airtime, 3 busy, 4 off, 5 too long) |
+| 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued; 1 policy, 2 airtime, 3 busy, 4 off, 5 too long, 6 failed) |
 | 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged) |
 | 0x83 | RX             | device to host | rssi i16 dBm, snr_q4 i8, len u8 (1..=255), frame |
 | 0x84 | AIRTIME_STATUS | device to host | state u8 (0 off, 1 ready, 2 fault), region_cap_pm u16, window_s u16, class 0 (used_ms u32, left_ms u32), class 1 (used_ms u32, left_ms u32): 22 bytes with the kind |
@@ -233,6 +233,8 @@ is `busy`, a radio that is off (airplane mode) is `off`. Class 0, ordinary mesh 
 bulk class an OTA transfer would use. The device sends AIRTIME_STATUS on AIRTIME_REQ and after every TX_DONE.
 The device boots and resets into radio mode Off, returns to Off when the session ends or the host is lost, and refuses (and
 counts) every TX while Off; the host asserts its mode in each session. There is no transmit mode.
+A queued frame that is then dropped is reported by a second TX_ACK (off or failed). After a reset the device's airtime
+meter counts the hour's share as used and earns it back by the minute.
 
 Minor-4 compatibility: the HELLO layout is minor 3's; the bump says what channel 3 carries. The P4 and the C6 are
 installed as a pair, so both speak minor 4 (or both an older minor, where channel 3 stays off). Transmit order is unchanged.
