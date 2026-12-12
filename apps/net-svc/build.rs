@@ -10,9 +10,11 @@ const HEAP_MAX: u32 = 45_056 + 65_536;
 fn main() {
     let m = Manifest {
         abi: lichen_abi::ABI_VERSION,
-        caps: 0,
-        // the kernel's frame side (named by no other manifest) and the random service, for the stack's sequence-number seed
-        services: 1 << id::NETLINK | 1 << id::RNG,
+        // TIME_SET: the time sync (#872) sets the network clock; no other image holds it (tools/test_time_set_holders.py)
+        caps: lichen_abi::manifest::cap::TIME_SET,
+        // the kernel's frame side (named by no other manifest), the random service (the stack's sequence-number seed and
+        // the time sync's nonces) and the system service (TIME_GET, TIME_SET, TIME_SYNC)
+        services: 1 << id::NETLINK | 1 << id::RNG | 1 << id::SYSTEM,
         heap_max: HEAP_MAX,
         shm_max: 0,
         handles: 8,

@@ -100,13 +100,14 @@ impl TimeSync {
         Event::Done(Outcome::Failed)
     }
 
-    /// Runs the machine one step. `nonce`: 64 random bits for a request, `None` when there are none. `wall` reads the clock
+    /// Runs the machine one step. `nonce` makes 64 random bits for a request (called once per request, never otherwise),
+    /// `None` when there are none. `wall` reads the clock
     /// (TIME_GET) and is called only when a believable sample has arrived.
     pub fn poll<L: Link>(
         &mut self,
         net: &mut NetStack<'_, L>,
         now_ms: u64,
-        nonce: Option<u64>,
+        nonce: &mut dyn FnMut() -> Option<u64>,
         wall: &mut dyn FnMut() -> Option<Wall>,
     ) -> Option<Event> {
         match self.phase {
@@ -118,7 +119,12 @@ impl TimeSync {
         }
     }
 
-    fn start<L: Link>(&mut self, net: &mut NetStack<'_, L>, now_ms: u64, nonce: Option<u64>) -> Option<Event> {
+    fn start<L: Link>(
+        &mut self,
+        net: &mut NetStack<'_, L>,
+        now_ms: u64,
+        nonce: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Event> {
         let now_us = now_ms * 1000;
         if !self.sched.due(now_us) {
             return None;
@@ -137,7 +143,12 @@ impl TimeSync {
     }
 
     /// Asks the next source of the list, or moves to the fallback lookup when the offered ones are used up, or ends the attempt.
-    fn next_source<L: Link>(&mut self, net: &mut NetStack<'_, L>, now_ms: u64, nonce: Option<u64>) -> Option<Event> {
+    fn next_source<L: Link>(
+        &mut self,
+        net: &mut NetStack<'_, L>,
+        now_ms: u64,
+        nonce: &mut dyn FnMut() -> Option<u64>,
+    ) -> Option<Event> {
         let now_us = now_ms * 1000;
         let n = self.list.len();
         if self.idx < n {
@@ -173,10 +184,10 @@ impl TimeSync {
         &mut self,
         net: &mut NetStack<'_, L>,
         now_ms: u64,
-        nonce: Option<u64>,
+        nonce: &mut dyn FnMut() -> Option<u64>,
         server: IpAddr,
     ) -> Option<Event> {
-        let Some(n) = nonce else { return Some(self.fail(now_ms * 1000)) };
+        let Some(n) = nonce() else { return Some(self.fail(now_ms * 1000)) };
         let fam = if server.is_ipv6() { Family::V6 } else { Family::V4 };
         let sent = net.udp_open(SERVICE_OWNER, fam).and_then(|s| {
             net.udp_send_to(SERVICE_OWNER, s, server, sntp::PORT, &sntp::request(n)).inspect_err(|_| {
@@ -192,7 +203,7 @@ impl TimeSync {
             // this source cannot be reached from here (no route for its family, a full table): the next one
             Err(_) => {
                 self.idx += 1;
-                self.next_source(net, now_ms, Some(n))
+                self.next_source(net, now_ms, nonce)
             }
         }
     }
@@ -201,7 +212,7 @@ impl TimeSync {
         &mut self,
         net: &mut NetStack<'_, L>,
         now_ms: u64,
-        nonce: Option<u64>,
+        nonce: &mut dyn FnMut() -> Option<u64>,
         id: DnsId,
         deadline_ms: u64,
     ) -> Option<Event> {
@@ -226,7 +237,7 @@ impl TimeSync {
         &mut self,
         net: &mut NetStack<'_, L>,
         now_ms: u64,
-        nonce: Option<u64>,
+        nonce: &mut dyn FnMut() -> Option<u64>,
         wall: &mut dyn FnMut() -> Option<Wall>,
         (sock, server, n, t1_us, deadline_ms): (Sock, IpAddr, u64, u64, u64),
     ) -> Option<Event> {

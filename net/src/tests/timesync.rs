@@ -26,7 +26,7 @@ fn drive(l: &mut Lab, ts: &mut TimeSync, ms: u64, nonce: Option<u64>, wall: Wall
     for _ in 0..ms / 5 {
         l.run(5);
         let now = l.now;
-        if let Some(e) = ts.poll(&mut l.net, now, nonce, &mut || Some(wall)) {
+        if let Some(e) = ts.poll(&mut l.net, now, &mut || nonce, &mut || Some(wall)) {
             ev.push(e);
             // the process answers a Set at once, as a successful TIME_SET
         }

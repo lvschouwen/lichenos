@@ -18,10 +18,15 @@
 
 use abi::kobj::{recv, IpcDesc};
 use abi::msg::{self, Header, MSG_MAX};
+use abi::svc::system::{self, ClockState, SyncOutcome, TimeSource};
 use abi::svc::{id, rng};
 use core::cell::Cell;
 use lichen_abi as abi;
-use lichen_net::{empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, Transport, V4Mode};
+use lichen_net::sntp::schedule::Outcome;
+use lichen_net::sntp::Wall;
+use lichen_net::{
+    empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, SyncEvent, TimeSync, Transport, V4Mode,
+};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
@@ -137,6 +142,60 @@ fn seed() -> u64 {
     abi::time_mono().unwrap_or(1) ^ 0x9E37_79B9_7F4A_7C15
 }
 
+/// Eight random bytes from the random service for one SNTP request's nonce; `None` when it does not answer (nothing is sent then).
+fn random_u64(w: &Wire) -> Option<u64> {
+    let mut req = [0u8; MSG_MAX];
+    let n = msg::encode(&rng::Request::Bytes { len: 8 }, 1, &mut req).ok()?;
+    let mut b = [0u8; MSG_MAX];
+    let got = w.call(&req[..n], &mut b, 500_000).ok()?;
+    let r = match b.get(..got).and_then(|m| msg::decode::<rng::Reply>(m).ok()) {
+        Some((_, Ok(rng::Reply::Bytes { data }))) => <[u8; 8]>::try_from(data).ok().map(u64::from_le_bytes),
+        _ => None,
+    };
+    abi::wipe(&mut b);
+    r
+}
+
+/// One request to the system service; its reply is decoded by `f` while the buffer lives.
+fn system_call<T>(w: &Wire, r: &system::Request, f: impl FnOnce(system::Reply) -> Option<T>) -> Option<T> {
+    let mut req = [0u8; MSG_MAX];
+    let n = msg::encode(r, 1, &mut req).ok()?;
+    let mut b = [0u8; MSG_MAX];
+    let got = w.call(&req[..n], &mut b, 500_000).ok()?;
+    match b.get(..got).and_then(|m| msg::decode::<system::Reply>(m).ok()) {
+        Some((_, Ok(rep))) => f(rep),
+        _ => None,
+    }
+}
+
+/// The clock as the system service reads it.
+fn wall(w: &Wire) -> Option<Wall> {
+    system_call(w, &system::Request::TimeGet, |r| match r {
+        system::Reply::Time(t) => {
+            Some(Wall { known: t.state != ClockState::Unknown, utc_us: t.utc_us, uncertainty_us: t.uncertainty_us })
+        }
+        _ => None,
+    })
+}
+
+fn set_clock(w: &Wire, utc_us: u64, uncertainty_us: u64) -> bool {
+    let r = system::Request::TimeSet { utc_us, source: TimeSource::Network, uncertainty_us };
+    system_call(w, &r, |r| matches!(r, system::Reply::TimeSet(_)).then_some(())).is_some()
+}
+
+/// Tells the system service how an attempt ended, for Status.
+fn report(w: &Wire, o: Outcome) {
+    let report = match o {
+        Outcome::None => return,
+        Outcome::Set => SyncOutcome::Set,
+        Outcome::Kept => SyncOutcome::Kept,
+        Outcome::NoNetwork => SyncOutcome::NoNetwork,
+        Outcome::Failed => SyncOutcome::Failed,
+        Outcome::Kod => SyncOutcome::Kod,
+    };
+    let _ = system_call(w, &system::Request::TimeSync { report }, |_| Some(()));
+}
+
 fn align_up(n: usize, to: usize) -> usize {
     n.div_ceil(to) * to
 }
@@ -216,6 +275,9 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         &mut *p
     };
     let mut server = Server::new(QUOTA);
+    if TimeSync::register(net).is_err() {
+        abi::write("net-svc: no time sync slot\n");
+    }
     abi::write("net-svc: stack up\n");
     serve_forever(net, &mut server, recv_handle)
 }
@@ -231,9 +293,14 @@ fn idle_until_poll(recv_handle: usize, _stack: Option<()>) {
 
 fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, recv_handle: usize) -> ! {
     let mut buf = [0u8; MSG_MAX];
+    let (rng_wire, sys_wire) = (Wire::new(id::RNG), Wire::new(id::SYSTEM));
+    let mut sync = TimeSync::new();
     loop {
         net.dev_link().refresh();
         net.poll(now_ms());
+        if let Some(ev) = sync.poll(net, now_ms(), &mut || random_u64(&rng_wire), &mut || wall(&sys_wire)) {
+            apply(&mut sync, &sys_wire, ev);
+        }
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) != 0 {
             continue;
@@ -264,6 +331,22 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
         // no payload outlives its answer
         abi::wipe(&mut out);
         abi::wipe(&mut buf);
+    }
+}
+
+/// What the time sync decided: set the clock (the outcome is then reported as a success only if the call worked) or just
+/// report how the attempt ended.
+fn apply(sync: &mut TimeSync, sys: &Wire, ev: SyncEvent) {
+    match ev {
+        SyncEvent::Set { utc_us, uncertainty_us } => {
+            if set_clock(sys, utc_us, uncertainty_us) {
+                report(sys, Outcome::Set);
+                abi::write("net-svc: clock set from the network\n");
+            } else if let SyncEvent::Done(o) = sync.failed_to_set(now_ms()) {
+                report(sys, o);
+            }
+        }
+        SyncEvent::Done(o) => report(sys, o),
     }
 }
 
