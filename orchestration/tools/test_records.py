@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for lane.py, review.py and recover.py against temp dirs and temp git repos with worktrees."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,7 @@ class Base(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.commit("base", "a.txt")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
-        self.env = {"LICHEN_ORCH_DIR": self.orch, "LICHEN_BENCH_DIR": self.bench,
+        self.env = {"LICHEN_ORCH_DIR": self.orch, "LICHEN_BENCH_DIR": self.bench, "LICHEN_LOCK_DIR": self.orch,
                     "PATH": "/usr/bin:/bin"}
 
     def git(self, *a, cwd=None):
@@ -329,8 +330,10 @@ class Recover(Base):
         self.lane(8, slot=wt, branch="feat/8-x", checkpoint=wip, status="wip-checkpoint", next="n")
         self.review("add", "8", "rev-8", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         before = self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")
+        # the BUILDS (live) section reads this host's processes and their ages (#887): live by design, never compared
+        live = re.compile(r"== BUILDS \(live\) ==.*?(?=\n== |\Z)", re.S)
         a, b = self.recover(), self.recover()
-        self.assertEqual(a, b)
+        self.assertEqual(live.sub("", a), live.sub("", b))
         self.assertEqual(before, (self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")))
         self.assertTrue(a.rstrip().splitlines()[-1].startswith(("1. ", "2. ", "3. ", "4. ")))
 
