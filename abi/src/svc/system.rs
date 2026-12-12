@@ -91,7 +91,10 @@ pub mod op {
     pub const WIFI_FORGET: u16 = 20;
     /// Join a saved network by name (#863); its passphrase never leaves the kernel: needs `cap::SETTINGS_WRITE`.
     pub const WIFI_JOIN_SAVED: u16 = 21;
-    // 14..=21 are the Wi-Fi ops (#863); 22 is left free.
+    // 14..=21 are the Wi-Fi ops (#863).
+    /// How the last time-sync attempt ended (#872): any caller reads it; a caller holding `cap::TIME_SET` (the sync process)
+    /// reports one with the same op.
+    pub const TIME_SYNC: u16 = 22;
     /// The P4 slot update's state and the boot record's slots (`svc::updater::Status`, #640): any caller.
     pub const UPDATER_STATUS: u16 = 23;
     /// Install a signed P4 update and its C6 pair from three files on the card (`svc::updater::Install`): needs `cap::UPDATE`.
@@ -214,6 +217,30 @@ wire_enum! {
         Network = 3,
         NetworkAuth = 4,
     }
+}
+
+wire_enum! {
+    /// How the last time-sync attempt ended (#872); the sync process reports it, Status shows it.
+    pub enum SyncOutcome {
+        /// Nothing tried yet (or, as a request, a plain read).
+        None = 0,
+        Set = 1,
+        /// The clock already agreed, or a second opinion is awaited.
+        Kept = 2,
+        /// No address on the network yet.
+        NoNetwork = 3,
+        /// No server answered believably.
+        Failed = 4,
+        /// A server told us to stop.
+        Kod = 5,
+    }
+}
+
+/// Wire: outcome u8, age_s u32 (seconds since that attempt ended, `u32::MAX` when none was reported yet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncInfo {
+    pub outcome: SyncOutcome,
+    pub age_s: u32,
 }
 
 /// Wire: state u8, source u8, utc_us u64 (microseconds since the Unix epoch, 0 when unknown), uncertainty_us u64
@@ -369,27 +396,58 @@ pub struct Radio {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
-    Log { level: Level, text: &'a str },
+    Log {
+        level: Level,
+        text: &'a str,
+    },
     SysInfo,
     Health,
-    SettingGet { key: &'a str },
-    SettingSet { key: &'a str, value: &'a [u8] },
-    Power { op: PowerOp },
+    SettingGet {
+        key: &'a str,
+    },
+    SettingSet {
+        key: &'a str,
+        value: &'a [u8],
+    },
+    Power {
+        op: PowerOp,
+    },
     UpdateStatus,
-    Update { op: UpdateOp },
+    Update {
+        op: UpdateOp,
+    },
     C6Status,
     NetStatus,
     RadioStatus,
     TimeGet,
-    TimeSet { utc_us: u64, source: TimeSource, uncertainty_us: u64 },
+    TimeSet {
+        utc_us: u64,
+        source: TimeSource,
+        uncertainty_us: u64,
+    },
+    /// `report` is `SyncOutcome::None` for a plain read; anything else is a report and needs `cap::TIME_SET`.
+    TimeSync {
+        report: SyncOutcome,
+    },
     WifiScan,
     WifiStatus,
-    WifiAp { index: u8 },
-    WifiJoin { ssid: &'a [u8], psk: Psk<'a> },
+    WifiAp {
+        index: u8,
+    },
+    WifiJoin {
+        ssid: &'a [u8],
+        psk: Psk<'a>,
+    },
     WifiLeave,
-    WifiSaved { index: u8 },
-    WifiForget { ssid: &'a [u8] },
-    WifiJoinSaved { ssid: &'a [u8] },
+    WifiSaved {
+        index: u8,
+    },
+    WifiForget {
+        ssid: &'a [u8],
+    },
+    WifiJoinSaved {
+        ssid: &'a [u8],
+    },
     UpdaterStatus,
     UpdaterInstall(updater::Install<'a>),
     UpdaterAbort,
@@ -414,6 +472,7 @@ impl<'a> Request<'a> {
             Request::RadioStatus => op::RADIO_STATUS,
             Request::TimeGet => op::TIME_GET,
             Request::TimeSet { .. } => op::TIME_SET,
+            Request::TimeSync { .. } => op::TIME_SYNC,
             Request::WifiScan => op::WIFI_SCAN,
             Request::WifiStatus => op::WIFI_STATUS,
             Request::WifiAp { .. } => op::WIFI_AP,
@@ -448,6 +507,7 @@ impl<'a> Request<'a> {
                 w.bytes(ssid, WIFI_SSID_MAX)?;
                 w.bytes(psk.0, WIFI_PSK_MAX)
             }
+            Request::TimeSync { report } => report.put(w),
             Request::TimeSet { utc_us, source, uncertainty_us } => {
                 w.u64(utc_us)?;
                 source.put(w)?;
@@ -472,6 +532,7 @@ impl<'a> Request<'a> {
             op::NET_STATUS => Request::NetStatus,
             op::RADIO_STATUS => Request::RadioStatus,
             op::TIME_GET => Request::TimeGet,
+            op::TIME_SYNC => Request::TimeSync { report: SyncOutcome::get(r)? },
             op::TIME_SET => {
                 Request::TimeSet { utc_us: r.u64()?, source: TimeSource::get(r)?, uncertainty_us: r.u64()? }
             }
@@ -508,6 +569,7 @@ pub enum Reply<'a> {
     /// TIME_GET's reading, and TIME_SET's reading after the correction.
     Time(TimeInfo),
     TimeSet(TimeInfo),
+    TimeSync(SyncInfo),
     /// WIFI_SCAN was taken: the answer is `WifiStatus::scan` and WIFI_AP.
     WifiScanAsked,
     Wifi(WifiStatus),
@@ -547,6 +609,7 @@ impl<'a> Reply<'a> {
             Reply::Radio(_) => op::RADIO_STATUS,
             Reply::Time(_) => op::TIME_GET,
             Reply::TimeSet(_) => op::TIME_SET,
+            Reply::TimeSync(_) => op::TIME_SYNC,
             Reply::WifiScanAsked => op::WIFI_SCAN,
             Reply::Wifi(_) => op::WIFI_STATUS,
             Reply::WifiAp(_) => op::WIFI_AP,
@@ -626,6 +689,10 @@ impl<'a> Reply<'a> {
                 w.u32(r.freq_khz)?;
                 w.bool(r.airplane)
             }
+            Reply::TimeSync(i) => {
+                i.outcome.put(w)?;
+                w.u32(i.age_s)
+            }
             Reply::Time(t) | Reply::TimeSet(t) => {
                 t.state.put(w)?;
                 t.source.put(w)?;
@@ -676,6 +743,7 @@ impl<'a> Reply<'a> {
             }
             op::TIME_GET => Reply::Time(get_time(r)?),
             op::TIME_SET => Reply::TimeSet(get_time(r)?),
+            op::TIME_SYNC => Reply::TimeSync(SyncInfo { outcome: SyncOutcome::get(r)?, age_s: r.u32()? }),
             op::WIFI_SCAN => Reply::WifiScanAsked,
             op::WIFI_STATUS => Reply::Wifi(WifiStatus {
                 sta: WifiSta::get(r)?,
@@ -736,6 +804,8 @@ mod tests {
                     source: TimeSource::Manual,
                     uncertainty_us: 1_000_000,
                 },
+                Request::TimeSync { report: SyncOutcome::None },
+                Request::TimeSync { report: SyncOutcome::Failed },
                 Request::WifiScan,
                 Request::WifiStatus,
                 Request::WifiAp { index: 7 },
@@ -746,7 +816,7 @@ mod tests {
                 Request::WifiJoinSaved { ssid: b"lab" },
             ]
         );
-        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::TIME_SYNC).all(|o| ops[o as usize]));
     }
 
     /// #640: the updater's ops (23..=25) round-trip and are told apart from the rest; the mutating two need `cap::UPDATE`.
@@ -821,6 +891,8 @@ mod tests {
                     utc_us: 0,
                     uncertainty_us: u64::MAX,
                 }),
+                Reply::TimeSync(SyncInfo { outcome: SyncOutcome::Set, age_s: 90 }),
+                Reply::TimeSync(SyncInfo { outcome: SyncOutcome::None, age_s: u32::MAX }),
                 Reply::WifiScanAsked,
                 Reply::Wifi(WifiStatus {
                     sta: WifiSta::Retry,
@@ -841,7 +913,7 @@ mod tests {
                 Reply::WifiJoinedSaved,
             ]
         );
-        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::TIME_SYNC).all(|o| ops[o as usize]));
     }
 
     #[test]

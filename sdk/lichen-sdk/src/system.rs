@@ -8,9 +8,9 @@ use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
 pub use crate::abi::svc::system::{
-    ClockState, Health, Level, LinkState, Net, PowerOp, Psk, Radio, RadioState, ScanState, TimeInfo, TimeSource,
-    UpdateOp, UpdateState, WifiAuth, WifiFail, WifiSta, WifiState, WifiStatus, NO_SLOT, WIFI_PSK_MAX, WIFI_PSK_MIN,
-    WIFI_SSID_MAX,
+    ClockState, Health, Level, LinkState, Net, PowerOp, Psk, Radio, RadioState, ScanState, SyncInfo, SyncOutcome,
+    TimeInfo, TimeSource, UpdateOp, UpdateState, WifiAuth, WifiFail, WifiSta, WifiState, WifiStatus, NO_SLOT,
+    WIFI_PSK_MAX, WIFI_PSK_MIN, WIFI_SSID_MAX,
 };
 
 /// One network of a scan (#863): an owned copy, since the reply buffer does not outlive the call.
@@ -79,6 +79,10 @@ pub struct WallTime {
 }
 
 impl WallTime {
+    /// A reading from the wire form (for fakes in an app's own tests; the service's answer is the real source).
+    pub fn from_info(i: TimeInfo) -> Self {
+        Self::new(i)
+    }
     fn new(i: TimeInfo) -> Self {
         WallTime { state: i.state, source: i.source, utc_us: i.utc_us, uncertainty_us: i.uncertainty_us }
     }
@@ -358,6 +362,21 @@ impl<O: Os> System<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// How the last time-sync attempt ended and how long ago (any app may read it).
+    pub fn time_sync(&mut self) -> Result<SyncInfo> {
+        self.sync_call(SyncOutcome::None)
+    }
+    /// The sync process says how its attempt ended (needs TIME_SET; EPERM otherwise). `SyncOutcome::None` is a plain read.
+    pub fn report_time_sync(&mut self, outcome: SyncOutcome) -> Result<SyncInfo> {
+        self.sync_call(outcome)
+    }
+    fn sync_call(&mut self, report: SyncOutcome) -> Result<SyncInfo> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::TimeSync { report }, &mut b)? {
+            Reply::TimeSync(i) => Ok(i),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// Needs POWER; the service answers before the badge acts.
     pub fn power(&mut self, op: PowerOp) -> Result<()> {
         let mut b = [0; MSG_MAX];
@@ -544,6 +563,14 @@ mod tests {
                     *j2.borrow_mut() = None;
                     reply(&h, &Reply::WifiLeft, None)
                 }
+                Request::TimeSync { report } => reply(
+                    &h,
+                    &Reply::TimeSync(SyncInfo {
+                        outcome: report,
+                        age_s: if report == SyncOutcome::None { u32::MAX } else { 0 },
+                    }),
+                    None,
+                ),
                 Request::WifiSaved { index: 0 } => reply(&h, &Reply::WifiSaved { ssid: b"lab", active: true }, None),
                 Request::WifiSaved { .. } => error(&h, crate::abi::err::ENOENT),
                 Request::WifiForget { ssid: b"lab" } => reply(&h, &Reply::WifiForgotten, None),
@@ -567,6 +594,8 @@ mod tests {
         assert_eq!(*joined.borrow(), Some((b"lab".to_vec(), b"correct horse".to_vec())));
         assert_eq!(s.wifi_leave(), Ok(()));
         assert!(joined.borrow().is_none());
+        assert_eq!(s.time_sync().unwrap().outcome, SyncOutcome::None);
+        assert_eq!(s.report_time_sync(SyncOutcome::Failed).unwrap().outcome, SyncOutcome::Failed);
         let saved = s.wifi_saved(0).unwrap().unwrap();
         assert_eq!((saved.ssid(), saved.active), (&b"lab"[..], true));
         assert_eq!(s.wifi_saved(1), Ok(None));

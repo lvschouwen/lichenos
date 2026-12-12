@@ -125,7 +125,7 @@ fn the_sdk_platform_reads_what_answers_and_shows_the_rest_unavailable() {
     assert_eq!(find(&t, "CPU"), "360 MHz");
     assert_eq!(find(&t, "PSRAM free"), "20 of 32 MiB");
     assert_eq!(find(&t, "Boot slot"), "B, on trial");
-    assert_eq!(find(&t, "Clock"), "2026-12-11 14:03 UTC");
+    assert_eq!(find(&t, "Clock"), "2026-12-11 14:03 UTC, set by hand");
     assert_eq!(find(&t, "Temperature"), "42.5 C");
     assert_eq!(find(&t, "Battery"), "50% (3750 mV)");
     assert_eq!(find(&t, "C6 radio chip"), "up, c6-1, 2 resets");
@@ -219,4 +219,33 @@ fn uptime_wording() {
     let mut l = lichen_home::home::Line::new();
     rows::uptime(&mut l, 90_000 * 1_000_000).unwrap();
     assert_eq!(l.as_str(), "1 d 1 h 0 min");
+}
+
+#[test]
+fn an_unset_clock_says_what_the_time_sync_is_waiting_for() {
+    use lichen_sdk::abi::svc::system::{ClockState, SyncInfo, SyncOutcome, TimeInfo, TimeSource};
+    use lichen_sdk::system::WallTime;
+    let unset = WallTime::from_info(TimeInfo {
+        state: ClockState::Unknown,
+        source: TimeSource::None,
+        utc_us: 0,
+        uncertainty_us: u64::MAX,
+    });
+    for (o, words) in [
+        (SyncOutcome::None, "not set"),
+        (SyncOutcome::NoNetwork, "not set: waiting for the network"),
+        (SyncOutcome::Failed, "not set: no time server answered"),
+        (SyncOutcome::Kod, "not set: the time server refused"),
+    ] {
+        let snap = Snapshot { time: Some(unset), sync: Some(SyncInfo { outcome: o, age_s: 3 }), ..Snapshot::default() };
+        assert_eq!(find(&text(&snap), "Clock"), words);
+    }
+    let set = WallTime::from_info(TimeInfo {
+        state: ClockState::Estimated,
+        source: TimeSource::Network,
+        utc_us: 1_800_000_000_000_000,
+        uncertainty_us: 40_000,
+    });
+    let snap = Snapshot { time: Some(set), ..Snapshot::default() };
+    assert!(find(&text(&snap), "Clock").ends_with("UTC, from the network"));
 }

@@ -23,8 +23,8 @@ use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::system::{
-    wifi_creds_ok, Health, Level, Net, PowerOp, Reply, Request, SysInfo, TimeInfo, TimeSource, WifiAp, WifiAuth,
-    WifiStatus, C6, VALUE_MAX, WIFI_SSID_MAX,
+    wifi_creds_ok, Health, Level, Net, PowerOp, Reply, Request, SyncInfo, SyncOutcome, SysInfo, TimeInfo, TimeSource,
+    WifiAp, WifiAuth, WifiStatus, C6, VALUE_MAX, WIFI_SSID_MAX,
 };
 use lichen_abi::wipe;
 use lichen_abi::wire::WireError;
@@ -142,6 +142,8 @@ pub struct SystemSvc<H: Host> {
     sets: Limiter,
     /// The wall clock (#764): unknown until a TIME_SET.
     clock: Clock,
+    /// How the sync process says its last attempt ended (#872), and when (monotonic µs).
+    sync: Option<(SyncOutcome, u64)>,
 }
 
 impl<H: Host> SystemSvc<H> {
@@ -152,6 +154,7 @@ impl<H: Host> SystemSvc<H> {
             limit: Limiter::new(logsafe::BUDGET, logsafe::WINDOW_MS),
             sets: Limiter::new(SET_BUDGET, SET_WINDOW_MS),
             clock: Clock::new(),
+            sync: None,
         }
     }
 
@@ -257,6 +260,19 @@ impl<H: Host> SystemSvc<H> {
                 Reply::PowerAccepted
             }
             Request::TimeGet => Reply::Time(self.clock.read(self.host.mono_us())),
+            Request::TimeSync { report } => {
+                let now = self.host.mono_us();
+                if report != SyncOutcome::None {
+                    self.sync = Some((report, now));
+                }
+                Reply::TimeSync(match self.sync {
+                    None => SyncInfo { outcome: SyncOutcome::None, age_s: u32::MAX },
+                    Some((outcome, at)) => SyncInfo {
+                        outcome,
+                        age_s: (now.saturating_sub(at) / 1_000_000).min(u64::from(u32::MAX - 1)) as u32,
+                    },
+                })
+            }
             Request::TimeSet { utc_us, source, uncertainty_us } => {
                 Reply::TimeSet(self.time_set(utc_us, source, uncertainty_us)?)
             }
@@ -390,6 +406,12 @@ impl<H: Host> SystemSvc<H> {
                 Request::SettingGet { key } | Request::SettingSet { key, .. } => Some(key),
                 _ => None,
             };
+            // a report needs TIME_SET (the sync process); reading the outcome needs nothing
+            if matches!(req, Request::TimeSync { report } if report != SyncOutcome::None)
+                && c.caps & lichen_abi::manifest::cap::TIME_SET == 0
+            {
+                return SvcOut::Fail(err::EPERM);
+            }
             if let Err(e) = manifest::permits(c.caps, id::SYSTEM, h.op, key) {
                 return SvcOut::Fail(e);
             }

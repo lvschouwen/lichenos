@@ -1,6 +1,6 @@
 //! What Status reads, as one seam: a snapshot where every part is `None` when its service did not answer.
 use lichen_sdk::fs::Fs;
-use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, System, UpdateStatus, WallTime};
+use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, SyncInfo, System, UpdateStatus, WallTime};
 use lichen_sdk::updater::UpdaterStatus;
 use lichen_sdk::Os;
 
@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub updater: Option<UpdaterStatus>,
     pub storage: Option<Storage>,
     pub time: Option<WallTime>,
+    /// How the time-sync process's last attempt ended (#872).
+    pub sync: Option<SyncInfo>,
 }
 
 pub trait Platform {
@@ -59,6 +61,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
             s.update = sys.update_status().ok();
             s.updater = sys.updater_status().ok();
             s.time = sys.time().ok();
+            s.sync = sys.time_sync().ok();
         }
         s.storage = self.fs.as_mut().and_then(|f| f.card().ok()).map(|c| match c {
             c if !c.present => Storage::Missing,
