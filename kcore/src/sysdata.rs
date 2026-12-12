@@ -8,7 +8,9 @@
 //! | 0..2    | `C6_INSTALL`   | the C6 install record (#734, `c6mgr::record`, version 3: the stage)     |
 //! | 2..4    | `SETTINGS`     | the settings log (#757, `settings`)                                        |
 //! | 4..6    | `CRASH_LOG`    | the crash record, should it move to flash; closed (today LP_STORE, `crash`) |
-//! | 6..16   | free           | closed until an issue gives them an owner                                  |
+//! | 6..8    | `WIFI_KEY`     | the device key for the saved Wi-Fi networks (#863, `wifistore`)            |
+//! | 8..10   | `WIFI_NETS`    | the saved Wi-Fi networks, sealed with that key (#863, `wifistore`)         |
+//! | 10..16  | free           | closed until an issue gives them an owner                                  |
 //!
 //! Offsets are relative to the partition; the layout's offset is the platform's (boot-core `layout::SYSDATA`).
 use crate::nor::SECTOR as SECTOR_BYTES;
@@ -48,9 +50,11 @@ impl Place {
 pub const C6_INSTALL: Place = Place { first: 0, count: 2, writable: true };
 pub const SETTINGS: Place = Place { first: 2, count: 2, writable: true };
 pub const CRASH_LOG: Place = Place { first: 4, count: 2, writable: false };
+pub const WIFI_KEY: Place = Place { first: 6, count: 2, writable: true };
+pub const WIFI_NETS: Place = Place { first: 8, count: 2, writable: true };
 
 /// Every owned place, in sector order.
-pub const MAP: [Place; 3] = [C6_INSTALL, SETTINGS, CRASH_LOG];
+pub const MAP: [Place; 5] = [C6_INSTALL, SETTINGS, CRASH_LOG, WIFI_KEY, WIFI_NETS];
 
 /// Whether the kernel may erase or program `[offset, offset + len)` of sysdata (partition-relative): it must lie
 /// inside one writable place. A range across two places is refused even when both are writable. Inlined: the flash
@@ -91,16 +95,21 @@ mod tests {
         assert!(write_allowed(0, SECTOR) && write_allowed(SECTOR, SECTOR), "install record A/B");
         assert!(write_allowed(2 * SECTOR, 2 * SECTOR), "settings A/B");
         assert!(write_allowed(4 * SECTOR - 1, 1));
+        assert!(
+            write_allowed(6 * SECTOR, 2 * SECTOR) && write_allowed(8 * SECTOR, 2 * SECTOR),
+            "wifi key and networks"
+        );
         for (o, l) in [
-            (SECTOR, 2 * SECTOR),   // install B into settings A
-            (4 * SECTOR, 1),        // crash log: closed
-            (5 * SECTOR, SECTOR),   // crash log B
-            (6 * SECTOR, SECTOR),   // free
-            (15 * SECTOR, SECTOR),  // the last sector
-            (16 * SECTOR, 1),       // past the partition
-            (0, 0),                 // empty
-            (u32::MAX, 2),          // wraps
-            (2 * SECTOR, u32::MAX), // wraps
+            (SECTOR, 2 * SECTOR),     // install B into settings A
+            (4 * SECTOR, 1),          // crash log: closed
+            (5 * SECTOR, SECTOR),     // crash log B
+            (7 * SECTOR, 2 * SECTOR), // wifi key B into wifi networks A
+            (10 * SECTOR, SECTOR),    // free
+            (15 * SECTOR, SECTOR),    // the last sector
+            (16 * SECTOR, 1),         // past the partition
+            (0, 0),                   // empty
+            (u32::MAX, 2),            // wraps
+            (2 * SECTOR, u32::MAX),   // wraps
         ] {
             assert!(!write_allowed(o, l), "{o:#x}+{l:#x}");
         }

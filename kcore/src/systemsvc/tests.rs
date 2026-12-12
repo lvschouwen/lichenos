@@ -58,6 +58,7 @@ struct WifiModel {
     busy: bool,
     aps: Vec<(Vec<u8>, i8, u8, WifiAuth)>,
     joined: Option<(Vec<u8>, Vec<u8>)>,
+    saved: Vec<(Vec<u8>, bool)>,
 }
 
 impl<'a> Host for TestHost<'a> {
@@ -123,6 +124,25 @@ impl<'a> Host for TestHost<'a> {
     }
     fn wifi_join(&mut self, ssid: &[u8], psk: &[u8]) -> Result<(), isize> {
         self.wifi.as_mut().ok_or(err::ENOTSUP)?.joined = Some((ssid.to_vec(), psk.to_vec()));
+        Ok(())
+    }
+    fn wifi_saved(&mut self, index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<(u8, bool)>, isize> {
+        let w = self.wifi.as_ref().ok_or(err::ENOTSUP)?;
+        Ok(w.saved.get(usize::from(index)).map(|(n, a)| {
+            ssid[..n.len()].copy_from_slice(n);
+            (n.len() as u8, *a)
+        }))
+    }
+    fn wifi_forget(&mut self, ssid: &[u8]) -> Result<(), isize> {
+        let w = self.wifi.as_mut().ok_or(err::ENOTSUP)?;
+        let at = w.saved.iter().position(|(n, _)| n == ssid).ok_or(err::ENOENT)?;
+        w.saved.remove(at);
+        Ok(())
+    }
+    fn wifi_join_saved(&mut self, ssid: &[u8]) -> Result<(), isize> {
+        let w = self.wifi.as_mut().ok_or(err::ENOTSUP)?;
+        w.saved.iter().find(|(n, _)| n == ssid).ok_or(err::ENOENT)?;
+        w.joined = Some((ssid.to_vec(), Vec::new()));
         Ok(())
     }
     fn wifi_leave(&mut self) -> Result<(), isize> {
@@ -546,4 +566,30 @@ fn a_join_leaves_no_passphrase_in_the_message_buffer() {
     let n = encode(&Request::WifiJoin { ssid: b"", psk: Psk(psk) }, 9, &mut buf).unwrap();
     let _ = s.call(id::SYSTEM, &conn(CORE), &mut buf, n, Moved::NONE, false);
     assert!(!buf.windows(psk.len()).any(|w| w == psk));
+}
+
+#[test]
+fn saved_networks_list_forget_and_join_by_name_and_need_settings_write() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    assert_eq!(call(&mut s, CORE, Request::WifiSaved { index: 0 }, |_| {}), Err(err::ENOTSUP));
+    s.host().wifi =
+        Some(WifiModel { saved: vec![(b"lab".to_vec(), true), (b"cafe".to_vec(), false)], ..WifiModel::default() });
+    call(&mut s, CORE, Request::WifiSaved { index: 1 }, |r| {
+        assert_eq!(r, Reply::WifiSaved { ssid: b"cafe", active: false })
+    })
+    .unwrap();
+    assert_eq!(call(&mut s, CORE, Request::WifiSaved { index: 2 }, |_| {}), Err(err::ENOENT));
+    call(&mut s, CORE, Request::WifiJoinSaved { ssid: b"cafe" }, |r| assert_eq!(r, Reply::WifiJoinedSaved)).unwrap();
+    assert_eq!(s.host().wifi.as_ref().unwrap().joined.as_ref().map(|j| j.0.clone()), Some(b"cafe".to_vec()));
+    assert_eq!(call(&mut s, CORE, Request::WifiJoinSaved { ssid: b"nope" }, |_| {}), Err(err::ENOENT));
+    call(&mut s, CORE, Request::WifiForget { ssid: b"lab" }, |r| assert_eq!(r, Reply::WifiForgotten)).unwrap();
+    assert_eq!(call(&mut s, CORE, Request::WifiForget { ssid: b"lab" }, |_| {}), Err(err::ENOENT));
+    for r in [
+        Request::WifiSaved { index: 0 },
+        Request::WifiForget { ssid: b"cafe" },
+        Request::WifiJoinSaved { ssid: b"cafe" },
+    ] {
+        assert_eq!(call(&mut s, SD, r, |_| {}), Err(err::EPERM), "{r:?}");
+    }
 }

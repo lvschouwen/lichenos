@@ -120,7 +120,10 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
             svc::system::op::WIFI_SCAN
             | svc::system::op::WIFI_AP
             | svc::system::op::WIFI_JOIN
-            | svc::system::op::WIFI_LEAVE,
+            | svc::system::op::WIFI_LEAVE
+            | svc::system::op::WIFI_SAVED
+            | svc::system::op::WIFI_FORGET
+            | svc::system::op::WIFI_JOIN_SAVED,
         ) => cap::SETTINGS_WRITE,
         (id::PROC, _) => cap::SPAWN,
         (id::SECRET, _) => cap::APP_SECRETS,
@@ -505,7 +508,15 @@ mod tests {
         assert_eq!(SD_CEILING_HAS_NO_SECRET, 0);
         // #863: an SD app is refused every Wi-Fi configuration op and may read the station's numbers
         let sd = effective_caps(cap::ALL, Origin::Sd);
-        for o in [op::WIFI_SCAN, op::WIFI_AP, op::WIFI_JOIN, op::WIFI_LEAVE] {
+        for o in [
+            op::WIFI_SCAN,
+            op::WIFI_AP,
+            op::WIFI_JOIN,
+            op::WIFI_LEAVE,
+            op::WIFI_SAVED,
+            op::WIFI_FORGET,
+            op::WIFI_JOIN_SAVED,
+        ] {
             assert_eq!(permits(sd, id::SYSTEM, o, None), Err(err::EPERM), "op {o}");
             assert_eq!(permits(cap::SETTINGS_WRITE, id::SYSTEM, o, None), Ok(()), "op {o}");
         }

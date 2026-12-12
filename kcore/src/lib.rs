@@ -93,3 +93,4 @@ pub mod updsig;
 pub mod view;
 pub mod wificmd;
 pub mod wifipolicy;
+pub mod wifistore;

@@ -12,7 +12,9 @@ partition. A range across two places is refused even when both are writable.
 | 0, 1    | 0x0000..0x2000    | `C6_INSTALL` | yes      | the C6 install record (#734, `kcore/src/c6mgr/record.rs`)    |
 | 2, 3    | 0x2000..0x4000    | `SETTINGS`   | yes      | the settings log (#757, `kcore/src/settings.rs`)             |
 | 4, 5    | 0x4000..0x6000    | `CRASH_LOG`  | no       | reserved for the crash record should it ever move to flash   |
-| 6..63   | 0x6000..0x40000   | free         | no       | closed until an issue gives them an owner                    |
+| 6, 7    | 0x6000..0x8000    | `WIFI_KEY`   | yes      | the device key of the saved Wi-Fi networks (#863, `kcore/src/wifistore.rs`) |
+| 8, 9    | 0x8000..0xA000    | `WIFI_NETS`  | yes      | the saved Wi-Fi networks, ChaCha20-Poly1305 sealed (#863)    |
+| 10..63  | 0xA000..0x40000   | free         | no       | closed until an issue gives them an owner                    |
 
 The crash record itself is unchanged: two LP_STORE words (`kcore/src/crash.rs`). The separate `crash` partition
 (0xC50000) stays write-disabled. A kernel user's base is `layout::SYSDATA.offset + <place>.offset()`.

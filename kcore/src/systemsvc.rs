@@ -75,6 +75,19 @@ pub trait Host {
     fn wifi_join(&mut self, _ssid: &[u8], _psk: &[u8]) -> Result<(), Errno> {
         Err(err::ENOTSUP)
     }
+    /// Saved network `index` (#863), its SSID written into `ssid`: `(length, joined at link-up)`; `None` past the end. EIO
+    /// when the sealed store cannot be opened.
+    fn wifi_saved(&mut self, _index: u8, _ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<(u8, bool)>, Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// Delete the saved network `ssid` and leave it when it is the one joined; ENOENT when none is saved by that name.
+    fn wifi_forget(&mut self, _ssid: &[u8]) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// Join the saved network `ssid` with its stored passphrase and make it the one joined at link-up; ENOENT when none.
+    fn wifi_join_saved(&mut self, _ssid: &[u8]) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
     /// Leave the network, drop the wish and wipe the credentials.
     fn wifi_leave(&mut self) -> Result<(), Errno> {
         Err(err::ENOTSUP)
@@ -258,6 +271,22 @@ impl<H: Host> SystemSvc<H> {
             Request::WifiLeave => {
                 self.host.wifi_leave()?;
                 Reply::WifiLeft
+            }
+            Request::WifiSaved { index } => {
+                let mut ssid = [0u8; WIFI_SSID_MAX];
+                let (n, active) = self.host.wifi_saved(index, &mut ssid)?.ok_or(err::ENOENT)?;
+                let n = usize::from(n).min(WIFI_SSID_MAX);
+                let dst = val.get_mut(..n).ok_or(err::EINVAL)?;
+                dst.copy_from_slice(&ssid[..n]);
+                Reply::WifiSaved { ssid: &val[..n], active }
+            }
+            Request::WifiForget { ssid } => {
+                self.host.wifi_forget(ssid)?;
+                Reply::WifiForgotten
+            }
+            Request::WifiJoinSaved { ssid } => {
+                self.host.wifi_join_saved(ssid)?;
+                Reply::WifiJoinedSaved
             }
             Request::RadioStatus => return Err(err::ENOTSUP),
         })

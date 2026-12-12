@@ -18,5 +18,9 @@ sha2 = { version = "0.11", default-features = false }
 # Ed25519 verification of the update manifest (#866): MIT, no_std, no dependencies; `random`/`std`/`pem` stay off. `opt_size`: without it the verify path inlines to about 800 KB (measured).
 ed25519-compact = { version = "2.6", default-features = false, features = ["opt_size"] }
 
+# ChaCha20-Poly1305 (RFC 8439) for the saved Wi-Fi networks (#863, wifistore): RustCrypto, Apache-2.0 OR MIT, the same
+# chacha20 generation as lichen-rng. We write no cipher code. `zeroize`: its state wipes itself.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

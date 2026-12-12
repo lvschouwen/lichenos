@@ -85,6 +85,12 @@ pub mod op {
     pub const WIFI_JOIN: u16 = 17;
     /// Leave the network and forget its credentials (#863): needs `cap::SETTINGS_WRITE`.
     pub const WIFI_LEAVE: u16 = 18;
+    /// One saved network by index (#863): its name and whether it is the one joined at link-up. Needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_SAVED: u16 = 19;
+    /// Delete a saved network by name (#863), and leave it when it is the one joined: needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_FORGET: u16 = 20;
+    /// Join a saved network by name (#863); its passphrase never leaves the kernel: needs `cap::SETTINGS_WRITE`.
+    pub const WIFI_JOIN_SAVED: u16 = 21;
 }
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
@@ -374,6 +380,9 @@ pub enum Request<'a> {
     WifiAp { index: u8 },
     WifiJoin { ssid: &'a [u8], psk: Psk<'a> },
     WifiLeave,
+    WifiSaved { index: u8 },
+    WifiForget { ssid: &'a [u8] },
+    WifiJoinSaved { ssid: &'a [u8] },
 }
 
 impl<'a> Request<'a> {
@@ -397,6 +406,9 @@ impl<'a> Request<'a> {
             Request::WifiAp { .. } => op::WIFI_AP,
             Request::WifiJoin { .. } => op::WIFI_JOIN,
             Request::WifiLeave => op::WIFI_LEAVE,
+            Request::WifiSaved { .. } => op::WIFI_SAVED,
+            Request::WifiForget { .. } => op::WIFI_FORGET,
+            Request::WifiJoinSaved { .. } => op::WIFI_JOIN_SAVED,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -415,7 +427,8 @@ impl<'a> Request<'a> {
             Request::SysInfo | Request::Health | Request::UpdateStatus => Ok(()),
             Request::C6Status | Request::NetStatus | Request::RadioStatus | Request::TimeGet => Ok(()),
             Request::WifiScan | Request::WifiStatus | Request::WifiLeave => Ok(()),
-            Request::WifiAp { index } => w.u8(index),
+            Request::WifiAp { index } | Request::WifiSaved { index } => w.u8(index),
+            Request::WifiForget { ssid } | Request::WifiJoinSaved { ssid } => w.bytes(ssid, WIFI_SSID_MAX),
             Request::WifiJoin { ssid, psk } => {
                 w.bytes(ssid, WIFI_SSID_MAX)?;
                 w.bytes(psk.0, WIFI_PSK_MAX)
@@ -449,6 +462,9 @@ impl<'a> Request<'a> {
             op::WIFI_AP => Request::WifiAp { index: r.u8()? },
             op::WIFI_JOIN => Request::WifiJoin { ssid: r.bytes(WIFI_SSID_MAX)?, psk: Psk(r.bytes(WIFI_PSK_MAX)?) },
             op::WIFI_LEAVE => Request::WifiLeave,
+            op::WIFI_SAVED => Request::WifiSaved { index: r.u8()? },
+            op::WIFI_FORGET => Request::WifiForget { ssid: r.bytes(WIFI_SSID_MAX)? },
+            op::WIFI_JOIN_SAVED => Request::WifiJoinSaved { ssid: r.bytes(WIFI_SSID_MAX)? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -481,6 +497,13 @@ pub enum Reply<'a> {
     /// WIFI_JOIN was taken (the station reports through WIFI_STATUS) and WIFI_LEAVE was done.
     WifiJoined,
     WifiLeft,
+    /// WIFI_SAVED: network `index` of the saved list.
+    WifiSaved {
+        ssid: &'a [u8],
+        active: bool,
+    },
+    WifiForgotten,
+    WifiJoinedSaved,
 }
 
 impl<'a> Reply<'a> {
@@ -504,12 +527,20 @@ impl<'a> Reply<'a> {
             Reply::WifiAp(_) => op::WIFI_AP,
             Reply::WifiJoined => op::WIFI_JOIN,
             Reply::WifiLeft => op::WIFI_LEAVE,
+            Reply::WifiSaved { .. } => op::WIFI_SAVED,
+            Reply::WifiForgotten => op::WIFI_FORGET,
+            Reply::WifiJoinedSaved => op::WIFI_JOIN_SAVED,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
             Reply::WifiScanAsked | Reply::WifiJoined | Reply::WifiLeft => Ok(()),
+            Reply::WifiForgotten | Reply::WifiJoinedSaved => Ok(()),
+            Reply::WifiSaved { ssid, active } => {
+                w.bytes(ssid, WIFI_SSID_MAX)?;
+                w.bool(active)
+            }
             Reply::Wifi(s) => {
                 s.sta.put(w)?;
                 s.fail.put(w)?;
@@ -634,6 +665,9 @@ impl<'a> Reply<'a> {
             }),
             op::WIFI_JOIN => Reply::WifiJoined,
             op::WIFI_LEAVE => Reply::WifiLeft,
+            op::WIFI_SAVED => Reply::WifiSaved { ssid: r.bytes(WIFI_SSID_MAX)?, active: r.bool()? },
+            op::WIFI_FORGET => Reply::WifiForgotten,
+            op::WIFI_JOIN_SAVED => Reply::WifiJoinedSaved,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -677,9 +711,12 @@ mod tests {
                 Request::WifiAp { index: 7 },
                 Request::WifiJoin { ssid: b"lab", psk: Psk(b"correct horse") },
                 Request::WifiLeave,
+                Request::WifiSaved { index: 3 },
+                Request::WifiForget { ssid: b"lab" },
+                Request::WifiJoinSaved { ssid: b"lab" },
             ]
         );
-        assert!((op::LOG..=op::WIFI_LEAVE).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -741,9 +778,12 @@ mod tests {
                 Reply::WifiAp(WifiAp { ssid: b"", rssi: -90, channel: 1, auth: WifiAuth::Open }),
                 Reply::WifiJoined,
                 Reply::WifiLeft,
+                Reply::WifiSaved { ssid: b"lab", active: true },
+                Reply::WifiForgotten,
+                Reply::WifiJoinedSaved,
             ]
         );
-        assert!((op::LOG..=op::WIFI_LEAVE).all(|o| ops[o as usize]));
+        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
     }
 
     #[test]
