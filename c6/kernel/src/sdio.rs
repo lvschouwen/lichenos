@@ -514,6 +514,13 @@ pub fn net_counters() -> lichen_c6_sdio::stats::NetCounters {
     threads::irq_off(|| engine().stats.net())
 }
 
+/// The radio thread's way to the LoRa path (#637): `f` runs with interrupts off (the SDIO thread owns the engine), so it is
+/// short. What it queues for the P4 goes out at the SDIO thread's next pass.
+#[cfg(all(feature = "radio", not(feature = "lora-dry")))]
+pub fn lora_with<R>(f: impl FnOnce(&mut lichen_c6_sdio::lora::LoraPath) -> R) -> R {
+    threads::irq_off(|| f(&mut engine().lora))
+}
+
 /// TX requests the LoRa policy refused because the radio was off (#637), for the heartbeat's `c6 lora:` line.
 pub fn lora_refused_off() -> u32 {
     threads::irq_off(|| engine().lora.refused_off)

@@ -32,6 +32,7 @@ pub mod pool;
 pub mod rx;
 pub mod station;
 pub mod stats;
+pub mod sx1262;
 pub mod tx;
 
 #[cfg(test)]

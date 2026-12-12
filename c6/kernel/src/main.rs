@@ -21,6 +21,8 @@ extern crate alloc;
 mod backlight;
 mod hw;
 #[cfg(feature = "radio")]
+mod lora;
+#[cfg(feature = "radio")]
 mod radio;
 mod sdio;
 #[cfg(feature = "radio")]
@@ -274,6 +276,11 @@ static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 const RADIO_WORDS: usize = 2048 + GUARD_WORDS;
 #[cfg(feature = "radio")]
 static mut RADIO_STACK: Stack<RADIO_WORDS> = Stack([0; RADIO_WORDS]);
+/// The LoRa thread (#637): the SX1262 driver and its frame buffer.
+#[cfg(feature = "radio")]
+const LORA_WORDS: usize = 1024 + GUARD_WORDS;
+#[cfg(feature = "radio")]
+static mut LORA_STACK: Stack<LORA_WORDS> = Stack([0; LORA_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
 static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
 
@@ -372,6 +379,9 @@ fn sched_start(con: &mut Uart) -> ! {
     #[cfg(feature = "radio")]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut RADIO_STACK), "radio", radio::thread, Some(2)).is_some() };
+    #[cfg(feature = "radio")]
+    // SAFETY: as above.
+    let ok = ok && unsafe { threads::spawn(stack(&raw mut LORA_STACK), "lora", lora::thread, Some(3)).is_some() };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
