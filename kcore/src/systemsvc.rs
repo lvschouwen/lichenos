@@ -301,7 +301,7 @@ impl<H: Host> Services for SystemSvc<H> {
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn call(
         &mut self,
-        svc: u16,
+        _svc: u16,
         c: &ConnInfo,
         buf: &mut [u8; MSG_MAX],
         len: usize,
@@ -309,7 +309,7 @@ impl<H: Host> Services for SystemSvc<H> {
         oneway: bool,
     ) -> SvcOut {
         let mut join = false;
-        let out = self.call_inner(svc, c, buf, len, moved, oneway, &mut join);
+        let out = self.call_inner(c, buf, len, moved, oneway, &mut join);
         if join {
             // a passphrase came in this buffer: what the reply does not overwrite is wiped, on every path
             let keep = match out {
@@ -336,7 +336,6 @@ impl<H: Host> SystemSvc<H> {
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn call_inner(
         &mut self,
-        _svc: u16,
         c: &ConnInfo,
         buf: &mut [u8; MSG_MAX],
         len: usize,
