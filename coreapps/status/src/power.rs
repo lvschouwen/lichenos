@@ -32,6 +32,12 @@ impl Op {
             Op::PowerOff => 1,
         }
     }
+    const fn verb(self) -> &'static str {
+        match self {
+            Op::Restart => "restart",
+            Op::PowerOff => "power off",
+        }
+    }
     const fn word(self) -> &'static str {
         match self {
             Op::Restart => "Restart",
@@ -181,7 +187,7 @@ impl<P: PowerPort> PowerScreen<P> {
         match self.phase {
             Phase::Confirm { op: asked, until } if asked == op => {
                 let left = until.saturating_sub(now).div_ceil(1000);
-                let _ = write!(l, "Press Enter again to {} ({left} s)", op.word().to_ascii_lowercase());
+                let _ = write!(l, "Press Enter again to {} ({left} s)", op.verb());
             }
             _ => {
                 let _ = l.write_str(op.word());
