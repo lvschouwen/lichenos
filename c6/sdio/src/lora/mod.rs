@@ -80,6 +80,8 @@ pub struct LoraPath {
     airtime_owed: bool,
     /// The device's monotonic clock as of the last `tick`: the meter's ledgers are minutes of it.
     now_ms: u64,
+    /// The clock at the first `tick`: the meter's zero.
+    base_ms: Option<u64>,
     /// Heard frames dropped for want of room, and bodies that did not parse.
     pub dropped: u32,
     pub bad: u32,
@@ -112,15 +114,18 @@ impl LoraPath {
             failed: Fifo::new(),
             heard: Fifo::new(),
             airtime_owed: false,
+            base_ms: None,
             now_ms: 0,
             dropped: 0,
             bad: 0,
         }
     }
 
-    /// The clock, once per pass (`Engine::poll`). It never goes backwards.
+    /// The clock, once per pass (`Engine::poll`). The meter counts from the first tick, not from the clock's own zero: a
+    /// reset kind that leaves the timer running must not look like an hour already waited out. It never goes backwards.
     pub fn tick(&mut self, now_ms: u64) {
-        self.now_ms = self.now_ms.max(now_ms);
+        let base = *self.base_ms.get_or_insert(now_ms);
+        self.now_ms = self.now_ms.max(now_ms.saturating_sub(base));
     }
 
     pub fn state(&self) -> RadioState {

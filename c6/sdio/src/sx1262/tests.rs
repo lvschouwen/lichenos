@@ -86,6 +86,7 @@ fn mode(p: &mut Direct, m: RadioMode) {
 /// A path an hour after boot, and a radio that has been told to receive.
 fn listening() -> (Chip, Direct, Service) {
     let (mut c, mut p, mut s) = (Chip::default(), Direct(LoraPath::new()), Service::new());
+    p.0.tick(0);
     p.0.tick(3_600_000);
     mode(&mut p, RadioMode::Rx);
     s.step(&mut c, &mut p, 0);
@@ -255,4 +256,49 @@ fn at_boot_the_chip_is_reset_into_sleep_with_txen_low() {
     assert_eq!(quiet(&mut c), Ok(()));
     assert_eq!((c.resets, c.txen, c.count(SET_TX), c.count(SET_RX)), (1, false, 0, 0));
     assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
+}
+
+/// Every body the path owes the host, decoded as text, and consumed.
+fn owed(p: &mut Direct) -> Vec<std::string::String> {
+    let mut out = [0u8; lichen_link::lora::BODY_MAX];
+    let mut seen = Vec::new();
+    while let Some((pick, n)) = p.0.peek(&mut out) {
+        p.0.sent(pick);
+        seen.push(std::format!("{:?}", lichen_link::lora::Event::decode(&out[..n]).unwrap()));
+    }
+    seen
+}
+
+#[test]
+fn a_chip_that_dies_mid_frame_leaves_txen_low_and_reports_the_frame_failed() {
+    let (mut c, mut p, mut s) = listening();
+    queue(&mut p, 6, &[1; 100]);
+    s.step(&mut c, &mut p, 0);
+    let _ = owed(&mut p);
+    c.dead = true;
+    c.flags = IRQ_TX_DONE;
+    s.step(&mut c, &mut p, 1_000);
+    assert!(!c.txen);
+    assert_eq!(p.0.state(), RadioState::Fault);
+    let seen = owed(&mut p);
+    assert!(seen.iter().any(|m| m == "TxAck { seq: 6, status: Err(Failed) }"), "{seen:?}");
+    // part of it may have been on air: the charge stays
+    assert!(seen.iter().any(|m| m.contains("Airtime") && !m.contains("mesh: ClassAirtime { used_ms: 0,")), "{seen:?}");
+    for t in 0..5 {
+        s.step(&mut c, &mut p, 2_000 + t);
+    }
+    assert_eq!(c.count(SET_TX), 1);
+}
+
+#[test]
+fn a_new_link_session_mid_frame_puts_the_chip_to_sleep() {
+    let (mut c, mut p, mut s) = listening();
+    queue(&mut p, 1, &[1; 100]);
+    s.step(&mut c, &mut p, 0);
+    assert!(c.txen);
+    p.0.session_reset();
+    s.step(&mut c, &mut p, 1_000);
+    assert!(!c.txen);
+    assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
+    assert_eq!(c.count(SET_TX), 1);
 }

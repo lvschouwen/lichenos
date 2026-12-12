@@ -10,6 +10,7 @@ fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
 fn ready() -> LoraPath {
     let mut p = LoraPath::new();
     // an hour of uptime: the meter after a reset has earned its share back
+    p.tick(0);
     p.tick(3_600_000);
     p.set_state(RadioState::Ready);
     assert!(p.from_host(&[L_RADIO, RadioMode::Rx as u8]), "a mode is not answered by an ack: credit back at once");
@@ -287,13 +288,15 @@ fn mode_off_and_a_fault_report_what_they_drop_a_new_session_reports_nothing() {
 #[test]
 fn right_after_a_reset_nothing_is_sent_and_a_minute_of_uptime_earns_a_frame() {
     let mut p = LoraPath::new();
+    // a timer that a reset left running: the meter counts from here, not from the timer's zero
+    p.tick(7_200_000);
     p.set_state(RadioState::Ready);
     p.from_host(&[L_RADIO, 1]);
     while next(&mut p).is_some() {}
     let (b, n) = tx_body(1, Class::Mesh, &[1; 20]);
     p.from_host(&b[..n]);
     assert_eq!(ack_of(&mut p), (1, Err(TxRefusal::Airtime)));
-    p.tick(60_000);
+    p.tick(7_260_000);
     p.from_host(&b[..n]);
     assert_eq!(ack_of(&mut p), (1, Ok(())));
 }
