@@ -4,8 +4,10 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod platform;
+pub mod power;
 pub mod rows;
 pub mod screen;
 
 pub use platform::{Platform, SdkPlatform, Snapshot, Storage};
+pub use power::{PowerScreen, SystemPower};
 pub use screen::Status;

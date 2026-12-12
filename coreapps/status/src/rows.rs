@@ -5,7 +5,7 @@ use lichen_home::home::Line;
 use lichen_sdk::system::{LinkState, RadioState, UpdateState, WallTime, WifiState, NO_SLOT};
 use lichen_sdk::updater::{Phase, SlotState, UpdaterStatus};
 
-pub const LABELS: [&str; 17] = [
+pub const LABELS: [&str; 18] = [
     "Build",
     "Boot slot",
     "Clock",
@@ -23,7 +23,10 @@ pub const LABELS: [&str; 17] = [
     "Updates",
     "SD card",
     "Storage service",
+    "Power",
 ];
+/// The row that opens the Power screen (#859).
+pub const POWER_ROW: usize = 17;
 pub const COUNT: usize = LABELS.len();
 const NA: &str = "unavailable";
 
@@ -169,6 +172,8 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(_) => l.write_str("ok"),
             None => l.write_str(NA),
         },
+        // not a reading: the row that opens the Power screen (#859)
+        POWER_ROW => l.write_str("Restart or power off"),
         _ => Ok(()),
     }
 }

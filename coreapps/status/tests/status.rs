@@ -36,6 +36,10 @@ fn find<'a>(rows: &'a [(String, String)], label: &str) -> &'a str {
 #[test]
 fn an_empty_snapshot_reads_unavailable_everywhere() {
     for (label, v) in text(&Snapshot::default()) {
+        if label == "Power" {
+            assert_eq!(v, "Restart or power off", "the row that opens the Power screen is no reading");
+            continue;
+        }
         assert_eq!(v, "unavailable", "{label}");
     }
 }

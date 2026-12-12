@@ -14,13 +14,14 @@ use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
-use lichen_status::{SdkPlatform, Status};
+use lichen_status::{PowerScreen, SdkPlatform, Status, SystemPower};
 use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
     name: "Status",
     version: "0.1.0",
-    caps: 0,
+    // POWER: the Power screen's Restart and Power off (the system service refuses them without it; a flash origin grants it)
+    caps: lichen_sdk::abi::manifest::cap::POWER,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM]),
     // Draws straight into the mapped surface (#805): the heap holds only the snapshot and the list state. `shm_max`
     // holds the one 720 x 720 x 2 surface (1,036,800 B) and room, as Home's.
@@ -34,6 +35,8 @@ manifest!(SPEC);
 /// How often the figures are read again.
 const REFRESH_US: u64 = 1_000_000;
 
+type Power = PowerScreen<SystemPower<Sys>>;
+
 fn main(_: Args) -> Result<()> {
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect(Sys)?;
@@ -44,8 +47,10 @@ fn main(_: Args) -> Result<()> {
     input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut status = Status::new(SdkPlatform::connect(Sys));
+    // the Power screen (#859) replaces the list while it is open; Back returns to the list
+    let mut power: Option<Power> = None;
     loop {
-        if draw(&mut status, &mut gfx, &mut surface, None)? {
+        if draw(&mut status, &mut power, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
             return Ok(());
         }
         timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
@@ -54,40 +59,70 @@ fn main(_: Args) -> Result<()> {
         if input.ready(bits) {
             input.drain(|e| match e {
                 Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
-                Event::FocusGained => status.invalidate(),
+                Event::FocusGained => match &mut power {
+                    Some(p) => p.invalidate(),
+                    None => status.invalidate(),
+                },
                 Event::FocusLost | Event::Key(_) => {}
             })?;
         }
         if fired(bits, tick) {
             status.refresh();
+            if let Some(p) = &mut power {
+                p.tick(now_ms(&clock)?);
+            }
         }
         for key in keys.iter() {
-            if draw(&mut status, &mut gfx, &mut surface, key)? {
+            if draw(&mut status, &mut power, &mut gfx, &mut surface, key, now_ms(&clock)?)? {
                 return Ok(());
             }
         }
     }
 }
 
-/// One frame; true when Back was pressed.
+/// The uptime in ms (wrapping), the Power screen's clock.
+fn now_ms(clock: &lichen_sdk::time::Clock<Sys>) -> Result<u32> {
+    Ok((clock.now()?.as_micros() / 1000) as u32)
+}
+
+/// One frame of the page that is open; true when Back ended the app. A key that opens or leaves the Power screen is
+/// followed by a frame of the page that follows, so the screen never shows the old one.
 fn draw(
     status: &mut Status<SdkPlatform<Sys>>,
+    power: &mut Option<Power>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
     key: Option<Key>,
+    now: u32,
 ) -> Result<bool> {
     let (w, h) = surface.size();
     let mut map = surface.map()?;
-    let mut back = false;
-    let damage = render_with(map.as_u16_mut()?, w, h, |s| {
-        let out = status.frame(s, key);
-        back = out.back;
-        out.damage
+    let (mut back, mut left) = (false, false);
+    let damage = render_with(map.as_u16_mut()?, w, h, |s| match power {
+        Some(p) => {
+            let f = p.frame(s, key, now);
+            left = f.exit;
+            f.damage
+        }
+        None => {
+            let out = status.frame(s, key);
+            back = out.back;
+            out.damage
+        }
     });
     drop(map);
     if let Some(d) = damage {
         gfx.damage(surface, d)?;
         gfx.present(surface)?;
+    }
+    if left {
+        *power = None;
+        status.invalidate();
+        return draw(status, power, gfx, surface, None, now);
+    }
+    if power.is_none() && status.take_power() {
+        *power = Some(PowerScreen::new(SystemPower::connect(Sys)));
+        return draw(status, power, gfx, surface, None, now);
     }
     Ok(back)
 }

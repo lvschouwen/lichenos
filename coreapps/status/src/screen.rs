@@ -6,19 +6,21 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
-pub const HINT: &str = "Up and Down: scroll. Back: close.";
+pub const HINT: &str = "Up and Down: scroll. Enter on Power: open it. Back: close.";
 
 pub struct Status<P: Platform> {
     platform: P,
     ui: State,
     scroll: Scroll,
     snap: Snapshot,
+    /// Enter was pressed on the Power row (`take_power`).
+    power: bool,
 }
 
 impl<P: Platform> Status<P> {
     pub fn new(mut platform: P) -> Self {
         let snap = platform.snapshot();
-        Status { platform, ui: State::new(), scroll: Scroll::default(), snap }
+        Status { platform, ui: State::new(), scroll: Scroll::default(), snap, power: false }
     }
 
     /// Reads the system again (the caller's timer); the next frame draws only the rows whose text changed.
@@ -31,6 +33,11 @@ impl<P: Platform> Status<P> {
         self.ui.invalidate();
     }
 
+    /// Whether the Power row was opened since the last call (once; the app shows the Power screen, Back returns here).
+    pub fn take_power(&mut self) -> bool {
+        core::mem::take(&mut self.power)
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snap
     }
@@ -39,12 +46,16 @@ impl<P: Platform> Status<P> {
         let b = s.bounds();
         let area = Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 90).max(ROW_H));
         let (snap, scroll) = (&self.snap, &mut self.scroll);
-        Ui::frame(s, &mut self.ui, key, |ui| {
+        let out = Ui::frame(s, &mut self.ui, key, |ui| {
             ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Status");
             ui.list(area, scroll, 0, COUNT, ROW_H, |ui, i, r| {
                 ui.row(i as u16, r, LABELS[i], rows::value(i, snap).as_str());
             });
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
-        })
+        });
+        if out.activated == Some(rows::POWER_ROW as u16) {
+            self.power = true;
+        }
+        out
     }
 }
