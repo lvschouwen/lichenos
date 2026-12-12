@@ -379,7 +379,11 @@ fn a_burst_drains_the_ring_and_it_recovers() {
     r.until("echo", 200, |r| r.h.stats().echo_replies == 1);
     let before = r.s.host_frames;
     r.h.request_burst(40);
-    // every receive buffer (RX_BUFS, 14 since the LoRa channel took one; a pass writes 16) goes in one pass, then the host waits for the device to arm them again
+    // the device does not run for a while: a pass writes at most 16 and the ring holds RX_BUFS, so it runs dry whatever
+    // that constant is, then the host waits for the device to arm them again
+    r.s.frozen = true;
+    r.run(20);
+    r.s.frozen = false;
     r.until("burst done", 500, |r| r.h.stats().burst_frames == 40);
     assert!(r.h.stats().token_stalls > 0, "the ring ran dry: {:?}", r.h.stats());
     assert_eq!(r.s.host_frames - before, 40);
