@@ -3,7 +3,8 @@
 //!
 //! **Nothing about the target is in the app.** The host and port come from `/sd/data/target` (the app's own directory, the
 //! card's `/data/nettool/target`): one line, `<host> <port> [cases]`, written before the run by the dev console's fs words.
-//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` (default `any`); each is its own acceptance case: the
+//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6` and `reconnect`
+//! (default `any`); each is its own acceptance case: the
 //! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
 //! A missing file is a usage line and the interface report, then `RESULT NOT RUN` and an error exit.
 //!
@@ -109,13 +110,32 @@ enum Kind {
     Udp,
 }
 
-fn case_of(name: &str) -> Option<(Kind, Family)> {
+/// What a case checks.
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    /// A name of that family resolves and the echo runs against it.
+    Echo(Kind, Family),
+    /// A dual-stack network: the interface holds both a v4 lease and a global v6 address, and the echo works over v4, v6
+    /// and whichever the name resolves to first.
+    Dual,
+    /// An IPv6-only network: no v4 lease at all, a global v6 address, and the echo works over v6 (TCP and UDP) and by `any`,
+    /// which must not need IPv4.
+    Only6,
+    /// The access point goes away and comes back while this runs (the bench owner switches it off and on): the link must be
+    /// seen down, then up with an address again, and an echo must work afterwards.
+    Reconnect,
+}
+
+fn case_of(name: &str) -> Option<Case> {
     Some(match name {
-        "any" => (Kind::Tcp, Family::Any),
-        "v4" => (Kind::Tcp, Family::V4),
-        "v6" => (Kind::Tcp, Family::V6),
-        "udp4" => (Kind::Udp, Family::V4),
-        "udp6" => (Kind::Udp, Family::V6),
+        "any" => Case::Echo(Kind::Tcp, Family::Any),
+        "v4" => Case::Echo(Kind::Tcp, Family::V4),
+        "v6" => Case::Echo(Kind::Tcp, Family::V6),
+        "udp4" => Case::Echo(Kind::Udp, Family::V4),
+        "udp6" => Case::Echo(Kind::Udp, Family::V6),
+        "dual" => Case::Dual,
+        "only6" => Case::Only6,
+        "reconnect" => Case::Reconnect,
         _ => return None,
     })
 }
@@ -215,6 +235,68 @@ fn udp_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
     Err(last)
 }
 
+/// Whether the interface has the addresses the network shape needs: `(v4, v6)`.
+fn addresses(net: &mut Net) -> Result<(bool, bool)> {
+    let i = net.info()?;
+    Ok((i.has_v4, i.has_v6))
+}
+
+/// `dual` and `only6`: the addresses first, then the echoes. A missing address is a failed row, never a skipped one.
+fn shape_case(net: &mut Net, t: &Target<'_>, only6: bool) -> Result<()> {
+    let (v4, v6) = addresses(net)?;
+    println!("nettool:   addresses v4={v4} v6={v6}");
+    if !v6 || v4 == only6 {
+        return Err(Error::PROTO);
+    }
+    let rows: &[(Kind, Family)] = if only6 {
+        &[(Kind::Tcp, Family::V6), (Kind::Udp, Family::V6), (Kind::Tcp, Family::Any)]
+    } else {
+        &[
+            (Kind::Tcp, Family::V4),
+            (Kind::Tcp, Family::V6),
+            (Kind::Tcp, Family::Any),
+            (Kind::Udp, Family::V4),
+            (Kind::Udp, Family::V6),
+        ]
+    };
+    for &(k, f) in rows {
+        run_case(net, t, k, f)?;
+    }
+    Ok(())
+}
+
+/// How long the access point may take to be seen gone, and to be back with an address.
+const LOSS_SEEN_MS: u64 = 90_000;
+const BACK_MS: u64 = 180_000;
+
+/// `reconnect`: ask for the AP to be switched off, see the link down, wait for it up with an address, then echo.
+fn reconnect_case(net: &mut Net, t: &Target<'_>) -> Result<()> {
+    println!("nettool:   switch the access point off now");
+    let t0 = now_ms();
+    while net.info()?.link_up {
+        if now_ms() - t0 > LOSS_SEEN_MS {
+            println!("nettool:   the link never went down");
+            return Err(Error::TIMEDOUT);
+        }
+        wait();
+    }
+    let lost = now_ms();
+    println!("nettool:   link down after {} ms; switch the access point on", lost - t0);
+    loop {
+        let i = net.info()?;
+        if i.link_up && (i.has_v4 || i.has_v6) {
+            break;
+        }
+        if now_ms() - lost > BACK_MS {
+            println!("nettool:   the link did not come back");
+            return Err(Error::TIMEDOUT);
+        }
+        wait();
+    }
+    println!("nettool:   back with an address after {} ms", now_ms() - lost);
+    run_case(net, t, Kind::Tcp, Family::Any)
+}
+
 /// One named case from resolution to the echo. Any failure is an `Err` with the reason; there is no soft outcome.
 fn run_case(net: &mut Net, t: &Target<'_>, kind: Kind, family: Family) -> Result<()> {
     let t0 = now_ms();
@@ -247,7 +329,7 @@ fn main(_: Args) -> Result<()> {
         Ok(t) => t,
         Err(_) => {
             println!(
-                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6]' to /data/nettool/target on the card"
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect]' to /data/nettool/target on the card"
             );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
@@ -257,13 +339,19 @@ fn main(_: Args) -> Result<()> {
     let (mut run, mut failed) = (0u32, 0u32);
     for name in t.cases.split(',') {
         run += 1;
-        let Some((kind, family)) = case_of(name) else {
+        let Some(case) = case_of(name) else {
             println!("nettool: case {name} FAIL unknown case");
             failed += 1;
             continue;
         };
         let t0 = now_ms();
-        match run_case(&mut net, &t, kind, family) {
+        let r = match case {
+            Case::Echo(kind, family) => run_case(&mut net, &t, kind, family),
+            Case::Dual => shape_case(&mut net, &t, false),
+            Case::Only6 => shape_case(&mut net, &t, true),
+            Case::Reconnect => reconnect_case(&mut net, &t),
+        };
+        match r {
             Ok(()) => println!("nettool: case {name} PASS ({} ms)", now_ms() - t0),
             Err(e) => {
                 println!("nettool: case {name} FAIL {e}");
