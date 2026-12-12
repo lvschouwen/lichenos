@@ -301,6 +301,53 @@ mod wire {
         assert_eq!(s.call(id::LORA, &c, &mut b, 0, Moved::NONE, false), SvcOut::Fail(err::EINVAL));
     }
 
+    fn conn_n(n: u8) -> ConnInfo {
+        ConnInfo { conn: n, client: n, pid: 100 + u32::from(n), badge: 0, caps: cap::LORA }
+    }
+
+    fn ask_info(s: &mut LoraSvc, n: u8) {
+        let mut b = [0u8; MSG_MAX];
+        let len = encode(&Request::Info, 1, &mut b).unwrap();
+        assert!(matches!(s.call(id::LORA, &conn_n(n), &mut b, len, Moved::NONE, false), SvcOut::Reply { .. }));
+    }
+
+    #[test]
+    fn the_radio_receives_while_somebody_holds_the_service_and_not_after_the_last_left() {
+        let mut s = ready();
+        assert!(!s.wants_rx(), "nobody yet: off");
+        ask_info(&mut s, 1);
+        ask_info(&mut s, 2);
+        assert!(s.wants_rx());
+        s.closed(id::LORA, &conn_n(1));
+        assert!(s.wants_rx(), "one is still there");
+        s.closed(id::LORA, &conn_n(2));
+        assert!(!s.wants_rx());
+    }
+
+    #[test]
+    fn airplane_mode_turns_the_radio_off_and_fails_what_had_not_left() {
+        let mut s = ready();
+        let id = call(&mut s, cap::LORA, &tx(b"x")).unwrap().unwrap();
+        s.set_airplane(true);
+        assert!(!s.wants_rx() && s.peek_tx().is_none());
+        assert_eq!(s.handle(5, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(TxState::Refused(Refusal::Off))));
+        s.set_airplane(false);
+        assert!(s.wants_rx());
+    }
+
+    #[test]
+    fn a_send_before_the_c6_answered_the_mode_is_asked_again_not_refused_for_good() {
+        let mut s = LoraSvc::new();
+        s.set_link(true);
+        s.on_status(Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
+        assert_eq!(call(&mut s, cap::LORA, &tx(b"x")), Err(err::EAGAIN), "the first request turns the radio on");
+        s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 1 });
+        assert!(matches!(call(&mut s, cap::LORA, &tx(b"x")), Ok(Some(_))));
+        // the C6 says the radio is off although receive is wanted (still off in the hardware): off, not "try again" for ever
+        s.on_status(Info { state: RadioState::Fault, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
+        assert_eq!(call(&mut s, cap::LORA, &tx(b"x")), Err(err::EIO));
+    }
+
     #[test]
     fn a_closed_connection_drops_its_half_assembled_frame() {
         let mut s = ready();

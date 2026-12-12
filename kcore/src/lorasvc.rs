@@ -114,6 +114,12 @@ pub struct LoraSvc {
     statuses: [Status; STATUSES],
     status_next: usize,
     link_up: bool,
+    /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them): the radio receives only
+    /// while there is one.
+    holders: u16,
+    airplane: bool,
+    /// Receive was just wanted and the C6 has not reported since: a TX is `EAGAIN`, not `ENODEV`.
+    awaiting: bool,
 }
 
 impl Default for LoraSvc {
@@ -138,6 +144,45 @@ impl LoraSvc {
             statuses: [NO_STATUS; STATUSES],
             status_next: 0,
             link_up: false,
+            holders: 0,
+            airplane: false,
+            awaiting: false,
+        }
+    }
+
+    // ---- the radio mode ----
+
+    /// Whether the radio should receive (`Radio { mode: Rx }`): somebody holds the service and airplane mode is off.
+    /// There is no transmit mode: a frame is its own request.
+    pub fn wants_rx(&self) -> bool {
+        self.holders != 0 && !self.airplane
+    }
+
+    /// Airplane mode. Nothing calls this yet: `radio.airplane` has no writer and no consumer in the kernel.
+    pub fn set_airplane(&mut self, on: bool) {
+        self.change_holding(|s| s.airplane = on);
+    }
+
+    /// A connection made a request: it holds the service until it closes.
+    fn hold(&mut self, conn: u8) {
+        self.change_holding(|s| s.holders |= 1u16.checked_shl(u32::from(conn)).unwrap_or(0));
+    }
+
+    fn drop_hold(&mut self, conn: u8) {
+        self.change_holding(|s| s.holders &= !1u16.checked_shl(u32::from(conn)).unwrap_or(0));
+    }
+
+    fn change_holding(&mut self, f: impl FnOnce(&mut Self)) {
+        let was = self.wants_rx();
+        f(self);
+        match (was, self.wants_rx()) {
+            (false, true) => self.awaiting = true,
+            // nothing is sent with the radio off: what had not left fails now
+            (true, false) => {
+                self.awaiting = false;
+                self.fail_pending();
+            }
+            _ => {}
         }
     }
 
@@ -146,9 +191,14 @@ impl LoraSvc {
     /// The link to the C6 came up or went down. Down: the radio is not available, queued frames are dropped and what was
     /// pending is marked refused `Off`.
     pub fn set_link(&mut self, up: bool) {
+        if up && !self.link_up {
+            // the C6 starts `Off` in every session: the kernel says again what is wanted
+            self.awaiting = self.wants_rx();
+        }
         self.link_up = up;
         if !up {
             self.info = OFF;
+            self.awaiting = false;
             self.fail_pending();
         }
     }
@@ -175,6 +225,9 @@ impl LoraSvc {
     /// what was queued here or pending is refused `Off`, so no status stays pending for ever.
     pub fn on_status(&mut self, info: Info) {
         self.info = info;
+        if info.state != RadioState::Off || !self.wants_rx() {
+            self.awaiting = false;
+        }
         if info.state != RadioState::Ready {
             self.fail_pending();
         }
@@ -243,6 +296,7 @@ impl LoraSvc {
     fn ready(&self) -> Result<(), isize> {
         match self.info.state {
             RadioState::Ready => Ok(()),
+            RadioState::Off if self.awaiting => Err(err::EAGAIN),
             RadioState::Off => Err(err::ENODEV),
             RadioState::Fault => Err(err::EIO),
         }
@@ -351,6 +405,8 @@ impl Services for LoraSvc {
             Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
             _ => return SvcOut::Fail(err::EINVAL),
         };
+        // listening needs no capability, so any well-formed request holds the service
+        self.hold(c.conn);
         let rep = match self.handle(c.pid, c.caps, &req) {
             Ok(r) => r,
             Err(e) => return SvcOut::Fail(e),
@@ -367,6 +423,7 @@ impl Services for LoraSvc {
 
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         self.release(c.pid);
+        self.drop_hold(c.conn);
     }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}

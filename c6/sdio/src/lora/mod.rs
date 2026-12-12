@@ -12,7 +12,7 @@
 //! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
 use crate::fifo::Fifo;
 use lichen_link::airtime::{frame_airtime_us, Meter, Policy, Refuse, DEFAULT_DUTY_PM, MESH_PARAMS, REGION_CAP_PM};
-use lichen_link::lora::{Bad, Class, Event, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_TX};
+use lichen_link::lora::{Bad, Class, Event, RadioMode, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_TX};
 
 /// Accepted frames waiting for the radio thread.
 pub const JOBS: usize = 2;
@@ -56,7 +56,12 @@ pub enum Pick {
 }
 
 pub struct LoraPath {
+    /// What the radio thread says of the hardware.
     state: RadioState,
+    /// What the host asked for in this session.
+    mode: RadioMode,
+    /// TX requests refused because the radio was off (the host's mode or the hardware).
+    pub refused_off: u32,
     meter: Meter,
     ack: Option<(u16, Result<(), TxRefusal>)>,
     jobs: Fifo<Job, JOBS>,
@@ -88,6 +93,8 @@ impl LoraPath {
     pub const fn new() -> LoraPath {
         LoraPath {
             state: RadioState::Off,
+            mode: RadioMode::Off,
+            refused_off: 0,
             meter: Meter::new(Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0)),
             ack: None,
             jobs: Fifo::new(),
@@ -120,6 +127,10 @@ impl LoraPath {
                 self.airtime_owed = true;
                 true
             }
+            Ok(Request::Radio { mode }) => {
+                self.set_mode(mode);
+                true
+            }
             Ok(Request::Tx { seq, class, frame, .. }) => {
                 let status = self.admit(seq, class, frame);
                 self.ack = Some((seq, status));
@@ -140,7 +151,8 @@ impl LoraPath {
     }
 
     fn admit(&mut self, seq: u16, class: Class, frame: &[u8]) -> Result<(), TxRefusal> {
-        if self.state != RadioState::Ready {
+        if !self.on_air_allowed() {
+            self.refused_off = self.refused_off.saturating_add(1);
             return Err(TxRefusal::Off);
         }
         if frame.is_empty() || frame.len() > FRAME_MAX {
@@ -168,6 +180,8 @@ impl LoraPath {
         self.ack = None;
         self.done.clear();
         self.heard.clear();
+        // every session starts with the radio off: the host says again what it wants
+        self.mode = RadioMode::Off;
         // the new session has not seen the radio's state: it is owed (a radio that was `Ready` before the link came up)
         self.airtime_owed = true;
         self.drop_jobs();
@@ -176,6 +190,34 @@ impl LoraPath {
     fn drop_jobs(&mut self) {
         while let Some(j) = self.jobs.pop() {
             self.meter.refund(j.class, j.cost_us, self.now_ms);
+        }
+    }
+
+    fn set_mode(&mut self, mode: RadioMode) {
+        self.mode = mode;
+        // answered with the status whether or not anything changed: the host is told where the radio stands
+        self.airtime_owed = true;
+        if mode == RadioMode::Off {
+            self.drop_jobs();
+            self.heard.clear();
+        }
+    }
+
+    /// The host's mode, for the radio thread: `Off` means the radio sleeps, whatever it is able to do.
+    pub fn mode(&self) -> RadioMode {
+        self.mode
+    }
+
+    fn on_air_allowed(&self) -> bool {
+        self.mode == RadioMode::Rx && self.state == RadioState::Ready
+    }
+
+    /// What the host is told: a fault as it is, else `Off` until both the host and the hardware say otherwise.
+    fn reported(&self) -> RadioState {
+        match (self.state, self.mode) {
+            (RadioState::Fault, _) => RadioState::Fault,
+            (_, RadioMode::Off) => RadioState::Off,
+            (s, RadioMode::Rx) => s,
         }
     }
 
@@ -195,7 +237,7 @@ impl LoraPath {
 
     /// The next frame to send, if the radio is `Ready` and idle. One at a time: it stays in flight until `job_done`.
     pub fn next_job(&mut self) -> Option<Job> {
-        if self.state != RadioState::Ready || self.inflight.is_some() {
+        if !self.on_air_allowed() || self.inflight.is_some() {
             return None;
         }
         let j = self.jobs.pop()?;
@@ -219,7 +261,7 @@ impl LoraPath {
 
     /// A frame the radio heard. False: dropped (radio not ready, bad length, or the queue is full).
     pub fn put_rx(&mut self, rssi_dbm: i16, snr_q4: i8, frame: &[u8]) -> bool {
-        if self.state != RadioState::Ready || frame.is_empty() || frame.len() > FRAME_MAX {
+        if !self.on_air_allowed() || frame.is_empty() || frame.len() > FRAME_MAX {
             return false;
         }
         let mut h = Heard { rssi_dbm, snr_q4, len: frame.len() as u8, data: [0; FRAME_MAX] };
@@ -253,7 +295,7 @@ impl LoraPath {
             return Event::Rx { rssi_dbm: h.rssi_dbm, snr_q4: h.snr_q4, frame }.encode(out).map(|n| (Pick::Heard, n));
         }
         if self.airtime_owed {
-            let st = self.meter.status(self.state, self.now_ms);
+            let st = self.meter.status(self.reported(), self.now_ms);
             return Event::Airtime(st).encode(out).map(|n| (Pick::Airtime, n));
         }
         None

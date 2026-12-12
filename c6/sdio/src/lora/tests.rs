@@ -1,5 +1,5 @@
 use super::*;
-use lichen_link::lora::{Prio, AIRTIME_STATUS_LEN};
+use lichen_link::lora::{Prio, AIRTIME_STATUS_LEN, L_RADIO};
 
 fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
     let mut b = [0u8; BODY_MAX];
@@ -10,6 +10,7 @@ fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
 fn ready() -> LoraPath {
     let mut p = LoraPath::new();
     p.set_state(RadioState::Ready);
+    assert!(p.from_host(&[L_RADIO, RadioMode::Rx as u8]), "a mode is not answered by an ack: credit back at once");
     p
 }
 
@@ -167,6 +168,7 @@ fn heard_frames_wait_in_a_bounded_queue_and_only_while_ready() {
     let mut p = LoraPath::new();
     assert!(!p.put_rx(-90, 8, &[1]), "off: nothing is heard");
     p.set_state(RadioState::Ready);
+    p.from_host(&[L_RADIO, 1]);
     while next(&mut p).is_some() {}
     assert!(!p.put_rx(-90, 8, &[]) && !p.put_rx(-90, 8, &[0; 256]));
     assert!(p.put_rx(-90, 8, &[1, 2]) && p.put_rx(-91, 9, &[3]));
@@ -190,4 +192,34 @@ fn a_new_session_forgets_what_the_old_one_asked() {
     assert_eq!(pick, Pick::Airtime);
     p.sent(pick);
     assert!(p.peek(&mut out).is_none());
+}
+
+#[test]
+fn the_radio_boots_off_and_a_transmit_while_off_is_refused_and_counted() {
+    let mut p = LoraPath::new();
+    p.set_state(RadioState::Ready);
+    assert_eq!(p.mode(), RadioMode::Off, "boots off, ready hardware or not");
+    let (b, n) = tx_body(1, Class::Mesh, &[1]);
+    p.from_host(&b[..n]);
+    assert_eq!(ack_of(&mut p), (1, Err(TxRefusal::Off)));
+    assert_eq!(p.refused_off, 1);
+    assert!(p.next_job().is_none() && !p.put_rx(-90, 0, &[1]));
+}
+
+#[test]
+fn a_mode_of_off_drops_what_was_queued_and_a_new_session_starts_off() {
+    let mut p = ready();
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 100]);
+    p.from_host(&b[..n]);
+    let _ = ack_of(&mut p);
+    p.from_host(&[L_RADIO, 0]);
+    assert!(p.next_job().is_none());
+    p.from_host(&[L_RADIO, 1]);
+    assert!(p.next_job().is_none(), "what was dropped does not come back");
+    p.session_reset();
+    assert_eq!(p.mode(), RadioMode::Off);
+    let mut out = [0u8; BODY_MAX];
+    let (_, n) = p.peek(&mut out).unwrap();
+    let Event::Airtime(a) = Event::decode(&out[..n]).unwrap() else { panic!() };
+    assert_eq!((a.state, a.mesh.used_ms), (RadioState::Off, 0), "nothing charged for what never went on air");
 }

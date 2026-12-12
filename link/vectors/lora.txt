@@ -21,3 +21,8 @@ tx-bad-class | 01000002010109 | refuse Value
 tx-bad-prio | 01000000040109 | refuse Value
 tx-ack-unknown-status | 81010009 | refuse Value
 rx-empty-frame | 8300000000 | refuse Value
+radio-off | 0300 | RADIO mode=Off
+radio-rx | 0301 | RADIO mode=Rx
+radio-no-mode | 03 | refuse Length
+radio-unknown-mode | 0302 | refuse Value
+radio-trailing-byte | 030100 | refuse Length

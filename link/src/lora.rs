@@ -7,6 +7,7 @@
 //! |------|----------------|----------------|-------------------------------------------------------------------------|
 //! | 1    | TX             | host to device | seq u16, class u8, prio u8, len u8 (1..=255), frame                     |
 //! | 2    | AIRTIME_REQ    | host to device | nothing                                                                 |
+//! | 3    | RADIO          | host to device | mode u8 (0 off, 1 receive)                                              |
 //! | 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued, else a [`TxRefusal`])                     |
 //! | 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged for the frame)          |
 //! | 0x83 | RX             | device to host | rssi i16 (dBm), snr_q4 i8, len u8 (1..=255), frame                      |
@@ -17,6 +18,10 @@
 //! fit the airtime left is refused `Airtime` before it is queued; a full queue is `Busy`; a radio that is off (airplane mode,
 //! switched off) is `Off`. The host's guard is for the person; this one is for a hostile host.
 //!
+//! **Radio mode.** The device boots and resets into `Off`, goes back to `Off` when the session ends or the host is lost,
+//! and refuses (and counts) every TX while `Off`; the host asserts the mode it wants in each session. TX is never a mode:
+//! every transmission is its own TX request, bounded and metered. The device answers RADIO with AIRTIME_STATUS.
+//!
 //! **Class and priority.** Class 0 is ordinary mesh traffic and is never starved by class 1, the bulk class that an OTA
 //! transfer would use. Priority orders frames inside the device's queue (1 messages, 2 paths, 3 adverts: smaller first).
 //! The device sends AIRTIME_STATUS on AIRTIME_REQ and after every TX_DONE.
@@ -26,6 +31,7 @@
 
 pub const L_TX: u8 = 1;
 pub const L_AIRTIME_REQ: u8 = 2;
+pub const L_RADIO: u8 = 3;
 pub const L_TX_ACK: u8 = 0x81;
 pub const L_TX_DONE: u8 = 0x82;
 pub const L_RX: u8 = 0x83;
@@ -147,11 +153,32 @@ pub struct AirtimeStatus {
     pub bulk: ClassAirtime,
 }
 
+/// Whether the radio may be used at all. There is no transmit mode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum RadioMode {
+    #[default]
+    Off = 0,
+    /// Receive; a TX request may be accepted.
+    Rx = 1,
+}
+
+impl RadioMode {
+    pub const fn from_u8(n: u8) -> Option<RadioMode> {
+        match n {
+            0 => Some(RadioMode::Off),
+            1 => Some(RadioMode::Rx),
+            _ => None,
+        }
+    }
+}
+
 /// What the host sends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Request<'a> {
     Tx { seq: u16, class: Class, prio: Prio, frame: &'a [u8] },
     AirtimeReq,
+    Radio { mode: RadioMode },
 }
 
 /// What the device sends.
@@ -174,6 +201,7 @@ impl Request<'_> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         match *self {
             Request::AirtimeReq => put(out, 0, &[L_AIRTIME_REQ]),
+            Request::Radio { mode } => put(out, 0, &[L_RADIO, mode as u8]),
             Request::Tx { seq, class, prio, frame } => {
                 if frame.is_empty() || frame.len() > FRAME_MAX {
                     return None;
@@ -204,6 +232,10 @@ impl<'a> Request<'a> {
         match kind {
             L_AIRTIME_REQ if rest.is_empty() => Ok(Request::AirtimeReq),
             L_AIRTIME_REQ => Err(Bad::Length),
+            L_RADIO => {
+                let [mode] = rest else { return Err(Bad::Length) };
+                Ok(Request::Radio { mode: RadioMode::from_u8(*mode).ok_or(Bad::Value)? })
+            }
             L_TX => {
                 let [s0, s1, class, prio, len, frame @ ..] = rest else { return Err(Bad::Length) };
                 if frame.len() != usize::from(*len) {

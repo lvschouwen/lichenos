@@ -667,6 +667,7 @@ fn describe_lora(p: &[u8]) -> String {
                 format!("TX seq={seq} class={class:?} prio={prio:?} frame={}", frame.len())
             }
             Ok(Request::AirtimeReq) => "AIRTIME_REQ".into(),
+            Ok(Request::Radio { mode }) => format!("RADIO mode={mode:?}"),
             Err(e) => format!("refuse {e:?}"),
         }
     } else {
@@ -730,6 +731,11 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
         ("tx-bad-prio", vec![1, 0, 0, 0, 4, 1, 9]),
         ("tx-ack-unknown-status", vec![0x81, 1, 0, 9]),
         ("rx-empty-frame", vec![0x83, 0, 0, 0, 0]),
+        ("radio-off", enc_r(Request::Radio { mode: RadioMode::Off })),
+        ("radio-rx", enc_r(Request::Radio { mode: RadioMode::Rx })),
+        ("radio-no-mode", vec![3]),
+        ("radio-unknown-mode", vec![3, 2]),
+        ("radio-trailing-byte", vec![3, 1, 0]),
     ];
     let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..8]), b.len()) } else { hex(b) };
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();

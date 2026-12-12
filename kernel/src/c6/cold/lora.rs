@@ -10,7 +10,10 @@
 //! - **Memory:** `LoraSvc` (about 6.5 KB: a receive ring, four assemblies, the transmit queue and the status table) and the
 //!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
 //!   call), never in SRAM. An all-zero block is a fresh service and empty slots (a kcore test pins the first).
-//! - **Pace:** one frame each way per serve pass; the meter is asked for at link-up and every `METER_MS`. The link is polled at
+//! - **Radio mode:** receive while an app holds the service (and airplane mode is off), else off; there is no transmit mode.
+//!   The C6 starts every session off, so the mode is asserted at link-up, when it changes and every `METER_MS` (the answer is
+//!   the meter's status).
+//! - **Pace:** one frame each way per serve pass. The link is polled at
 //!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -24,13 +27,14 @@ use lichen_link_host::{HostEvent, Session, Slots};
 
 /// How long the link keeps being polled at full speed after a frame moved.
 const HOT_MS: u32 = 50;
-/// How often the meter's status is asked for while the link is up (the C6 also sends it after every frame it sends).
+/// How often the mode is asserted again while the link is up; the C6 answers with the meter (and sends it after every frame).
 const METER_MS: u32 = 30_000;
 static HOT_UNTIL: AtomicU32 = AtomicU32::new(0);
 static LAST_METER: AtomicU32 = AtomicU32::new(0);
-/// The link came up since the meter was last asked for: ask at once (a radio that was ready before the link came up is
-/// not reported otherwise until `METER_MS` has passed).
+/// The link came up since the mode was last asserted: assert at once.
 static ASK: AtomicBool = AtomicBool::new(false);
+/// The mode last sent (1 receive).
+static SENT_RX: AtomicBool = AtomicBool::new(false);
 static WAS_UP: AtomicBool = AtomicBool::new(false);
 /// The PSRAM block's cached address, 0 until taken.
 static PTR: AtomicUsize = AtomicUsize::new(0);
@@ -191,7 +195,19 @@ pub fn pump(s: &mut Session, now_ms: u32) {
         s.lora_release();
         moved = true;
     }
-    if let Some(t) = svc.peek_tx() {
+    // the mode first: a frame must never overtake the `Radio` body that allows it
+    let rx = svc.wants_rx();
+    let due =
+        ASK.load(Relaxed) || rx != SENT_RX.load(Relaxed) || now_ms.wrapping_sub(LAST_METER.load(Relaxed)) >= METER_MS;
+    if due {
+        let mode = if rx { link::RadioMode::Rx } else { link::RadioMode::Off };
+        if s.lora_radio(mode).is_ok() {
+            ASK.store(false, Relaxed);
+            SENT_RX.store(rx, Relaxed);
+            LAST_METER.store(now_ms, Relaxed);
+            moved = true;
+        }
+    } else if let Some(t) = svc.peek_tx() {
         let (id, n) = (t.id, t.frame().len());
         // class 0 is fixed in the session; the frame goes out as the app handed it over
         if s.lora_send(id, prio(t.prio()), t.frame()).is_ok() {
@@ -199,11 +215,6 @@ pub fn pump(s: &mut Session, now_ms: u32) {
             kprintln!("lora: frame {id} to the c6, {n} bytes");
             moved = true;
         }
-    } else if (ASK.load(Relaxed) || now_ms.wrapping_sub(LAST_METER.load(Relaxed)) >= METER_MS)
-        && s.lora_airtime_req().is_ok()
-    {
-        ASK.store(false, Relaxed);
-        LAST_METER.store(now_ms, Relaxed);
     }
     if moved {
         HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);

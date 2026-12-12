@@ -514,6 +514,11 @@ pub fn net_counters() -> lichen_c6_sdio::stats::NetCounters {
     threads::irq_off(|| engine().stats.net())
 }
 
+/// TX requests the LoRa policy refused because the radio was off (#637), for the heartbeat's `c6 lora:` line.
+pub fn lora_refused_off() -> u32 {
+    threads::irq_off(|| engine().lora.refused_off)
+}
+
 /// Bench build `lora-dry` (#637): a radio that is `Ready` and takes every frame the C6's policy accepted, then reports it sent,
 /// without a driver and without a single transmission: the P4's whole path (app, service, link, the C6's meter and its answers)
 /// can be proven on the bench with nothing on air. Never in a production image (the gate's stays-out guard names the feature).

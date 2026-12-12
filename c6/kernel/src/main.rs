@@ -512,6 +512,7 @@ fn heartbeat() -> ! {
     });
     let mut first = true;
     let mut netlog = lichen_c6_sdio::stats::NetLog::new();
+    let mut lora_refused = 0;
     loop {
         repeat_id_line(); // 10 s
         if core::mem::take(&mut first) {
@@ -580,6 +581,16 @@ fn heartbeat() -> ! {
         threads::print(line.bytes());
         // the Ethernet channel's counts (#870), only when something moved or dropped since the last line: no payload, no address
         let now_ms = (ticks.saturating_mul(1000) / tick::HZ as u64) as u32;
+        // a TX asked for while the radio was off (#637): the count, only when it moved
+        let n = sdio::lora_refused_off();
+        if n != lora_refused {
+            lora_refused = n;
+            let mut l = lichen_c6_diag::Line::<64>::default();
+            l.puts("c6 lora: refused_off=");
+            l.dec(n);
+            l.put(b'\n');
+            threads::print(l.bytes());
+        }
         if let Some(c) = netlog.due(now_ms, sdio::net_counters()) {
             let mut l = lichen_c6_diag::Line::<96>::default();
             l.puts("c6 net: tx=");

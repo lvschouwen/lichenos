@@ -20,6 +20,9 @@
 //! higher one, and says how many were dropped before it when the queue overflowed. Several apps read the same frames each
 //! with their own `after`. Nothing blocks: no frame is `EAGAIN`. Errors: `ENODEV` (no radio or it is off), `EAGAIN`,
 //! `EINVAL`, `EPERM`, `EBUSY` (the transmit queue is full).
+//!
+//! **The radio listens while somebody holds the service:** from a connection's first request until it closes (airplane mode
+//! wins). `TX` right after the first request may answer `EAGAIN` while the radio is being turned on: ask again.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};

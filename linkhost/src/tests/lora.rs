@@ -1,7 +1,7 @@
 //! The LoRa channel (#637) across the real link: the host session against the C6 engine's `LoraPath`. Nothing here touches a
 //! radio: the "radio thread" is the test, which takes the frames the policy accepted and reports them sent or not.
 use super::*;
-use lichen_link::lora::{Prio, RadioState, TxRefusal};
+use lichen_link::lora::{Prio, RadioMode, RadioState, TxRefusal};
 
 fn acks(r: &Rig) -> Vec<(u16, Result<(), TxRefusal>)> {
     r.events
@@ -11,6 +11,28 @@ fn acks(r: &Rig) -> Vec<(u16, Result<(), TxRefusal>)> {
             _ => None,
         })
         .collect()
+}
+
+/// The link up, the hardware ready and the host's mode asserted and answered.
+fn listening() -> Rig {
+    let mut r = Rig::up();
+    r.s.eng.lora.set_state(RadioState::Ready);
+    r.h.lora_radio(RadioMode::Rx).unwrap();
+    r.until("the radio listening", 300, |r| {
+        r.events.iter().any(|e| matches!(e, HostEvent::LoraAirtime(a) if a.state == RadioState::Ready))
+    });
+    r
+}
+
+#[test]
+fn a_new_session_starts_with_the_radio_off_and_the_host_must_say_again() {
+    let mut r = listening();
+    assert_eq!(r.s.eng.lora.mode(), RadioMode::Rx);
+    // the C6 reboots: new engine, nothing remembered
+    r.s.reset_c6(50);
+    r.until("the link down", 6000, |r| !r.h.is_up());
+    r.until("the link up again", 6000, |r| r.h.is_up());
+    assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
 }
 
 #[test]
@@ -28,6 +50,7 @@ fn a_radio_that_was_ready_before_the_link_came_up_is_reported_at_link_up() {
     let mut r = Rig::new();
     r.s.eng.lora.set_state(RadioState::Ready);
     r.until("the link up", 500, |r| r.h.is_up());
+    r.h.lora_radio(RadioMode::Rx).unwrap();
     r.until("the state", 300, |r| {
         r.events.iter().any(|e| matches!(e, HostEvent::LoraAirtime(a) if a.state == RadioState::Ready))
     });
@@ -35,8 +58,7 @@ fn a_radio_that_was_ready_before_the_link_came_up_is_reported_at_link_up() {
 
 #[test]
 fn a_frame_goes_to_the_radio_thread_and_the_host_hears_that_it_was_sent() {
-    let mut r = Rig::up();
-    r.s.eng.lora.set_state(RadioState::Ready);
+    let mut r = listening();
     let frame: Vec<u8> = (0..255u16).map(|i| i as u8).collect();
     r.h.lora_send(7, Prio::Message, &frame).unwrap();
     assert_eq!(r.h.lora_send(8, Prio::Path, b"x"), Err(ReqError::Busy), "one request slot");
@@ -54,8 +76,7 @@ fn a_frame_goes_to_the_radio_thread_and_the_host_hears_that_it_was_sent() {
 
 #[test]
 fn heard_frames_cross_one_at_a_time_and_the_second_waits_for_the_slot() {
-    let mut r = Rig::up();
-    r.s.eng.lora.set_state(RadioState::Ready);
+    let mut r = listening();
     assert!(r.s.eng.lora.put_rx(-97, -12, &[1, 2, 3]) && r.s.eng.lora.put_rx(-60, 20, &[9; 255]));
     r.until("the first", 300, |r| r.h.lora_take().is_some());
     let h = r.h.lora_take().unwrap();
@@ -78,12 +99,12 @@ fn an_empty_or_oversize_frame_is_refused_on_the_host_and_nothing_is_sent() {
 
 #[test]
 fn a_request_kept_when_the_link_drops_does_not_go_out_after_it_returns() {
-    let mut r = Rig::up();
-    r.s.eng.lora.set_state(RadioState::Ready);
+    let mut r = listening();
+    let sent = r.h.stats().lora_tx;
     r.h.lora_send(3, Prio::Message, b"stale").unwrap();
     // the link fails before the pass that would send it
     r.h.lora_reset_for_test();
     r.run(200);
     assert!(r.s.eng.lora.next_job().is_none());
-    assert_eq!(r.h.stats().lora_tx, 0);
+    assert_eq!(r.h.stats().lora_tx, sent);
 }

@@ -7,7 +7,7 @@
 //! where every byte counts: the kernel gives it a block of its own PSRAM ([`Slots`], all-zero is empty) with
 //! [`Session::lora_attach`], and until then the channel takes nothing (requests are `Busy`, heard frames are dropped).
 use super::{HostEvent, ReqError, Results, Session, Stats};
-use lichen_link::lora::{Class, Event, Prio, Request, BODY_MAX, FRAME_MAX};
+use lichen_link::lora::{Class, Event, Prio, RadioMode, Request, BODY_MAX, FRAME_MAX};
 use lichen_link::Channel;
 
 /// What the channel holds. All-zero is a valid empty one: the kernel takes it from a zeroed PSRAM block.
@@ -67,6 +67,17 @@ impl Session {
         }
         let r = Request::Tx { seq, class: Class::Mesh, prio, frame };
         l.tx_len = r.encode(&mut l.tx).ok_or(ReqError::TooLong)?;
+        Ok(())
+    }
+
+    /// Whether the radio may be used (`Off` or receive; there is no transmit mode). The device starts every session `Off`,
+    /// so the caller asserts its mode after each link-up. The answer is `HostEvent::LoraAirtime`.
+    pub fn lora_radio(&mut self, mode: RadioMode) -> Result<(), ReqError> {
+        let l = self.lora.as_deref_mut().ok_or(ReqError::Busy)?;
+        if l.tx_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        l.tx_len = Request::Radio { mode }.encode(&mut l.tx).ok_or(ReqError::TooLong)?;
         Ok(())
     }
 
