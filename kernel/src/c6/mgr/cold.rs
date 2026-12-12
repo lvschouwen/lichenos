@@ -209,7 +209,7 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
         return Err("nofs");
     }
     // the words' own path rule, for every caller (review-734 L3: the updater's path too)
-    let path = lichen_kcore::fscmd::path_ok(path)?;
+    let path = lichen_kcore::jobpath::path_ok(path)?;
     let mut p = [0u8; JOB_PATH_MAX];
     p[..path.len()].copy_from_slice(path.as_bytes());
     Ok(Source::Sd { path: p, len: path.len() as u8 })

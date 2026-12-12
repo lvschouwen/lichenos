@@ -12,7 +12,7 @@
 //! - `p4up c6 sd <path>`, `p4up c6 usb <len>`: once the P4 slot is written, the C6 bundle its pair needs (the C6
 //!   install, #734); TRIAL is set only when that install succeeded;
 //! - `p4up abort`, `p4up status`.
-use crate::fscmd::path_ok;
+use crate::jobpath::path_ok;
 
 /// The most bytes one `put` line carries (a console line is 96 bytes: `p4up put ` and 2 hex digits per byte).
 pub const PUT_MAX: usize = 40;

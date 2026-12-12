@@ -9,6 +9,7 @@
 //!   `fs append <len> <path>` in place of `put` adds the upload to the file's end (a file over the staging memory).
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
+use crate::jobpath::path_ok;
 use lichen_abi::svc::blk::JOB_PATH_MAX;
 use lichen_abi::svc::fs::Volume;
 
@@ -72,23 +73,6 @@ pub fn elf_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
 /// Whether `line` is a storage dev command (well formed or not).
 pub fn is_fs(line: &str) -> bool {
     matches!(line.split(' ').next(), Some("fs"))
-}
-
-// No `&str` indexing here: its panic path would link the Debug formatting of strings, unicode tables and all, into a
-// kernel image that has no room for them.
-pub fn path_ok(p: &str) -> Result<&str, &'static str> {
-    let rest = p.strip_prefix('/').filter(|_| p.len() <= JOB_PATH_MAX);
-    let ok = rest.is_some_and(|r| {
-        r.split('/').all(|c| {
-            !matches!(c, "" | "." | "..")
-                && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-        })
-    });
-    if ok {
-        Ok(p)
-    } else {
-        Err("bad_path")
-    }
 }
 
 fn volume(w: &str) -> Result<Volume, &'static str> {

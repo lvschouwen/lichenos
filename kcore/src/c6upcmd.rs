@@ -6,7 +6,7 @@
 //! - `c6up usb <len>`: the same from a USB upload of the `<len>`-byte bundle, in windows the badge asks for with
 //!   `c6up want off=<n> len=<m>`, each sent as `fs data <base64>` lines and `fs commit <sha256 of the window>`;
 //! - `c6up abort`, `c6up status`.
-use crate::fscmd::path_ok;
+use crate::jobpath::path_ok;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum C6Up<'a> {

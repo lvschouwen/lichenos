@@ -307,7 +307,7 @@ impl<H: Host> SystemSvc<H> {
             Request::UpdaterStatus => Reply::UpdaterStatus(self.host.updater_status().ok_or(err::ENOTSUP)?),
             Request::UpdaterInstall(i) => {
                 // refuse a path no job can carry here, before the host sees it
-                if [i.manifest, i.image, i.c6].iter().any(|p| crate::fscmd::path_ok(p).is_err()) {
+                if [i.manifest, i.image, i.c6].iter().any(|p| crate::jobpath::path_ok(p).is_err()) {
                     return Err(err::EINVAL);
                 }
                 self.host.updater_install(&i)?;

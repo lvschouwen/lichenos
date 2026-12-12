@@ -42,6 +42,7 @@ pub mod inputsvc;
 pub mod ipc;
 pub mod ipi;
 pub mod irq;
+pub mod jobpath;
 pub mod kcold;
 pub mod keycmd;
 pub mod keymap;
