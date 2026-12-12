@@ -86,11 +86,11 @@ pub mod op {
     /// Leave the network and forget its credentials (#863): needs `cap::SETTINGS_WRITE`.
     pub const WIFI_LEAVE: u16 = 18;
     /// One saved network by index (#863): its name and whether it is the one joined at link-up. Needs `cap::SETTINGS_WRITE`.
-    pub const WIFI_SAVED: u16 = 19;
+    pub const WIFI_SAVED: u16 = 22;
     /// Delete a saved network by name (#863), and leave it when it is the one joined: needs `cap::SETTINGS_WRITE`.
-    pub const WIFI_FORGET: u16 = 20;
+    pub const WIFI_FORGET: u16 = 23;
     /// Join a saved network by name (#863); its passphrase never leaves the kernel: needs `cap::SETTINGS_WRITE`.
-    pub const WIFI_JOIN_SAVED: u16 = 21;
+    pub const WIFI_JOIN_SAVED: u16 = 24;
 }
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
@@ -716,7 +716,8 @@ mod tests {
                 Request::WifiJoinSaved { ssid: b"lab" },
             ]
         );
-        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
+        // ops 19..21 are the Updater's (another lane); the saved-network ops follow them
+        assert!((op::LOG..=op::WIFI_LEAVE).chain(op::WIFI_SAVED..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -783,7 +784,8 @@ mod tests {
                 Reply::WifiJoinedSaved,
             ]
         );
-        assert!((op::LOG..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
+        // ops 19..21 are the Updater's (another lane); the saved-network ops follow them
+        assert!((op::LOG..=op::WIFI_LEAVE).chain(op::WIFI_SAVED..=op::WIFI_JOIN_SAVED).all(|o| ops[o as usize]));
     }
 
     #[test]
