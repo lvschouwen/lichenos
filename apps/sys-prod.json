@@ -5,5 +5,6 @@
   {"elf": "sys-net-svc.elf", "role": "service", "service": 11, "window": "system", "place": 7, "restart": "backoff"},
   {"elf": "sys-lichen-home-app.elf", "role": "coreapp", "window": "app", "place": 0, "restart": "never"},
   {"elf": "sys-lichen-settings-app.elf", "role": "coreapp", "window": "app", "place": 1, "restart": "never"},
-  {"elf": "sys-lichen-status-app.elf", "role": "coreapp", "window": "app", "place": 2, "restart": "never"}
+  {"elf": "sys-lichen-status-app.elf", "role": "coreapp", "window": "app", "place": 2, "restart": "never"},
+  {"elf": "sys-lichen-updater-app.elf", "role": "coreapp", "window": "app", "place": 3, "restart": "never"}
 ]}

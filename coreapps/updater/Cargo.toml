@@ -1,0 +1,15 @@
+[package]
+name = "lichen-updater"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Updater core app (#640, #861): the running slot, the trial state, the C6 pair and the install of a signed update from the SD card, over the system service."
+
+[dependencies]
+lichen-home = { path = "../home" }
+lichen-sdk = { path = "../../sdk/lichen-sdk" }
+lichen-ui = { path = "../../ui" }
+
+[dev-dependencies]
+lichen-sdk = { path = "../../sdk/lichen-sdk", features = ["mock"] }

@@ -101,7 +101,8 @@ pub struct Label {
 }
 
 impl Label {
-    pub(crate) fn new(s: &str) -> Self {
+    /// A label holding `s`, cut at a character boundary to `LABEL_MAX` bytes.
+    pub fn new(s: &str) -> Self {
         let s = clip(s, LABEL_MAX);
         let mut buf = [0; LABEL_MAX];
         buf[..s.len()].copy_from_slice(s.as_bytes());

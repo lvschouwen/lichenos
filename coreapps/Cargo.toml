@@ -1,7 +1,7 @@
 # Lichen core apps (#635): SDK app crates, a workspace of their own like sdk/examples (Home first).
 [workspace]
 resolver = "2"
-members = ["home", "home-app", "status", "status-app", "settings", "settings-app"]
+members = ["home", "home-app", "status", "status-app", "settings", "settings-app", "updater", "updater-app"]
 
 [workspace.package]
 edition = "2021"

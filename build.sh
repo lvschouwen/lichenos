@@ -290,6 +290,7 @@ else
     PLACECMD=coreplace slink lichen-home-app 0 home # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
     PLACECMD=coreplace slink lichen-settings-app 1 settings # #822: Settings (core app place 1, procman::CORE_APPS order)
     PLACECMD=coreplace slink lichen-status-app 2 status # #822: Status (core app place 2)
+    PLACECMD=coreplace slink lichen-updater-app 3 updater # #640: Updater (core app place 3)
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager (also in sys-dev-prod and wifi-bench)
@@ -325,6 +326,7 @@ else
     PLACECMD=coreplace slink lichen-home-app 0 home
     PLACECMD=coreplace slink lichen-settings-app 1 settings
     PLACECMD=coreplace slink lichen-status-app 2 status
+    PLACECMD=coreplace slink lichen-updater-app 3 updater
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
