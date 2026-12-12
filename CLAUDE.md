@@ -28,7 +28,7 @@ implicitly or destroys user data (#832, #836).
   `LICHEN_RAM_TARGET=1`; without it `build.sh`/`check.sh` move a linked tree back to disk). One heavy build at a time on the
   host: `build.sh` and `check.sh` take the flock `tools/heavy-lock.sh` (a wait names the holder; `LICHEN_LOCK_WAIT_S`) and
   refuse to start under `LICHEN_MIN_DISK_MB` / `LICHEN_MIN_MEM_MB`. `orchestration/tools/recover.sh` lists live builds,
-  the lock holder and lanes with no process in their slot. Max two worktrees (owner 12-11).
+  the lock holder and lanes with no process in their slot. Max four implementation worktrees (owner 12-12, after #887 was verified); the heavy lock is what serialises builds.
 - A granted permission stays granted: check this file, the issue's comments and memory before asking the owner to
   approve something, and never ask again for what was already approved.
 
