@@ -46,6 +46,11 @@ const OP_ENTROPY: u32 = 3;
 const OP_NETLINK: u32 = 4;
 #[cfg(feature = "c6-mgr")]
 const OP_NETLINK_CLOSED: u32 = 5;
+/// The radio service (#637) rides it as well.
+#[cfg(feature = "c6-mgr")]
+const OP_LORA: u32 = 6;
+#[cfg(feature = "c6-mgr")]
+const OP_LORA_CLOSED: u32 = 7;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -63,6 +68,10 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
             OP_NETLINK => *out = crate::c6::cold::netlink::call(&*c, &mut *buf, len),
             #[cfg(feature = "c6-mgr")]
             OP_NETLINK_CLOSED => crate::c6::cold::netlink::closed(&*c),
+            #[cfg(feature = "c6-mgr")]
+            OP_LORA => *out = crate::c6::cold::lora::call(&*c, &mut *buf, len),
+            #[cfg(feature = "c6-mgr")]
+            OP_LORA_CLOSED => crate::c6::cold::lora::closed(&*c),
             _ => {
                 poll_driver();
                 entropydrv::poll();
@@ -87,7 +96,7 @@ impl Services for ColdBlk {
     fn exists(&self, service: u16) -> bool {
         service == id::BLK
             || service == id::ENTROPY
-            || (cfg!(feature = "c6-mgr") && service == id::NETLINK)
+            || (cfg!(feature = "c6-mgr") && (service == id::NETLINK || service == id::LORA))
             || (service == id::PROC && super::plaunch::exists())
     }
     fn call(
@@ -115,6 +124,7 @@ impl Services for ColdBlk {
         let op = match s {
             id::ENTROPY => OP_ENTROPY,
             id::NETLINK => OP_NETLINK,
+            id::LORA => OP_LORA,
             _ => OP_CALL,
         };
         #[cfg(not(feature = "c6-mgr"))]
@@ -135,6 +145,11 @@ impl Services for ColdBlk {
         #[cfg(feature = "c6-mgr")]
         if s == id::NETLINK {
             let _ = cold(OP_NETLINK_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
+            return;
+        }
+        #[cfg(feature = "c6-mgr")]
+        if s == id::LORA {
+            let _ = cold(OP_LORA_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
             return;
         }
         let _ = cold(OP_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());

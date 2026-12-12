@@ -1,4 +1,4 @@
-//! The radio service (#637, `id::LORA`): MeshCore frames to and from the LoRa radio, served by the lora system process over
+//! The radio service (#637, `id::LORA`): MeshCore frames to and from the LoRa radio, served by the kernel's lora service (cold code, no process of its own) over
 //! the link's channel 3 (`lichen_link::lora`). Apps never touch the SX1262 or the C6: they hand the service a frame and a
 //! priority, take the frames it heard, and read how much airtime is left.
 //!

@@ -1,0 +1,211 @@
+//! The kernel's side of the radio service (#637, `svc::lora`), as cold code: the service state (`lichen_kcore::lorasvc`) for
+//! the apps, and the glue that moves frames between it and the C6 link session's LoRa channel (channel 3).
+//!
+//! - **The radio is the C6's.** The C6 enforces the airtime policy (region cap, class 0's share, bulk off) and whether the radio
+//!   is on at all; a P4 that asks is refused by name. This glue is a courier: it sends class 0 only (the session has no way to
+//!   name another), takes a frame from the service only when the link is up and the C6 agreed to the channel, and sends it
+//!   as it came: no payload or key is ever logged (ids, lengths and state changes only).
+//! - **Who:** any app holding `cap::LORA` may send (the service checks the connection's attested caps); listening and the meter
+//!   need none. The service state is not an app's: it lives in one kernel PSRAM block.
+//! - **Memory:** `LoraSvc` (about 6.5 KB: a receive ring, four assemblies, the transmit queue and the status table) and the
+//!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
+//!   call), never in SRAM. An all-zero block is a fresh service and empty slots (a kcore test pins the first).
+//! - **Pace:** one frame each way per serve pass; the meter is asked for at link-up and every `METER_MS`. The link is polled at
+//!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
+use crate::kprintln;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use lichen_abi::svc::id;
+use lichen_abi::svc::lora as abi;
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
+use lichen_kcore::lorasvc::LoraSvc;
+use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
+use lichen_link::lora as link;
+use lichen_link_host::{HostEvent, Session, Slots};
+
+/// How long the link keeps being polled at full speed after a frame moved.
+const HOT_MS: u32 = 50;
+/// How often the meter's status is asked for while the link is up (the C6 also sends it after every frame it sends).
+const METER_MS: u32 = 30_000;
+static HOT_UNTIL: AtomicU32 = AtomicU32::new(0);
+static LAST_METER: AtomicU32 = AtomicU32::new(0);
+/// The link came up since the meter was last asked for: ask at once (a radio that was ready before the link came up is
+/// not reported otherwise until `METER_MS` has passed).
+static ASK: AtomicBool = AtomicBool::new(false);
+static WAS_UP: AtomicBool = AtomicBool::new(false);
+/// The PSRAM block's cached address, 0 until taken.
+static PTR: AtomicUsize = AtomicUsize::new(0);
+/// The last radio state logged (0 off, 1 ready, 2 fault, 0xFF none yet): a change is one line.
+static LOGGED: AtomicU32 = AtomicU32::new(0xFF);
+
+/// What the kernel's one PSRAM block holds.
+#[repr(C)]
+struct Block {
+    svc: LoraSvc,
+    slots: Slots,
+}
+
+/// The block, taking it on the first call. None: PSRAM is not ready, or has no room (the caller sees EAGAIN).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn block() -> Option<*mut Block> {
+    let mut p = PTR.load(Relaxed);
+    if p == 0 {
+        let size = core::mem::size_of::<Block>();
+        match crate::psram::alloc_kernel(Kind::Data, size, Purpose::KernelData, Life::Service) {
+            Ok((_, b)) => {
+                p = CACHED_BASE + b.off;
+                PTR.store(p, Relaxed);
+                kprintln!("lora: service state in PSRAM, {size} bytes");
+            }
+            Err(Error::Dirty | Error::NotReady) => return None,
+            Err(_) => {
+                kprintln!("lora: no PSRAM block, the radio service stays unavailable");
+                return None;
+            }
+        }
+    }
+    Some(p as *mut Block)
+}
+
+/// The service in the block.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn svc() -> Option<&'static mut LoraSvc> {
+    // SAFETY: the block is at least `size_of::<Block>()` bytes, zeroed by the allocator and held by nothing else; an all-zero
+    // `LoraSvc` is a fresh one (kcore lorasvc test `an_all_zero_service_is_a_fresh_one`; no field has an invalid zero
+    // pattern), and core 0's serve loop alone calls in here (one reference at a time). The service and the slots are
+    // disjoint fields: the session's `&'static mut Slots` never aliases this one.
+    block().map(|b| unsafe { &mut *core::ptr::addr_of_mut!((*b).svc) })
+}
+
+/// Give the session its slots, once.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn attach(s: &mut Session) {
+    if s.lora_attached() {
+        return;
+    }
+    if let Some(b) = block() {
+        // SAFETY: zeroed memory is an empty `Slots`; the session is the slots' only holder from here on (see `svc`).
+        s.lora_attach(unsafe { &mut *core::ptr::addr_of_mut!((*b).slots) });
+    }
+}
+
+/// The service's side of `ColdBlk::call` for id `LORA`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
+    match svc() {
+        Some(s) => s.call(id::LORA, c, buf, len, Moved::NONE, false),
+        None => SvcOut::Fail(lichen_abi::err::EAGAIN),
+    }
+}
+
+/// A connection to the service ended.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn closed(c: &ConnInfo) {
+    if PTR.load(Relaxed) != 0 {
+        if let Some(s) = svc() {
+            s.closed(id::LORA, c);
+        }
+    }
+}
+
+/// Whether the link should be polled at full speed now.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn hot(now_ms: u32) -> bool {
+    HOT_UNTIL.load(Relaxed).wrapping_sub(now_ms) < (1 << 31)
+}
+
+fn prio(p: abi::Prio) -> link::Prio {
+    match p {
+        abi::Prio::Message => link::Prio::Message,
+        abi::Prio::Path => link::Prio::Path,
+        abi::Prio::Advert => link::Prio::Advert,
+    }
+}
+
+fn refusal(r: link::TxRefusal) -> abi::Refusal {
+    match r {
+        link::TxRefusal::Policy => abi::Refusal::Policy,
+        link::TxRefusal::Airtime => abi::Refusal::Airtime,
+        link::TxRefusal::Busy => abi::Refusal::Busy,
+        link::TxRefusal::Off => abi::Refusal::Off,
+        link::TxRefusal::TooLong => abi::Refusal::TooLong,
+    }
+}
+
+fn state(s: link::RadioState) -> abi::RadioState {
+    match s {
+        link::RadioState::Off => abi::RadioState::Off,
+        link::RadioState::Ready => abi::RadioState::Ready,
+        link::RadioState::Fault => abi::RadioState::Fault,
+    }
+}
+
+/// What the C6 reported (the session's events): the answer to a frame, what went on air, and the meter.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn on_event(e: HostEvent) {
+    if PTR.load(Relaxed) == 0 {
+        return;
+    }
+    let Some(svc) = svc() else { return };
+    match e {
+        HostEvent::LoraAck { seq, status } => svc.on_ack(seq, status.map_err(refusal)),
+        HostEvent::LoraDone { seq, airtime_us } => svc.on_done(seq, airtime_us),
+        HostEvent::LoraAirtime(a) => {
+            let st = state(a.state);
+            if LOGGED.swap(st as u32, Relaxed) != st as u32 {
+                kprintln!("lora: radio {:?}, cap {} permille", a.state, a.region_cap_pm);
+            }
+            svc.on_status(abi::Info {
+                state: st,
+                region_cap_pm: a.region_cap_pm,
+                window_s: a.window_s,
+                used_ms: a.mesh.used_ms,
+                left_ms: a.mesh.left_ms,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// One serve pass after the session's poll: the link state to the service, then one frame each way.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn pump(s: &mut Session, now_ms: u32) {
+    // The block is taken once the C6 offers the channel (or an app calls first); an older C6 image never costs the memory.
+    if PTR.load(Relaxed) == 0 && !(s.is_up() && s.lora_on()) {
+        return;
+    }
+    let Some(svc) = svc() else { return };
+    attach(s);
+    let up = s.is_up() && s.lora_on();
+    svc.set_link(up);
+    if up != WAS_UP.swap(up, Relaxed) && up {
+        ASK.store(true, Relaxed);
+    }
+    if !up {
+        LOGGED.store(0xFF, Relaxed);
+        return;
+    }
+    let mut moved = false;
+    if let Some(h) = s.lora_take() {
+        // a frame longer than 255 cannot arrive (the session bounds it); a refused one is dropped, never kept
+        let _ = svc.on_rx(h.rssi_dbm, h.snr_q4, h.frame);
+        s.lora_release();
+        moved = true;
+    }
+    if let Some(t) = svc.peek_tx() {
+        let (id, n) = (t.id, t.frame().len());
+        // class 0 is fixed in the session; the frame goes out as the app handed it over
+        if s.lora_send(id, prio(t.prio()), t.frame()).is_ok() {
+            svc.took_tx(id);
+            kprintln!("lora: frame {id} to the c6, {n} bytes");
+            moved = true;
+        }
+    } else if (ASK.load(Relaxed) || now_ms.wrapping_sub(LAST_METER.load(Relaxed)) >= METER_MS)
+        && s.lora_airtime_req().is_ok()
+    {
+        ASK.store(false, Relaxed);
+        LAST_METER.store(now_ms, Relaxed);
+    }
+    if moved {
+        HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);
+    }
+}
