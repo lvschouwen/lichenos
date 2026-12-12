@@ -13,6 +13,8 @@
 //!
 //! Every failure (a bus error, a HELLO that is not answered, a refused handshake, a peer lost, a frame the host cannot
 //! take, a transmit that finds no buffer for `STUCK_MS`) ends in step 1: the same procedure is the recovery for all.
+#[cfg(feature = "lora")]
+mod lora;
 use crate::counters::Counters;
 use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, REG_RESYNC};
 #[cfg(feature = "net")]
@@ -21,6 +23,8 @@ use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX a
 #[cfg(feature = "wifi-scan")]
 use lichen_link::wifi::{ScanEntry, ScanPage, ScanStatus, SCAN_MAX_APS, W_SCAN_RESULT};
 use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
+#[cfg(feature = "lora")]
+pub use lora::{Heard, Slots};
 
 /// How long to wait for register 0 or the boot generation to change after the interrupt: the contract's 20 ms and
 /// some margin for the polling interval.
@@ -48,12 +52,28 @@ const EVENTS: usize = 8;
 pub const fn host_config(build_id: u32) -> Config {
     // the Ethernet channel (#870, feature `net`): one frame slot to receive into, so one credit
     let net = if cfg!(feature = "net") { Channel::Net.cap() } else { 0 };
+    // the LoRa channel (#637, feature `lora`): one credit: a heard frame keeps it until it is taken
+    let lora = if cfg!(feature = "lora") { Channel::Lora.cap() } else { 0 };
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | Channel::Wifi.cap() | net,
+        caps: Channel::Control.cap()
+            | Channel::Diag.cap()
+            | Channel::Backlight.cap()
+            | Channel::Wifi.cap()
+            | net
+            | lora,
         required: Channel::Control.cap(),
         max_frame: MAX_FRAME as u16,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0, if cfg!(feature = "net") { 1 } else { 0 }],
+        credits: [
+            4,
+            4,
+            2,
+            if cfg!(feature = "lora") { 1 } else { 0 },
+            2,
+            0,
+            0,
+            if cfg!(feature = "net") { 1 } else { 0 },
+        ],
         build_id,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -114,6 +134,22 @@ pub enum HostEvent {
     /// An Ethernet frame is waiting (`Session::net_take`), or the station is not up (NOT_UP, #870).
     NetFrame,
     NetNotUp,
+    /// The LoRa channel (#637): a heard frame waits (`Session::lora_take`), the C6's answer to a frame (`LoraAck`: queued or
+    /// refused; `LoraDone`: on air, with the airtime charged) and its meter's status.
+    #[cfg(feature = "lora")]
+    LoraRx,
+    #[cfg(feature = "lora")]
+    LoraAck {
+        seq: u16,
+        status: Result<(), lichen_link::lora::TxRefusal>,
+    },
+    #[cfg(feature = "lora")]
+    LoraDone {
+        seq: u16,
+        airtime_us: u32,
+    },
+    #[cfg(feature = "lora")]
+    LoraAirtime(lichen_link::lora::AirtimeStatus),
     /// A scan finished (`Session::scan`): `Done` with the list, or refused (`Busy` during a join, `Fault`).
     #[cfg(feature = "wifi-scan")]
     WifiScan(ScanStatus),
@@ -160,6 +196,11 @@ pub struct Stats {
     pub net_dropped: u32,
     pub net_bad: u32,
     pub net_tx: u32,
+    /// LoRa bodies sent, heard frames kept, dropped for want of the slot, and refused (#637).
+    pub lora_tx: u32,
+    pub lora_rx: u32,
+    pub lora_dropped: u32,
+    pub lora_bad: u32,
     pub bad_kind_rx: u32,
     pub burst_frames: u32,
 }
@@ -305,6 +346,10 @@ impl Stats {
             net_dropped: 0,
             net_bad: 0,
             net_tx: 0,
+            lora_tx: 0,
+            lora_rx: 0,
+            lora_dropped: 0,
+            lora_bad: 0,
             bad_kind_rx: 0,
             burst_frames: 0,
         }
@@ -343,6 +388,9 @@ pub struct Session {
     net_rx: [u8; MAX_ETH],
     #[cfg(feature = "net")]
     net_rx_len: usize,
+    /// The LoRa channel's frame slots, in the kernel's PSRAM (`lora_attach`): a few bytes here, not 0.5 KB of SRAM.
+    #[cfg(feature = "lora")]
+    lora: Option<&'static mut lora::Slots>,
     #[cfg(feature = "wifi-scan")]
     scan_ask: bool,
     #[cfg(feature = "wifi-scan")]
@@ -461,6 +509,8 @@ impl Session {
             f!((*dst).net_rx).write_bytes(0, 1);
             f!((*dst).net_rx_len).write(0);
         }
+        #[cfg(feature = "lora")]
+        f!((*dst).lora).write(None);
         #[cfg(feature = "wifi-scan")]
         {
             f!((*dst).scan_ask).write(false);
@@ -497,6 +547,8 @@ impl Session {
             net_rx: [0; MAX_ETH],
             #[cfg(feature = "net")]
             net_rx_len: 0,
+            #[cfg(feature = "lora")]
+            lora: None,
             #[cfg(feature = "wifi-scan")]
             scan_ask: false,
             #[cfg(feature = "wifi-scan")]
@@ -671,6 +723,9 @@ impl Session {
             self.event(HostEvent::Down(why));
         }
         self.link.link_lost();
+        // a frame the service already reported refused (link down) must not go out after a re-link
+        #[cfg(feature = "lora")]
+        self.lora_reset();
         self.out_len = 0;
         self.burst = 0;
         self.last_len = 0;
@@ -917,6 +972,13 @@ impl Session {
                     let _ = self.link.grant(Channel::Net, 1);
                 }
             },
+            #[cfg(feature = "lora")]
+            Event::Data { channel: Channel::Lora, payload } => {
+                // field by field: `payload` borrows the receive buffer
+                if lora::on_body(self.lora.as_deref_mut(), &mut self.stats, &mut self.res, payload) {
+                    let _ = self.link.grant(Channel::Lora, 1);
+                }
+            }
             #[cfg(feature = "wifi-scan")]
             Event::Data { channel: Channel::Wifi, payload } if payload.first() == Some(&W_SCAN_RESULT) => {
                 match ScanPage::decode(payload) {
@@ -965,6 +1027,8 @@ impl Session {
         if self.net_tx_len != 0 && !self.net_on() {
             self.net_tx_len = 0;
         }
+        #[cfg(feature = "lora")]
+        self.lora_drop_unoffered();
         if !self.wants_out() || !self.buffer_free(w)? {
             return Ok(());
         }
@@ -979,6 +1043,7 @@ impl Session {
             || self.bl_len != 0
             || self.wifi_len != 0
             || self.net_pending()
+            || self.lora_wants()
             || self.scan_pending()
             || self.link.needs_carrier()
     }
@@ -995,6 +1060,26 @@ impl Session {
 
     #[cfg(not(feature = "wifi-scan"))]
     fn scan_pending(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "lora")]
+    fn lora_wants(&self) -> bool {
+        self.lora_pending()
+    }
+
+    #[cfg(not(feature = "lora"))]
+    fn lora_wants(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "lora")]
+    fn build_lora_opt(&mut self, now: u32) -> bool {
+        self.build_lora(now)
+    }
+
+    #[cfg(not(feature = "lora"))]
+    fn build_lora_opt(&mut self, _now: u32) -> bool {
         false
     }
 
@@ -1029,7 +1114,7 @@ impl Session {
                 return true;
             }
         }
-        self.build_scan(now) || self.build_net(now)
+        self.build_scan(now) || self.build_net(now) || self.build_lora_opt(now)
     }
 
     #[cfg(feature = "wifi-scan")]
@@ -1072,7 +1157,7 @@ impl Session {
     }
 
     fn build_carrier(&mut self, now: u32) -> bool {
-        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net] {
+        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net] {
             match self.link.carrier(ch, &mut self.tx) {
                 Ok(n) => {
                     self.commit(n, now);

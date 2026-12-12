@@ -1,0 +1,279 @@
+//! The C6's LoRa channel (channel 3, #637): what the device does with the host's TX and AIRTIME_REQ, and what it sends back.
+//! Pure state, host-tested; the radio thread (the SX1262 driver) takes accepted frames with [`LoraPath::next_job`] and reports
+//! with [`LoraPath::job_done`], [`LoraPath::put_rx`] and [`LoraPath::set_state`].
+//!
+//! **This is where the policy is enforced**, against a hostile host: a TX is accepted only when the radio is `Ready`, the
+//! queue has room, the class and priority are known (the decoder checks), and the airtime meter has the frame's time on air in
+//! the window ([`lichen_link::airtime`]: region cap, class 0's share, bulk off by default). Nothing here sends on air; a frame
+//! the radio thread never takes is never sent, and a radio that is not `Ready` takes nothing (the default is `Off`).
+//!
+//! **One request per credit.** The host has one credit on this channel: the answer to a TX (TX_ACK) is queued before the
+//! credit goes back (when the ack is built), so one slot holds it and no queue can overflow. Frames heard, TX_DONE and the
+//! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
+use crate::fifo::Fifo;
+use lichen_link::airtime::{frame_airtime_us, Meter, Policy, Refuse, DEFAULT_DUTY_PM, MESH_PARAMS, REGION_CAP_PM};
+use lichen_link::lora::{Bad, Class, Event, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_TX};
+
+/// Accepted frames waiting for the radio thread.
+pub const JOBS: usize = 2;
+/// Heard frames waiting for the host.
+pub const HEARD: usize = 2;
+/// TX_DONE events waiting (the waiting jobs and the one on air).
+const DONES: usize = JOBS + 1;
+
+/// A frame the radio thread is to send.
+#[derive(Clone, Copy)]
+pub struct Job {
+    pub seq: u16,
+    pub class: Class,
+    /// What the meter charged: the frame's time on air by the Semtech formula.
+    pub cost_us: u32,
+    len: u8,
+    data: [u8; FRAME_MAX],
+}
+
+impl Job {
+    pub fn frame(&self) -> &[u8] {
+        self.data.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Heard {
+    rssi_dbm: i16,
+    snr_q4: i8,
+    len: u8,
+    data: [u8; FRAME_MAX],
+}
+
+/// The next body to send, chosen by [`LoraPath::peek`]; [`LoraPath::sent`] consumes it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    Ack,
+    Done,
+    Heard,
+    Airtime,
+}
+
+pub struct LoraPath {
+    state: RadioState,
+    meter: Meter,
+    ack: Option<(u16, Result<(), TxRefusal>)>,
+    jobs: Fifo<Job, JOBS>,
+    inflight: Option<Job>,
+    done: Fifo<(u16, u32), DONES>,
+    heard: Fifo<Heard, HEARD>,
+    airtime_owed: bool,
+    /// The device's monotonic clock as of the last `tick`: the meter's ledgers are minutes of it.
+    now_ms: u64,
+    /// Heard frames dropped for want of room, and bodies that did not parse.
+    pub dropped: u32,
+    pub bad: u32,
+}
+
+impl Default for LoraPath {
+    fn default() -> Self {
+        LoraPath::new()
+    }
+}
+
+fn refusal(r: Refuse) -> TxRefusal {
+    match r {
+        Refuse::Policy => TxRefusal::Policy,
+        Refuse::Airtime => TxRefusal::Airtime,
+    }
+}
+
+impl LoraPath {
+    pub const fn new() -> LoraPath {
+        LoraPath {
+            state: RadioState::Off,
+            meter: Meter::new(Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0)),
+            ack: None,
+            jobs: Fifo::new(),
+            inflight: None,
+            done: Fifo::new(),
+            heard: Fifo::new(),
+            airtime_owed: false,
+            now_ms: 0,
+            dropped: 0,
+            bad: 0,
+        }
+    }
+
+    /// The clock, once per pass (`Engine::poll`). It never goes backwards.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
+    pub fn state(&self) -> RadioState {
+        self.state
+    }
+
+    // ---- the host's side ----
+
+    /// One body from the host True: the credit goes back now; false: it goes back
+    /// when the TX_ACK is built.
+    pub fn from_host(&mut self, body: &[u8]) -> bool {
+        match Request::decode(body) {
+            Ok(Request::AirtimeReq) => {
+                self.airtime_owed = true;
+                true
+            }
+            Ok(Request::Tx { seq, class, frame, .. }) => {
+                let status = self.admit(seq, class, frame);
+                self.ack = Some((seq, status));
+                false
+            }
+            Err(e) => {
+                self.bad = self.bad.saturating_add(1);
+                // a TX whose class or priority is outside the set is refused by name; anything else is dropped
+                match (e, body) {
+                    (Bad::Value, [k, s0, s1, ..]) if *k == L_TX => {
+                        self.ack = Some((u16::from_le_bytes([*s0, *s1]), Err(TxRefusal::Policy)));
+                        false
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    fn admit(&mut self, seq: u16, class: Class, frame: &[u8]) -> Result<(), TxRefusal> {
+        if self.state != RadioState::Ready {
+            return Err(TxRefusal::Off);
+        }
+        if frame.is_empty() || frame.len() > FRAME_MAX {
+            return Err(TxRefusal::TooLong);
+        }
+        if self.jobs.is_full() {
+            return Err(TxRefusal::Busy);
+        }
+        let cost_us = frame_airtime_us(frame.len(), &MESH_PARAMS);
+        self.meter.try_spend(class, cost_us, self.now_ms).map_err(refusal)?;
+        let mut job = Job { seq, class, cost_us, len: frame.len() as u8, data: [0; FRAME_MAX] };
+        if let Some(d) = job.data.get_mut(..frame.len()) {
+            d.copy_from_slice(frame);
+        }
+        // room was checked above: a failed push would be a bug, and the charge goes back rather than leak
+        if self.jobs.push(job).is_err() {
+            self.meter.refund(class, cost_us, self.now_ms);
+            return Err(TxRefusal::Busy);
+        }
+        Ok(())
+    }
+
+    /// The host is gone or a new session began: nothing it asked for is still wanted. What was charged and never sent goes back.
+    pub fn session_reset(&mut self) {
+        self.ack = None;
+        self.done.clear();
+        self.heard.clear();
+        // the new session has not seen the radio's state: it is owed (a radio that was `Ready` before the link came up)
+        self.airtime_owed = true;
+        self.drop_jobs();
+    }
+
+    fn drop_jobs(&mut self) {
+        while let Some(j) = self.jobs.pop() {
+            self.meter.refund(j.class, j.cost_us, self.now_ms);
+        }
+    }
+
+    // ---- the radio thread's side ----
+
+    /// The radio came up, went off (airplane mode, switched off) or failed. Anything not `Ready` empties the queue: a frame
+    /// accepted while the radio was on is not sent after it went off.
+    pub fn set_state(&mut self, s: RadioState) {
+        if s != self.state {
+            self.state = s;
+            self.airtime_owed = true;
+        }
+        if s != RadioState::Ready {
+            self.drop_jobs();
+        }
+    }
+
+    /// The next frame to send, if the radio is `Ready` and idle. One at a time: it stays in flight until `job_done`.
+    pub fn next_job(&mut self) -> Option<Job> {
+        if self.state != RadioState::Ready || self.inflight.is_some() {
+            return None;
+        }
+        let j = self.jobs.pop()?;
+        self.inflight = Some(j);
+        Some(j)
+    }
+
+    /// The radio finished the frame `next_job` gave: `sent` says whether it went on air. A frame that did not goes back to
+    /// the meter and is not reported (the host's status for it stays pending until its link restarts).
+    pub fn job_done(&mut self, sent: bool) {
+        let Some(j) = self.inflight.take() else { return };
+        if sent {
+            if self.done.push((j.seq, j.cost_us)).is_err() {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.airtime_owed = true;
+        } else {
+            self.meter.refund(j.class, j.cost_us, self.now_ms);
+        }
+    }
+
+    /// A frame the radio heard. False: dropped (radio not ready, bad length, or the queue is full).
+    pub fn put_rx(&mut self, rssi_dbm: i16, snr_q4: i8, frame: &[u8]) -> bool {
+        if self.state != RadioState::Ready || frame.is_empty() || frame.len() > FRAME_MAX {
+            return false;
+        }
+        let mut h = Heard { rssi_dbm, snr_q4, len: frame.len() as u8, data: [0; FRAME_MAX] };
+        if let Some(d) = h.data.get_mut(..frame.len()) {
+            d.copy_from_slice(frame);
+        }
+        let ok = self.heard.push(h).is_ok();
+        if !ok {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        ok
+    }
+
+    // ---- toward the host ----
+
+    pub fn has_output(&self) -> bool {
+        self.ack.is_some() || !self.done.is_empty() || !self.heard.is_empty() || self.airtime_owed
+    }
+
+    /// Encode the next body into `out` without consuming it: the answer to a TX first, then what went on air, what was heard,
+    /// and the meter. `None`: nothing to say.
+    pub fn peek(&mut self, out: &mut [u8; BODY_MAX]) -> Option<(Pick, usize)> {
+        if let Some((seq, status)) = self.ack {
+            return Event::TxAck { seq, status }.encode(out).map(|n| (Pick::Ack, n));
+        }
+        if let Some((seq, airtime_us)) = self.done.peek() {
+            return Event::TxDone { seq, airtime_us }.encode(out).map(|n| (Pick::Done, n));
+        }
+        if let Some(h) = self.heard.peek() {
+            let frame = h.data.get(..usize::from(h.len))?;
+            return Event::Rx { rssi_dbm: h.rssi_dbm, snr_q4: h.snr_q4, frame }.encode(out).map(|n| (Pick::Heard, n));
+        }
+        if self.airtime_owed {
+            let st = self.meter.status(self.state, self.now_ms);
+            return Event::Airtime(st).encode(out).map(|n| (Pick::Airtime, n));
+        }
+        None
+    }
+
+    /// The body `peek` showed is on its way. True when it was a TX_ACK: the host's credit goes back now.
+    pub fn sent(&mut self, p: Pick) -> bool {
+        match p {
+            Pick::Ack => return self.ack.take().is_some(),
+            Pick::Done => {
+                self.done.pop();
+            }
+            Pick::Heard => {
+                self.heard.pop();
+            }
+            Pick::Airtime => self.airtime_owed = false,
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;

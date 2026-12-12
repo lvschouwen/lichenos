@@ -27,6 +27,7 @@ extern crate std;
 pub mod backlight;
 pub mod engine;
 pub mod fifo;
+pub mod lora;
 pub mod pool;
 pub mod rx;
 pub mod station;
