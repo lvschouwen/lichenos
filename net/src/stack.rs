@@ -15,6 +15,10 @@ use crate::storage::{Aux, Buffers, Class, DNS_SLOTS, MAX_TCP, MAX_UDP};
 use crate::types::{AddrList, Dad, Status};
 
 pub const OWNERS: usize = 6;
+/// Owner slots the socket service gives its clients; the last one is the service's own (the time sync, `timesync`).
+pub const CLIENT_OWNERS: usize = OWNERS - 1;
+/// The service's own owner slot: no client ever holds it.
+pub const SERVICE_OWNER: crate::types::OwnerId = crate::types::OwnerId(CLIENT_OWNERS as u8);
 /// Duplicate address detection: one probe, one second (RFC 4862 defaults).
 const DAD_MS: u64 = 1000;
 /// Event-loop bound per `poll`: smoltcp reports a change per packet processed.

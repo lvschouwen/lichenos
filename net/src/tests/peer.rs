@@ -40,6 +40,38 @@ pub struct PeerCfg {
     pub dns: Vec<(&'static str, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
     /// NTP servers the DHCP server offers (option 42), as raw option bytes.
     pub ntp: Vec<u8>,
+    /// An NTP server on UDP 123 (and a decoy on 124), and how it answers.
+    pub ntp_server: Option<NtpScript>,
+}
+
+/// How the scripted NTP server answers a request (`timesync` tests).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NtpMode {
+    Good,
+    /// A transmit time of zero.
+    ZeroTime,
+    /// Stratum 0 with the code `RATE`.
+    Kod,
+    /// Echoes another origin timestamp than the request's.
+    WrongOrigin,
+    Stratum16,
+    /// Never answers.
+    Silent,
+    /// A good answer from port 124 first (an answer from a source that was not asked), then the real one.
+    Decoy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NtpScript {
+    pub mode: NtpMode,
+    /// The server's UTC (µs since the Unix epoch) when the lab clock reads zero; it runs with the lab clock.
+    pub utc_at_zero_us: u64,
+}
+
+fn ntp_ts(unix_us: u64) -> u64 {
+    let secs = unix_us / 1_000_000 + 2_208_988_800;
+    let frac = ((unix_us % 1_000_000) << 32) / 1_000_000;
+    ((secs & 0xFFFF_FFFF) << 32) | frac
 }
 
 impl Default for PeerCfg {
@@ -53,6 +85,7 @@ impl Default for PeerCfg {
             dad_conflict: false,
             dns: Vec::new(),
             ntp: Vec::new(),
+            ntp_server: None,
         }
     }
 }
@@ -109,6 +142,11 @@ pub struct Peer {
     udp_echo: SocketHandle,
     udp_dns: SocketHandle,
     udp_dhcp: SocketHandle,
+    udp_ntp: SocketHandle,
+    udp_decoy: SocketHandle,
+    now_ms: u64,
+    /// NTP requests served.
+    pub ntp_seen: u32,
     /// Peer-initiated connections (incoming-socket test).
     pub clients: Vec<SocketHandle>,
     seen: Rc<RefCell<Vec<Vec<u8>>>>,
@@ -153,6 +191,8 @@ impl Peer {
         let udp_echo = sockets.add(udp_sock(7));
         let udp_dns = sockets.add(udp_sock(53));
         let udp_dhcp = sockets.add(udp_sock(67));
+        let udp_ntp = sockets.add(udp_sock(123));
+        let udp_decoy = sockets.add(udp_sock(124));
         Peer {
             cfg,
             wire,
@@ -163,6 +203,10 @@ impl Peer {
             udp_echo,
             udp_dns,
             udp_dhcp,
+            udp_ntp,
+            udp_decoy,
+            now_ms: 0,
+            ntp_seen: 0,
             clients: Vec::new(),
             seen,
             ra_pending: false,
@@ -176,7 +220,9 @@ impl Peer {
         self.iface.poll(ts, &mut self.dev, &mut self.sockets);
         self.inspect();
         self.serve_tcp();
+        self.now_ms = now;
         self.serve_udp();
+        self.serve_ntp();
         self.serve_dhcp();
         self.iface.poll(ts, &mut self.dev, &mut self.sockets);
         if self.ra_pending {
@@ -326,6 +372,42 @@ impl Peer {
         }
         for (r, m) in reply {
             let _ = s.send_slice(&r, m);
+        }
+    }
+
+    fn serve_ntp(&mut self) {
+        let Some(script) = self.cfg.ntp_server else { return };
+        let mut buf = [0u8; 128];
+        let mut out: Vec<(Vec<u8>, UdpMetadata, bool)> = Vec::new();
+        let s = self.sockets.get_mut::<udp::Socket>(self.udp_ntp);
+        while let Ok((n, meta)) = s.recv_slice(&mut buf) {
+            if n < 48 || script.mode == NtpMode::Silent {
+                continue;
+            }
+            self.ntp_seen += 1;
+            let now = script.utc_at_zero_us + self.now_ms * 1000;
+            let mut p = [0u8; 48];
+            p[0] = 0b00_100_100;
+            p[1] = 2;
+            p[24..32].copy_from_slice(&buf[40..48]);
+            p[32..40].copy_from_slice(&ntp_ts(now).to_be_bytes());
+            p[40..48].copy_from_slice(&ntp_ts(now).to_be_bytes());
+            match script.mode {
+                NtpMode::ZeroTime => p[40..48].fill(0),
+                NtpMode::Kod => {
+                    p[1] = 0;
+                    p[12..16].copy_from_slice(b"RATE");
+                }
+                NtpMode::WrongOrigin => p[31] ^= 1,
+                NtpMode::Stratum16 => p[1] = 16,
+                NtpMode::Decoy => out.push((p.to_vec(), meta, true)),
+                NtpMode::Good | NtpMode::Silent => {}
+            }
+            out.push((p.to_vec(), meta, false));
+        }
+        for (r, m, decoy) in out {
+            let h = if decoy { self.udp_decoy } else { self.udp_ntp };
+            let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(&r, m);
         }
     }
 

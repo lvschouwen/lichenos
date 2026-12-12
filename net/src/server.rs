@@ -11,7 +11,7 @@ use lichen_abi::svc::net as wire;
 use lichen_abi::svc::net::{op, Reply, Request};
 
 use crate::dev::Link;
-use crate::stack::{NetStack, OWNERS};
+use crate::stack::{NetStack, CLIENT_OWNERS};
 use crate::types::*;
 
 /// The errno a service error is reported as (Linux numbers, `lichen_abi::err`).
@@ -56,14 +56,14 @@ fn family(f: wire::Family) -> Family {
 
 /// Client table: the kernel pid of each connected client and the owner slot it holds.
 pub struct Server {
-    pids: [Option<u32>; OWNERS],
+    pids: [Option<u32>; CLIENT_OWNERS],
     quota: Quota,
 }
 
 impl Server {
     /// `quota` is what each client gets (sockets, buffer bytes, lookups).
     pub const fn new(quota: Quota) -> Self {
-        Server { pids: [None; OWNERS], quota }
+        Server { pids: [None; CLIENT_OWNERS], quota }
     }
 
     /// Owner slots in use.
