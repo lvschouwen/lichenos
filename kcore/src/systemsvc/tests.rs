@@ -49,6 +49,8 @@ struct TestHost<'a> {
     now: u32,
     net: Option<lichen_abi::svc::system::Net>,
     wifi: Option<WifiModel>,
+    up: Option<lichen_abi::svc::updater::Phase>,
+    up_paths: Vec<String>,
 }
 
 /// A station that keeps what it is told, for the Wi-Fi ops.
@@ -90,6 +92,31 @@ impl<'a> Host for TestHost<'a> {
     }
     fn c6(&self) -> C6<'static> {
         C6 { state: LinkState::Off, fw: "", resets: 0 }
+    }
+    fn updater_status(&self) -> Option<lichen_abi::svc::updater::Status<'static>> {
+        use lichen_abi::svc::updater::{Phase, SlotState, Status};
+        Some(Status {
+            phase: self.up.unwrap_or(Phase::Idle),
+            slot: 0,
+            version: 5,
+            running: SlotState::Good,
+            other: SlotState::Empty,
+            preferred: 0,
+            c6_fw: 0,
+            progress: 0,
+            reason: "",
+        })
+    }
+    fn updater_install(&mut self, i: &lichen_abi::svc::updater::Install<'_>) -> Result<(), isize> {
+        if self.up.is_some() {
+            return Err(err::EBUSY);
+        }
+        self.up = Some(lichen_abi::svc::updater::Phase::Manifest);
+        self.up_paths = vec![i.manifest.into(), i.image.into(), i.c6.into()];
+        Ok(())
+    }
+    fn updater_abort(&mut self) -> Result<(), isize> {
+        self.up.take().map(|_| ()).ok_or(err::ENOENT)
     }
     fn net(&self) -> Option<lichen_abi::svc::system::Net> {
         self.net
@@ -182,6 +209,8 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         now: 0,
         net: None,
         wifi: None,
+        up: None,
+        up_paths: Vec::new(),
     })
 }
 
@@ -303,6 +332,8 @@ fn store_errors_map_to_errnos() {
         now: 0,
         net: None,
         wifi: None,
+        up: None,
+        up_paths: Vec::new(),
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -592,4 +623,33 @@ fn saved_networks_list_forget_and_join_by_name_and_need_settings_write() {
     ] {
         assert_eq!(call(&mut s, SD, r, |_| {}), Err(err::EPERM), "{r:?}");
     }
+}
+
+/// #640: the updater ops. Status is open to any caller; install and abort need `cap::UPDATE`, which an SD app never
+/// holds, and a path no job can carry is refused before the host sees it.
+#[test]
+fn the_updater_ops_are_gated_and_reach_the_host() {
+    use lichen_abi::svc::updater::{Install, Phase};
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let updater = effective_caps(cap::UPDATE, Origin::System);
+    let ins = Install { manifest: "/update/m.sig", image: "/update/p4.bin", c6: "/update/c6.bin" };
+    call(&mut s, SD, Request::UpdaterStatus, |r| assert!(matches!(r, Reply::UpdaterStatus(st) if st.version == 5)))
+        .unwrap();
+    assert_eq!(call(&mut s, SD, Request::UpdaterInstall(ins), |_| {}), Err(err::EPERM));
+    assert_eq!(
+        call(&mut s, CORE, Request::UpdaterInstall(ins), |_| {}),
+        Err(err::EPERM),
+        "settings is not the updater"
+    );
+    assert_eq!(s.host().up, None, "refused before the host saw it");
+    let bad = Install { manifest: "no-slash", ..ins };
+    assert_eq!(call(&mut s, updater, Request::UpdaterInstall(bad), |_| {}), Err(err::EINVAL));
+    call(&mut s, updater, Request::UpdaterInstall(ins), |r| assert_eq!(r, Reply::UpdaterAccepted)).unwrap();
+    assert_eq!(s.host().up, Some(Phase::Manifest));
+    assert_eq!(s.host().up_paths, ["/update/m.sig", "/update/p4.bin", "/update/c6.bin"]);
+    assert_eq!(call(&mut s, updater, Request::UpdaterInstall(ins), |_| {}), Err(err::EBUSY));
+    assert_eq!(call(&mut s, SD, Request::UpdaterAbort, |_| {}), Err(err::EPERM));
+    call(&mut s, updater, Request::UpdaterAbort, |r| assert_eq!(r, Reply::UpdaterAborted)).unwrap();
+    assert_eq!(call(&mut s, updater, Request::UpdaterAbort, |_| {}), Err(err::ENOENT));
 }

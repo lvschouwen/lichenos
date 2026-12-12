@@ -42,6 +42,7 @@ pub mod sensor;
 pub mod sntp;
 pub mod system;
 pub mod time;
+pub mod updater;
 pub mod utc;
 
 pub use os::{Error, Os, Result, Sys};

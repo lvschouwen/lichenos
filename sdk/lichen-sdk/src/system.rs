@@ -101,7 +101,7 @@ pub struct Label {
 }
 
 impl Label {
-    fn new(s: &str) -> Self {
+    pub(crate) fn new(s: &str) -> Self {
         let s = clip(s, LABEL_MAX);
         let mut buf = [0; LABEL_MAX];
         buf[..s.len()].copy_from_slice(s.as_bytes());
@@ -162,7 +162,7 @@ impl<O: Os> System<O> {
     pub fn connect(os: O) -> Result<Self> {
         Ok(System { c: Client::connect(os, id::SYSTEM, None)? })
     }
-    fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
+    pub(crate) fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
         self.c.call_plain::<_, Reply>(req, buf)
     }
     /// One log line (cut to `LOG_MAX` bytes).

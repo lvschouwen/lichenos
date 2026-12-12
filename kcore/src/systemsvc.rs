@@ -102,6 +102,21 @@ pub trait Host {
     /// Book `op` to be carried out after this reply has gone: ENOTSUP for an op the badge cannot do, EBUSY while one
     /// is booked already.
     fn power(&mut self, op: PowerOp) -> Result<(), Errno>;
+    /// The P4 slot update's state and the boot record's slots (#640, UPDATER_STATUS); `None` in a kernel without the
+    /// update path (ENOTSUP).
+    fn updater_status(&self) -> Option<lichen_abi::svc::updater::Status<'static>> {
+        None
+    }
+    /// Start installing the three card files (UPDATER_INSTALL). The answer is only whether it started (EBUSY while an
+    /// update runs, ENODEV without the card service, EINVAL for a path the storage jobs cannot take); the manifest's
+    /// verdict and everything after it arrive as the status's phase and reason.
+    fn updater_install(&mut self, _i: &lichen_abi::svc::updater::Install<'_>) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// End the running install (UPDATER_ABORT); ENOENT when none runs.
+    fn updater_abort(&mut self) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
     /// `key` now holds `value` in the store (empty: deleted), so its consumer can apply it at once (#825).
     fn setting_changed(&mut self, _key: &str, _value: &[u8]) {}
 }
@@ -289,6 +304,19 @@ impl<H: Host> SystemSvc<H> {
                 Reply::WifiJoinedSaved
             }
             Request::RadioStatus => return Err(err::ENOTSUP),
+            Request::UpdaterStatus => Reply::UpdaterStatus(self.host.updater_status().ok_or(err::ENOTSUP)?),
+            Request::UpdaterInstall(i) => {
+                // refuse a path no job can carry here, before the host sees it
+                if [i.manifest, i.image, i.c6].iter().any(|p| crate::fscmd::path_ok(p).is_err()) {
+                    return Err(err::EINVAL);
+                }
+                self.host.updater_install(&i)?;
+                Reply::UpdaterAccepted
+            }
+            Request::UpdaterAbort => {
+                self.host.updater_abort()?;
+                Reply::UpdaterAborted
+            }
         })
     }
 }
