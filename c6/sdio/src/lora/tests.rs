@@ -9,6 +9,8 @@ fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
 
 fn ready() -> LoraPath {
     let mut p = LoraPath::new();
+    // an hour of uptime: the meter after a reset has earned its share back
+    p.tick(3_600_000);
     p.set_state(RadioState::Ready);
     assert!(p.from_host(&[L_RADIO, RadioMode::Rx as u8]), "a mode is not answered by an ack: credit back at once");
     p
@@ -132,6 +134,7 @@ fn the_radio_going_off_drops_what_was_queued_and_gives_the_airtime_back() {
     p.set_state(RadioState::Off);
     assert!(p.next_job().is_none(), "a frame accepted while the radio was on is not sent after it went off");
     p.set_state(RadioState::Ready);
+    assert_eq!(ack_of_failed(&mut p), (1, TxRefusal::Off), "the host is told the frame was dropped");
     let mut out = [0u8; BODY_MAX];
     let (pick, n) = p.peek(&mut out).unwrap();
     assert_eq!(pick, Pick::Airtime);
@@ -222,4 +225,75 @@ fn a_mode_of_off_drops_what_was_queued_and_a_new_session_starts_off() {
     let (_, n) = p.peek(&mut out).unwrap();
     let Event::Airtime(a) = Event::decode(&out[..n]).unwrap() else { panic!() };
     assert_eq!((a.state, a.mesh.used_ms), (RadioState::Off, 0), "nothing charged for what never went on air");
+}
+
+/// The next body, which must be a dropped frame's report.
+fn ack_of_failed(p: &mut LoraPath) -> (u16, TxRefusal) {
+    let (pick, body) = next(p).expect("a report is owed");
+    assert_eq!(pick, Pick::Failed);
+    match Event::decode(&body).unwrap() {
+        Event::TxAck { seq, status: Err(why) } => (seq, why),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn a_frame_that_never_left_is_refunded_and_one_cut_off_is_not_and_both_are_reported() {
+    let mut p = ready();
+    while next(&mut p).is_some() {}
+    let charge = frame_airtime_us(50, &MESH_PARAMS) / 1000;
+    for (seq, lost, used) in [(1u16, false, 0), (2, true, charge)] {
+        let (b, n) = tx_body(seq, Class::Mesh, &[1; 50]);
+        p.from_host(&b[..n]);
+        assert_eq!(ack_of(&mut p), (seq, Ok(())));
+        p.next_job().unwrap();
+        if lost {
+            p.job_lost();
+        } else {
+            p.job_done(false);
+        }
+        assert_eq!(ack_of_failed(&mut p), (seq, TxRefusal::Failed));
+        p.airtime_owed = true;
+        let (_, body) = next(&mut p).unwrap();
+        let Event::Airtime(a) = Event::decode(&body).unwrap() else { panic!() };
+        assert_eq!(a.mesh.used_ms, used);
+        while next(&mut p).is_some() {}
+    }
+}
+
+#[test]
+fn mode_off_and_a_fault_report_what_they_drop_a_new_session_reports_nothing() {
+    for (fault, why) in [(false, TxRefusal::Off), (true, TxRefusal::Failed)] {
+        let mut p = ready();
+        let (b, n) = tx_body(4, Class::Mesh, &[1; 10]);
+        p.from_host(&b[..n]);
+        let _ = ack_of(&mut p);
+        if fault {
+            p.set_state(RadioState::Fault);
+        } else {
+            p.from_host(&[L_RADIO, 0]);
+        }
+        assert_eq!(ack_of_failed(&mut p), (4, why));
+    }
+    let mut p = ready();
+    while next(&mut p).is_some() {}
+    let (b, n) = tx_body(5, Class::Mesh, &[1; 10]);
+    p.from_host(&b[..n]);
+    p.session_reset();
+    let (pick, _) = next(&mut p).unwrap();
+    assert_eq!(pick, Pick::Airtime);
+}
+
+#[test]
+fn right_after_a_reset_nothing_is_sent_and_a_minute_of_uptime_earns_a_frame() {
+    let mut p = LoraPath::new();
+    p.set_state(RadioState::Ready);
+    p.from_host(&[L_RADIO, 1]);
+    while next(&mut p).is_some() {}
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 20]);
+    p.from_host(&b[..n]);
+    assert_eq!(ack_of(&mut p), (1, Err(TxRefusal::Airtime)));
+    p.tick(60_000);
+    p.from_host(&b[..n]);
+    assert_eq!(ack_of(&mut p), (1, Ok(())));
 }

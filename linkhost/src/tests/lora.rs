@@ -16,6 +16,8 @@ fn acks(r: &Rig) -> Vec<(u16, Result<(), TxRefusal>)> {
 /// The link up, the hardware ready and the host's mode asserted and answered.
 fn listening() -> Rig {
     let mut r = Rig::up();
+    // an hour of uptime: the meter after a reset has earned its share back
+    r.s.eng.lora.tick(3_600_000);
     r.s.eng.lora.set_state(RadioState::Ready);
     r.h.lora_radio(RadioMode::Rx).unwrap();
     r.until("the radio listening", 300, |r| {
@@ -107,4 +109,15 @@ fn a_request_kept_when_the_link_drops_does_not_go_out_after_it_returns() {
     r.run(200);
     assert!(r.s.eng.lora.next_job().is_none());
     assert_eq!(r.h.stats().lora_tx, sent);
+}
+
+#[test]
+fn a_frame_the_radio_could_not_send_ends_as_a_refusal_not_as_pending() {
+    let mut r = listening();
+    r.h.lora_send(11, Prio::Message, b"x").unwrap();
+    r.until("the ack", 300, |r| !acks(r).is_empty());
+    r.s.eng.lora.next_job().unwrap();
+    r.s.eng.lora.job_done(false);
+    r.until("the final answer", 300, |r| acks(r).len() == 2);
+    assert_eq!(acks(&r), [(11, Ok(())), (11, Err(TxRefusal::Failed))]);
 }

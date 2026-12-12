@@ -18,6 +18,9 @@
 //! fit the airtime left is refused `Airtime` before it is queued; a full queue is `Busy`; a radio that is off (airplane mode,
 //! switched off) is `Off`. The host's guard is for the person; this one is for a hostile host.
 //!
+//! **A queued frame ends in one of two bodies:** TX_DONE when it went on air, or a second TX_ACK with the reason (`Off`,
+//! `Failed`) when it was dropped, so the host's status for it never stays open.
+//!
 //! **Radio mode.** The device boots and resets into `Off`, goes back to `Off` when the session ends or the host is lost,
 //! and refuses (and counts) every TX while `Off`; the host asserts the mode it wants in each session. TX is never a mode:
 //! every transmission is its own TX request, bounded and metered. The device answers RADIO with AIRTIME_STATUS.
@@ -97,6 +100,8 @@ pub enum TxRefusal {
     Off = 4,
     /// An empty frame, or one over `FRAME_MAX`.
     TooLong = 5,
+    /// Accepted, then not sent: the radio failed or the transmission was cut off.
+    Failed = 6,
 }
 
 impl TxRefusal {
@@ -107,6 +112,7 @@ impl TxRefusal {
             3 => Some(TxRefusal::Busy),
             4 => Some(TxRefusal::Off),
             5 => Some(TxRefusal::TooLong),
+            6 => Some(TxRefusal::Failed),
             _ => None,
         }
     }

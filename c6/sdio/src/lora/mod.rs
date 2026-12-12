@@ -7,6 +7,11 @@
 //! the window ([`lichen_link::airtime`]: region cap, class 0's share, bulk off by default). Nothing here sends on air; a frame
 //! the radio thread never takes is never sent, and a radio that is not `Ready` takes nothing (the default is `Off`).
 //!
+//! **After a reset** the meter counts the hour as spent and earns it back by the minute ([`Meter::after_reset`]), so a reset,
+//! whoever causes it, gains no airtime.
+//!
+//! **Every accepted frame ends in a report:** TX_DONE when it went on air, else a second TX_ACK with `Off` or `Failed`.
+//!
 //! **One request per credit.** The host has one credit on this channel: the answer to a TX (TX_ACK) is queued before the
 //! credit goes back (when the ack is built), so one slot holds it and no queue can overflow. Frames heard, TX_DONE and the
 //! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
@@ -20,6 +25,8 @@ pub const JOBS: usize = 2;
 pub const HEARD: usize = 2;
 /// TX_DONE events waiting (the waiting jobs and the one on air).
 const DONES: usize = JOBS + 1;
+/// Dropped frames waiting to be reported (the same bound).
+const FAILS: usize = JOBS + 1;
 
 /// A frame the radio thread is to send.
 #[derive(Clone, Copy)]
@@ -50,6 +57,7 @@ struct Heard {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pick {
     Ack,
+    Failed,
     Done,
     Heard,
     Airtime,
@@ -67,6 +75,7 @@ pub struct LoraPath {
     jobs: Fifo<Job, JOBS>,
     inflight: Option<Job>,
     done: Fifo<(u16, u32), DONES>,
+    failed: Fifo<(u16, TxRefusal), FAILS>,
     heard: Fifo<Heard, HEARD>,
     airtime_owed: bool,
     /// The device's monotonic clock as of the last `tick`: the meter's ledgers are minutes of it.
@@ -95,11 +104,12 @@ impl LoraPath {
             state: RadioState::Off,
             mode: RadioMode::Off,
             refused_off: 0,
-            meter: Meter::new(Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0)),
+            meter: Meter::after_reset(Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0)),
             ack: None,
             jobs: Fifo::new(),
             inflight: None,
             done: Fifo::new(),
+            failed: Fifo::new(),
             heard: Fifo::new(),
             airtime_owed: false,
             now_ms: 0,
@@ -184,12 +194,28 @@ impl LoraPath {
         self.mode = RadioMode::Off;
         // the new session has not seen the radio's state: it is owed (a radio that was `Ready` before the link came up)
         self.airtime_owed = true;
-        self.drop_jobs();
+        // nobody is left to tell
+        self.refund_jobs();
+        self.failed.clear();
     }
 
-    fn drop_jobs(&mut self) {
+    fn refund_jobs(&mut self) {
         while let Some(j) = self.jobs.pop() {
             self.meter.refund(j.class, j.cost_us, self.now_ms);
+        }
+    }
+
+    /// Frames accepted and not yet taken by the radio: refunded and reported `why`.
+    fn drop_jobs(&mut self, why: TxRefusal) {
+        while let Some(j) = self.jobs.pop() {
+            self.meter.refund(j.class, j.cost_us, self.now_ms);
+            self.report_failed(j.seq, why);
+        }
+    }
+
+    fn report_failed(&mut self, seq: u16, why: TxRefusal) {
+        if self.failed.push((seq, why)).is_err() {
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 
@@ -198,7 +224,7 @@ impl LoraPath {
         // answered with the status whether or not anything changed: the host is told where the radio stands
         self.airtime_owed = true;
         if mode == RadioMode::Off {
-            self.drop_jobs();
+            self.drop_jobs(TxRefusal::Off);
             self.heard.clear();
         }
     }
@@ -230,8 +256,10 @@ impl LoraPath {
             self.state = s;
             self.airtime_owed = true;
         }
-        if s != RadioState::Ready {
-            self.drop_jobs();
+        match s {
+            RadioState::Ready => {}
+            RadioState::Off => self.drop_jobs(TxRefusal::Off),
+            RadioState::Fault => self.drop_jobs(TxRefusal::Failed),
         }
     }
 
@@ -245,8 +273,8 @@ impl LoraPath {
         Some(j)
     }
 
-    /// The radio finished the frame `next_job` gave: `sent` says whether it went on air. A frame that did not goes back to
-    /// the meter and is not reported (the host's status for it stays pending until its link restarts).
+    /// The radio finished the frame `next_job` gave: `sent` says whether it went on air. A frame that never started goes back
+    /// to the meter and is reported `Failed`.
     pub fn job_done(&mut self, sent: bool) {
         let Some(j) = self.inflight.take() else { return };
         if sent {
@@ -256,6 +284,16 @@ impl LoraPath {
             self.airtime_owed = true;
         } else {
             self.meter.refund(j.class, j.cost_us, self.now_ms);
+            self.report_failed(j.seq, TxRefusal::Failed);
+        }
+    }
+
+    /// The frame in flight was cut off after the radio started on it (a fault, a timeout, switched off mid-frame): part of it
+    /// may have been on air, so the charge stays.
+    pub fn job_lost(&mut self) {
+        if let Some(j) = self.inflight.take() {
+            self.report_failed(j.seq, TxRefusal::Failed);
+            self.airtime_owed = true;
         }
     }
 
@@ -278,7 +316,11 @@ impl LoraPath {
     // ---- toward the host ----
 
     pub fn has_output(&self) -> bool {
-        self.ack.is_some() || !self.done.is_empty() || !self.heard.is_empty() || self.airtime_owed
+        self.ack.is_some()
+            || !self.failed.is_empty()
+            || !self.done.is_empty()
+            || !self.heard.is_empty()
+            || self.airtime_owed
     }
 
     /// Encode the next body into `out` without consuming it: the answer to a TX first, then what went on air, what was heard,
@@ -286,6 +328,9 @@ impl LoraPath {
     pub fn peek(&mut self, out: &mut [u8; BODY_MAX]) -> Option<(Pick, usize)> {
         if let Some((seq, status)) = self.ack {
             return Event::TxAck { seq, status }.encode(out).map(|n| (Pick::Ack, n));
+        }
+        if let Some((seq, why)) = self.failed.peek() {
+            return Event::TxAck { seq, status: Err(why) }.encode(out).map(|n| (Pick::Failed, n));
         }
         if let Some((seq, airtime_us)) = self.done.peek() {
             return Event::TxDone { seq, airtime_us }.encode(out).map(|n| (Pick::Done, n));
@@ -305,6 +350,9 @@ impl LoraPath {
     pub fn sent(&mut self, p: Pick) -> bool {
         match p {
             Pick::Ack => return self.ack.take().is_some(),
+            Pick::Failed => {
+                self.failed.pop();
+            }
             Pick::Done => {
                 self.done.pop();
             }

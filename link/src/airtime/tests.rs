@@ -169,3 +169,26 @@ fn the_status_left_is_what_the_class_may_still_send_not_more_than_the_cap_leaves
     assert_eq!((s.bulk.used_ms, s.bulk.left_ms), (300_000, 24_000));
     assert_eq!(s.mesh.left_ms, 36_000);
 }
+
+#[test]
+fn a_reset_device_earns_airtime_back_by_the_minute_and_reboots_gain_nothing() {
+    let p = Policy::new(REGION_CAP_PM, DEFAULT_DUTY_PM, 0);
+    let mut m = Meter::after_reset(p);
+    assert_eq!(m.try_spend(Class::Mesh, 1, 0), Err(Refuse::Airtime), "nothing right after the reset");
+    assert_eq!(m.try_spend(Class::Mesh, 1, 59_999), Err(Refuse::Airtime));
+    assert_eq!(m.try_spend(Class::Mesh, 600_000, 60_000), Ok(()), "one minute of uptime: 0.6 s");
+    assert_eq!(m.try_spend(Class::Mesh, 1, 60_000), Err(Refuse::Airtime));
+    // after an hour the whole share is there, and no more
+    let mut m = Meter::after_reset(p);
+    assert_eq!(m.try_spend(Class::Mesh, 36_000_000, 3_600_000), Ok(()));
+    assert_eq!(m.try_spend(Class::Mesh, 1, 3_600_000), Err(Refuse::Airtime));
+    // a reset every two minutes for an hour, each boot spending all it earned: the share of an hour, not more
+    let mut sent = 0u64;
+    for _ in 0..30 {
+        let mut boot = Meter::after_reset(p);
+        while boot.try_spend(Class::Mesh, 100_000, 120_000).is_ok() {
+            sent += 100_000;
+        }
+    }
+    assert_eq!(sent, 36_000_000);
+}

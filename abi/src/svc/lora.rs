@@ -70,6 +70,8 @@ wire_enum! {
         Busy = 3,
         Off = 4,
         TooLong = 5,
+        /// Accepted, then not sent: the radio failed or the transmission was cut off.
+        Failed = 6,
     }
 }
 

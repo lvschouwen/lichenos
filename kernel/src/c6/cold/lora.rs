@@ -132,6 +132,7 @@ fn refusal(r: link::TxRefusal) -> abi::Refusal {
         link::TxRefusal::Busy => abi::Refusal::Busy,
         link::TxRefusal::Off => abi::Refusal::Off,
         link::TxRefusal::TooLong => abi::Refusal::TooLong,
+        link::TxRefusal::Failed => abi::Refusal::Failed,
     }
 }
 

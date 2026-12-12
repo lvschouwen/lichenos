@@ -55,8 +55,8 @@ impl Policy {
     pub const fn bulk_pm(&self) -> u16 {
         self.bulk_pm
     }
-    fn limit_us(pm: u16) -> u64 {
-        WINDOW_US / 1000 * u64::from(pm)
+    const fn limit_us(pm: u16) -> u64 {
+        WINDOW_US / 1000 * pm as u64
     }
 }
 
@@ -87,6 +87,11 @@ struct Ledger {
 impl Ledger {
     const fn new() -> Ledger {
         Ledger { slots: [0; SLOTS], total_us: 0, minute: 0 }
+    }
+    /// The whole window's `limit_us` as already used, spread evenly: one slot's share ages out every minute.
+    const fn used_up(limit_us: u64) -> Ledger {
+        let share = limit_us / SLOTS as u64;
+        Ledger { slots: [share as u32; SLOTS], total_us: share * SLOTS as u64, minute: 0 }
     }
     fn advance(&mut self, now_ms: u64) {
         let m = now_ms / SLOT_MS;
@@ -135,6 +140,16 @@ pub struct Meter {
 impl Meter {
     pub const fn new(policy: Policy) -> Meter {
         Meter { policy, total: Ledger::new(), mesh: Ledger::new(), bulk: Ledger::new() }
+    }
+
+    /// The meter after a reset of the device, which cannot know what was sent before it: the hour's share of every class
+    /// counts as used and comes back one sixtieth per minute of uptime (`duty_pm` 10: 0.6 s of air per minute). So resets
+    /// gain nothing, whoever causes them: what a boot can send is what its own uptime earned, and an hour holds at most one
+    /// share earned before it plus one earned in it (2 % at the default share, under the region's cap). The device's clock
+    /// starts at 0 with it.
+    pub const fn after_reset(policy: Policy) -> Meter {
+        let (mesh, bulk) = (Policy::limit_us(policy.duty_pm), Policy::limit_us(policy.bulk_pm));
+        Meter { policy, total: Ledger::used_up(mesh + bulk), mesh: Ledger::used_up(mesh), bulk: Ledger::used_up(bulk) }
     }
 
     pub fn policy(&self) -> Policy {

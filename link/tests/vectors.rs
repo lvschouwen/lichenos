@@ -736,6 +736,7 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
         ("radio-no-mode", vec![3]),
         ("radio-unknown-mode", vec![3, 2]),
         ("radio-trailing-byte", vec![3, 1, 0]),
+        ("tx-ack-failed", enc_e(Event::TxAck { seq: 4, status: Err(TxRefusal::Failed) })),
     ];
     let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..8]), b.len()) } else { hex(b) };
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();

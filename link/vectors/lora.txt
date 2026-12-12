@@ -26,3 +26,4 @@ radio-rx | 0301 | RADIO mode=Rx
 radio-no-mode | 03 | refuse Length
 radio-unknown-mode | 0302 | refuse Value
 radio-trailing-byte | 030100 | refuse Length
+tx-ack-failed | 81040006 | TX_ACK seq=4 Err(Failed)
