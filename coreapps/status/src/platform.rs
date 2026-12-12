@@ -1,5 +1,6 @@
 //! What Status reads, as one seam: a snapshot where every part is `None` when its service did not answer.
 use lichen_sdk::fs::Fs;
+use lichen_sdk::net::Net as NetClient;
 use lichen_sdk::system::{C6Status, Health, Info, Net, Radio, SyncInfo, System, UpdateStatus, WallTime};
 use lichen_sdk::updater::UpdaterStatus;
 use lichen_sdk::Os;
@@ -41,11 +42,13 @@ pub trait Platform {
 pub struct SdkPlatform<O: Os> {
     system: Option<System<O>>,
     fs: Option<Fs<O>>,
+    /// The socket service's own word on addresses (the kernel only knows the radio): `has_ip` comes from here (#770).
+    net: Option<NetClient<O>>,
 }
 
 impl<O: Os> SdkPlatform<O> {
     pub fn connect(os: O) -> Self {
-        SdkPlatform { system: System::connect(os).ok(), fs: Fs::connect(os).ok() }
+        SdkPlatform { system: System::connect(os).ok(), fs: Fs::connect(os).ok(), net: NetClient::connect(os).ok() }
     }
 }
 
@@ -62,6 +65,10 @@ impl<O: Os> Platform for SdkPlatform<O> {
             s.updater = sys.updater_status().ok();
             s.time = sys.time().ok();
             s.sync = sys.time_sync().ok();
+        }
+        // the radio is up and the net service holds an address: the kernel's `has_ip` is false until it hears from it
+        if let (Some(n), Some(c)) = (s.net.as_mut(), self.net.as_mut()) {
+            n.has_ip = c.info().is_ok_and(|i| i.has_v4 || i.has_v6);
         }
         s.storage = self.fs.as_mut().and_then(|f| f.card().ok()).map(|c| match c {
             c if !c.present => Storage::Missing,

@@ -249,3 +249,31 @@ fn an_unset_clock_says_what_the_time_sync_is_waiting_for() {
     let snap = Snapshot { time: Some(set), ..Snapshot::default() };
     assert!(find(&text(&snap), "Clock").ends_with("UTC, from the network"));
 }
+
+#[test]
+fn the_address_comes_from_the_net_service_not_the_kernels_stale_flag() {
+    use lichen_sdk::abi::svc::net as nw;
+    for (v4, v6, want) in [
+        (true, false, "connected, -61 dBm"),
+        (false, true, "connected, -61 dBm"),
+        (false, false, "linked, no address yet, -61 dBm"),
+    ] {
+        let os = MockOs::new();
+        os.serve(id::SYSTEM, |_, bytes| {
+            let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+            match req.unwrap() {
+                // what the kernel says today: the station is up and it knows no address
+                system::Request::NetStatus => {
+                    reply(&h, &system::Reply::Net(Net { wifi: WifiState::Connected, rssi: -61, has_ip: false }))
+                }
+                _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+            }
+        });
+        os.serve(id::NET, move |_, bytes| {
+            let (h, _) = msg::decode::<nw::Request>(bytes).unwrap();
+            reply(&h, &nw::Reply::Info { link_up: true, has_v4: v4, has_v6: v6 })
+        });
+        let snap = SdkPlatform::connect(&os).snapshot();
+        assert_eq!(find(&text(&snap), "Wi-Fi"), want, "v4 {v4} v6 {v6}");
+    }
+}

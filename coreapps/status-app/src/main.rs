@@ -22,7 +22,7 @@ const SPEC: Spec = Spec {
     version: "0.1.0",
     // POWER: the Power screen's Restart and Power off (the system service refuses them without it; a flash origin grants it)
     caps: lichen_sdk::abi::manifest::cap::POWER,
-    services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM]),
+    services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::NET]),
     // Draws straight into the mapped surface (#805): the heap holds only the snapshot and the list state. `shm_max`
     // holds the one 720 x 720 x 2 surface (1,036,800 B) and room, as Home's.
     heap_max: 128 * 1024,
