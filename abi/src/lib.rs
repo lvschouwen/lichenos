@@ -13,6 +13,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod apprec;
 pub mod calls;
 pub mod kobj;
 pub mod manifest;

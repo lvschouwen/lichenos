@@ -18,6 +18,7 @@ extern crate std;
 
 pub use lichen_abi as abi;
 
+pub mod apps;
 pub mod client;
 pub mod events;
 pub mod fs;

@@ -1,0 +1,133 @@
+//! Installed apps (#640, #864): what is on the card under `/apps/<id>/`, in what state, with which grants, and the
+//! launch, terminate and remove a launcher (Home) or Settings page offers on top. A thin layer over `Fs` and `Proc`:
+//! the record format and every decision are `lichen_abi::apprec`, shared with the kernel's install.
+//!
+//! Installing is not here: a package passes the kernel's signature check on its way to the card (the console's `fs put`
+//! of `app.pkg`), and an app never writes a record itself. The record is display data (`apprec` module doc); the
+//! launch cuts the real caps from the ELF's own manifest.
+use crate::abi::apprec::{self, AppRecord, Health, RemoveRefusal, ELF_FILE, MAX_LEN, REC_FILE};
+use crate::abi::svc::fs::{open, FileKind};
+use crate::abi::svc::proc::NAME_MAX;
+use crate::fs::Fs;
+use crate::os::{Error, Os, Result};
+use crate::proc::{Proc, Status};
+
+const PATH_CAP: usize = 6 + NAME_MAX + 1 + 8;
+
+/// One installed (or half-installed) app, owned: its id, the health, and the record bytes when there are some.
+#[derive(Clone, Copy, Debug)]
+pub struct AppInfo {
+    id: [u8; NAME_MAX],
+    id_len: u8,
+    pub health: Health,
+    rec: [u8; MAX_LEN],
+    rec_len: u8,
+}
+
+impl AppInfo {
+    const EMPTY: AppInfo =
+        AppInfo { id: [0; NAME_MAX], id_len: 0, health: Health::Absent, rec: [0; MAX_LEN], rec_len: 0 };
+    pub fn id(&self) -> &str {
+        core::str::from_utf8(&self.id[..self.id_len as usize]).unwrap_or("")
+    }
+    /// The record (publisher, versions, title, grants), None for an unregistered app or an unreadable record.
+    pub fn record(&self) -> Option<AppRecord<'_>> {
+        AppRecord::decode(&self.rec[..self.rec_len as usize]).ok()
+    }
+}
+
+impl Default for AppInfo {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+fn path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str> {
+    let n = apprec::path(id, file, buf).ok_or(Error::INVAL)?;
+    core::str::from_utf8(&buf[..n]).map_err(|_| Error::INVAL)
+}
+
+/// The state of app `id`. ENOENT when there is neither a record nor an ELF.
+pub fn info<O: Os>(fs: &mut Fs<O>, id: &str) -> Result<AppInfo> {
+    let mut buf = [0u8; PATH_CAP];
+    let mut me = AppInfo::EMPTY;
+    let n = id.len();
+    me.id.get_mut(..n).ok_or(Error::NAMETOOLONG)?.copy_from_slice(id.as_bytes());
+    me.id_len = n as u8;
+    let elf = match fs.stat(path(id, ELF_FILE, &mut buf)?) {
+        Ok(s) if s.kind == FileKind::File => Some(u32::try_from(s.size).unwrap_or(u32::MAX)),
+        Ok(_) | Err(Error::NOENT) => None,
+        Err(e) => return Err(e),
+    };
+    match fs.read_file(path(id, REC_FILE, &mut buf)?, &mut me.rec) {
+        Ok(len) => me.rec_len = len as u8,
+        // a missing or oversize file is "no record"; a card error is an error
+        Err(Error::NOENT | Error::TOO_BIG) => {}
+        Err(e) => return Err(e),
+    }
+    me.health = apprec::health(me.record().as_ref(), elf);
+    if me.health == Health::Absent {
+        return Err(Error::NOENT);
+    }
+    Ok(me)
+}
+
+/// Fills `out` with the apps under `/apps` and returns how many (more than `out` holds are left out).
+pub fn list<O: Os>(fs: &mut Fs<O>, out: &mut [AppInfo]) -> Result<usize> {
+    let dir = fs.open("/apps", open::READ | open::DIR)?;
+    let mut n = 0;
+    let r = loop {
+        let entry = match fs.read_dir(dir) {
+            Ok(Some(e)) => e,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        if n == out.len() {
+            break Ok(());
+        }
+        if entry.kind != FileKind::Dir || entry.truncated {
+            continue;
+        }
+        match info(fs, entry.name()) {
+            Ok(i) => {
+                out[n] = i;
+                n += 1;
+            }
+            Err(Error::NOENT | Error::INVAL | Error::NAMETOOLONG) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = fs.close(dir);
+    r.map(|()| n)
+}
+
+/// Starts app `id`; refuses one that is torn or dangling (an interrupted install: reinstall first) with BUSY.
+pub fn launch<O: Os>(fs: &mut Fs<O>, proc: &mut Proc<O>, id: &str) -> Result<u32> {
+    match info(fs, id)?.health {
+        Health::Ready | Health::Unregistered => proc.spawn(id, 0),
+        Health::Torn | Health::Dangling | Health::Absent => Err(Error::BUSY),
+    }
+}
+
+/// Ends the process `pid` and reaps it.
+pub fn terminate<O: Os>(proc: &mut Proc<O>, pid: u32) -> Result<Status> {
+    proc.stop(pid)
+}
+
+/// Removes app `id`: the ELF, then the record (`apprec::REMOVE_ORDER`). `running` is the caller's own knowledge of
+/// whether it still has the app's process (a running app is BUSY: end it first). Data under `/data/<id>` is not touched.
+pub fn remove<O: Os>(fs: &mut Fs<O>, id: &str, running: bool) -> Result<()> {
+    apprec::may_remove(running).map_err(|RemoveRefusal::Running| Error::BUSY)?;
+    let mut buf = [0u8; PATH_CAP];
+    for part in apprec::REMOVE_ORDER {
+        let file = if part == apprec::Part::Elf { ELF_FILE } else { REC_FILE };
+        match fs.remove(path(id, file, &mut buf)?) {
+            Ok(()) | Err(Error::NOENT) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
