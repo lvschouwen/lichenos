@@ -85,6 +85,29 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 10. (#626, closed) SHM_MAP returns the object's mapped length in a1 on success (the address stays in a0). `Shm::map` refuses a `Shm` whose `len` is larger and undoes the mapping; `Shm::from_handle` stays `unsafe` for the callers written before that.
 11. (#764) `system::System::time()` returns a `WallTime` whose `utc_us()` is `None` while the clock is unknown (every boot until set); `set_time(utc_us, source, uncertainty_us)` needs the `TIME_SET` capability and answers the clock as it reads afterwards. The monotonic `time::Clock` is unaffected by corrections.
 
+## Waiting on sockets, keys and timers (#766)
+
+One `Hub` wait serves keys (the input connection's bit), other service connections, timers and an app endpoint (`EP_BIND`). A
+**socket is not a source yet**: the net service has no way to raise a connection's bit (a U-mode service cannot signal a client; only
+the in-kernel services can), so sockets are asked, not told. The pattern, with no busy polling:
+
+```rust
+let mut pace = Pace::new(&mut hub, 20_000)?;          // a timer on its own bit, 20 ms
+loop {
+    if open_sockets > 0 { pace.start(now_us)?; } else { pace.stop()?; }   // an idle app is not woken
+    let bits = hub.wait_forever()?;
+    if input.ready(bits) { /* keys */ }
+    if pace.fired(bits) { /* net.status(sock) / recv / recv_from for each open socket, once */ }
+}
+```
+
+`Pace::stop` is what makes it cheap: with nothing open there is no timer and the wait blocks for ever. The cost of a watched socket is
+the period (the longest a ready socket waits) plus one call per socket per wake; 20 ms is 50 calls a second, which a UI app can
+afford while a transfer runs. Cancelling is `Net::cancel` (a pending connect or lookup) or the call's own deadline. The upgrade, when
+a measured miss asks for it, is a socket event op that moves an app endpoint to the service so it can send "socket n is ready" to it
+(`EP_BIND` then wakes the same wait); it needs one new `svc::net` op and a decision on service-to-app messages (kind 3), so it is not
+built.
+
 ## nettool (#770): the network bench app
 
 `sdk/examples/src/bin/nettool.rs`, an SD app (it needs `cap::NET`, which an SD app may hold). Install it on the card with the dev console's fs words like any app, write one line `<host> <port> [cases]` to `/data/nettool/target` (the app's `/sd/data/target`), and launch it by name. `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` (default `any`). It prints the link, the v4 lease and router, the v6 link-local and global addresses, the DNS servers and the duplicate address detection state; then each case on its own: the name must resolve to an address of that family and a TCP (or UDP) echo runs against that very address. **A case passes only on the complete payload**: every byte sent (partial sends continued), every byte echoed back and equal; an early end of stream, a datagram from another peer or of another length, a DNS failure or a missing family is a failure. The run ends with `nettool: RESULT PASS` or `RESULT FAIL` and exits with an error unless every case passed. The target is never in the binary or the repository: a lab echo server (TCP and UDP) the bench owner runs. Its output carries the lab network's addresses: read it on the bench, do not paste it into a public issue. It is not part of any kernel image (the console cannot call a user-mode service, so the words became an app).

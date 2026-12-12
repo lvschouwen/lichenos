@@ -95,6 +95,53 @@ impl<O: Os> Hub<O> {
     }
 }
 
+/// Pacing for a source that cannot signal (#766): sockets are asked, not told (the net service has no way to raise a
+/// connection's bit yet). A `Pace` is a periodic timer on its own hub bit that runs only while the app watches something: the
+/// app waits on the hub for keys, its other connections and this bit together, polls its sockets when `fired`, and `stop`s it
+/// when no socket is open, so an idle app does not wake. The cost is the period (the longest a ready socket waits) and one
+/// call per socket per wake.
+#[derive(Debug)]
+pub struct Pace<O: Os = Sys> {
+    timer: Timer<O>,
+    bit: u32,
+    period_us: u32,
+    running: bool,
+}
+
+impl<O: Os> Pace<O> {
+    pub fn new(hub: &mut Hub<O>, period_us: u32) -> Result<Self> {
+        let (timer, bit) = hub.timer()?;
+        Ok(Pace { timer, bit, period_us: period_us.max(1_000), running: false })
+    }
+    /// Starts waking every period from `now_us` (the monotonic clock); a no-op while running.
+    pub fn start(&mut self, now_us: u64) -> Result<()> {
+        if !self.running {
+            self.timer.set(now_us.saturating_add(u64::from(self.period_us)), self.period_us)?;
+            self.running = true;
+        }
+        Ok(())
+    }
+    /// Stops the wakes (idempotent); a signal already pending is read as a spurious wake by `fired`.
+    pub fn stop(&mut self) -> Result<()> {
+        if self.running {
+            self.timer.cancel()?;
+            self.running = false;
+        }
+        Ok(())
+    }
+    pub fn running(&self) -> bool {
+        self.running
+    }
+    /// Whether the wake that `bits` came with is this pace's, and it is still wanted.
+    pub fn fired(&self, bits: u32) -> bool {
+        self.running && fired(bits, self.bit)
+    }
+    /// Closes the timer and gives its bit back to the hub.
+    pub fn close(self, hub: &mut Hub<O>) {
+        hub.drop_timer(self.timer);
+    }
+}
+
 /// Whether `bits` (from `Hub::wait`) include source `bit`.
 pub const fn fired(bits: u32, bit: u32) -> bool {
     bits >> bit & 1 != 0
@@ -208,5 +255,43 @@ mod tests {
         assert_eq!(os.open_count(), open, "no handle leaked");
         os.signal_service(id::INPUT);
         assert!(fired(hub.wait_forever().unwrap(), a));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use crate::mock::MockOs;
+
+    /// #766: keys (a connection's bit), a timer and a socket poll share one wait; an idle app (pace stopped) is not woken.
+    #[test]
+    fn a_pace_wakes_the_loop_only_while_something_is_watched() {
+        use crate::abi::svc::id;
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| std::vec::Vec::new().into());
+        let mut hub = Hub::new(&os).unwrap();
+        let key_bit = hub.alloc_bit().unwrap();
+        let _input = crate::client::Client::connect(&os, id::INPUT, Some((hub.notify(), key_bit))).unwrap();
+        let mut pace = Pace::new(&mut hub, 20_000).unwrap();
+        assert!(!pace.running() && !pace.fired(!0), "a stopped pace is never fired");
+        pace.start(0).unwrap();
+        pace.start(0).unwrap();
+        os.advance(25_000);
+        let bits = hub.wait_forever().unwrap();
+        assert!(pace.fired(bits) && !fired(bits, key_bit), "the timer alone: poll the sockets");
+        // a key and the pace together are one wake
+        os.advance(25_000);
+        os.signal_service(id::INPUT);
+        let bits = hub.wait_forever().unwrap();
+        assert!(pace.fired(bits) && fired(bits, key_bit));
+        // nothing watched: stopped, and the key still wakes without the pace
+        pace.stop().unwrap();
+        os.advance(100_000);
+        os.signal_service(id::INPUT);
+        let bits = hub.wait_forever().unwrap();
+        assert!(fired(bits, key_bit) && !pace.fired(bits));
+        assert_eq!(hub.wait(0), Ok(0), "no timer left to wake the idle app");
+        pace.close(&mut hub);
+        assert!(hub.alloc_bit().is_ok(), "the bit is back");
     }
 }
