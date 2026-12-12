@@ -58,6 +58,11 @@ cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --ta
 grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' target/kernel-c6-radio-scan.bin ||
   { echo "the radio-scan bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' "$OUT" || { echo "the production C6 image is a radio-scan build" >&2; exit 1; }
+# the lora-dry bench build (#637: the radio is Ready with no driver and reports frames sent without transmitting)
+cargo build --locked -q --release -p lichen-c6-kernel --features lora-dry --target $TARGET --target-dir target/lora-dry
+../boot/pack-c6.sh target/lora-dry/$TARGET/release/lichen-c6-kernel target/kernel-c6-lora-dry.bin
+grep -aq 'LICHEN-C6-LORA-DRY-BUILD' target/kernel-c6-lora-dry.bin || { echo "the lora-dry bench image lacks its marker" >&2; exit 1; }
+! grep -aq 'LICHEN-C6-LORA-DRY-BUILD' "$OUT" || { echo "the production C6 image is a lora-dry build" >&2; exit 1; }
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir target/rec
 ../boot/pack-c6.sh target/rec/$TARGET/release/lichen-c6-kernel target/kernel-c6-rec.bin

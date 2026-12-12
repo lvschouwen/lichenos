@@ -38,6 +38,8 @@ pub fn run() -> ! {
     // the station's data path while it is up (#870); dropped with the association
     let mut ifc: Option<esp_radio::wifi::Interface> = None;
     loop {
+        #[cfg(feature = "lora-dry")]
+        sdio::lora_dry_step();
         if st.state() != StaState::Up {
             ifc = None;
         }

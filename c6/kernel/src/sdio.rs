@@ -421,7 +421,9 @@ pub fn init(fw_id: u32, seed: u32) -> Readback {
         let e = Engine::new(fw_id, [0; 16], boot_gen, Ledc);
         // the radio build runs the Wi-Fi station (#770); the recovery kernel offers no Wi-Fi channel
         #[cfg(feature = "radio")]
-        let e = e.with_station();
+        // the LoRa channel (#637) is offered with it; the radio stays `Off` (nothing is sent) until a driver says `Ready`
+        #[cfg(feature = "radio")]
+        let e = e.with_station().with_lora();
         (*(&raw mut ENGINE)).write(e);
     }
     hw_init();
@@ -510,6 +512,27 @@ pub fn net_put(frame: &[u8]) -> bool {
 /// The Ethernet channel's counters (#870), for the heartbeat's `c6 net:` line.
 pub fn net_counters() -> lichen_c6_sdio::stats::NetCounters {
     threads::irq_off(|| engine().stats.net())
+}
+
+/// Bench build `lora-dry` (#637): a radio that is `Ready` and takes every frame the C6's policy accepted, then reports it sent,
+/// without a driver and without a single transmission: the P4's whole path (app, service, link, the C6's meter and its answers)
+/// can be proven on the bench with nothing on air. Never in a production image (the gate's stays-out guard names the feature).
+/// In the dry build only: `c6/check.sh` tells the images apart by this text, present in kernel-c6-lora-dry.bin, absent from kernel-c6.bin.
+#[cfg(feature = "lora-dry")]
+#[used]
+static LORA_DRY_MARKER: &str = "LICHEN-C6-LORA-DRY-BUILD";
+
+#[cfg(feature = "lora-dry")]
+pub fn lora_dry_step() {
+    threads::irq_off(|| {
+        let l = &mut engine().lora;
+        if l.state() != lichen_link::lora::RadioState::Ready {
+            l.set_state(lichen_link::lora::RadioState::Ready);
+        }
+        if l.next_job().is_some() {
+            l.job_done(true);
+        }
+    });
 }
 
 /// The SDIO path's diag fields (`Engine::diag_fields`), for the diag line's tail.
