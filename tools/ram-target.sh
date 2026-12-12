@@ -4,8 +4,9 @@
 #   tools/ram-target.sh [tree]            link; refuses a real target dir on disk
 #   tools/ram-target.sh --replace [tree]  also delete real target dirs on disk first (they are only build caches)
 #   tools/ram-target.sh --drop [tree]     delete the tree's RAM dirs and links (before a slot is retired)
-#   tools/ram-target.sh --guard [tree]    for build.sh and check.sh: relink after a reboot and keep the limits. Does
-#                                         nothing for a tree that is not linked.
+#   tools/ram-target.sh --guard [tree]    for build.sh and check.sh. RAM targets are opt-in (#887): without
+#                                         LICHEN_RAM_TARGET=1 a linked tree is moved back to disk (its own output only).
+#                                         With it: relink after a reboot and keep the limits. Nothing for an unlinked tree.
 #
 # Limits (the host runs other services and its swap is on disk): all trees together stay under LICHEN_RAM_MAX_MB
 # (20 GiB) and nothing goes to RAM with less than LICHEN_RAM_MIN_AVAIL_MB (12 GiB) available. The guard checks at the
@@ -69,6 +70,10 @@ case $mode in
     ;;
   guard)
     [ -n "$(linked)" ] || exit 0
+    if [ "${LICHEN_RAM_TARGET:-}" != 1 ]; then
+      to_disk "RAM targets are opt-in (LICHEN_RAM_TARGET=1)"
+      exit 0
+    fi
     if [ "$(avail_mb)" -lt "$min_avail_mb" ]; then
       to_disk "less than $min_avail_mb MB memory available"
       exit 0

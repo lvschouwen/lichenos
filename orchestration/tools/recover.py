@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Deterministic, read-only startup report: worktrees, lane and review records reconciled against git.
 
-Never deletes, resets or cleans anything. Output depends only on git, the record dir and the bench
-dir, never on the clock, so two runs over unchanged state are byte-identical.
+Never deletes, resets or cleans anything. Apart from the BUILDS section and the owner-gone lane flags
+(live /proc state, #887), the output depends only on git, the record dir and the bench dir, never on the
+clock, so two runs over unchanged state are byte-identical.
 """
 import argparse
 import os
@@ -13,6 +14,7 @@ import sys
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import builds  # noqa: E402
 import orchrec as o  # noqa: E402
 
 BENCH_LOCK = "bench" + ".lock"
@@ -212,6 +214,8 @@ def report_lanes(repo, orch, infos, out, actions):
             out.append("  FLAG: " + fl)
             actions.append((2, "reconcile #%s: %s" % (issue, fl)))
         wt = by_branch.get(rec.get("branch", ""))
+        if status in builds.ACTIVE and builds.owner_gone(resolve_slot(rec.get("slot", ""), main_path)):
+            out.append("  OWNER-GONE? no process runs in the slot (an in-process agent has none)")
         if status in ("implementing", "wip-checkpoint", "review-fixes"):
             actions.append(lane_action(issue, rec, wt))
         elif status == "blocked":
@@ -317,6 +321,7 @@ def build_report(repo, orch, bench_dir, bases):
     verdicts = report_reviews(repo, orch, lane_res, out, actions)
     report_ready(lane_res, verdicts, out, actions)
     report_bench(bench_dir, out, actions)
+    builds.report(orch, out, actions)
     out.append("== NEXT ACTIONS ==")
     ordered = sorted(set(actions))
     if not ordered:

@@ -279,6 +279,27 @@ class Recover(Base):
         self.assertIn("delta range: %s..%s" % (first, second), out)
         self.assertIn("resume review 6-rev-6: remaining y.txt, z.txt; delta %s..%s" % (first, second), out)
 
+    def test_builds_section_lists_lock_holder_and_owner_gone(self):
+        # a live process inside the slot clears the owner-gone note; a held heavy lock is reported with its record
+        import time
+        slot = self.slot("wt-8", "feat/8-y")
+        self.lane(8, owner="impl-8", slot="wt-8", branch="feat/8-y", status="implementing", next="go")
+        env = dict(self.env, LICHEN_LOCK_DIR=self.orch)
+        out = run(["bash", os.path.join(HERE, "recover.sh"), "--repo", self.repo], env=env)
+        self.assertIn("OWNER-GONE?", out)
+        self.assertIn("heavy lock: free", out)
+        sleeper = subprocess.Popen(["sleep", "30"], cwd=slot)
+        locker = subprocess.Popen(["flock", os.path.join(self.orch, "heavy.lock"), "sleep", "30"])
+        with open(os.path.join(self.orch, "heavy.info"), "w") as f:
+            f.write("pid=1\nstart=2\ntree=/x\ncmd=build.sh t\nepoch=3\n")
+        try:
+            time.sleep(1)
+            out = run(["bash", os.path.join(HERE, "recover.sh"), "--repo", self.repo], env=env)
+        finally:
+            sleeper.kill(); locker.kill(); sleeper.wait(); locker.wait()
+        self.assertNotIn("OWNER-GONE?", out)
+        self.assertIn("heavy lock: held (pid=1 start=2 tree=/x cmd=build.sh t", out)
+
     def test_interrupted_agent_resumes_from_wip_checkpoint(self):
         wt = self.slot("wt-7", "feat/7-x")
         wip = self.commit("wip(x): parser done (#7)", "x.txt", cwd=wt)

@@ -24,10 +24,11 @@ implicitly or destroys user data (#832, #836).
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
 - Dev loop (#808): one sccache for every worktree (`~/.cargo/config.toml` `build.rustc-wrapper`; bin crates are not cacheable); `lichen-bench image-size|image-diff <elf>` (regions, headroom, top symbols), `lichen-bench decode-crash <log>` (exact ELF by the banner's build id; `build.sh` archives kernel ELFs in `~/.local/state/lichen-elfs`, newest 5 ids).
-- Build output in RAM (#853, owner approved 12-11): `tools/ram-target.sh [--replace|--drop] <tree>` links a tree's
-  `target/` into `/dev/shm`, under the limits in its header. Main checkout first; a slot only once a cold gate is
-  measured to fit. `--drop` before retiring a slot. `build.sh`/`check.sh` repair the links after a reboot (plain
-  `cargo`: run `--guard`). Max two worktrees, one heavy build at a time (owner 12-11).
+- Build safeguards (#887, owner 12-12): target dirs are on disk. RAM targets are opt-in (`tools/ram-target.sh <tree>` plus
+  `LICHEN_RAM_TARGET=1`; without it `build.sh`/`check.sh` move a linked tree back to disk). One heavy build at a time on the
+  host: `build.sh` and `check.sh` take the flock `tools/heavy-lock.sh` (a wait names the holder; `LICHEN_LOCK_WAIT_S`) and
+  refuse to start under `LICHEN_MIN_DISK_MB` / `LICHEN_MIN_MEM_MB`. `orchestration/tools/recover.sh` lists live builds,
+  the lock holder and lanes with no process in their slot. Max two worktrees (owner 12-11).
 - A granted permission stays granted: check this file, the issue's comments and memory before asking the owner to
   approve something, and never ask again for what was already approved.
 

@@ -4,7 +4,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 S=$here/../ram-target.sh
 tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT
-export LICHEN_RAM_ROOT=$tmp/ram LICHEN_RAM_MEMINFO=$tmp/meminfo LICHEN_RAM_MAX_MB=8 LICHEN_RAM_MIN_AVAIL_MB=100
+export LICHEN_RAM_TARGET=1 LICHEN_RAM_ROOT=$tmp/ram LICHEN_RAM_MEMINFO=$tmp/meminfo LICHEN_RAM_MAX_MB=8 LICHEN_RAM_MIN_AVAIL_MB=100
 fail=0
 bad() { echo "FAIL: $1: $out" >&2; fail=1; }
 run() { # $1 = expected exit, $2 = label, rest = args
@@ -66,6 +66,10 @@ printf 'nothing\n' >"$LICHEN_RAM_MEMINFO"
 run 1 "unreadable meminfo does not link" --replace "$tmp/b"
 avail 1000
 
+run 0 "link again" --replace "$tmp/b"
+# opt-in only (#887): the default guard puts a linked tree back on disk, its own output only
+out=$(env -u LICHEN_RAM_TARGET bash "$S" --guard "$tmp/b" 2>&1) || bad "default guard failed"
+on_disk b || bad "default guard kept the RAM link"
 run 0 "link again" --replace "$tmp/b"
 run 0 "--drop" --drop "$tmp/b"
 [ ! -e "$tmp/b/target" ] && [ ! -e "$LICHEN_RAM_ROOT/b" ] || bad "--drop left something"
