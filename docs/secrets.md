@@ -28,7 +28,7 @@ input UI, which are separate from confidentiality.
 The kernel keeps the networks the badge joins by itself (SSID and passphrase, at most four) in `kcore::wifistore`, outside
 service 14: they must be there at link-up, before any app runs. A saved network is written after its first successful join
 and joined again at the next boot; Settings sees names only and asks for a join, a forget or a disconnect by name
-(system ops 22 to 24), so the passphrase never goes back to an app.
+(system ops 19 to 21), so the passphrase never goes back to an app.
 
 - **Storage.** A 32-byte device key from the hardware noise source (256 words, SHA-256), made on first use, in its own
   sysdata sector pair (`WIFI_KEY`); the list is one ChaCha20-Poly1305 message in `WIFI_NETS` (record header as associated
