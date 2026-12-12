@@ -2,6 +2,7 @@
 //! line. The job comes from the kernel itself, over fs's own connection to it, so there is no peer to check here.
 use super::{CardLayout, Medium, Policy, Server, VolumeState};
 use crate::blkclient::{Shared, Transport};
+use crate::server::FileSum;
 use crate::Backend;
 use core::fmt::Write;
 use lichen_abi::err;
@@ -22,6 +23,12 @@ impl Write for Text {
         self.len += n;
         Ok(())
     }
+}
+
+/// The report of a job that ended with a file's sum: one copy of the formatting for the five jobs that do (#890).
+#[inline(never)]
+fn sum_line(out: &mut Text, s: FileSum) {
+    let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
 }
 
 impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
@@ -67,19 +74,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                     kernel.borrow_mut().job_read(at, buf)
                 };
                 let s = self.put(path, u64::from(arg), &mut source)?;
-                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                sum_line(out, s);
                 Ok(())
             }
             Job::Load => {
                 let mut sink = |at: u32, data: &[u8]| kernel.borrow_mut().job_write(at, data);
                 let s = self.load(path, &mut sink)?;
-                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                sum_line(out, s);
                 Ok(())
             }
             Job::Window => {
                 let mut sink = |at: u32, data: &[u8]| kernel.borrow_mut().job_write(at, data);
                 let s = self.load_window(path, u64::from(arg), JOB_WINDOW, &mut sink)?;
-                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                sum_line(out, s);
                 Ok(())
             }
             Job::Append => {
@@ -88,13 +95,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                     kernel.borrow_mut().job_read(at, buf)
                 };
                 let s = self.append(path, u64::from(arg), &mut source)?;
-                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                sum_line(out, s);
                 Ok(())
             }
             Job::Remove => self.remove_path(path),
             Job::Sum => {
                 let s = self.sum(path)?;
-                let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
+                sum_line(out, s);
                 Ok(())
             }
         }

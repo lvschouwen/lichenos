@@ -19,6 +19,15 @@ codegen-units = 1
 [profile.dev]
 panic = "abort"
 
+# fs-svc's text place is 128 KiB and had 300 bytes left (#890): the service and its FAT engine are built for size. Its
+# requests are bounded by IPC (224 bytes a message) and card time, not by this code's speed.
+[profile.release.package.fs-svc]
+opt-level = "z"
+[profile.release.package.hadris-fat]
+opt-level = "z"
+[profile.release.package.hadris-fat-raw]
+opt-level = "z"
+
 # The probe must fit the 32 KB load window below its U-mode page (probe-p4/link.ld).
 [profile.release.package.lichen-probe-p4]
 opt-level = "z"
