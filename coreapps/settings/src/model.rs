@@ -14,6 +14,8 @@ pub enum Kind {
     Seconds(&'static [u16]),
     /// Shown, never changed here (the radio keys: the store refuses every writer).
     ReadOnlyFlag,
+    /// Opens a page of its own (Wi-Fi, #863): Enter opens it, the arrows do nothing.
+    Page,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +36,7 @@ pub const DEFS: [Def; 8] = [
     Def { key: "audio.volume", label: "Volume", kind: Kind::Percent { step: 10 }, default: 50 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
     Def { key: "radio.airplane", label: "Airplane mode", kind: Kind::ReadOnlyFlag, default: 0 },
-    Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::ReadOnlyFlag, default: 0 },
+    Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Page, default: 0 },
     Def { key: "radio.lora", label: "LoRa", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
 ];
@@ -81,19 +83,19 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
             };
             list[to]
         }
-        Kind::ReadOnlyFlag => v,
+        Kind::ReadOnlyFlag | Kind::Page => v,
     }
 }
 
 fn parse(bytes: &[u8]) -> Option<u16> {
-    core::str::from_utf8(bytes).ok()?.trim().parse().ok()
+    core::str::from_utf8(bytes.trim_ascii()).ok()?.parse().ok()
 }
 
 /// Whether `v` is a value `kind` can hold (a stored value that is not falls back to the default).
 fn legal(kind: Kind, v: u16) -> bool {
     match kind {
         Kind::Percent { .. } => v <= 100,
-        Kind::Toggle | Kind::ReadOnlyFlag => v <= 1,
+        Kind::Toggle | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
     }
 }
@@ -153,7 +155,7 @@ impl<S: Store> Settings<S> {
     /// fails, `i` is not stepped.
     pub fn nudge(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
         let d = DEFS[i];
-        if d.kind == Kind::ReadOnlyFlag {
+        if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page) {
             return Err(ChangeError::ReadOnly);
         }
         if self.pending.is_some_and(|(other, _)| other != i) {

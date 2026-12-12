@@ -570,38 +570,64 @@ impl<'a> Reply<'a> {
             },
             op::DNS_CANCEL => Reply::DnsCancelled,
             op::NTP_SERVERS => Reply::NtpServers(get_list(r)?),
-            op::ADDRS => {
-                let dad = Dad::get(r)?;
-                let link_up = r.bool()?;
-                let ipv4 = get_opt_v4(r)?;
-                let gateway4 = match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let o = r.raw(4)?;
-                        Some(Ipv4Addr::new(o[0], o[1], o[2], o[3]))
-                    }
-                    _ => return Err(WireError::BadValue),
-                };
-                let link_local = get_opt6(r)?;
-                let global6 = match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let ip = get_16(r)?;
-                        let p = r.u8()?;
-                        if p > 128 {
-                            return Err(WireError::BadValue);
-                        }
-                        Some((ip, p))
-                    }
-                    _ => return Err(WireError::BadValue),
-                };
-                Reply::Addrs(AddrInfo { link_up, dad, ipv4, gateway4, link_local, global6, dns: get_list(r)? })
-            }
+            op::ADDRS => Reply::Addrs(get_addrs(r)?),
             _ => return Err(WireError::UnknownOp),
         })
     }
 }
 payload!(Reply<'a>, id::NET, VERSION_MIN, VERSION, Kind::Reply);
+
+fn get_addrs(r: &mut Reader<'_>) -> WireResult<AddrInfo> {
+    let dad = Dad::get(r)?;
+    let link_up = r.bool()?;
+    let ipv4 = get_opt_v4(r)?;
+    let gateway4 = match r.u8()? {
+        0 => None,
+        1 => {
+            let o = r.raw(4)?;
+            Some(Ipv4Addr::new(o[0], o[1], o[2], o[3]))
+        }
+        _ => return Err(WireError::BadValue),
+    };
+    let link_local = get_opt6(r)?;
+    let global6 = match r.u8()? {
+        0 => None,
+        1 => {
+            let ip = get_16(r)?;
+            let p = r.u8()?;
+            if p > 128 {
+                return Err(WireError::BadValue);
+            }
+            Some((ip, p))
+        }
+        _ => return Err(WireError::BadValue),
+    };
+    Ok(AddrInfo { link_up, dad, ipv4, gateway4, link_local, global6, dns: get_list(r)? })
+}
+
+/// The `ADDRS` reply alone, for a client that asks for nothing else: it decodes this one body instead of every `Reply`
+/// (a core app's text is 64 KiB, and the full decoder is 3 KB of it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddrsReply(pub AddrInfo);
+
+impl<'a> crate::msg::Payload<'a> for AddrsReply {
+    const SERVICE: u16 = id::NET;
+    const VERSION_MIN: u8 = VERSION_MIN;
+    const VERSION: u8 = VERSION;
+    const KIND: Kind = Kind::Reply;
+    fn op(&self) -> u16 {
+        op::ADDRS
+    }
+    fn put(&self, version: u8, w: &mut Writer) -> WireResult<()> {
+        crate::msg::Payload::put(&Reply::Addrs(self.0), version, w)
+    }
+    fn get(op: u16, _version: u8, r: &mut Reader<'a>) -> WireResult<Self> {
+        if op != op::ADDRS {
+            return Err(WireError::UnknownOp);
+        }
+        get_addrs(r).map(AddrsReply)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -747,5 +773,25 @@ mod tests {
         for o in [op::LISTEN, op::BIND] {
             assert_eq!(n(o), cap::NET | cap::NET_LISTEN, "incoming traffic is a second capability, op {o}");
         }
+    }
+
+    #[test]
+    fn addrs_reply_decodes_what_the_full_reply_encodes_and_nothing_else() {
+        use crate::msg::{decode, encode};
+        let info = AddrInfo {
+            link_up: true,
+            dad: Dad::Done,
+            ipv4: Some((Ipv4Addr::new(10, 0, 0, 50), 24)),
+            gateway4: None,
+            link_local: Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            global6: None,
+            dns: [None; ADDRS_MAX],
+        };
+        let mut buf = [0u8; crate::msg::MSG_MAX];
+        let n = encode(&Reply::Addrs(info), 7, &mut buf).unwrap();
+        let (_, lean) = decode::<AddrsReply>(&buf[..n]).unwrap();
+        assert_eq!(lean, Ok(AddrsReply(info)));
+        let n = encode(&Reply::Connected, 7, &mut buf).unwrap();
+        assert!(!matches!(decode::<AddrsReply>(&buf[..n]), Ok((_, Ok(_)))));
     }
 }

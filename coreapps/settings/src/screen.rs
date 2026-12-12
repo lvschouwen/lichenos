@@ -17,6 +17,7 @@ pub fn value_text(i: usize, v: u16) -> Line {
     let _ = match DEFS[i].kind {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
+        Kind::Page => l.write_str("Networks"),
         Kind::ReadOnlyFlag => l.write_str(if v == 0 { "Off (not changed here)" } else { "On (not changed here)" }),
         Kind::Seconds(_) => match v {
             0 => l.write_str("Never"),
@@ -49,6 +50,8 @@ pub struct SettingsScreen<S: Store> {
     notice: Line,
     /// A Back was held because the value could not be stored yet; the next one leaves without it.
     held_back: bool,
+    /// Enter was pressed on a row that opens a page (`take_page`).
+    page: Option<usize>,
 }
 
 impl<S: Store> SettingsScreen<S> {
@@ -59,6 +62,7 @@ impl<S: Store> SettingsScreen<S> {
             scroll: Scroll::default(),
             notice: Line::new(),
             held_back: false,
+            page: None,
         };
         s.note_availability();
         s
@@ -66,6 +70,10 @@ impl<S: Store> SettingsScreen<S> {
 
     pub fn settings(&mut self) -> &mut Settings<S> {
         &mut self.settings
+    }
+    /// The row whose page the person opened, once (the app shows it; Back brings the list back).
+    pub fn take_page(&mut self) -> Option<&'static str> {
+        self.page.take().map(|i| DEFS[i].key)
     }
     pub fn notice(&self) -> &str {
         self.notice.as_str()
@@ -116,7 +124,11 @@ impl<S: Store> SettingsScreen<S> {
         let focus = (self.ui.focus() != lichen_ui::NONE).then(|| self.ui.focus() as usize).filter(|&i| i < DEFS.len());
         // Left, Right and Enter change the focused value here (Enter steps it round); the library would only move the
         // focus or report the activation after the frame was drawn
-        let change = match (key, focus) {
+        let on_page = focus.is_some_and(|i| DEFS[i].kind == Kind::Page);
+        if on_page && key == Some(Key::Enter) {
+            self.page = focus;
+        }
+        let change = match (key, focus.filter(|_| !on_page)) {
             (Some(Key::Left), Some(i)) => Some((i, Dir::Down, false)),
             (Some(Key::Right), Some(i)) => Some((i, Dir::Up, false)),
             (Some(Key::Enter), Some(i)) => Some((i, Dir::Up, true)),

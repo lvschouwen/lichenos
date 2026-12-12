@@ -255,3 +255,19 @@ fn with_no_system_service_the_store_is_unavailable_not_a_hang() {
     assert!(!s.available());
     assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Err(ChangeError::Store(StoreError::Unavailable)));
 }
+
+#[test]
+fn enter_on_the_wifi_row_opens_its_page_and_the_arrows_there_change_nothing() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    for _ in 0..5 {
+        draw(&mut sc, &mut p, Some(Key::Down));
+    }
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert_eq!(sc.take_page(), None);
+    assert_eq!(sc.notice(), "", "an arrow on a page row is no failed change");
+    draw(&mut sc, &mut p, Some(Key::Enter));
+    assert_eq!(sc.take_page(), Some("radio.wifi"));
+    assert_eq!(sc.take_page(), None, "once");
+}

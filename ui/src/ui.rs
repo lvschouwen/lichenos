@@ -111,12 +111,23 @@ impl<'a, 'b> Ui<'a, 'b> {
         key: Option<Key>,
         mut f: impl FnMut(&mut Ui<'a, 'b>),
     ) -> Output {
+        Ui::frame_dyn(s, st, key, &mut f)
+    }
+
+    /// `frame` without the generic closure: the frame machinery (plan, refocus, paint) is compiled once per app instead of
+    /// once per screen, which is several KB of a core app's 64 KiB text.
+    fn frame_dyn(
+        s: &'a mut Surface<'b>,
+        st: &'a mut State,
+        key: Option<Key>,
+        f: &mut dyn FnMut(&mut Ui<'a, 'b>),
+    ) -> Output {
         let mut ui = Ui::begin(s, st, key);
-        ui.plan(&mut f);
+        ui.plan(f);
         // The keys were applied by `begin` and the lists in the first pass only.
         ui.key = None;
         if ui.refocus() {
-            ui.plan(&mut f);
+            ui.plan(f);
         }
         ui.close_marks();
         ui.clear_dirty();
@@ -174,7 +185,7 @@ impl<'a, 'b> Ui<'a, 'b> {
     }
 
     /// Pass 1: run the description and note what changed, without drawing.
-    fn plan(&mut self, f: &mut impl FnMut(&mut Ui<'a, 'b>)) {
+    fn plan(&mut self, f: &mut dyn FnMut(&mut Ui<'a, 'b>)) {
         (self.idx, self.nd, self.marked, self.focus_seen, self.paint) = (0, 0, 0, false, false);
         f(self);
         // What last frame had beyond this one's widgets goes too.

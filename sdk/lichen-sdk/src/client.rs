@@ -147,22 +147,27 @@ impl<O: Os> Client<O> {
         let txn = self.next_txn();
         let mut out = [0u8; MSG_MAX];
         let n = msg::encode_at(req, self.version, txn, &mut out)?;
-        let r = match self.live()?.call(&out[..n], &mut buf[..], timeout) {
-            Ok(r) => r,
-            Err(e) => {
-                if lost(e) {
-                    // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)
-                    self.ep = None;
-                }
-                return Err(e);
-            }
-        };
+        let r = self.exchange(&out[..n], buf, timeout)?;
         let buf: &'b [u8; MSG_MAX] = buf;
         match Self::decode_reply::<Rp>(buf, &r, txn, req.op()) {
             Ok(p) => Ok((p, r)),
             Err(e) => {
                 // a reply we refuse must not strand the handle that came with it (32 per app)
                 self.close_received(&r);
+                Err(e)
+            }
+        }
+    }
+
+    /// The transport half of a call, not generic: one copy for every service client of an app (a core app's text is 64 KiB).
+    fn exchange(&mut self, req: &[u8], buf: &mut [u8; MSG_MAX], timeout: u32) -> Result<Received> {
+        match self.live()?.call(req, &mut buf[..], timeout) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if lost(e) {
+                    // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)
+                    self.ep = None;
+                }
                 Err(e)
             }
         }

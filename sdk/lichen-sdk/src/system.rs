@@ -24,6 +24,12 @@ pub struct WifiNetwork {
 }
 
 impl WifiNetwork {
+    /// `None` for an SSID over 32 bytes. Apps build one only in tests and fakes; the service's answer is the real source.
+    pub fn new(ssid: &[u8], rssi: i8, channel: u8, auth: WifiAuth) -> Option<WifiNetwork> {
+        let mut n = WifiNetwork { ssid: [0; WIFI_SSID_MAX], len: ssid.len() as u8, rssi, channel, auth };
+        n.ssid.get_mut(..ssid.len())?.copy_from_slice(ssid);
+        Some(n)
+    }
     /// The network name as heard: up to 32 bytes, not necessarily UTF-8, empty for a hidden network.
     pub fn ssid(&self) -> &[u8] {
         self.ssid.get(..usize::from(self.len)).unwrap_or(&[])
@@ -446,7 +452,8 @@ mod tests {
     #[test]
     fn wifi_calls_scan_list_join_leave() {
         let os = MockOs::new();
-        let joined: Rc<RefCell<Option<(std::vec::Vec<u8>, std::vec::Vec<u8>)>>> = Rc::default();
+        type Joined = Option<(std::vec::Vec<u8>, std::vec::Vec<u8>)>;
+        let joined: Rc<RefCell<Joined>> = Rc::default();
         let j2 = joined.clone();
         os.serve(id::SYSTEM, move |_, bytes| {
             let (h, req) = msg::decode::<Request>(bytes).unwrap();

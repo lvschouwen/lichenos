@@ -87,10 +87,9 @@ impl<O: Os> Net<O> {
 
     /// The addresses, router and DNS servers the interface has now.
     pub fn addrs(&mut self) -> Result<AddrInfo> {
-        match self.call(&Request::Addrs, &mut [0; MSG_MAX])? {
-            Reply::Addrs(a) => Ok(a),
-            _ => Err(Error::PROTO),
-        }
+        // `AddrsReply` decodes this one body: the full `Reply` decoder is 3 KB an app that only asks for addresses need not carry
+        let r: crate::abi::svc::net::AddrsReply = self.c.call_plain(&Request::Addrs, &mut [0; MSG_MAX])?;
+        Ok(r.0)
     }
 
     /// The NTP servers the network offered by DHCP (option 42); none when it offered none. A service older than the

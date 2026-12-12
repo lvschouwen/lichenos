@@ -5,8 +5,11 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod model;
+pub mod port;
 pub mod screen;
 pub mod store;
+pub mod wifi;
+pub mod wifiscreen;
 
 pub use model::{Settings, DEFS};
 pub use screen::SettingsScreen;
