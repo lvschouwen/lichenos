@@ -18,12 +18,12 @@
 #![no_std]
 #![no_main]
 
+use core::net::IpAddr;
 use core::time::Duration;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::manifest::{services, Spec};
-use core::net::IpAddr;
 use lichen_sdk::net::{Family, Net, Socket, StatusExt};
 use lichen_sdk::rt::Args;
 use lichen_sdk::time::Clock;
@@ -246,7 +246,9 @@ fn main(_: Args) -> Result<()> {
     let t = match target(&mut buf) {
         Ok(t) => t,
         Err(_) => {
-            println!("nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6]' to /data/nettool/target on the card");
+            println!(
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6]' to /data/nettool/target on the card"
+            );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
         }
