@@ -5,17 +5,24 @@
 //! - `pkg add <64 hex>`: trust the Ed25519 public key (the id is the first 8 bytes of its SHA-256);
 //! - `pkg remove <16 hex>`: stop trusting publisher `<id>`;
 //! - `pkg clear`: trust nobody.
+//! - `pkg app info <id>`: the installed app's record (versions, publisher, grants) and its ELF's length and CRC;
+//! - `pkg app remove <id>`: remove the ELF, then the record (refused while the app runs).
+//!
+//! Installing is `fs put <len> /apps/<id>/app.pkg` (then data, commit): the signature, version floor and publisher rule
+//! decide, and the grants are printed before the install's first write.
 //!
 //! The store lives in memory (until reboot): a persistent store on the card is the user's to choose and is not written
 //! here. These words only ever name publishers, never firmware keys: a firmware key is a kernel constant (`updsig`).
 use crate::apppkg::ID_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PkgCmd {
+pub enum PkgCmd<'a> {
     List,
     Add([u8; 32]),
     Remove([u8; ID_LEN]),
     Clear,
+    AppInfo(&'a str),
+    AppRemove(&'a str),
 }
 
 pub fn is_pkg(line: &str) -> bool {
@@ -36,22 +43,28 @@ pub fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+fn app_id(id: &str) -> Result<&str, &'static str> {
+    (crate::procman::sd_name_ok(id) && !id.starts_with('.')).then_some(id).ok_or("bad_app_id")
+}
+
 /// One line that `is_pkg`; the error is the reply's `reason=`.
-pub fn parse(line: &str) -> Result<PkgCmd, &'static str> {
+pub fn parse(line: &str) -> Result<PkgCmd<'_>, &'static str> {
     const BAD: &str = "bad_pkg_cmd";
     let mut w = line.split(' ');
     if w.next() != Some("pkg") {
         return Err(BAD);
     }
-    let words = [w.next(), w.next(), w.next()];
+    let words = [w.next(), w.next(), w.next(), w.next()];
     if w.next().is_some() {
         return Err(BAD);
     }
     match words {
-        [Some("list"), None, None] => Ok(PkgCmd::List),
-        [Some("clear"), None, None] => Ok(PkgCmd::Clear),
-        [Some("add"), Some(k), None] => hex_bytes::<32>(k).map(PkgCmd::Add).ok_or("bad_key"),
-        [Some("remove"), Some(i), None] => hex_bytes::<ID_LEN>(i).map(PkgCmd::Remove).ok_or("bad_id"),
+        [Some("list"), None, None, None] => Ok(PkgCmd::List),
+        [Some("clear"), None, None, None] => Ok(PkgCmd::Clear),
+        [Some("add"), Some(k), None, None] => hex_bytes::<32>(k).map(PkgCmd::Add).ok_or("bad_key"),
+        [Some("remove"), Some(i), None, None] => hex_bytes::<ID_LEN>(i).map(PkgCmd::Remove).ok_or("bad_id"),
+        [Some("app"), Some("info"), Some(id), None] => app_id(id).map(PkgCmd::AppInfo),
+        [Some("app"), Some("remove"), Some(id), None] => app_id(id).map(PkgCmd::AppRemove),
         _ => Err(BAD),
     }
 }
@@ -75,6 +88,14 @@ mod tests {
         assert_eq!(parse("pkg add 00"), Err("bad_key"));
         assert_eq!(parse(&std::format!("pkg add {}g", &key[1..])), Err("bad_key"));
         assert_eq!(parse("pkg remove 01"), Err("bad_id"));
+        assert_eq!(parse("pkg app info tetris"), Ok(PkgCmd::AppInfo("tetris")));
+        assert_eq!(parse("pkg app remove tetris"), Ok(PkgCmd::AppRemove("tetris")));
+        for bad in ["pkg app", "pkg app info", "pkg app info a b", "pkg app list", "pkg app remove"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse("pkg app info ../x"), Err("bad_app_id"));
+        assert_eq!(parse("pkg app remove a/b"), Err("bad_app_id"));
+        assert_eq!(parse("pkg app remove .."), Err("bad_app_id"));
         assert!(std::format!("pkg add {key}").len() <= crate::console::LINE_MAX);
         assert!(is_pkg("pkg x") && !is_pkg("pkgx") && !is_pkg("fs check"));
     }

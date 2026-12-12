@@ -4,6 +4,7 @@
 //!
 //! Cold code (KCOLD, kernel/build.rs). Core 0 only.
 use crate::global::Global;
+use lichen_abi::apprec;
 use lichen_abi::svc::blk::Job;
 use lichen_kcore::ingress::Ingress;
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
@@ -54,10 +55,96 @@ pub(super) fn slot() -> (&'static mut Ingress, &'static mut [u8]) {
     (queue(), staging())
 }
 
+/// Why the kernel reads an app's record file (#640, #864).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A launch: the record gates the image that is loaded next (`kcore::appinstall::launch_gate`).
+    Launch,
+    /// An upload for the app begins: the old record is what the install plan is judged against.
+    #[cfg(feature = "sys-dev")]
+    Install,
+    /// `pkg app info`.
+    #[cfg(feature = "sys-dev")]
+    Info,
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Idle,
+    Waiting(Why),
+    Done(Why, i32),
+}
+
+/// A record read in flight, and the record it brought (a record is at most `MAX_LEN`; a longer file is kept as an
+/// empty one, which no decode accepts).
+struct Stash {
+    read: Read,
+    exists: bool,
+    len: u8,
+    buf: [u8; apprec::MAX_LEN],
+}
+
+static STASH: Global<Stash> = Global::new(Stash { read: Read::Idle, exists: false, len: 0, buf: [0; apprec::MAX_LEN] });
+
+/// Ask fs for `/apps/<id>/app.rec`; the answer comes through `record_done` in a later serve pass.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn read_record(id: &str, why: Why) -> Result<(), lichen_kcore::ingress::Refusal> {
+    use lichen_kcore::ingress::Refusal;
+    let mut path = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
+    let n = apprec::path(id, apprec::REC_FILE, &mut path).ok_or(Refusal::Path)?;
+    let path = core::str::from_utf8(&path[..n]).map_err(|_| Refusal::Path)?;
+    queue().request_record(path)?;
+    // SAFETY: core 0 only, as `queue`; the reference ends with this call.
+    let st = unsafe { STASH.get() };
+    (st.read, st.exists, st.len) = (Read::Waiting(why), false, 0);
+    Ok(())
+}
+
+/// The record read finished (fs said `status`, 0 or a negative errno).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn record_report(status: i32) {
+    // SAFETY: as `read_record`.
+    let st = unsafe { STASH.get() };
+    if let Read::Waiting(why) = st.read {
+        st.read = Read::Done(why, status);
+    }
+}
+
+/// A finished record read, once: why it was asked and fs's status. A record that arrived is now `record()` and the job
+/// slot is free again.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(crate) fn record_done() -> Option<(Why, i32)> {
+    // SAFETY: as `read_record`.
+    let st = unsafe { STASH.get() };
+    let Read::Done(why, status) = st.read else { return None };
+    st.read = Read::Idle;
+    if status == 0 {
+        // a record file that read fine exists, whatever the slot says next: never "no record" by accident
+        st.exists = true;
+        let q = queue();
+        if let Some(n) = q.held_record() {
+            if let Some(src) = staging().get(..n as usize).filter(|s| s.len() <= st.buf.len()) {
+                st.buf[..src.len()].copy_from_slice(src);
+                st.len = src.len() as u8;
+            }
+            q.release();
+        }
+    }
+    Some((why, status))
+}
+
+/// The record `record_done` last brought: None when the app has none (no file), `Some(&[])` for one that is too long.
+pub(crate) fn record() -> Option<&'static [u8]> {
+    // SAFETY: as `read_record`; the slice is only read on core 0 before the next read starts.
+    let st = unsafe { STASH.get() };
+    st.exists.then(|| &st.buf[..st.len as usize])
+}
+
 /// fs finished `job`. A load that worked is picked up by the serve pass (`sdapps`); one that did not answers its launch.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn report(job: Job, status: i32, _text: &str) {
     match job {
+        Job::Load if queue().is_record() => record_report(status),
         Job::Load if status != 0 => super::plaunch::load_refused(status as isize),
         Job::Load => {}
         // #734: a C6 install's window from the card; one that worked is held (`Ingress::window`)
@@ -76,7 +163,9 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
 /// The fs life that had taken `job` ended.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn lost(job: Job) {
-    if job == Job::Load {
+    if job == Job::Load && queue().is_record() {
+        record_report(lichen_abi::err::EIO as i32);
+    } else if job == Job::Load {
         super::plaunch::load_refused(lichen_abi::err::EIO);
     } else if cfg!(feature = "c6-mgr") && job == Job::Window {
         #[cfg(feature = "c6-mgr")]

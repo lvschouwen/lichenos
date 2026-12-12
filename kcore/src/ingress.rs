@@ -52,6 +52,9 @@ enum Phase {
     Idle,
     Receiving,
     Pending,
+    /// A committed upload the kernel has yet to judge (#640: a signed package): fs cannot take it until `retarget`
+    /// sends it on or `abort` drops it.
+    Checking,
     Taken,
     /// A finished `Load`: the image is in the staging memory until `release`.
     Held,
@@ -68,11 +71,25 @@ pub struct Ingress {
     got_max: u32,
     path: [u8; JOB_PATH_MAX],
     path_len: u8,
+    /// The current or last job is a `Load` of an app's record (#640), not of an image: never `held` as one.
+    record: bool,
+    /// The upload in progress waits for the kernel's check after its commit (`begin_put_checked`).
+    check: bool,
 }
 
 impl Ingress {
     pub const fn new() -> Self {
-        Self { phase: Phase::Idle, job: Job::None, arg: 0, got: 0, got_max: 0, path: [0; JOB_PATH_MAX], path_len: 0 }
+        Self {
+            phase: Phase::Idle,
+            job: Job::None,
+            arg: 0,
+            got: 0,
+            got_max: 0,
+            path: [0; JOB_PATH_MAX],
+            path_len: 0,
+            record: false,
+            check: false,
+        }
     }
 
     fn open(&mut self, job: Job, arg: u32, path: &str, phase: Phase) -> Result<(), Refusal> {
@@ -83,6 +100,7 @@ impl Ingress {
         slot.copy_from_slice(path.as_bytes());
         self.path_len = path.len() as u8;
         (self.job, self.arg, self.got, self.got_max, self.phase) = (job, arg, 0, arg, phase);
+        (self.record, self.check) = (false, false);
         Ok(())
     }
 
@@ -94,6 +112,27 @@ impl Ingress {
     /// An upload of `len` bytes to `path` begins, into staging memory of `room` bytes.
     pub fn begin_put(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
         self.begin_upload(Job::Put, len, room, path)
+    }
+
+    /// `begin_put`, but the committed data is held for the kernel's own check (`checking`) instead of going to fs: only
+    /// `retarget` (it passed) lets fs have it, `abort` drops it.
+    pub fn begin_put_checked(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
+        self.begin_put(len, room, path)?;
+        self.check = true;
+        Ok(())
+    }
+
+    /// The length of a committed upload that waits for the kernel's check.
+    pub fn checking(&self) -> Option<u32> {
+        (self.phase == Phase::Checking).then_some(self.got)
+    }
+
+    /// An upload of `len` bytes that is already in the staging memory (#640: the install's own next write, laid out by
+    /// `appinstall::Flow`): open and complete, so `commit` still checks its digest before fs sees it.
+    pub fn begin_staged(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
+        self.begin_upload(Job::Put, len, room, path)?;
+        self.got = len;
+        Ok(())
     }
 
     /// An upload of `len` bytes to be appended to `path` (#734: a file larger than the staging memory, in pieces).
@@ -114,6 +153,25 @@ impl Ingress {
     /// A `Load` job: fs will write the file at `path` into the staging memory.
     pub fn request_load(&mut self, path: &str) -> Result<(), Refusal> {
         self.open(Job::Load, 0, path, Phase::Pending)
+    }
+
+    /// A `Load` of an app's record file (#640): the kernel reads the small file the install or the launch consults. It
+    /// lands held like an image but is told apart (`held_record`), so the serve pass never starts it as an app.
+    pub fn request_record(&mut self, path: &str) -> Result<(), Refusal> {
+        self.request_load(path)?;
+        self.record = true;
+        Ok(())
+    }
+
+    /// Whether the current or last job was `request_record`'s (still true after it failed or was released, until the
+    /// next job opens).
+    pub fn is_record(&self) -> bool {
+        self.record
+    }
+
+    /// The length of a record that arrived and is in the staging memory until `release`.
+    pub fn held_record(&self) -> Option<u32> {
+        (self.phase == Phase::Held && self.job == Job::Load && self.record).then_some(self.got)
     }
 
     /// A `Window` job: fs will write the file at `path` from byte `at` (at most `JOB_WINDOW` bytes) into the staging
@@ -158,7 +216,7 @@ impl Ingress {
 
     /// The bytes of a finished `Load` (None when there is none; a held window is not one).
     pub fn held(&self) -> Option<u32> {
-        (self.phase == Phase::Held && self.job == Job::Load).then_some(self.got)
+        (self.phase == Phase::Held && self.job == Job::Load && !self.record).then_some(self.got)
     }
 
     /// The kernel is done with a finished `Load` or a held window.
@@ -219,18 +277,23 @@ impl Ingress {
             return Err(Refusal::Digest);
         }
         // a window upload is the kernel's own: held for it, never a job for fs
-        self.phase = if self.job == Job::Window { Phase::Held } else { Phase::Pending };
+        self.phase = match (self.job == Job::Window, self.check) {
+            (true, _) => Phase::Held,
+            (false, true) => Phase::Checking,
+            (false, false) => Phase::Pending,
+        };
         Ok(self.got)
     }
 
     /// A committed upload becomes another file (#640: a verified package's ELF replaces the package): the same job, the
     /// bytes at the start of staging now `len` long, written to `path`. Only before fs takes the job.
     pub fn retarget(&mut self, path: &str, len: u32) -> Result<(), Refusal> {
-        if self.phase != Phase::Pending || self.job != Job::Put {
+        if !matches!(self.phase, Phase::Pending | Phase::Checking) || self.job != Job::Put {
             return Err(Refusal::Order);
         }
         let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
         slot.copy_from_slice(path.as_bytes());
+        self.phase = Phase::Pending;
         (self.path_len, self.arg, self.got, self.got_max) = (path.len() as u8, len, len, len);
         Ok(())
     }
@@ -473,5 +536,69 @@ mod tests {
         assert_eq!(q.path(), "/apps/a/app.elf");
         assert_eq!(q.take(), (Job::Put, 4, "/apps/a/app.elf"));
         assert_eq!(q.retarget("/apps/a/app.elf", 4), Err(Refusal::Order), "fs has it now");
+    }
+
+    /// #640: a record load lands held for the kernel, never as an app image (`held`), and the flag survives a failed
+    /// load (the report needs it) but not the next job.
+    #[test]
+    fn a_record_load_is_told_apart_from_an_image() {
+        let mut q = Ingress::new();
+        let mut staging = [0u8; 16];
+        q.request_record("/apps/a/app.rec").unwrap();
+        assert_eq!(q.take(), (Job::Load, 0, "/apps/a/app.rec"));
+        q.write(&mut staging, 0, b"rec").unwrap();
+        assert_eq!(q.done(true), Some(Job::Load));
+        assert_eq!((q.held(), q.held_record(), q.is_record()), (None, Some(3), true));
+        q.release();
+        q.request_record("/apps/a/app.rec").unwrap();
+        q.take();
+        assert_eq!(q.done(false), Some(Job::Load));
+        assert_eq!((q.held_record(), q.is_record()), (None, true), "a failed read is still a record's");
+        q.request_load("/apps/a/app.elf").unwrap();
+        assert!(!q.is_record(), "the next job is not");
+        q.take();
+        q.write(&mut staging, 0, b"elf").unwrap();
+        q.done(true);
+        assert_eq!((q.held(), q.held_record()), (Some(3), None));
+    }
+
+    #[test]
+    fn a_staged_put_commits_on_its_digest_without_pushes() {
+        let mut q = Ingress::new();
+        let staging = [5u8; 8];
+        q.begin_staged(4, staging.len(), "/apps/a/app.rec").unwrap();
+        assert_eq!(q.commit(&staging, &[0; 32], hash), Err(Refusal::Digest), "a wrong digest drops it");
+        q.begin_staged(4, staging.len(), "/apps/a/app.rec").unwrap();
+        assert_eq!(q.commit(&staging, &hash(&staging[..4]), hash), Ok(4));
+        assert_eq!(q.take(), (Job::Put, 4, "/apps/a/app.rec"));
+        assert_eq!(q.begin_staged(4, staging.len(), "/x"), Err(Refusal::Busy));
+        q.done(true);
+        assert_eq!(q.begin_staged(9, staging.len(), "/x"), Err(Refusal::Size));
+    }
+
+    /// #864: a package held for the kernel's check is invisible to fs until it is retargeted, and a failed check drops it.
+    #[test]
+    fn a_checked_put_waits_for_the_kernel_before_fs_may_take_it() {
+        let mut q = Ingress::new();
+        let mut staging = [0u8; 16];
+        q.begin_put_checked(4, staging.len(), "/apps/a/app.pkg").unwrap();
+        q.push(&mut staging, &[1; 4]).unwrap();
+        let d = hash(&staging[..4]);
+        assert_eq!(q.commit(&staging, &d, hash), Ok(4));
+        assert_eq!((q.checking(), q.take().0), (Some(4), Job::None), "fs gets nothing yet");
+        assert_eq!(q.request(Job::Check, 0, ""), Err(Refusal::Busy));
+        q.retarget("/apps/a/app.rec", 2).unwrap();
+        assert_eq!((q.checking(), q.take()), (None, (Job::Put, 2, "/apps/a/app.rec")));
+        q.done(true);
+        // a failed check drops it
+        q.begin_put_checked(4, staging.len(), "/apps/a/app.pkg").unwrap();
+        q.push(&mut staging, &[1; 4]).unwrap();
+        q.commit(&staging, &d, hash).unwrap();
+        assert!(q.abort());
+        assert_eq!((q.checking(), q.take().0), (None, Job::None));
+        q.begin_put(4, staging.len(), "/x").unwrap();
+        q.push(&mut staging, &[1; 4]).unwrap();
+        q.commit(&staging, &d, hash).unwrap();
+        assert_eq!(q.checking(), None, "an ordinary put is not held");
     }
 }

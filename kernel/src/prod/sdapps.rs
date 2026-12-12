@@ -8,6 +8,7 @@
 //! attempt per serve pass, never a wait.
 //!
 //! Cold code (KCOLD, kernel/build.rs) behind one entry. Core 0 only.
+use super::jobs::Why;
 use crate::global::Global;
 use crate::kprintln;
 use crate::reaper::{self, StartError};
@@ -40,6 +41,13 @@ pub(super) fn name(i: usize) -> Option<&'static str> {
     core::str::from_utf8(&names[p][..lens[p] as usize]).ok().filter(|s| !s.is_empty())
 }
 
+/// Whether card app `id` has a process that is not reaped yet (a remove never pulls an image from under it).
+#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn running(id: &str) -> bool {
+    (FIRST..FIRST + PLACES).any(|i| name(i) == Some(id) && !reaper::place_free(i))
+}
+
 crate::kcold_fn!(13, __kcold_entry_13, step_cold(l: *mut Link) -> () {
     // SAFETY: `poll` passes its own live link for this call.
     step(unsafe { &mut *l })
@@ -60,7 +68,13 @@ fn now() -> u32 {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
 fn step(l: &mut Link) {
+    // what the dev console started (an install's next put, a removal's next remove) goes on from here
+    #[cfg(feature = "sys-dev")]
+    super::jobcmd::advance();
     let q = super::jobs::queue();
+    if let Some((why, status)) = super::jobs::record_done() {
+        return recorded(why, status);
+    }
     if let Some(len) = q.held() {
         start(l, &super::jobs::staging()[..len as usize]);
         return q.release();
@@ -85,6 +99,34 @@ fn request(id: &str) {
     if !super::jobs::stage_ready() {
         return super::plaunch::load_deferred(now());
     }
+    // the record first (#864): it says whether the image about to be loaded is whole and the one that was signed
+    match super::jobs::read_record(id, Why::Launch) {
+        Ok(()) => {}
+        // another job has the slot (an upload, a check)
+        Err(Refusal::Busy) => super::plaunch::load_deferred(now()),
+        Err(_) => super::plaunch::load_refused(err::EINVAL),
+    }
+}
+
+/// The record read finished: go on to the image, or hand the record to the dev console's word that asked.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn recorded(why: Why, status: i32) {
+    match why {
+        Why::Launch if status == 0 || status as isize == err::ENOENT => {
+            // SAFETY: as in `step`.
+            let (id, n) = unsafe { *WANT.get() };
+            request_image(core::str::from_utf8(&id[..n]).unwrap_or(""));
+        }
+        // an unreadable record is no reason to run the image unchecked
+        Why::Launch => super::plaunch::load_refused(err::EIO),
+        #[cfg(feature = "sys-dev")]
+        _ => super::jobcmd::record_arrived(why, status),
+    }
+}
+
+/// Ask fs for the image of `id`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn request_image(id: &str) {
     let mut path = [0u8; 6 + ID_MAX + 8];
     let mut n = 0;
     for part in ["/apps/", id, "/app.elf"] {
@@ -120,6 +162,10 @@ fn start(l: &mut Link, file: &[u8]) {
     }
     if !super::plaunch::loaded(card.place) {
         return;
+    }
+    if let Err(why) = lichen_kcore::appinstall::launch_gate(super::jobs::record(), file) {
+        kprintln!("sd: {id}: refused by its record ({why:?})");
+        return super::plaunch::load_refused(err::EINVAL);
     }
     let name = remember(card.place, id);
     // the app-window path a launched core app takes, under this image's own grant (SD origin: SD places, SD heap band)

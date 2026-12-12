@@ -186,6 +186,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             // #875: the signature domain and the app package check call the same Ed25519 and are reached from cold code only
             ".text.*12lichen_kcore9sigdomain*",
             ".text.*12lichen_kcore6apppkg*",
+            // #864: the install plan and the launch gate over the app record (abi `apprec`), cold code only
+            ".text.*12lichen_kcore10appinstall*",
+            ".text.*10lichen_abi6apprec*",
             ".text.*15ed25519_compact[1-9]*",
             ".rodata.*15ed25519_compact[1-9]*",
         ]);

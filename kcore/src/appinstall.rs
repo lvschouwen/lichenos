@@ -5,8 +5,10 @@
 //! Nothing here grants anything: the grants it records are the ELF's own manifest cut to the SD ceiling
 //! (`Grants::of`), the same cut every launch makes, shown to the owner at install.
 use crate::apppkg::{self, Install, TrustStore};
-use crate::elf::{self, CardError};
-use lichen_abi::apprec::{self, Action, AppRecord, Grants, Phase, Refusal};
+use crate::elf;
+use crate::sha::sha256_parts;
+use lichen_abi::apprec::{self, Action, AppRecord, Grants, Part, Phase, Refusal, MAX_LEN};
+use lichen_abi::manifest::Manifest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
@@ -32,52 +34,171 @@ pub struct Plan<'a> {
     pub action: Action,
     /// Where the ELF is in the package.
     pub span: Install,
-    /// Written first (phase `Installing`, floor unchanged), then the ELF, then `committed`.
+    /// Written first (phase `Installing`, floor unchanged), then the ELF, then `committed()`.
     pub installing: AppRecord<'a>,
-    pub committed: AppRecord<'a>,
 }
 
 /// Judge `pkg` uploaded for `id` against the trusted `store`, a kernel running `abi`, and `old` (the record on the card,
-/// None when there is none). `scratch` receives the ELF's flat image, as in `apppkg::verify`. The signature is checked
-/// before the record is consulted, and the ELF is admitted as a launch will admit it.
+/// None when there is none). The signature is checked before the record is consulted. The ELF's manifest must name `id`
+/// and gives the grants; the ELF's admission as a launch makes it (`elf::load_installed`) is the caller's next check, with
+/// its place's memory, before anything is written.
+#[inline(never)]
 pub fn plan<'a>(
     pkg: &'a [u8],
     id: &str,
     store: &TrustStore,
     abi: u32,
     old: Option<&AppRecord<'a>>,
-    scratch: &mut [u8],
 ) -> Result<Plan<'a>, PlanError> {
     let v = apppkg::verify_signature(pkg, store, abi).map_err(PlanError::Package)?;
     let m = v.manifest();
     if m.name != id {
         return Err(PlanError::Package(apppkg::Error::NameMismatch));
     }
-    let (_, app) = elf::load_installed(v.elf(), id.as_bytes(), scratch).map_err(|e| {
-        PlanError::Package(match e {
-            CardError::Name => apppkg::Error::NameMismatch,
-            _ => apppkg::Error::Elf,
-        })
-    })?;
+    let elf_err = PlanError::Package(apppkg::Error::Elf);
+    let app = elf::manifest_of(v.elf()).ok().and_then(|b| Manifest::decode(b).ok()).ok_or(elf_err)?;
+    if app.name != id {
+        return Err(PlanError::Package(apppkg::Error::NameMismatch));
+    }
     let action = apprec::decide(old, &m.publisher, m.version).map_err(PlanError::Refused)?;
     let new = AppRecord {
         phase: Phase::Installed,
         publisher: m.publisher,
         elf_len: m.elf_len,
         elf_sha256: m.elf_sha256,
-        grants: Grants::of(&app.manifest),
+        grants: Grants::of(&app),
         floor: m.version,
         version: m.version,
         title: m.title,
     };
     let elf_len = v.elf().len();
     let span = Install { elf_offset: pkg.len() - elf_len, elf_len, publisher: m.publisher };
-    Ok(Plan {
-        action,
-        span,
-        installing: apprec::installing(old, new),
-        committed: apprec::committed(&apprec::installing(old, new)),
-    })
+    Ok(Plan { action, span, installing: apprec::installing(old, new) })
+}
+
+impl<'a> Plan<'a> {
+    /// Written last: the record that says `Installed` (computed on demand, so the plan on the stack holds one record).
+    pub fn committed(&self) -> AppRecord<'a> {
+        apprec::committed(&self.installing)
+    }
+
+    /// The two records, encoded (their lengths); they fit `MAX_LEN` by construction.
+    pub fn encode(&self, first: &mut [u8; MAX_LEN], second: &mut [u8; MAX_LEN]) -> Option<(usize, usize)> {
+        Some((self.installing.encode(first).ok()?, self.committed().encode(second).ok()?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// The record is unreadable (corrupt): fail closed rather than launch as if unregistered.
+    BadRecord,
+    /// An install was cut (`Installing`) or the ELF is not the length the record signed.
+    Torn,
+    /// The ELF's SHA-256 is not the signed one.
+    Hash,
+}
+
+/// Whether the ELF `elf` may start given the record file's bytes (None: there is no record file, an app placed by hand).
+/// A registered app must be whole and hash to what the package signed: this is what keeps a half-written or swapped
+/// file from running, and a record that was edited to match a swapped file gains nothing the file itself did not (see
+/// docs/sdk.md: the record is a cache; the install is where the signature is checked).
+pub fn launch_gate(rec: Option<&[u8]>, elf: &[u8]) -> Result<(), LaunchRefusal> {
+    let Some(bytes) = rec else { return Ok(()) };
+    let r = AppRecord::decode(bytes).map_err(|_| LaunchRefusal::BadRecord)?;
+    if r.phase != Phase::Installed || u32::try_from(elf.len()).ok() != Some(r.elf_len) {
+        return Err(LaunchRefusal::Torn);
+    }
+    if sha256_parts(&[elf]) != r.elf_sha256 {
+        return Err(LaunchRefusal::Hash);
+    }
+    Ok(())
+}
+
+/// Where the ELF waits in the staging memory while the first record is written from its start.
+pub const ELF_AT: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// First, so that an idle flow is all zeros (a static in .bss, not .data).
+    Done,
+    Rec1,
+    Elf,
+    Rec2,
+}
+
+/// One storage put the kernel starts: `len` bytes from the staging memory's start, whose SHA-256 is `digest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Put {
+    pub part: Part,
+    pub len: u32,
+    pub digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Put(Put),
+    Done,
+    /// The put of this part failed; the install stops where it is (the record says `Installing`).
+    Failed(Part),
+}
+
+/// The three writes of one install, in `apprec`'s order, over one staging memory: record (`Installing`), ELF, record
+/// (`Installed`). The kernel runs one put at a time and calls `next` with how it went.
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    step: Step,
+    elf_len: u32,
+    second: [u8; MAX_LEN],
+    second_len: u8,
+}
+
+impl Flow {
+    /// A flow that does nothing: every `next` is `Done`.
+    pub const IDLE: Flow = Flow { step: Step::Done, elf_len: 0, second: [0; MAX_LEN], second_len: 0 };
+
+    /// `staging` holds the package whose ELF is at `span`; `first` and `second` are the encoded records. Lays out the
+    /// first put and returns it. None when something does not fit (the caller refuses the install).
+    pub fn begin(span: &Install, first: &[u8], second: &[u8], staging: &mut [u8]) -> Option<(Flow, Put)> {
+        let (end, at) = (span.elf_offset.checked_add(span.elf_len)?, ELF_AT);
+        if first.len() > at || span.elf_len == 0 || at.checked_add(span.elf_len)? > staging.len() || end > staging.len()
+        {
+            return None;
+        }
+        let mut sec = [0u8; MAX_LEN];
+        sec.get_mut(..second.len())?.copy_from_slice(second);
+        staging.copy_within(span.elf_offset..end, at);
+        staging[..first.len()].copy_from_slice(first);
+        let flow = Flow { step: Step::Rec1, elf_len: span.elf_len as u32, second: sec, second_len: second.len() as u8 };
+        let put = Put { part: Part::Rec, len: first.len() as u32, digest: sha256_parts(&[first]) };
+        Some((flow, put))
+    }
+
+    /// The previous put finished (`ok`) or failed: what to do next.
+    pub fn next(&mut self, ok: bool, staging: &mut [u8]) -> Next {
+        let was = self.step;
+        if !ok || was == Step::Done {
+            self.step = Step::Done;
+            return if ok { Next::Done } else { Next::Failed(if was == Step::Elf { Part::Elf } else { Part::Rec }) };
+        }
+        match was {
+            Step::Rec1 => {
+                let n = self.elf_len as usize;
+                staging.copy_within(ELF_AT..ELF_AT + n, 0);
+                self.step = Step::Elf;
+                Next::Put(Put { part: Part::Elf, len: self.elf_len, digest: sha256_parts(&[&staging[..n]]) })
+            }
+            Step::Elf => {
+                let n = self.second_len as usize;
+                staging[..n].copy_from_slice(&self.second[..n]);
+                self.step = Step::Rec2;
+                Next::Put(Put { part: Part::Rec, len: n as u32, digest: sha256_parts(&[&self.second[..n]]) })
+            }
+            Step::Rec2 | Step::Done => {
+                self.step = Step::Done;
+                Next::Done
+            }
+        }
+    }
 }
 
 #[cfg(test)]

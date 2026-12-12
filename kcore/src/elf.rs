@@ -312,6 +312,12 @@ fn manifest_section(f: &[u8]) -> Result<&[u8], ElfError> {
     Err(ElfError::Manifest)
 }
 
+/// The manifest section of `f` alone, without admitting the image (`load_installed` does that): what the install reads
+/// the grants from before it writes anything.
+pub fn manifest_of(f: &[u8]) -> Result<&[u8], ElfError> {
+    manifest_section(f)
+}
+
 impl<'a> Elf<'a> {
     pub fn segments(&self) -> &[Segment] {
         &self.segs[..self.n]
