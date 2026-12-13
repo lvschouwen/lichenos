@@ -29,6 +29,9 @@ pub const VALUE_MAX: usize = lichen_abi::svc::secret::VALUE_MAX;
 pub const PER_APP_MAX: usize = 8;
 pub const ENTRIES_MAX: usize = 32;
 
+/// The publisher of a system app (flash): no package key hashes to it in practice, and an app from the card never gets it.
+pub const SYSTEM_PUBLISHER: [u8; 8] = *b"\0SYSTEM\0";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AppId {
     name: [u8; NAME_MAX],
@@ -46,6 +49,12 @@ impl AppId {
         let mut b = [0u8; NAME_MAX];
         b[..n].copy_from_slice(name.as_bytes());
         Some(AppId { name: b, name_len: n as u8, publisher })
+    }
+    pub fn name(&self) -> &[u8] {
+        &self.name[..usize::from(self.name_len)]
+    }
+    pub fn publisher(&self) -> [u8; 8] {
+        self.publisher
     }
     /// An app no publisher signed: it can keep secrets for the session like any other, under the all-zero publisher.
     pub fn unsigned(name: &str) -> Option<AppId> {
@@ -148,6 +157,29 @@ impl Store {
     /// How many secrets the store holds (all apps): the only figure a dump or a log may carry.
     pub fn count(&self) -> usize {
         self.entries.iter().filter(|e| e.used).count()
+    }
+
+    /// A store built where it will stay: it is too big to pass through a kernel stack.
+    ///
+    /// # Safety
+    /// `p` is valid for writes of a `Store`, aligned, and nothing refers into it.
+    pub unsafe fn init_at(p: *mut Store) {
+        for i in 0..ENTRIES_MAX {
+            // SAFETY: element `i` of the caller's storage.
+            unsafe { core::ptr::addr_of_mut!((*p).entries).cast::<Entry>().add(i).write(Entry::EMPTY) };
+        }
+    }
+
+    /// Everything whose owner `gone` names is wiped; how many.
+    pub fn purge_where(&mut self, gone: impl Fn(&AppId) -> bool) -> usize {
+        let mut n = 0;
+        for e in &mut self.entries {
+            if e.used && gone(&e.owner) {
+                e.wipe();
+                n += 1;
+            }
+        }
+        n
     }
 
     /// How many `id` holds.

@@ -84,7 +84,10 @@ type Svc = lichen_kcore::svcpair::Pair<
     lichen_kcore::inputipc::InputIpc<lichen_kcore::keymap::Badge, INPUT_CLIENTS>,
     lichen_kcore::svcpair::Pair<
         crate::prod::system::SystemHub,
-        lichen_kcore::svcpair::Pair<crate::prod::dispsvc::Display, crate::prod::blk::ColdBlk>,
+        lichen_kcore::svcpair::Pair<
+            crate::prod::dispsvc::Display,
+            lichen_kcore::svcpair::Pair<crate::prod::blk::ColdBlk, crate::prod::appsecrets::SecretHub>,
+        >,
     >,
 >;
 /// Processes that may use the input service at once.
@@ -100,7 +103,10 @@ fn new_svc() -> Svc {
         lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge),
         lichen_kcore::svcpair::Pair::new(
             crate::prod::system::SystemHub,
-            lichen_kcore::svcpair::Pair::new(crate::prod::dispsvc::new_display(), crate::prod::blk::new()),
+            lichen_kcore::svcpair::Pair::new(
+                crate::prod::dispsvc::new_display(),
+                lichen_kcore::svcpair::Pair::new(crate::prod::blk::new(), crate::prod::appsecrets::SecretHub),
+            ),
         ),
     )
 }

@@ -34,6 +34,9 @@ compile_error!("compositor-bench is its own bench image: not with check, gfx-ben
 
 mod console;
 mod global;
+#[cfg(all(feature = "esp32p4", not(feature = "check")))]
+#[allow(dead_code, reason = "the images with neither the card nor the Wi-Fi manager keep no sealed store")]
+mod placeflash;
 mod platform;
 #[allow(dead_code)] // the boot path that reads it is #782 lane C; until then #[used] only keeps it in the image
 mod sysimg_table;

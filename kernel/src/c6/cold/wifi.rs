@@ -435,48 +435,9 @@ pub fn report() -> WifiStatus {
 /// name or a passphrase: the log lines say what happened, never to what.
 mod saved {
     use super::*;
-    use boot_core::bootstate_write::FlashWrite;
-    use boot_core::flash::FlashRead;
-    use boot_core::layout;
-    use lichen_kcore::settings::{Error as FlashError, Flash};
-    use lichen_kcore::sysdata::{self, Place};
+    use crate::placeflash::{PlaceFlash, SCRATCH};
+    use lichen_kcore::sysdata;
     use lichen_kcore::wifistore::Error as StoreError;
-
-    /// A window over one sysdata place, as the settings store gets one.
-    struct PlaceFlash(Place);
-
-    impl PlaceFlash {
-        fn at(&self, offset: u32, len: usize) -> Result<u32, FlashError> {
-            let end = offset.checked_add(len as u32).ok_or(FlashError::Flash)?;
-            if end > self.0.bytes() {
-                return Err(FlashError::Flash);
-            }
-            Ok(layout::SYSDATA.offset + self.0.offset() + offset)
-        }
-        fn with<T>(
-            f: impl FnOnce(&mut crate::platform::hw::flash::SpiFlash) -> Result<T, boot_core::flash::FlashError>,
-        ) -> Result<T, FlashError> {
-            let mut spi = crate::platform::hw::flash::SpiFlash::take().ok_or(FlashError::Flash)?;
-            f(&mut spi).map_err(|_| FlashError::Flash)
-        }
-    }
-
-    impl Flash for PlaceFlash {
-        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
-            let at = self.at(offset, buf.len())?;
-            Self::with(|f| f.read(at, buf))
-        }
-        fn erase(&mut self, offset: u32) -> Result<(), FlashError> {
-            let at = self.at(offset, lichen_kcore::settings::SECTOR as usize)?;
-            Self::with(|f| f.erase_sector(at))
-        }
-        fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
-            let at = self.at(offset, data.len())?;
-            Self::with(|f| f.program(at, data))
-        }
-    }
-
-    static SCRATCH: Global<wifistore::Scratch> = Global::new(wifistore::new_scratch());
 
     /// Runs `f` on the store with the device key. `make`: create the key when there is none (a save); otherwise a missing
     /// key means an empty list (`Ok(None)`). A list that does not open is replaced by an empty one under a new key.

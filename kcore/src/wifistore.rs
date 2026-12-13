@@ -94,7 +94,7 @@ impl DeviceKey {
         self.live = false;
     }
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-    fn cipher(&self) -> Result<ChaCha20Poly1305, Error> {
+    pub(crate) fn cipher(&self) -> Result<ChaCha20Poly1305, Error> {
         if !self.live {
             return Err(Error::NoKey);
         }

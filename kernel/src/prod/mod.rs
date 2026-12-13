@@ -26,7 +26,35 @@ use crate::platform::{self, hw};
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
+pub(crate) mod appsecrets;
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
 pub(crate) mod blk;
+/// The images without the card start no apps that could keep a secret: no service (SVC_CONNECT answers as for any absent one).
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+pub(crate) mod appsecrets {
+    use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+    pub struct SecretHub;
+    impl Services for SecretHub {
+        fn exists(&self, _: u16) -> bool {
+            false
+        }
+        fn call(&mut self, _: u16, _: &ConnInfo, _: &mut [u8; MSG_MAX], _: usize, _: Moved, _: bool) -> SvcOut {
+            SvcOut::Fail(lichen_abi::err::ENODEV)
+        }
+        fn cancel(&mut self, _: u16, _: usize) -> Moved {
+            Moved::NONE
+        }
+        fn closed(&mut self, _: u16, _: &ConnInfo) {}
+        fn rejected(&mut self, _: u16, _: Moved) {}
+        fn poll(&mut self, _: &mut dyn FnMut(u16, SvcEvent)) {}
+    }
+}
 #[cfg(all(
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
