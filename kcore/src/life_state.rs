@@ -145,5 +145,15 @@ pub const fn permille(grant: u16, origin: Origin, phase: Phase) -> u16 {
     }
 }
 
+/// The share of process `pid` while the keyboard focus is `focus` (#880 slice 2): Foreground with the focus, or while
+/// nobody owns it (no gfx: nothing is in the background), else Background.
+pub const fn permille_for(grant: u16, origin: Origin, pid: u32, focus: Option<u32>) -> u16 {
+    let phase = match focus {
+        Some(owner) if owner != pid => Phase::Background,
+        _ => Phase::Foreground,
+    };
+    permille(grant, origin, phase)
+}
+
 #[cfg(test)]
 mod tests;
