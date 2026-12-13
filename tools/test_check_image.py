@@ -412,6 +412,32 @@ class ProdProfileTests(unittest.TestCase):
     def test_missing_page_symbols_fail_closed(self):
         self.assertTrue(ci.check_prod_bytes(mapped_elf(sections=self.PROD_SECS)))
 
+    def test_prod_bss_may_run_into_the_unused_slots_but_a_check_image_may_not(self):
+        # #852: the same layout, judged as each kind of image; the two rules must not be confused
+        secs = [(b".text", False, 0x4FF01000, 0x1000), (b".bss", True, 0x4FF40000, 0x1F000),
+                (b".stack", True, 0x4FF5F000, 0x8000), (b".stack1", True, 0x4FF67000, 0x8000)]
+        e = mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF6F000, **self.EMPTY_PAGE})
+        self.assertEqual(ci.check_map_bytes(e, prod=True), [])
+        self.assertEqual(ci.check_prod_bytes(e), [])
+        self.assertTrue(ci.check_map_bytes(e, prod=False), "a check image keeps its bss and stacks below the slots")
+        self.assertTrue(any(".stack" in x for x in ci.check_map_bytes(e)), "the default is the strict rule")
+
+    def test_prod_bss_stops_at_the_l2_cache_carve(self):
+        secs = [(b".text", False, 0x4FF01000, 0x1000), (b".bss", True, 0x4FF40000, 0x40001)]
+        e = mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF80001, **self.EMPTY_PAGE})
+        self.assertTrue(ci.check_map_bytes(e, prod=True))
+
+    def test_prod_loads_nothing_into_the_slots(self):
+        secs = self.PROD_SECS + [(b".data", False, 0x4FF60000, 0x100)]
+        e = mapped_elf(sections=secs, syms=self.EMPTY_PAGE)
+        self.assertTrue(ci.check_prod_bytes(e))
+        self.assertTrue(ci.check_map_bytes(e, prod=True), "a loaded section stays in the load window")
+
+    def test_link_script_bounds_noload_by_the_kind_of_image(self):
+        with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
+            src = f.read()
+        self.assertIn("ASSERT(DEFINED(__lichen_check) ? _noload_end <= __map_slots : _noload_end <= __map_l2cache,", src)
+
     def test_link_script_keeps_the_page_for_check_only(self):
         with open(os.path.join(HERE, "..", "kernel", "link-esp32p4.ld")) as f:
             src = f.read()

@@ -5,8 +5,9 @@
     check_image.py --ram-text <image.elf>
     check_image.py --core-apps-only <kernel.elf>...
 
---prod (#662b): the image is a prod kernel, whose apps run in PSRAM: nothing may be linked into the L2MEM app slots
-(0x4FF60000..0x4FF80000: no allocated section there, `_udata` == `_eudata`), so the 128 KB stay free. The check images
+--prod (#662b): the image is a prod kernel, whose apps run in PSRAM: no app slot is linked into the L2MEM
+0x4FF60000..0x4FF80000 (`_udata` == `_eudata`, no loaded section there). The kernel's own bss and stacks may run into
+it (#852). The check images
 keep the slots for their fixed-slot rows and are not given the flag: without it the 4 KB U data page must be there.
 
 --kcold (#793): the image is a slot-boot profile that may carry cold code (`.text.kcold`, linked at KCOLD in PSRAM, dumped by
@@ -80,6 +81,7 @@ MAP = {
 }
 SHT_NOBITS = 8
 SHF_ALLOC = 2
+KERNEL_NOBITS = (b".bss", b".stack", b".stack1")  # the kernel's own zero-initialised memory
 
 
 def check_elf_bytes(d: bytes, kcold: bool = False) -> list[str]:
@@ -214,8 +216,10 @@ def region_bounds() -> dict:
     return {k: (MAP[k], MAP[keys[i + 1]]) for i, k in enumerate(keys[:-1])}
 
 
-def check_map_bytes(d: bytes, kcold: bool = False) -> list[str]:
-    """#662: the link script's map, every allocated section inside its region, the link markers at the edges."""
+def check_map_bytes(d: bytes, kcold: bool = False, prod: bool = False) -> list[str]:
+    """#662: the link script's map, every allocated section inside its region, the link markers at the edges. `prod`
+    (any image that is not a check image, #852): its NOLOAD (bss, stacks) may run past the unused app slots to the L2
+    cache carve; a check image's stays below them."""
     secs, syms = elf_sections_and_symbols(d)
     errs = []
     for k, v in MAP.items():
@@ -231,6 +235,8 @@ def check_map_bytes(d: bytes, kcold: bool = False) -> list[str]:
             continue  # placed in KCOLD, bounded by check_kcold_bytes (#793)
         want = "slots" if name == b".udata" else ("noload" if typ == SHT_NOBITS else "load")
         lo, hi = reg[want]
+        if want == "noload" and prod:
+            hi = reg["slots"][1]
         if not (lo <= addr and addr + size <= hi):
             errs.append(f"map: section {name.decode()} {addr:#x}..{addr + size:#x} outside {want} {lo:#x}..{hi:#x}")
         spans.append((addr, addr + size, name.decode()))
@@ -242,7 +248,7 @@ def check_map_bytes(d: bytes, kcold: bool = False) -> list[str]:
         (b"_load_start", "==", MAP["load"]),
         (b"_load_end", "<=", MAP["rom"]),
         (b"_noload_start", "==", MAP["noload"]),
-        (b"_noload_end", "<=", MAP["slots"]),
+        (b"_noload_end", "<=", NOLOAD_LIMIT if prod else MAP["slots"]),
     ]
     for sym, op, v in edges:
         got = syms.get(sym)
@@ -383,11 +389,13 @@ def _cold_functions(d: bytes, raw) -> frozenset:
 
 
 def check_prod_bytes(d: bytes) -> list[str]:
-    """#662b: a prod image links nothing into the L2MEM app slots."""
+    """#662b: a prod image links nothing loaded into the L2MEM app slots, and no U data page. Its bss and stacks may
+    run into them (#852: check_map_bytes bounds them at the L2 cache carve)."""
     secs, syms = elf_sections_and_symbols(d)
     lo, hi = region_bounds()["slots"]
     errs = [f"prod: section {n.decode()} {a:#x}..{a + sz:#x} is in the L2MEM app slots {lo:#x}..{hi:#x}"
-            for n, _t, f, a, sz in secs if f & SHF_ALLOC and sz and a < hi and a + sz > lo]
+            for n, t, f, a, sz in secs
+            if f & SHF_ALLOC and sz and a < hi and a + sz > lo and not (t == SHT_NOBITS and n in KERNEL_NOBITS)]
     u, e = syms.get(b"_udata"), syms.get(b"_eudata")
     if u is None or u != e:
         errs.append("prod: the U data page (_udata.._eudata) is missing or not empty")
@@ -529,7 +537,7 @@ def main(argv: list[str]) -> int:
             b = f.read()
         with open(argv[1], "rb") as f:
             e = f.read()
-            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e) + check_kcold_data(e)
+            errs = check_elf_bytes(e, kcold) + check_map_bytes(e, kcold, prod) + check_bin_bytes(b, ram_run, flash_only) + check_kcold_bytes(e, kcold) + check_kcold_calls(e) + check_kcold_data(e)
             errs += check_prod_bytes(e) if prod else check_check_bytes(e)
             load = bin_load_bytes(b)
             end = bin_end_bytes(b)

@@ -87,7 +87,8 @@ def region_of(addr: int, nobits: bool, name: str) -> str:
         return "psram"
     if ci.MAP["load"] <= addr < ci.MAP["rom"]:
         return "load"
-    if ci.MAP["noload"] <= addr < ci.MAP["slots"]:
+    # #852: a prod kernel's bss and stacks may run past the unused app slots, up to the L2 cache carve
+    if ci.MAP["noload"] <= addr < ci.NOLOAD_LIMIT:
         return "noload"
     return "other"
 
@@ -106,12 +107,16 @@ def summarise(elf: dict) -> dict:
         inside = sum(sz for _n, a, sz, _k, _x in elf["symbols"] if s["addr"] <= a < s["addr"] + s["size"])
         s["unattributed"] = max(0, s["size"] - inside)
     load_end = max([s["addr"] + s["size"] for s in secs if s["region"] == "load"], default=ci.MAP["load"])
+    # only a check image (a non-empty U data page) has app slots that end NOLOAD (#852)
+    check = any(s["name"] == ".udata" for s in secs)
+    noload_end = ci.MAP["slots"] if check else ci.NOLOAD_LIMIT
     limits = {
         "load_total": ci.LOAD_LIMIT - ci.MAP["load"],
         "load_end": load_end,
         "headroom_flash_boot": ci.LOAD_LIMIT - load_end,
         "headroom_rom_download_intact": ci.LOAD_RAM_INTACT_END - load_end,
-        "noload_headroom": (ci.MAP["slots"] - ci.MAP["noload"]) - regions["noload"],
+        "noload_headroom": (noload_end - ci.MAP["noload"]) - regions["noload"],
+        "noload_end_name": "the app slots" if check else "the L2 cache carve",
         "kcold_headroom": ci.KCOLD_LEN - regions["kcold"],
     }
     return {"regions": regions, "limits": limits, "sections": secs,
@@ -134,7 +139,7 @@ def show_size(path, n, as_json):
     print(f"  LOAD ends {li['load_end']:#x}: headroom {li['headroom_flash_boot']:,d} B to the flash-boot limit {ci.LOAD_LIMIT:#x},"
           f" {li['headroom_rom_download_intact']:,d} B to the ROM-download intact limit {ci.LOAD_RAM_INTACT_END:#x}"
           f" (negative = a --ram-run load is refused)")
-    print(f"  NOLOAD headroom {li['noload_headroom']:,d} B before the app slots; KCOLD headroom {li['kcold_headroom']:,d} B")
+    print(f"  NOLOAD headroom {li['noload_headroom']:,d} B before {li['noload_end_name']}; KCOLD headroom {li['kcold_headroom']:,d} B")
     print("  sections (largest first):")
     for sec in sorted(s["sections"], key=lambda x: -x["size"])[:n]:
         print(f"    {sec['name']:24} {sec['region']:7} {sec['size']:9,d} B  unattributed {sec['unattributed']:,d}")

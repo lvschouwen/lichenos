@@ -25,6 +25,14 @@ class Regions(unittest.TestCase):
         self.assertEqual(im.region_of(0x48300000, False, ".text"), "psram")
         self.assertEqual(im.region_of(ci.KCOLD_BASE, False, ".text.kcold"), "kcold")
 
+    def test_noload_headroom_depends_on_the_kind_of_image(self):
+        def headroom(extra):
+            elf = {"sections": [(".bss", ci.SHT_NOBITS, 3, ci.MAP["noload"], 0x20000)] + extra, "symbols": []}
+            return im.summarise(elf)["limits"]["noload_headroom"]
+
+        self.assertEqual(headroom([]), 0x20000, "prod: up to the L2 cache carve")
+        self.assertEqual(headroom([(".udata", ci.SHT_NOBITS, 3, 0x4FF70000, 0x1000)]), 0, "check: up to the slots")
+
     def test_summary_of_a_synthetic_elf(self):
         elf = {"sections": [(".text", 1, 6, ci.MAP["load"], 100), (".bss", ci.SHT_NOBITS, 3, ci.MAP["noload"], 50)],
                "symbols": [("f", ci.MAP["load"], 60, 2, 1)]}

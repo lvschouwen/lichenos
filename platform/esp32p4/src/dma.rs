@@ -472,6 +472,24 @@ mod tests {
     }
 
     #[test]
+    fn without_app_slots_kernel_bss_above_them_is_a_buffer_and_nothing_else_opens() {
+        // #852: a prod kernel's image runs past 0x4FF60000 and its map names no slot span (an empty one)
+        let m = DmaMap::new(
+            Span::new(0x4FF0_1000, 0x4FF6_8000),
+            Span::new(0x4FF2_A000, 0x4FF2_A000),
+            Span::new(0, 0),
+            Span::new(0x4800_0000, 0x4A00_0000),
+            EXEC,
+            DATA,
+            [FB, FB1],
+        );
+        assert_eq!(m.buf(0x4FF6_4000, 512, 64).map(|b| b.addr()), Ok(0x4FF6_4000), "a bounce buffer in high bss");
+        assert_eq!(m.buf(0x4FF5_FFC0, 128, 8).map(|b| b.len()), Ok(128), "straddling the old slot boundary");
+        assert_eq!(m.buf(0x4FF6_8000, 64, 8), Err(DmaError::NotKernel), "past the image: nobody's");
+        assert_eq!(m.buf(0x4900_0000, 64, 8), Err(DmaError::ProcessMemory), "PSRAM stays refused");
+    }
+
+    #[test]
     fn the_map_keeps_the_u_stub_page_slots_and_arena_out() {
         let m = p4_map();
         assert_eq!(m.buf(0x4FF4_0000, 64, 8).map(|b| b.addr()), Ok(0x4FF4_0000));

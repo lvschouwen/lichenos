@@ -52,8 +52,8 @@ bundle can grow to the slot's end.
 | 0x4FF01000-0x4FF3ABD0 | kernel LOAD, 236,496 B (#740): `.text` (`.text.boot`, then `.text.ram`, the trap vectors `.text.trap`, the rest), `.utext`, `.rodata`, `.data` | ld (`ORIGIN`/`LENGTH`, `_load_end`, `.text.ram` inside), check_image (sections, segments, bin), row `map.table` |
 | 0x4FF0F000-0x4FF10000 (boot only, pre-#740 kernels) | inside LOAD: the old handoff page. The stage still uses it for a kernel linked at 0x4FF10000 (every segment at or above 0x4FF10000), with the BootInfo at 0x4FF0FC00 and only 0x4FF10000-0x4FF3ABD0 copied, so a rollback across #740 keeps its trial and watchdog handover | host (boot-core `handoff`, `boot`: the plan per contract, the jump on an L2MEM model, an old stage refusing a new kernel), ld (`_load_start` below 0x4FF10000) |
 | 0x4FF3ABD0-0x4FF40000 | ROM data and stack (rev < 3), never written | ld, check_image |
-| 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
-| 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 × 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000. **prod:** nothing linked (the shared-memory pools there are gone, #792: SHM objects are palloc blocks in PSRAM) | ld (`_udata`; prod: `_eudata == _udata`), mem.rs (`slots` constants), check_image (check: only `.udata` here; prod: `--prod`, no section in the range), host (`ProdProfileTests`), row `map.table` |
+| 0x4FF40000-0x4FF60000 | kernel NOLOAD: `.bss`, both harts' kernel, trap and fault stacks (every other image than a check image may run past it, to 0x4FF80000: #852) | ld (`_noload_start`, `_noload_end`), check_image, row `map.table` |
+| 0x4FF60000-0x4FF80000 | **check images:** fixed L2MEM app slots, 2 x 32 KB text and data (`kcore::slots`), with the `.udata` U page at 0x4FF70000; NOLOAD ends at 0x4FF60000. **prod and the other images (#852):** no app slot is linked, no PMP view or loader names the range, and the kernel's `.bss` and stacks may run into it (nothing loaded ever does); the DMA map names no slot span there | ld (`ASSERT` per kind of image; `_udata`; prod: `_eudata == _udata`), `dma.rs` (`slots_span`), check_image (per kind: check keeps `_noload_end <= 0x4FF60000`, `--prod` allows only `.bss`/`.stack`/`.stack1` there), mem.rs (`slots` constants), host (`ProdProfileTests`), row `map.table` |
 | 0x4FF40000-0x4FF79BD0 (boot only) | the stage's staging copy of the kernel (`STAGING` in boot-esp32p4 `hw.rs`), over NOLOAD and the slots (the check images' U data page at 0x4FF70000 included, #740); the kernel zeroes or overwrites it | ld, mem.rs and hw.rs (staging below the cache carve), stage `Layout::validate` (against the live carve), host (`test_check_image`: the stage's `HANDOFF`, `LEGACY_HANDOFF`, `WINDOW`, `ROM_RESERVED`, `STAGING` literals) |
 | 0x4FF80000-0x4FFC0000 | L2 cache (256 KB at reset) | ld (`NOLOAD` ends here), check_image, row `l2.fit` (live cache size) |
 
@@ -89,7 +89,7 @@ All rows also rely on two more checks:
 
 ### Process slots (`MAX_PROCS`, #782 measurement, 2026-12-09; 16 since #792)
 
-The kernel's NOLOAD region (0x4FF40000..0x4FF60000, `_noload_end` at most `__map_slots`) holds the bss and stacks, and one
+The kernel's NOLOAD region (from 0x4FF40000; `_noload_end` at most `__map_slots` in a check image, `__map_l2cache` in any other, #852) holds the bss and stacks, and one
 process slot costs about **2.9 KB** of it (`sched::KERNELS`, a `Kernel` per hart: `Pcb`, 32 handles of 12 B, object and IPC
 tables, about 1.2 KB per slot and hart; `loader::HANDOFF`, a `Prepared` with its view, 232 B; `ipc::BOUNCE`, 370 B; the
 router's per-place tables). The IPC queues must hold more than `2 * MAX_PROCS` notices, so 16 slots need `smp::QLEN` 64

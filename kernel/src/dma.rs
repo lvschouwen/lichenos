@@ -11,7 +11,9 @@
 use crate::platform::hw;
 use hw::dma::{DisplayFb, DmaError, DmaMap, ScanoutBuf, Span};
 use hw::psram::map::DisplaySync;
-use lichen_kcore::{palloc, slots};
+use lichen_kcore::palloc;
+#[cfg(feature = "check")]
+use lichen_kcore::slots;
 
 extern "C" {
     static _load_start: u8;
@@ -38,20 +40,28 @@ const _: () = assert!(
         && hw::mem::PSRAM_DISPLAY_FB1.1 == palloc::DISPLAY_FB1.1
 );
 
+/// The app slots as the DMA map refuses them: only a check image has them (#852). Elsewhere that L2MEM is kernel bss
+/// and stacks (a kernel buffer there must be allowed) and no process is ever granted it.
+fn slots_span() -> Span {
+    #[cfg(feature = "check")]
+    {
+        let end = slots::SLOT_DATA + slots::SLOTS * slots::SLOT_LEN;
+        Span::new(slots::SLOT_TEXT as u32, end as u32)
+    }
+    #[cfg(not(feature = "check"))]
+    Span::new(0, 0)
+}
+
 pub fn map() -> DmaMap {
     let (lo, hi) = image();
     // SAFETY: a linker symbol; only its address is used.
     let eutext = unsafe { &_eutext as *const u8 as usize };
-    let slots_end = slots::SLOT_DATA + slots::SLOTS * slots::SLOT_LEN;
     let arena = hw::psram::map::CACHED_BASE;
     let cached = |(off, len): (usize, usize)| Span::new((arena + off) as u32, (arena + off + len) as u32);
     DmaMap::new(
         Span::new(lo as u32, hi as u32),
         Span::new(utext() as u32, eutext as u32),
-        // Prod links nothing into the L2MEM app slots (#662b), but keeps refusing them on purpose (review-662b L2):
-        // the freed 128 KB has no owner yet. When it gets one (a DMA pool), this span becomes check-only or that
-        // owner's span.
-        Span::new(slots::SLOT_TEXT as u32, slots_end as u32),
+        slots_span(),
         Span::new(arena as u32, (arena + hw::psram::map::MAPPED_BYTES) as u32),
         cached(palloc::EXEC_ARENA),
         cached(palloc::DATA_ARENA),

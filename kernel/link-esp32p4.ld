@@ -86,7 +86,10 @@ SECTIONS {
   ASSERT(_load_start < 0x4FF10000, "the kernel must start below the pre-#740 window (#740)")
   ASSERT(_ram_text_start >= _load_start && _ram_text_end <= _load_end, ".text.ram must be in the loaded image (#662)")
   ASSERT(_noload_start == __map_noload, "NOLOAD must start at the kernel NOLOAD region (#662)")
-  ASSERT(_noload_end <= __map_slots, "kernel bss and stacks must stay below the app slots at 0x4FF60000")
+  /* #852: only a check image has app slots. Its bss and stacks stay below them; any other image links nothing into them
+     (the .udata ASSERT below), so its bss and stacks may run on to the L2 cache carve. */
+  ASSERT(DEFINED(__lichen_check) ? _noload_end <= __map_slots : _noload_end <= __map_l2cache,
+         "kernel bss and stacks: below the app slots (0x4FF60000) in a check image, below the L2 cache carve (0x4FF80000) else")
   ASSERT(_udata >= __map_slots && _eudata <= __map_l2cache, "the U data page must be in the slots region (#662)")
   ASSERT(_udata == 0x4FF70000, "the U data page must be the first data slot (SLOT_DATA in kcore/src/slots.rs)")
   ASSERT(DEFINED(__lichen_check) || _eudata == _udata, "prod must link nothing into the L2MEM app slots (#662b)")
