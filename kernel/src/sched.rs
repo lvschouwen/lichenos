@@ -12,11 +12,13 @@ use crate::handles::Handles;
 use crate::trap::Context;
 use crate::{csr, kprintln, platform, pmp, syscall};
 use core::mem::MaybeUninit;
+use lichen_abi::manifest::Origin;
 use lichen_kcore::account::Share;
-use lichen_kcore::account::{over_cycles, reclaim_ranges, Meter};
+use lichen_kcore::account::{over_cycles, reclaim_ranges, runaway_budget, Meter};
 use lichen_kcore::forward::Calls;
 use lichen_kcore::grant::{Grant, Pids};
 use lichen_kcore::ipc::client::Client;
+use lichen_kcore::life_state::permille_for;
 use lichen_kcore::objects::Objects;
 use lichen_kcore::sched::{over_budget, pick_shared};
 use lichen_kcore::view::View;
@@ -71,7 +73,8 @@ pub struct Pcb {
     pub meter: Meter,
     /// CPU share (#626, `Limits::cpu_permille`): over it, the process runs only when nobody within theirs can.
     pub share: Share,
-    /// End the process once its meter is past this many cycles; None = unlimited. Unlike the tick budget, yielding
+    /// End the process once its meter is past this many cycles (an SD app: the runaway watchdog, moved at every wait);
+    /// None = unlimited. Unlike the tick budget, yielding
     /// before the tick does not dodge it.
     pub cycle_budget: Option<u64>,
     /// Bytes of the loaded image in the text region (what `reclaim` zeroes there).
@@ -583,6 +586,7 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         if platform::is_timer_irq(code) {
             platform::timer_rearm();
             k.ticks += 1;
+            apply_focus(k);
             // shares roll per tick (a window is far longer): one clock read, then each limited share
             let now = csr::mcycle64();
             k.procs.iter_mut().filter(|p| p.share.limited()).for_each(|p| p.share.roll(now));
@@ -615,7 +619,12 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     // After the trap's own outcome, so a fault or an exit keeps its cause; any trap can end a process that is over.
     // A caller that just blocked is checked too: its forwarding work was billed to it (`forward`).
     let spent = spent.max(k.procs[cur].meter.cycles());
-    if k.procs[cur].state.alive() && Some(cur) != k.idle && over_cycles(spent, k.procs[cur].cycle_budget) {
+    let p = &mut k.procs[cur];
+    // a process that waits starts its runaway count again (#708, `account::runaway_budget`)
+    if p.state == State::Blocked && p.grant.origin == Origin::Sd {
+        p.cycle_budget = runaway_budget(Origin::Sd, spent);
+    }
+    if p.state.alive() && Some(cur) != k.idle && over_cycles(spent, p.cycle_budget) {
         end_proc(k, cur, End::Budget);
     }
     account_share(k, cur);
@@ -650,6 +659,26 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     }
     resume(k, k.current);
     next
+}
+
+/// Who has the keyboard focus, as a pid (the compositor's, written by core 0): None outside the product kernel.
+fn focus_pid() -> Option<u32> {
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    let focus = crate::prod::dispsvc::focus();
+    #[cfg(not(all(feature = "esp32p4", not(feature = "check"))))]
+    let focus = None;
+    focus
+}
+
+/// An app behind the focused one gets a reduced share (#880, `life_state::permille_for`): applied on the tick, so a focus
+/// change takes effect within a millisecond with no message between the cores. What a process used in the window stays.
+fn apply_focus(k: &mut Kernel) {
+    let focus = focus_pid();
+    let idle = k.idle;
+    for (_, p) in k.procs.iter_mut().enumerate().filter(|(i, p)| Some(*i) != idle && p.state.alive()) {
+        let l = p.grant.limits.cpu_permille;
+        p.share.set_permille(permille_for(l, p.grant.origin, p.pid, focus));
+    }
 }
 
 /// Everything billed to `cur`'s meter so far counts against its CPU share (#626), whoever billed it: the trap span, a

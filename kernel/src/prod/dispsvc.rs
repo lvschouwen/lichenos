@@ -77,7 +77,7 @@ impl Host for Board {
 }
 
 /// Who input goes to (the pid gfx named), for the input service.
-pub(super) fn focus() -> Option<u32> {
+pub(crate) fn focus() -> Option<u32> {
     Some(FOCUS.load(Acquire)).filter(|&p| p != 0)
 }
 

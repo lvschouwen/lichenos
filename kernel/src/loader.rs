@@ -75,6 +75,8 @@ fn start(k: &mut Kernel, i: usize, grant: Grant) {
     k.handles.set_limit(i, grant.limits.handles as usize);
     // its CPU share (#626): over it, it runs behind the processes still within theirs
     k.procs[i].share = lichen_kcore::account::Share::new(grant.limits.cpu_permille);
+    // and a spinner that never waits is ended (#708)
+    k.procs[i].cycle_budget = lichen_kcore::account::runaway_budget(grant.origin, 0);
 }
 
 /// A PSRAM process core 0 prepared (`reaper::prepare`): its place, entry, heap start, image length and its view, built
