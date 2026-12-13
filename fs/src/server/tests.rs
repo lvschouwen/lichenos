@@ -741,6 +741,23 @@ mod clients {
     use lichen_sdk::mock::{Answer, MockOs};
     use lichen_sdk::Error;
 
+    /// The secret service as the page uses it: the app names it was asked to purge.
+    fn secrets(os: &MockOs) -> Rc<RefCell<Vec<String>>> {
+        use lichen_abi::msg;
+        use lichen_abi::svc::secret::{Reply, Request};
+        let purged = Rc::new(RefCell::new(Vec::new()));
+        let log = purged.clone();
+        os.serve(id::SECRET, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Ok(Request::Purge { app }) = req else { panic!("{req:?}") };
+            log.borrow_mut().push(String::from(app));
+            let mut b = [0; msg::MSG_MAX];
+            let n = msg::encode_at(&Reply::Purged { count: 0 }, h.version, h.txn, &mut b).unwrap();
+            Answer::from(b[..n].to_vec())
+        });
+        purged
+    }
+
     /// The SDK's mock kernel with the real server behind `id::FS`: `peer` is the process the kernel attests.
     fn serve<P: Policy + 'static>(os: &MockOs, server: &Rc<RefCell<Svc<P>>>, peer: Peer) {
         let server = server.clone();
@@ -818,9 +835,12 @@ mod clients {
         // Home only reads
         assert!(apps::remove(&mut fs, "hand", false).is_err());
 
+        let purged = secrets(&up_os);
         let mut page = lichen_appmgr::SdkPlatform::connect(&up_os);
         assert_eq!(page.list().unwrap().len(), 2);
         page.remove("tetris").unwrap();
+        // #772: what the app kept went with it
+        assert_eq!(*purged.borrow(), ["tetris"]);
         let mut up_fs = Fs::connect(&up_os).unwrap();
         assert_eq!(apps::info(&mut up_fs, "tetris").unwrap().health, Health::Removed);
         assert_eq!(up_fs.stat("/sd/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
