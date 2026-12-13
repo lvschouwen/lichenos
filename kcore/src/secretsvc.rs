@@ -1,12 +1,12 @@
 //! The secret service's request handler (#772, `abi::svc::secret`): a decoded request from the kernel-attested caller to
 //! the pure store (`secrets::Store`) and back. The system process around it (the router's connection, the IPC) is the
 //! caller's; nothing here can name another app's namespace, because the namespace is `caller`, never a field.
-use crate::secrets::{AppId, Error as StoreError, Persist, Store};
-use lichen_abi::err;
+use crate::secrets::{AppId, Error as StoreError, Persist, Store, SYSTEM_PUBLISHER};
 use lichen_abi::svc::secret::{self, Reply, Request};
+use lichen_abi::{err, Errno};
 
 /// The errno a store refusal answers with.
-pub const fn errno(e: StoreError) -> isize {
+pub const fn errno(e: StoreError) -> Errno {
     match e {
         StoreError::Denied => err::EPERM,
         StoreError::BadSize => err::EINVAL,
@@ -16,98 +16,102 @@ pub const fn errno(e: StoreError) -> isize {
     }
 }
 
-/// Serve `req` for `caller` holding `caps`. A `Value` reply borrows `out` (at least `VALUE_MAX` bytes); the bytes are the
-/// caller's to wipe once sent.
-pub fn handle<'o>(
+/// Where persisted secrets live, for a caller the kernel lets persist (`secretvault`).
+pub trait Persisted {
+    fn get(&mut self, caller: &AppId, key: &str, out: &mut [u8]) -> Result<Option<usize>, Errno>;
+    fn put(&mut self, caller: &AppId, key: &str, value: &[u8]) -> Result<(), Errno>;
+    fn delete(&mut self, caller: &AppId, key: &str) -> Result<bool, Errno>;
+    fn count_of(&mut self, caller: &AppId) -> Result<usize, Errno>;
+    /// Everything card app `app` kept, and its pin; how many secrets.
+    fn purge(&mut self, app: &str) -> Result<usize, Errno>;
+}
+
+/// What the kernel attests about a caller.
+#[derive(Clone, Copy)]
+pub struct Caller {
+    pub id: AppId,
+    pub caps: u32,
+    /// A system app (flash): may purge a card app's secrets.
+    pub system: bool,
+}
+
+fn granted(caps: u32) -> Result<(), Errno> {
+    if caps & lichen_abi::manifest::cap::APP_SECRETS == 0 {
+        return Err(err::EPERM);
+    }
+    Ok(())
+}
+
+/// Serve `req` for `caller`. A `Value` reply borrows `out` (at least `VALUE_MAX` bytes); the bytes are the caller's to
+/// wipe once sent. `persisted` is `None` for a caller that may not keep secrets across reboots (a persistent put is then
+/// `ENOTSUP`), except that a system app's `Purge` needs it. A key has one value: putting it in one place removes it from
+/// the other. Generic, not `dyn`: a vtable would be resident data naming cold code.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn handle<'o, P: Persisted>(
     store: &mut Store,
-    caller: &AppId,
-    caps: u32,
+    persisted: Option<&mut P>,
+    caller: &Caller,
     req: Request<'_>,
     out: &'o mut [u8],
-) -> Result<Reply<'o>, isize> {
+) -> Result<Reply<'o>, Errno> {
+    // the capability before anything, the persisted store's included: an app without it learns nothing
+    granted(caller.caps)?;
+    let (id, caps) = (&caller.id, caller.caps);
     match req {
         Request::Info => {
-            // counting is no read of a secret, but it still needs the capability: an app without it learns nothing
-            if caps & lichen_abi::manifest::cap::APP_SECRETS == 0 {
-                return Err(err::EPERM);
+            let mut held = store.count_of(id);
+            let persistent = persisted.is_some();
+            if let Some(p) = persisted {
+                held += p.count_of(id)?;
             }
-            Ok(Reply::Info { held: store.count_of(caller).min(255) as u8, persistent: false })
+            Ok(Reply::Info { held: held.min(255) as u8, persistent })
         }
-        Request::Put { key, value, persist } => {
-            let p = match persist {
-                secret::Persist::Session => Persist::Session,
-                secret::Persist::Persistent => Persist::Persistent,
-            };
-            store.put(caller, caps, key, value, p).map_err(errno)?;
+        Request::Put { key, value, persist: secret::Persist::Session } => {
+            store.put(id, caps, key, value, Persist::Session).map_err(errno)?;
+            if let Some(p) = persisted {
+                p.delete(id, key)?;
+            }
+            Ok(Reply::Stored)
+        }
+        Request::Put { key, value, persist: secret::Persist::Persistent } => {
+            let p = persisted.ok_or(err::ENOTSUP)?;
+            p.put(id, key, value)?;
+            // the session copy is stale now (nothing is kept twice)
+            let _ = store.delete(id, caps, key);
             Ok(Reply::Stored)
         }
         Request::Get { key } => {
-            let n = store.get(caller, caps, key, out).map_err(errno)?;
+            if let Some(p) = persisted {
+                if let Some(n) = p.get(id, key, out)? {
+                    return Ok(Reply::Value { data: &out[..n] });
+                }
+            }
+            let n = store.get(id, caps, key, out).map_err(errno)?;
             Ok(Reply::Value { data: &out[..n] })
         }
         Request::Delete { key } => {
-            store.delete(caller, caps, key).map_err(errno)?;
-            Ok(Reply::Deleted)
+            let gone = match persisted {
+                Some(p) => p.delete(id, key)?,
+                None => false,
+            };
+            match store.delete(id, caps, key) {
+                Ok(()) => Ok(Reply::Deleted),
+                Err(StoreError::NotFound) if gone => Ok(Reply::Deleted),
+                Err(e) => Err(errno(e)),
+            }
+        }
+        Request::Purge { app } => {
+            if !caller.system {
+                return Err(err::EPERM);
+            }
+            let mut n = store.purge_where(|o| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER);
+            if let Some(p) = persisted {
+                n += p.purge(app)?;
+            }
+            Ok(Reply::Purged { count: n.min(255) as u8 })
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lichen_abi::manifest::cap;
-
-    const CAPS: u32 = cap::APP_SECRETS;
-
-    fn app(n: &str, p: u8) -> AppId {
-        AppId::new(n, [p; 8]).unwrap()
-    }
-
-    #[test]
-    fn put_get_delete_and_info_for_the_caller_only() {
-        let mut s = Store::new();
-        let (a, b) = (app("a", 1), app("b", 1));
-        let mut out = [0u8; secret::VALUE_MAX];
-        let put = Request::Put { key: "k", value: b"v1", persist: secret::Persist::Session };
-        assert_eq!(handle(&mut s, &a, CAPS, put, &mut out), Ok(Reply::Stored));
-        assert_eq!(handle(&mut s, &a, CAPS, Request::Get { key: "k" }, &mut out), Ok(Reply::Value { data: b"v1" }));
-        assert_eq!(handle(&mut s, &a, CAPS, Request::Info, &mut out), Ok(Reply::Info { held: 1, persistent: false }));
-        // b sees nothing of a's
-        assert_eq!(handle(&mut s, &b, CAPS, Request::Get { key: "k" }, &mut out), Err(err::ENOENT));
-        assert_eq!(handle(&mut s, &b, CAPS, Request::Delete { key: "k" }, &mut out), Err(err::ENOENT));
-        assert_eq!(handle(&mut s, &b, CAPS, Request::Info, &mut out), Ok(Reply::Info { held: 0, persistent: false }));
-        assert_eq!(handle(&mut s, &a, CAPS, Request::Delete { key: "k" }, &mut out), Ok(Reply::Deleted));
-        assert_eq!(handle(&mut s, &a, CAPS, Request::Get { key: "k" }, &mut out), Err(err::ENOENT));
-    }
-
-    #[test]
-    fn no_capability_no_answer_and_persistence_is_refused() {
-        let mut s = Store::new();
-        let a = app("a", 1);
-        let mut out = [0u8; secret::VALUE_MAX];
-        for r in [
-            Request::Info,
-            Request::Get { key: "k" },
-            Request::Delete { key: "k" },
-            Request::Put { key: "k", value: b"v", persist: secret::Persist::Session },
-        ] {
-            assert_eq!(handle(&mut s, &a, 0, r, &mut out), Err(err::EPERM));
-        }
-        let p = Request::Put { key: "k", value: b"v", persist: secret::Persist::Persistent };
-        assert_eq!(handle(&mut s, &a, CAPS, p, &mut out), Err(err::ENOTSUP));
-        assert_eq!(s.count(), 0);
-    }
-
-    #[test]
-    fn the_wire_and_the_store_agree_on_their_limits() {
-        assert_eq!((crate::secrets::KEY_MAX, crate::secrets::VALUE_MAX), (secret::KEY_MAX, secret::VALUE_MAX));
-        let mut s = Store::new();
-        let a = app("a", 1);
-        let mut out = [0u8; secret::VALUE_MAX];
-        let full = [9u8; secret::VALUE_MAX];
-        let put = Request::Put { key: "k", value: &full, persist: secret::Persist::Session };
-        assert_eq!(handle(&mut s, &a, CAPS, put, &mut out), Ok(Reply::Stored));
-        let Ok(Reply::Value { data }) = handle(&mut s, &a, CAPS, Request::Get { key: "k" }, &mut out) else { panic!() };
-        assert_eq!(data, &full[..]);
-    }
-}
+mod tests;

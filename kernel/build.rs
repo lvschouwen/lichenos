@@ -206,6 +206,15 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*10UhfBackend*",
             ".text.*13UniversalHash*",
         ]);
+        // #772: the app secrets (kcore `secrets`, `secretsvc`, `secretstore`, `secretvault`) and their wire, reached from the
+        // cold secret service only (kernel `prod::appsecrets::cold`).
+        g.extend([
+            ".text.*12lichen_kcore7secrets*",
+            ".text.*12lichen_kcore9secretsvc*",
+            ".text.*12lichen_kcore11secretstore*",
+            ".text.*12lichen_kcore11secretvault*",
+            ".text.*3svc6secret*",
+        ]);
         // The dev words' side of the system protocol (#757: the console encodes a request and decodes the reply) has no
         // other caller: cold in the dev image, or its codecs would fill what is left of LOAD (#634).
         if has("SYS_DEV") {
