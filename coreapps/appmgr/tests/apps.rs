@@ -185,7 +185,7 @@ mod card {
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
     use lichen_sdk::abi::manifest::Limits;
     use lichen_sdk::abi::msg::{self, Payload};
-    use lichen_sdk::abi::svc::fs::{open, DirEntry, FileKind, Reply, Request};
+    use lichen_sdk::abi::svc::fs::{open, DirEntry, FileKind, Reply, Request, Stat};
     use lichen_sdk::abi::svc::id;
     use lichen_sdk::mock::{Answer, MockOs};
     use lichen_sdk::Error;
@@ -239,7 +239,7 @@ mod card {
                 }
                 Request::ReadDir { dir } => {
                     let mut ids: Vec<&str> =
-                        fs.keys().filter_map(|k| k.strip_prefix("/apps/")?.split('/').next()).collect();
+                        fs.keys().filter_map(|k| k.strip_prefix("/sd/apps/")?.split('/').next()).collect();
                     ids.dedup();
                     let (_, at) = &mut handles[dir as usize - 1];
                     let e = ids.get(*at).map(|n| DirEntry { name: n, kind: FileKind::Dir, size: 0, truncated: false });
@@ -251,6 +251,10 @@ mod card {
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
                 },
                 Request::Close { .. } => reply(&h, &Reply::Closed),
+                Request::Stat { path } => match fs.get(path) {
+                    Some(d) => reply(&h, &Reply::Stat(Stat { kind: FileKind::File, size: d.len() as u64, mtime: 0 })),
+                    None => error(&h, lichen_sdk::abi::err::ENOENT),
+                },
                 _ => error(&h, lichen_sdk::abi::err::ENOSYS),
             }
         });
@@ -289,11 +293,13 @@ mod card {
                 ("d-bad", Some(vec![0xAB; 40])),
                 ("e-hand", None),
             ] {
-                f.insert(format!("/apps/{id}/app.elf"), vec![0; 10]);
+                f.insert(format!("/sd/apps/{id}/app.elf"), vec![0; 10]);
                 if let Some(r) = rec {
-                    f.insert(format!("/apps/{id}/app.rec"), r);
+                    f.insert(format!("/sd/apps/{id}/app.rec"), r);
                 }
             }
+            // a record whose ELF is gone
+            f.insert("/sd/apps/f-lost/app.rec".into(), record(Phase::Installed));
         }
         let os = MockOs::new();
         serve(&os, files.clone());
@@ -305,18 +311,19 @@ mod card {
             ("b-cut", Health::Torn),
             ("d-bad", Health::BadRecord),
             ("e-hand", Health::Unregistered),
+            ("f-lost", Health::Dangling),
         ];
         assert_eq!(got, want.map(|(i, h)| (i.to_string(), h)));
         assert_eq!(p.list().unwrap()[0].title.as_str(), "Tetris");
 
         p.remove("a-ok").unwrap();
-        assert!(!files.borrow().contains_key("/apps/a-ok/app.elf"));
-        let tomb = files.borrow()["/apps/a-ok/app.rec"].clone();
+        assert!(!files.borrow().contains_key("/sd/apps/a-ok/app.elf"));
+        let tomb = files.borrow()["/sd/apps/a-ok/app.rec"].clone();
         let t = AppRecord::decode(&tomb).unwrap();
         assert_eq!((t.phase, t.floor), (Phase::Removed, "1.0"), "the floor stays");
         assert_eq!(p.remove("d-bad"), Err(Error::INVAL), "a damaged record is for the console");
         p.remove("e-hand").unwrap();
-        assert!(!files.borrow().keys().any(|k| k.starts_with("/apps/e-hand/")));
-        assert_eq!(p.list().unwrap().len(), 2);
+        assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
+        assert_eq!(p.list().unwrap().len(), 3);
     }
 }

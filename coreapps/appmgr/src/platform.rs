@@ -3,12 +3,23 @@ use alloc::vec::Vec;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE};
 use lichen_sdk::abi::svc::fs::{open, FileKind};
+use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::{Error, Os};
 
 /// How many apps the page shows.
 pub const MAX_APPS: usize = 16;
-const APPS_DIR: &str = "/apps";
+/// The volume's `/apps` as the fs service names it (#891): it maps only paths under `/sd`.
+const APPS_DIR: &str = "/sd/apps";
+const PATH_CAP: usize = 9 + NAME_MAX + 1 + 8;
+
+/// `/sd/apps/<id>/<file>` into `buf`. EINVAL for an id that is no one path component.
+fn app_path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str, Error> {
+    const MOUNT: &[u8] = b"/sd";
+    buf[..MOUNT.len()].copy_from_slice(MOUNT);
+    let n = apprec::path(id, file, &mut buf[MOUNT.len()..]).ok_or(Error::INVAL)?;
+    core::str::from_utf8(&buf[..MOUNT.len() + n]).map_err(|_| Error::INVAL)
+}
 
 /// One installed app as the page shows it.
 #[derive(Clone, Copy)]
@@ -33,9 +44,10 @@ fn line(s: &str) -> Line {
 }
 
 impl App {
-    /// The app `id` whose record file held `rec`: None when there is no record (placed by hand); Some of undecodable
-    /// bytes is a damaged record. A removed app (its tombstone) is not an app: None.
-    pub fn from_record(id: &str, rec: Option<&[u8]>) -> Option<App> {
+    /// The app `id` whose record file held `rec` (None: no record, placed by hand) and whose ELF is there (`elf`). None
+    /// when it is no app: a removed one (its tombstone), or a directory a remove left empty. Undecodable bytes are a
+    /// damaged record.
+    pub fn from_record(id: &str, rec: Option<&[u8]>, elf: bool) -> Option<App> {
         let mut a = App {
             id: line(id),
             title: line(id),
@@ -46,13 +58,14 @@ impl App {
             heap: 0,
             shm: 0,
         };
-        let Some(bytes) = rec else { return Some(a) };
+        let Some(bytes) = rec else { return elf.then_some(a) };
         let Ok(r) = AppRecord::decode(bytes) else {
             a.health = Health::BadRecord;
             return Some(a);
         };
         a.health = match r.phase {
-            Phase::Installed => Health::Ready,
+            Phase::Installed if elf => Health::Ready,
+            Phase::Installed => Health::Dangling,
             Phase::Installing => Health::Torn,
             Phase::Removed => return None,
         };
@@ -67,7 +80,7 @@ impl App {
 }
 
 pub trait Platform {
-    /// The installed apps (at most `MAX_APPS`); a card with no `/apps` yet has none.
+    /// The installed apps (at most `MAX_APPS`); a card with no `/sd/apps` yet has none.
     fn list(&mut self) -> Result<Vec<App>, Error>;
     fn remove(&mut self, id: &str) -> Result<(), Error>;
 }
@@ -83,20 +96,13 @@ impl<O: Os> SdkPlatform<O> {
     }
 }
 
-const PATH_CAP: usize = 48;
-
-fn path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str, Error> {
-    let n = apprec::path(id, file, buf).ok_or(Error::INVAL)?;
-    core::str::from_utf8(&buf[..n]).map_err(|_| Error::INVAL)
-}
-
 impl<O: Os> SdkPlatform<O> {
     /// The record file of `id` into `buf`: its length, None when there is none. One too long to be a record reads as
     /// `Some(0)`, which no decode accepts.
     fn record(&mut self, id: &str, buf: &mut [u8; MAX_LEN]) -> Result<Option<usize>, Error> {
         let mut p = [0u8; PATH_CAP];
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-        match fs.read_file(path(id, REC_FILE, &mut p)?, buf) {
+        match fs.read_file(app_path(id, REC_FILE, &mut p)?, buf) {
             Ok(n) => Ok(Some(n)),
             Err(Error::TOO_BIG) => Ok(Some(0)),
             Err(Error::NOENT) => Ok(None),
@@ -122,7 +128,14 @@ impl<O: Os> Platform for SdkPlatform<O> {
             let mut buf = [0u8; MAX_LEN];
             // a name no record path can be made of (too long) is no app of ours
             let Ok(n) = self.record(e.name(), &mut buf) else { continue };
-            out.extend(App::from_record(e.name(), n.map(|n| &buf[..n])));
+            let mut p = [0u8; PATH_CAP];
+            let path = app_path(e.name(), ELF_FILE, &mut p)?;
+            let elf = match self.fs.as_mut().ok_or(Error::NODEV)?.stat(path) {
+                Ok(_) => true,
+                Err(Error::NOENT) => false,
+                Err(err) => return Err(err),
+            };
+            out.extend(App::from_record(e.name(), n.map(|n| &buf[..n]), elf));
         }
         let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
         Ok(out)
@@ -142,11 +155,11 @@ impl<O: Os> Platform for SdkPlatform<O> {
                 let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
                 // written in place: a cut here leaves a record nothing decodes, which refuses the app and every install
                 // over it until the dev console clears it, so the floor is never lost quietly
-                fs.write_file(path(id, REC_FILE, &mut p)?, &out[..len])?;
+                fs.write_file(app_path(id, REC_FILE, &mut p)?, &out[..len])?;
             }
         }
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-        match fs.remove(path(id, ELF_FILE, &mut p)?) {
+        match fs.remove(app_path(id, ELF_FILE, &mut p)?) {
             Ok(()) | Err(Error::NOENT) => Ok(()),
             Err(e) => Err(e),
         }

@@ -654,3 +654,93 @@ fn op_16_is_reserved_and_answers_enotsup() {
         assert_eq!((h.txn, p.err()), (9, Some(err::ENOTSUP as _)));
     }
 }
+
+/// #891: the app-side clients name installed apps by the paths this server maps (`/sd/apps/...`), and their grant (a
+/// system peer, `id::FS`) reads and removes there. Their own tests use mocks, which once accepted `/apps/...`.
+mod clients {
+    use super::*;
+    use lichen_abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
+    use lichen_abi::manifest::Limits;
+    use lichen_abi::svc::id;
+    use lichen_appmgr::platform::Platform as _;
+    use lichen_home::platform::Platform as _;
+    use lichen_sdk::apps::{self, AppInfo};
+    use lichen_sdk::fs::Fs;
+    use lichen_sdk::mock::{Answer, MockOs};
+    use lichen_sdk::Error;
+
+    /// The SDK's mock kernel with the real server behind `id::FS`, as a core app's system connection.
+    fn serve(os: &MockOs) {
+        let mut s = svc();
+        os.serve(id::FS, move |_, bytes| {
+            let mut buf = [0u8; MSG_MAX];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            let len = s.serve(&conn(7, 1), &mut buf, bytes.len());
+            Answer::from(buf[..len].to_vec())
+        });
+    }
+
+    fn record() -> Vec<u8> {
+        let r = AppRecord {
+            phase: Phase::Installed,
+            publisher: [1; 8],
+            elf_len: 10,
+            elf_sha256: [2; 32],
+            grants: Grants {
+                caps: 0,
+                services: 0,
+                limits: Limits { heap_max: 1 << 20, shm_max: 1 << 18, handles: 16, cpu_permille: 500 },
+                heap_block: 0,
+            },
+            floor: "1.0",
+            version: "1.0",
+            title: "Tetris",
+        };
+        let mut b = [0u8; MAX_LEN];
+        let n = r.encode(&mut b).unwrap();
+        b[..n].to_vec()
+    }
+
+    /// What the kernel's install leaves on the volume (`/apps/<id>/`), written through the service's own names.
+    fn install(os: &MockOs) {
+        let mut fs = Fs::connect(os).unwrap();
+        for dir in ["/sd/apps", "/sd/apps/tetris", "/sd/apps/hand"] {
+            fs.mkdir(dir).unwrap();
+        }
+        fs.write_file("/sd/apps/tetris/app.elf", &[0; 10]).unwrap();
+        fs.write_file("/sd/apps/tetris/app.rec", &record()).unwrap();
+        fs.write_file("/sd/apps/hand/app.elf", &[0; 10]).unwrap();
+    }
+
+    #[test]
+    fn the_sdk_home_and_the_apps_page_see_installed_apps_and_remove_them() {
+        let os = MockOs::new();
+        serve(&os);
+        install(&os);
+        let mut fs = Fs::connect(&os).unwrap();
+        // the bug: a volume path is nothing to an app
+        assert_eq!(fs.stat("/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
+
+        let mut infos = [AppInfo::default(); 4];
+        let n = apps::list(&mut fs, &mut infos).unwrap();
+        let mut got: Vec<(&str, Health)> = infos[..n].iter().map(|a| (a.id(), a.health)).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got, [("hand", Health::Unregistered), ("tetris", Health::Ready)]);
+
+        let mut home = lichen_home::platform::SdkPlatform::connect(&os);
+        let mut list = lichen_home::apps::AppList::new();
+        home.list_apps(&mut list);
+        let names: Vec<&str> = (0..list.len()).filter_map(|i| list.get(i)).collect();
+        assert!(names.contains(&"tetris") && names.contains(&"hand"), "{names:?}");
+
+        let mut page = lichen_appmgr::SdkPlatform::connect(&os);
+        assert_eq!(page.list().unwrap().len(), 2);
+        page.remove("tetris").unwrap();
+        assert_eq!(apps::info(&mut fs, "tetris").unwrap().health, Health::Removed);
+        assert_eq!(fs.stat("/sd/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
+        // the SDK's own remove (its temporary file and rename) over the same grant
+        apps::remove(&mut fs, "hand", false).unwrap();
+        assert_eq!(apps::info(&mut fs, "hand").map(|_| ()), Err(Error::NOENT));
+        assert_eq!(page.list().unwrap().len(), 0);
+    }
+}

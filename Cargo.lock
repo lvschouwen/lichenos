@@ -283,13 +283,25 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 6.0.0",
  "rand_core",
 ]
 
@@ -445,6 +457,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-appmgr"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
 name = "lichen-c6-sdio"
 version = "0.1.0"
 dependencies = [
@@ -460,7 +481,10 @@ dependencies = [
  "hadris-io",
  "hadris-storage",
  "lichen-abi",
+ "lichen-appmgr",
+ "lichen-home",
  "lichen-kcore",
+ "lichen-sdk",
  "littlefs",
  "proptest",
 ]
@@ -471,6 +495,14 @@ version = "0.1.0"
 dependencies = [
  "embedded-graphics",
  "lichen-abi",
+]
+
+[[package]]
+name = "lichen-home"
+version = "0.1.0"
+dependencies = [
+ "lichen-sdk",
+ "lichen-ui",
 ]
 
 [[package]]
@@ -575,12 +607,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-sdk"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "lichen-abi",
+ "linked_list_allocator",
+]
+
+[[package]]
 name = "lichen-ui"
 version = "0.1.0"
 dependencies = [
  "embedded-graphics",
  "lichen-gfx",
 ]
+
+[[package]]
+name = "linked_list_allocator"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
 
 [[package]]
 name = "littlefs"
@@ -672,6 +719,12 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
@@ -682,7 +735,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.3",
  "rand_core",
 ]
 
@@ -818,6 +871,21 @@ dependencies = [
  "crypto-common",
  "ctutils",
 ]
+
+[[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "worker"

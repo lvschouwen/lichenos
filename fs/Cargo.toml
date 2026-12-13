@@ -19,3 +19,7 @@ hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["sy
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 lichen-kcore = { path = "../kcore" }
+# #891: the app-side fs clients (SDK, Home, the installed apps page) tested against this real server, not their mocks.
+lichen-sdk = { path = "../sdk/lichen-sdk", features = ["mock"] }
+lichen-home = { path = "../coreapps/home" }
+lichen-appmgr = { path = "../coreapps/appmgr" }
