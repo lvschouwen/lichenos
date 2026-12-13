@@ -36,6 +36,25 @@ another. It does not protect against someone who dumps the internal flash (the k
 with the dev console can install an app, as they can flash the badge. There is no secure boot or eFuse-backed key on this
 board and no eFuse is read or written; no claim of physical or tamper resistance is made.
 
+## A card swapped or rewritten
+
+There is no window between the check and the use. The kernel reads the ELF once into a kernel PSRAM block that no process
+has mapped, lays out the image from those bytes and hashes those same bytes in one call on core 0, where the only writer
+of that block also runs. The process runs from that copy; the card is not read for its code again.
+
+Whoever can write the card **cannot** get an installed app's persisted secrets, or persist under its identity, without
+the pinned ELF byte for byte: a changed or older ELF, or a forged `app.rec`, gets a session-only namespace of its own hash.
+
+They **can**:
+
+- run their own unsigned code under the app's name, with the card app capability ceiling and none of its secrets;
+- delete or damage the app (its pin and secrets then stay until it is removed or installed again);
+- read and change everything the app keeps in files (`/data/<id>` and the rest of the card), so an app keeps credentials
+  in the secret service only, and treats its own files as untrusted input: a genuine app that mishandles a crafted file
+  can be made to give away what it holds;
+- delete `app.rec`, which carries the version floor. An older signed package of the same publisher can then be installed
+  from the dev console (it takes the console and a trusted publisher); it keeps the secrets.
+
 ## Limits
 
 - Signed install exists only in `sys-dev` images (the console's `pkg` words), so new pins come from there; every slot image
