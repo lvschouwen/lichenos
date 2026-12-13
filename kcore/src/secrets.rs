@@ -1,19 +1,17 @@
-//! The app secret store (#772): credentials an app keeps for itself (an SSH key, a token), in a namespace the kernel
-//! attests and no other app can reach. Pure logic for the system service that will hold it; no persistence engine and no
+//! The app secret store (#772): credentials an app keeps for the session (an SSH key, a token), in a namespace the kernel
+//! attests and no other app can reach. Pure logic of the service's session half; no flash and no
 //! crypto of its own.
 //!
 //! # Rules
-//! - **Identity.** A namespace is an `AppId`: the app's name and its publisher id (`apppkg::publisher_id`, all zero for an
-//!   app that no publisher signed). The service takes it from the kernel's attestation of the caller, never from a message,
+//! - **Identity.** A namespace is an `AppId`: the app's name and its publisher id (`apppkg::publisher_id`; for a card
+//!   image nothing vouches for, the start of its hash; `SYSTEM_PUBLISHER` for a system app). The service takes it from the kernel's attestation of the caller, never from a message,
 //!   so the same name under another publisher is another namespace and a re-installed update of the same publisher keeps
 //!   its secrets.
 //! - **Capability.** Every operation needs `cap::APP_SECRETS` among the caller's effective caps (`Store::*` take the
 //!   caller's `caps`; none: `Denied`). An app asks for its own namespace only: there is no way to name another's.
-//! - **Session only.** Everything lives in this struct's memory, and is gone at reboot, at `purge_app` (remove, clear data,
-//!   update that changes the publisher) and at `purge_all`. `Persist::Persistent` is refused (`NoSecurePersistence`):
-//!   a plaintext copy on the card is never an option, and a decryption key stored beside its ciphertext is no protection.
-//!   Persistence needs a reviewed passphrase-based AEAD format and the owner's decision on its cost; until then the caller
-//!   shows "session only".
+//! - **Session only.** Everything lives in this struct's memory, and is gone at reboot and at `purge_where` (remove, clear
+//!   data, an update that changes the publisher). `Persist::Persistent` is refused here: persistence is `secretvault`, for
+//!   the callers the kernel vouches for.
 //! - **No leaks.** Values are wiped when overwritten, deleted, purged and when the store drops; `Debug` of the store and of
 //!   a secret never prints a value or a name; the only listings are counts (a settings dump, a backup or a crash log built
 //!   from this type shows how many, never what).
