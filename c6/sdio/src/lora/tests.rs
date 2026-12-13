@@ -1,5 +1,5 @@
 use super::*;
-use lichen_link::lora::{Prio, AIRTIME_STATUS_LEN, L_RADIO};
+use lichen_link::lora::{Prio, AIRTIME_STATUS_LEN};
 
 fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
     let mut b = [0u8; BODY_MAX];
@@ -299,4 +299,16 @@ fn right_after_a_reset_nothing_is_sent_and_a_minute_of_uptime_earns_a_frame() {
     p.tick(7_260_000);
     p.from_host(&b[..n]);
     assert_eq!(ack_of(&mut p), (1, Ok(())));
+}
+
+#[test]
+fn a_radio_body_that_does_not_decode_turns_the_radio_off() {
+    // a mode a later host might append, a missing one, a longer body: never "stay as you were"
+    for body in [&[L_RADIO, 2][..], &[L_RADIO], &[L_RADIO, 1, 0]] {
+        let mut p = ready();
+        assert_eq!(p.mode(), RadioMode::Rx);
+        assert!(p.from_host(body), "the credit goes back at once");
+        assert_eq!(p.mode(), RadioMode::Off, "{body:?}");
+        assert_eq!(p.bad, 1);
+    }
 }

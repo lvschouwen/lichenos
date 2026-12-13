@@ -232,7 +232,8 @@ refused whatever the host checked, a frame that does not fit the airtime left is
 is `busy`, a radio that is off (airplane mode) is `off`. Class 0, ordinary mesh traffic, is never starved by class 1, the
 bulk class an OTA transfer would use. The device sends AIRTIME_STATUS on AIRTIME_REQ and after every TX_DONE.
 The device boots and resets into radio mode Off, returns to Off when the session ends or the host is lost, and refuses (and
-counts) every TX while Off; the host asserts its mode in each session. There is no transmit mode.
+counts) every TX while Off; the host asserts its mode in each session. There is no transmit mode. A RADIO body the device cannot read
+(an unknown mode) means Off.
 A queued frame that is then dropped is reported by a second TX_ACK (off or failed). After a reset the device's airtime
 meter counts the hour's share as used and earns it back by the minute.
 

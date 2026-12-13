@@ -23,7 +23,8 @@
 //!
 //! **Radio mode.** The device boots and resets into `Off`, goes back to `Off` when the session ends or the host is lost,
 //! and refuses (and counts) every TX while `Off`; the host asserts the mode it wants in each session. TX is never a mode:
-//! every transmission is its own TX request, bounded and metered. The device answers RADIO with AIRTIME_STATUS.
+//! every transmission is its own TX request, bounded and metered. The device answers RADIO with AIRTIME_STATUS. A RADIO
+//! body the device cannot read (an unknown mode) means `Off`.
 //!
 //! **Class and priority.** Class 0 is ordinary mesh traffic and is never starved by class 1, the bulk class that an OTA
 //! transfer would use. Priority orders frames inside the device's queue (1 messages, 2 paths, 3 adverts: smaller first).

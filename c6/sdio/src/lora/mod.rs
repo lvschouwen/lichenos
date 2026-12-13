@@ -17,7 +17,9 @@
 //! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
 use crate::fifo::Fifo;
 use lichen_link::airtime::{frame_airtime_us, Meter, Policy, Refuse, DEFAULT_DUTY_PM, MESH_PARAMS, REGION_CAP_PM};
-use lichen_link::lora::{Bad, Class, Event, RadioMode, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_TX};
+use lichen_link::lora::{
+    Bad, Class, Event, RadioMode, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_RADIO, L_TX,
+};
 
 /// Accepted frames waiting for the radio thread.
 pub const JOBS: usize = 2;
@@ -153,6 +155,10 @@ impl LoraPath {
             }
             Err(e) => {
                 self.bad = self.bad.saturating_add(1);
+                // a RADIO body this end cannot read (a mode a later host appended) means off, never "as before"
+                if body.first() == Some(&L_RADIO) {
+                    self.set_mode(RadioMode::Off);
+                }
                 // a TX whose class or priority is outside the set is refused by name; anything else is dropped
                 match (e, body) {
                     (Bad::Value, [k, s0, s1, ..]) if *k == L_TX => {

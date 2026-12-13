@@ -152,6 +152,9 @@ mod driver {
         fn dio1(&mut self) -> bool {
             get(DIO1)
         }
+        fn delay_us(&mut self, us: u64) {
+            delay_us(us);
+        }
     }
 
     /// The link engine's LoRa path, borrowed for one short call at a time.

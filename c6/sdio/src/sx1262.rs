@@ -14,9 +14,9 @@ use crate::lora::{Job, LoraPath};
 use lichen_link::airtime::{frame_airtime_us, MESH_PARAMS};
 use lichen_link::lora::{RadioMode, RadioState, FRAME_MAX};
 
-/// The synthesizer word for 869.618 MHz (32 MHz / 2^25 per step), as every peer of this mesh programs it: the value a
-/// single-precision MHz computation gives (#370), 19 steps below the exact one.
-pub const FRF: u32 = 911_860_544;
+/// The synthesizer word for 869.618 MHz (32 MHz / 2^25 per step), computed exactly in integers (#637, the rule carried over
+/// from #370: floats drift).
+pub const FRF: u32 = ((869_618_000u64 << 25) / 32_000_000) as u32;
 const SYNC_WORD: [u8; 2] = [0x14, 0x24];
 
 const SET_SLEEP: u8 = 0x84;
@@ -43,6 +43,9 @@ const WRITE_BUFFER: u8 = 0x0E;
 const READ_BUFFER: u8 = 0x1E;
 const GET_RX_BUFFER: u8 = 0x13;
 const GET_PACKET_STATUS: u8 = 0x14;
+const GET_STATUS: u8 = 0xC0;
+const GET_DEVICE_ERRORS: u8 = 0x17;
+const CLEAR_DEVICE_ERRORS: u8 = 0x07;
 
 const REG_SYNC_WORD: u16 = 0x0740;
 const REG_IQ: u16 = 0x0736;
@@ -60,6 +63,12 @@ const IRQ_CRC_ERR: u16 = 1 << 6;
 const IRQ_TIMEOUT: u16 = 1 << 9;
 const IRQ_MASK: u16 = IRQ_TX_DONE | IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT;
 
+/// The chip raises BUSY up to 600 ns after NSS does (datasheet 8.3.1): polled sooner, a chip still busy reads ready and the
+/// next command is silently ignored. Waited after every transfer (2, so that a whole microsecond passes).
+const BUSY_SETTLE_US: u64 = 2;
+/// GetDeviceErrors bits that mean the chip cannot be trusted on air: the calibrations, the crystal, the PLL and the PA ramp.
+const DEVICE_ERRORS: u16 = 0x017F;
+
 /// How long after a failed bring-up or a fault the radio is tried again.
 pub const RETRY_US: u64 = 5_000_000;
 
@@ -74,6 +83,14 @@ pub trait Bus {
     fn txen(&mut self, on: bool);
     /// DIO1's level: an interrupt is pending.
     fn dio1(&mut self) -> bool;
+    /// Wait at least `us - 1` whole microseconds.
+    fn delay_us(&mut self, us: u64);
+}
+
+/// One transfer, then long enough for BUSY to show it: the only way this driver talks to the chip.
+fn xfer<B: Bus>(b: &mut B, head: &[u8], data: &[u8], rx: &mut [u8]) {
+    b.transfer(head, data, rx);
+    b.delay_us(BUSY_SETTLE_US);
 }
 
 /// The chip did not answer, or did not read back what was written.
@@ -84,7 +101,7 @@ fn cmd<B: Bus>(b: &mut B, head: &[u8]) -> Result<(), Fault> {
     if !b.wait_ready() {
         return Err(Fault);
     }
-    b.transfer(head, &[], &mut []);
+    xfer(b, head, &[], &mut []);
     Ok(())
 }
 
@@ -93,7 +110,7 @@ fn read<B: Bus>(b: &mut B, head: &[u8], rx: &mut [u8]) -> Result<(), Fault> {
     if !b.wait_ready() {
         return Err(Fault);
     }
-    b.transfer(head, &[], rx);
+    xfer(b, head, &[], rx);
     Ok(())
 }
 
@@ -131,18 +148,19 @@ fn packet_params<B: Bus>(b: &mut B, len: u8) -> Result<(), Fault> {
 
 /// Reset and put to sleep: at boot, for a chip a reset C6 left receiving or sending. Sends nothing.
 pub fn quiet<B: Bus>(b: &mut B) -> Result<(), Fault> {
-    b.txen(false);
     b.reset();
+    b.txen(false);
     cmd(b, &[SET_STANDBY, 0])?;
     cmd(b, &[SET_SLEEP, 0])
 }
 
 /// Reset and configure, leaving the chip in standby. Sends nothing.
 pub fn bring_up<B: Bus>(b: &mut B) -> Result<(), Fault> {
-    b.txen(false);
     b.reset();
+    b.txen(false);
     cmd(b, &[SET_STANDBY, 0])?;
     cmd(b, &[SET_REGULATOR, 1])?;
+    cmd(b, &[CLEAR_DEVICE_ERRORS, 0, 0])?;
     cmd(b, &[CALIBRATE, 0x7F])?;
     cmd(b, &[CALIBRATE_IMAGE, 0xD7, 0xDB])?;
     cmd(b, &[SET_PACKET_TYPE, 1])?;
@@ -166,6 +184,7 @@ pub fn bring_up<B: Bus>(b: &mut B) -> Result<(), Fault> {
     cmd(b, &[SET_DIO2_RF_SWITCH, 0])?;
     let [mh, ml] = IRQ_MASK.to_be_bytes();
     cmd(b, &[SET_DIO_IRQ, mh, ml, mh, ml, 0, 0, 0, 0])?;
+    check_errors(b)?;
     // no chip, or a stuck line, reads back something else
     let mut sync = [0u8; 2];
     read(b, &[READ_REGISTER, h, l, 0], &mut sync)?;
@@ -173,6 +192,19 @@ pub fn bring_up<B: Bus>(b: &mut B) -> Result<(), Fault> {
         return Err(Fault);
     }
     clear_irq(b)
+}
+
+/// The chip reports no failed command (timeout, processing error, failure to execute) and no calibration, crystal, PLL or
+/// PA ramp error.
+fn check_errors<B: Bus>(b: &mut B) -> Result<(), Fault> {
+    let mut status = [0u8; 1];
+    read(b, &[GET_STATUS], &mut status)?;
+    let mut errors = [0u8; 2];
+    read(b, &[GET_DEVICE_ERRORS, 0], &mut errors)?;
+    if matches!((status[0] >> 1) & 7, 3..=5) || u16::from_be_bytes(errors) & DEVICE_ERRORS != 0 {
+        return Err(Fault);
+    }
+    Ok(())
 }
 
 /// Continuous receive.
@@ -192,7 +224,7 @@ fn transmit<B: Bus>(b: &mut B, frame: &[u8], timeout_us: u64) -> Result<(), Faul
     if !b.wait_ready() {
         return Err(Fault);
     }
-    b.transfer(&[WRITE_BUFFER, 0], frame, &mut []);
+    xfer(b, &[WRITE_BUFFER, 0], frame, &mut []);
     clear_irq(b)?;
     let steps = u32::try_from(timeout_us.saturating_mul(64) / 1000).unwrap_or(u32::MAX).min(0x00FF_FFFF);
     let [_, t2, t1, t0] = steps.to_be_bytes();
@@ -200,7 +232,7 @@ fn transmit<B: Bus>(b: &mut B, frame: &[u8], timeout_us: u64) -> Result<(), Faul
         return Err(Fault);
     }
     b.txen(true);
-    b.transfer(&[SET_TX, t2, t1, t0], &[], &mut []);
+    xfer(b, &[SET_TX, t2, t1, t0], &[], &mut []);
     Ok(())
 }
 
@@ -260,6 +292,10 @@ impl Service {
 
     /// Put the chip to sleep and leave it there: at boot (a chip a reset C6 left receiving) and whenever the mode is off.
     pub fn sleep<B: Bus, P: Port>(&mut self, b: &mut B, port: &mut P) {
+        // the PA stops before TXEN moves the switch off it: NRST ends a frame at once
+        if matches!(self.st, St::Tx { .. }) {
+            b.reset();
+        }
         b.txen(false);
         if matches!(self.st, St::Tx { .. }) {
             port.path(LoraPath::job_lost);
@@ -274,8 +310,8 @@ impl Service {
     }
 
     fn fault<B: Bus, P: Port>(&mut self, b: &mut B, port: &mut P, now_us: u64) {
-        b.txen(false);
         b.reset();
+        b.txen(false);
         if matches!(self.st, St::Tx { .. }) {
             port.path(LoraPath::job_lost);
         }
@@ -341,7 +377,9 @@ impl Service {
             b.txen(false);
             port.path(|p| p.job_done(true));
         } else if flags & IRQ_TIMEOUT != 0 || now_us >= deadline_us {
-            // part of it may have been on air
+            // part of it may have been on air; the chip is stopped before TXEN goes low (a chip that does not take it is
+            // reset by the fault that follows)
+            cmd(b, &[SET_STANDBY, 0])?;
             b.txen(false);
             port.path(LoraPath::job_lost);
         } else {

@@ -1,5 +1,6 @@
 //! The driver against a fake chip that keeps registers, a buffer and the IRQ flags, and records every command and every
-//! edge of TXEN. Nothing here touches a radio.
+//! edge of TXEN. Like the real one it raises BUSY a moment after NSS: what is clocked in before the driver waited that out is
+//! ignored. Nothing here touches a radio.
 use super::*;
 use std::vec::Vec;
 
@@ -16,6 +17,15 @@ struct Chip {
     tx_buf: Vec<u8>,
     resets: u32,
     dead: bool,
+    /// A command was taken and BUSY has not risen yet: polling it now reads ready.
+    busy_unseen: bool,
+    /// Commands clocked in while the chip was busy, which it ignored.
+    ignored: u32,
+    /// What TXEN, NRST and SetStandby did, in order.
+    order: Vec<&'static str>,
+    /// What GetStatus and GetDeviceErrors answer.
+    status: u8,
+    errors: u16,
 }
 
 impl Chip {
@@ -31,6 +41,8 @@ impl Chip {
 
 impl Bus for Chip {
     fn reset(&mut self) {
+        self.order.push("reset");
+        self.busy_unseen = false;
         self.resets += 1;
         self.flags = 0;
     }
@@ -38,6 +50,14 @@ impl Bus for Chip {
         !self.dead
     }
     fn transfer(&mut self, head: &[u8], data: &[u8], out: &mut [u8]) {
+        if std::mem::replace(&mut self.busy_unseen, true) {
+            self.ignored += 1;
+            out.fill(0);
+            return;
+        }
+        if head[0] == SET_STANDBY {
+            self.order.push("standby");
+        }
         let mut all = head.to_vec();
         all.extend_from_slice(data);
         let addr = || u16::from_be_bytes([head[1], head[2]]);
@@ -60,16 +80,34 @@ impl Bus for Chip {
             READ_BUFFER => out.copy_from_slice(&self.rx[..out.len()]),
             // -97 dBm, SNR -3 dB
             GET_PACKET_STATUS => out.copy_from_slice(&[194, (-12i8) as u8, 0]),
+            GET_STATUS => out.fill(self.status),
+            GET_DEVICE_ERRORS => out.copy_from_slice(&self.errors.to_be_bytes()),
             _ => {}
         }
         self.log.push(all);
     }
     fn txen(&mut self, on: bool) {
+        if on != self.txen {
+            self.order.push(if on { "txen+" } else { "txen-" });
+        }
         self.txen = on;
     }
     fn dio1(&mut self) -> bool {
         self.flags != 0
     }
+    fn delay_us(&mut self, us: u64) {
+        if us >= 1 {
+            self.busy_unseen = false;
+        }
+    }
+}
+
+/// The PA was stopped (NRST or SetStandby) before TXEN moved the switch off it.
+fn stopped_before_txen_low(c: &Chip) -> bool {
+    let Some(on) = c.order.iter().rposition(|e| *e == "txen+") else { return false };
+    let after = &c.order[on..];
+    let first = |want: &[&str]| after.iter().position(|e| want.contains(e));
+    matches!((first(&["reset", "standby"]), first(&["txen-"])), (Some(stop), Some(low)) if stop < low)
 }
 
 struct Direct(LoraPath);
@@ -122,9 +160,9 @@ fn nothing_touches_the_radio_until_the_host_asks_and_bring_up_sends_nothing() {
 fn bring_up_writes_the_mesh_settings() {
     let (c, ..) = listening();
     let sent = |want: &[u8]| c.log.iter().any(|l| l == want);
-    // 869.618 MHz as every peer programs it
-    assert_eq!(FRF, ((869_618_000u32 as f32 / 1e6) * 33_554_432.0 / 32.0) as u32);
-    assert!(sent(&[SET_RF_FREQUENCY, 0x36, 0x59, 0xE3, 0x40]));
+    // 869.618 MHz in steps of 32 MHz / 2^25, computed in integers
+    assert_eq!(u64::from(FRF), (869_618_000u64 << 25) / 32_000_000);
+    assert!(sent(&[SET_RF_FREQUENCY, 0x36, 0x59, 0xE3, 0x53]));
     assert!(sent(&[SET_MODULATION, 7, 0x03, 0x01, 0]), "SF7, 62.5 kHz, CR 4/5");
     assert!(sent(&[SET_PACKET, 0, 16, 0, 255, 1, 0]), "preamble 16, explicit header, CRC, standard IQ");
     assert_eq!((c.regs[&REG_SYNC_WORD], c.regs[&(REG_SYNC_WORD + 1)]), (0x14, 0x24));
@@ -159,6 +197,7 @@ fn a_transmission_the_chip_never_finishes_is_given_up_and_reported() {
     s.step(&mut c, &mut p, 0);
     s.step(&mut c, &mut p, 10_000_000);
     assert!(!c.txen);
+    assert!(stopped_before_txen_low(&c), "{:?}", c.order);
     let mut out = [0u8; lichen_link::lora::BODY_MAX];
     let mut seen = Vec::new();
     while let Some((pick, n)) = p.0.peek(&mut out) {
@@ -178,6 +217,7 @@ fn switching_off_mid_frame_stops_the_radio_and_nothing_more_is_sent() {
     queue(&mut p, 2, &[2; 100]);
     s.step(&mut c, &mut p, 1_000);
     assert!(!c.txen);
+    assert!(stopped_before_txen_low(&c), "{:?}", c.order);
     assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
     for t in 0..5 {
         s.step(&mut c, &mut p, 2_000 + t);
@@ -246,6 +286,7 @@ fn a_chip_that_reads_back_wrong_is_a_fault() {
         fn dio1(&mut self) -> bool {
             false
         }
+        fn delay_us(&mut self, _: u64) {}
     }
     assert_eq!(bring_up(&mut Deaf), Err(Fault));
 }
@@ -279,6 +320,7 @@ fn a_chip_that_dies_mid_frame_leaves_txen_low_and_reports_the_frame_failed() {
     c.flags = IRQ_TX_DONE;
     s.step(&mut c, &mut p, 1_000);
     assert!(!c.txen);
+    assert!(stopped_before_txen_low(&c), "{:?}", c.order);
     assert_eq!(p.0.state(), RadioState::Fault);
     let seen = owed(&mut p);
     assert!(seen.iter().any(|m| m == "TxAck { seq: 6, status: Err(Failed) }"), "{seen:?}");
@@ -299,6 +341,31 @@ fn a_new_link_session_mid_frame_puts_the_chip_to_sleep() {
     p.0.session_reset();
     s.step(&mut c, &mut p, 1_000);
     assert!(!c.txen);
+    assert!(stopped_before_txen_low(&c), "{:?}", c.order);
     assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
     assert_eq!(c.count(SET_TX), 1);
+}
+
+#[test]
+fn no_command_is_clocked_in_before_the_chip_could_raise_busy() {
+    let (mut c, mut p, mut s) = listening();
+    queue(&mut p, 1, b"hello");
+    s.step(&mut c, &mut p, 1_000);
+    c.flags = IRQ_TX_DONE;
+    s.step(&mut c, &mut p, 2_000);
+    c.hear(&[1, 2], true);
+    s.step(&mut c, &mut p, 3_000);
+    assert_eq!(c.ignored, 0, "every setting and the frame reached the chip");
+    assert_eq!(c.tx_buf, b"hello");
+}
+
+#[test]
+fn a_command_error_or_a_device_error_after_bring_up_is_a_fault_and_nothing_is_sent() {
+    // command status 3 (timeout), 4 (processing error), 5 (failed to execute); PLL lock and image calibration errors
+    for (status, errors) in [(3u8 << 1, 0u16), (4 << 1, 0), (5 << 1, 0), (0, 0x0040), (0, 0x0010)] {
+        let mut c = Chip { status, errors, ..Chip::default() };
+        assert_eq!(bring_up(&mut c), Err(Fault), "status {status:#x} errors {errors:#x}");
+        assert_eq!(c.count(SET_TX), 0);
+    }
+    assert_eq!(bring_up(&mut Chip { status: 0x22, ..Chip::default() }), Ok(()));
 }
