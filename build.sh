@@ -330,7 +330,7 @@ else
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 lichen-kcore lichen-platform-esp32p4 lichen-abi boot-core ed25519-compact) \
       kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr kernel-sys-dev-prod kcold # #734: the c6up install words
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
