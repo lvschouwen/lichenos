@@ -1,5 +1,6 @@
 use super::*;
 use crate::nor::{Nor, SECTOR as NOR_SECTOR};
+use crate::settings::{Error as FlashError, Flash};
 use crate::wifistore::new_scratch;
 
 extern crate std;
@@ -108,8 +109,82 @@ fn writes_are_budgeted_and_an_unchanged_value_costs_no_erase() {
     for i in 0..WriteBudget::BURST {
         refused += usize::from(d.with(|v| v.put(&id, "id", &[i])) == Err(err::EAGAIN));
     }
-    assert_eq!(refused, 2);
+    assert_eq!(refused, 1, "the unchanged put was free");
     d.now_ms = WriteBudget::REFILL_MS;
     assert_eq!(d.with(|v| v.put(&id, "id", b"later")), Ok(()));
     assert_eq!(d.with(|v| v.put(&id, "id", b"again")), Err(err::EAGAIN));
+}
+
+#[test]
+fn an_unchanged_put_is_free_even_with_the_budget_spent() {
+    let mut d = Disk::new();
+    let id = AppId::new("mesh", [1; 8]).unwrap();
+    for i in 0..WriteBudget::BURST {
+        d.with(|v| v.put(&id, "id", &[i])).unwrap();
+    }
+    assert_eq!(d.with(|v| v.put(&id, "id", &[WriteBudget::BURST - 1])), Ok(()));
+    assert_eq!(d.with(|v| v.put(&id, "id", b"new")), Err(err::EAGAIN));
+    // an install's pin is not an app's write
+    d.with(|v| v.pin("mesh", [1; 8], &[5; 32])).unwrap();
+}
+
+/// A key place whose reads of one sector fail.
+struct Flaky<'a> {
+    nor: Nor<'a>,
+    bad: Option<u32>,
+}
+
+impl Flash for Flaky<'_> {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        if self.bad == Some(offset / NOR_SECTOR as u32) {
+            return Err(FlashError::Flash);
+        }
+        Flash::read(&mut self.nor, offset, buf)
+    }
+    fn erase(&mut self, offset: u32) -> Result<(), FlashError> {
+        Flash::erase(&mut self.nor, offset)
+    }
+    fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        Flash::program(&mut self.nor, offset, data)
+    }
+}
+
+#[test]
+fn a_key_that_cannot_be_read_is_an_error_and_destroys_nothing() {
+    let mut d = Disk::new();
+    let id = AppId::new("mesh", [1; 8]).unwrap();
+    d.with(|v| v.pin("mesh", [1; 8], &[5; 32])).unwrap();
+    d.with(|v| v.put(&id, "id", b"node")).unwrap();
+    let before = d.places.clone();
+    for bad in [0, 1] {
+        let [a, b, c] = &mut d.places;
+        let flaky = |ram, bad| Flaky { nor: Nor::new(0, ram).unwrap(), bad };
+        let (mut secrets, mut keys, mut pins) = (flaky(a, None), flaky(b, Some(bad)), flaky(c, None));
+        let mut scratch = new_scratch();
+        let mut v = Vault {
+            secrets: &mut secrets,
+            keys: &mut keys,
+            pins: &mut pins,
+            scratch: &mut scratch,
+            entropy: good_entropy,
+            budget: &mut d.budget,
+            now_ms: 0,
+        };
+        assert_eq!(v.put(&id, "id", b"other"), Err(err::EIO), "sector {bad}");
+        assert_eq!(v.pin("mesh", [1; 8], &[6; 32]), Err(err::EIO));
+        assert!(!v.attest("mesh", &[5; 32]).attested);
+        assert_eq!(d.places, before);
+    }
+}
+
+#[test]
+fn an_instance_is_reset_at_each_launch_and_revoked_when_its_app_goes() {
+    let who = Attested { publisher: [1; 8], attested: true };
+    let mut i = Instances::<4>::new();
+    i.set(2, Some(who));
+    i.set(3, Some(who));
+    i.revoke(|p| p == 2);
+    assert!(i.get(2).is_none() && i.get(3).is_some());
+    i.set(3, None);
+    assert!(i.get(3).is_none() && i.get(9).is_none());
 }

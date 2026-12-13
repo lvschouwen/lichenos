@@ -126,21 +126,27 @@ fn creds_ok(ssid: &[u8], psk: &[u8]) -> bool {
     lichen_abi::svc::system::wifi_creds_ok(ssid, psk)
 }
 
-/// Reads the key record of `sector` (0 or 1): `(seq, key)` when it is whole.
+/// Reads the key record of `sector` (0 or 1): `(seq, key)` when it is whole, `None` when it reads but holds none. A read
+/// that fails is an error, never "no key": a caller that makes a key over one it could not read loses what it sealed.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-fn read_key_slot<F: Flash>(f: &mut F, sector: u32) -> Option<(u32, [u8; 32])> {
+fn read_key_slot<F: Flash>(f: &mut F, sector: u32) -> Result<Option<(u32, [u8; 32])>, Error> {
     let mut r = [0u8; KEY_REC];
-    f.read(sector * SECTOR, &mut r).ok()?;
+    f.read(sector * SECTOR, &mut r)?;
     let ok = le32(&r) == KEY_MAGIC && le32(&r[KEY_REC - 4..]) == crc32(0, &r[..KEY_REC - 4]);
     let k = ok.then(|| (le32(&r[4..]), <[u8; 32]>::try_from(&r[8..40]).ok())).and_then(|(s, k)| k.map(|k| (s, k)));
     wipe(&mut r);
-    k
+    Ok(k)
 }
 
-/// The device key, or `NoKey` when none was ever made.
+/// The device key, or `NoKey` when both slots read and neither holds one.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn load_key<F: Flash>(f: &mut F) -> Result<DeviceKey, Error> {
-    let (mut a, mut b) = (read_key_slot(f, 0), read_key_slot(f, 1));
+    let mut a = read_key_slot(f, 0)?;
+    let mut b = read_key_slot(f, 1).inspect_err(|_| {
+        if let Some((_, k)) = a.as_mut() {
+            wipe(k);
+        }
+    })?;
     let pick = match (&a, &b) {
         (Some((sa, _)), Some((sb, _))) => Some(if sb > sa { 1 } else { 0 }),
         (Some(_), None) => Some(0),
@@ -167,7 +173,13 @@ pub fn load_key<F: Flash>(f: &mut F) -> Result<DeviceKey, Error> {
 /// other record does not hold, replacing an older key. The key of a record that fails its read-back is not kept.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn make_key<F: Flash>(f: &mut F, entropy: &mut dyn FnMut(&mut [u8; 32]) -> bool) -> Result<DeviceKey, Error> {
-    let old = [read_key_slot(f, 0).map(|(s, _)| s), read_key_slot(f, 1).map(|(s, _)| s)];
+    let mut old = [None; 2];
+    for (sector, seq) in old.iter_mut().enumerate() {
+        if let Some((s, mut k)) = read_key_slot(f, sector as u32)? {
+            wipe(&mut k);
+            *seq = Some(s);
+        }
+    }
     let seq = old.iter().flatten().max().map_or(1, |s| s.wrapping_add(1));
     let target = if old[0].is_some_and(|a| old[1].is_none_or(|b| a >= b)) { 1 } else { 0 };
     let mut key = DeviceKey { bytes: [0; 32], live: false };
@@ -184,7 +196,7 @@ pub fn make_key<F: Flash>(f: &mut F, entropy: &mut dyn FnMut(&mut [u8; 32]) -> b
     let res = (|| {
         f.erase(target * SECTOR)?;
         f.program(target * SECTOR, &r)?;
-        match read_key_slot(f, target) {
+        match read_key_slot(f, target)? {
             Some((s, k)) if s == seq && k == key.bytes => Ok(()),
             _ => Err(Error::Verify),
         }

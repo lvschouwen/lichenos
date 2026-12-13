@@ -13,13 +13,13 @@ use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::procman::CORE_APPS;
 use lichen_kcore::secrets::{AppId, Store, SYSTEM_PUBLISHER};
 use lichen_kcore::secretsvc::{handle, Caller};
-use lichen_kcore::secretvault::{Attested, Vault, WriteBudget};
+use lichen_kcore::secretvault::{Instances, Vault, WriteBudget};
 use lichen_kcore::sysdata;
 
 const PLACES: usize = crate::sched::MAX_PROCS;
 
 /// Who the card image started at each process index is (`launched`).
-static WHO: Global<[Attested; PLACES]> = Global::new([Attested { publisher: [0; 8], attested: false }; PLACES]);
+static WHO: Global<Instances<PLACES>> = Global::new(Instances::new());
 static BUDGET: Global<WriteBudget> = Global::new(WriteBudget::new());
 /// The session secrets: a PSRAM block of the kernel's own, taken at the first request (0: not yet).
 static SESSION: AtomicUsize = AtomicUsize::new(0);
@@ -28,12 +28,12 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
     match cmd {
         Cmd::Call { c, buf, len, out } => **out = call(c, buf, *len),
         Cmd::Launched { place, app, image } => {
-            let sha = lichen_kcore::sha::sha256_parts(&[image]);
-            let who = with_vault(|v| v.attest(app, &sha));
+            let who = image.map(|image| {
+                let sha = lichen_kcore::sha::sha256_parts(&[image]);
+                with_vault(|v| v.attest(app, &sha))
+            });
             // SAFETY: core 0's serve pass only, as every user of these statics.
-            if let Some(w) = unsafe { WHO.get() }.get_mut(*place) {
-                *w = who;
-            }
+            unsafe { WHO.get() }.set(*place, who);
         }
         #[cfg(feature = "sys-dev")]
         Cmd::Installed { app, publisher, sha, wanted, ok } => {
@@ -45,6 +45,7 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
             if let Some(s) = session() {
                 s.purge_where(|o| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER);
             }
+            revoke(app);
             use lichen_kcore::secretsvc::Persisted;
             if with_vault(|v| v.purge(app)).is_err() {
                 kprintln!("secrets: could not purge {app}");
@@ -93,6 +94,16 @@ fn session() -> Option<&'static mut Store> {
     Some(unsafe { &mut *(p as *mut Store) })
 }
 
+/// A removed app may still run: it keeps nothing from here on.
+fn revoke(app: &str) {
+    // SAFETY: as in `run`.
+    unsafe { WHO.get() }.revoke(|i| {
+        let mut name = [0; lichen_abi::svc::blk::APP_MAX];
+        let n = crate::prod::plaunch::identity(i, &mut name);
+        n != 0 && name[..n] == *app.as_bytes()
+    });
+}
+
 /// The kernel's word on the caller: its identity and whether it may persist. None: not an app.
 fn caller(c: &ConnInfo) -> Option<(Caller, bool)> {
     let place = usize::from(lichen_abi::kobj::pid_place(c.pid));
@@ -104,7 +115,7 @@ fn caller(c: &ConnInfo) -> Option<(Caller, bool)> {
     let mut name = [0; lichen_abi::svc::blk::APP_MAX];
     let n = crate::prod::plaunch::identity(i, &mut name);
     // SAFETY: as in `run`.
-    let who = *unsafe { WHO.get() }.get(i)?;
+    let who = unsafe { WHO.get() }.get(i)?;
     let id = AppId::new(core::str::from_utf8(&name[..n]).ok()?, who.publisher)?;
     Some((Caller { id, caps: c.caps, system: false }, who.attested))
 }
@@ -133,6 +144,9 @@ fn answer(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize, val: &mut [u8; VALU
         let Some(store) = session() else { return SvcOut::Fail(err::EAGAIN) };
         // a purge reaches the persisted store whoever asks; `handle` refuses all but a system app
         let done = with_vault(|v| handle(store, persists.then_some(v), &who, req, val));
+        if let (Ok(_), Request::Purge { app }) = (&done, req) {
+            revoke(app);
+        }
         match done {
             Ok(r) => (h, r),
             Err(e) => return SvcOut::Fail(e),
