@@ -120,6 +120,9 @@ fn judge(id: &str, len: u32) -> Result<(Action, apppkg::Install, usize, usize), 
     let plan = appinstall::plan(staged, id, store, lichen_abi::ABI_VERSION, old.as_ref()).map_err(|e| e.name())?;
     let (na, nb) = plan.encode(&mut ins.first, &mut ins.second).ok_or("pkg_format")?;
     show_grants(id, &plan);
+    let r = &plan.installing;
+    (ins.publisher, ins.sha) = (r.publisher, r.elf_sha256);
+    ins.secrets = r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
     Ok((plan.action, plan.span, na, nb))
 }
 
@@ -191,6 +194,11 @@ struct Install {
     action: Action,
     /// The part the put in flight writes (`step_done` checks the finished job's path against it).
     last: Part,
+    /// What the secret service is told once the install is committed (#772): the signer, the ELF's hash and whether the
+    /// app's grants ask for secrets.
+    publisher: [u8; 8],
+    sha: [u8; 32],
+    secrets: bool,
 }
 
 static INSTALL: Global<Install> = Global::new(Install {
@@ -202,6 +210,9 @@ static INSTALL: Global<Install> = Global::new(Install {
     id_len: 0,
     action: Action::Install,
     last: Part::Rec,
+    publisher: [0; 8],
+    sha: [0; 32],
+    secrets: false,
 });
 
 /// A remove in progress: the tombstone record, then the ELF (or `pkg app forget`'s one remove).
@@ -386,6 +397,9 @@ fn install_step(ok: bool) {
         }
         Next::Done => {
             ins.active = false;
+            if !super::appsecrets::installed(id, ins.publisher, &ins.sha, ins.secrets) && ins.secrets {
+                kreplyln!("pkg install warn reason=secret_pin id={id}: it keeps secrets for the session only");
+            }
             kreplyln!("pkg install ok id={id} action={}", action_name(ins.action));
         }
         Next::Failed(part) => {
@@ -417,6 +431,7 @@ fn remove_step(status: i32) {
     } else {
         rem.next = Todo::None;
         let verb = if next == Todo::Forget { "forget" } else { "remove" };
+        super::appsecrets::removed(id);
         kreplyln!("pkg app {verb} ok id={id}");
     }
 }

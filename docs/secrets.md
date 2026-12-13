@@ -1,27 +1,47 @@
 # App secrets (#772)
 
-`kcore::secrets::Store` is the pure core of the system service that keeps an app's credentials; `abi::svc::secret` (service id 14)
-is its wire, `kcore::secretsvc::handle` maps a request from the attested caller onto the store, and `lichen_sdk::secret::Secret` is the
-client. The system process that runs them (an `apps/secret-svc` image in the table, its router entry and the kernel's attestation
-of the caller's name and publisher) is not built yet; this fixes the rules it must keep.
+The secret service (id 14, `abi::svc::secret`, client `lichen_sdk::secret::Secret`) keeps an app's credentials. It runs in
+the kernel as cold code (`kernel/src/prod/appsecrets.rs`), because only the kernel can say who is calling. The rules are
+pure and host-tested: `kcore::secretsvc` (the request), `secrets` (session), `secretstore` (sealed flash), `secretvault`
+(persisted secrets and pins).
 
-- **Namespace = `AppId` (name + publisher id)**, taken from the kernel's attestation of the caller, never from a message.
-  The same name under another publisher, or unsigned, is another namespace. An update by the same publisher keeps its secrets.
-- **Capability `cap::APP_SECRETS`** (abi manifest, inside `SD_CEILING`: an SD app may hold it) for put, get and delete.
-  There is no way to name another app's secret; the answer to a foreign key is `NotFound`.
-- **Session only.** Secrets live in the service's memory until reboot or purge (app removal, clear data, a publisher change,
-  factory reset). `Persist::Persistent` is refused (`NoSecurePersistence`): never plaintext on the card, never a key beside
-  its ciphertext. Persistence needs a reviewed passphrase KDF and AEAD format and the owner's decision on its cost on this
-  hardware; until then the UI says "session only". No claim of physical or tamper resistance is made: there is no secure
-  boot or eFuse-backed key here, and none is provisioned.
-- **No leaks:** values are wiped on overwrite, delete, purge and drop; `Debug` and any dump show a count only, never a name or
-  a value; the settings dump, backups and crash logs take no secrets because the store offers no listing of them.
-- Bounded: 8 secrets per app, 32 in all, keys up to 32 bytes, values up to 192 (one message).
+## Rules
+
+- **Namespace = app name + publisher id**, from the kernel's attestation of the caller, never from a message. An app
+  reaches its own secrets only; a foreign key is `ENOENT`.
+- **Capability `cap::APP_SECRETS`** (inside `SD_CEILING`: a card app may hold it) for every operation.
+- **Who may persist.** A system app (its image is the flash's). A card app only if its running image is the one the kernel
+  pinned when it installed the signed package: name, publisher id and ELF SHA-256, in internal flash. The record on the card
+  is never asked. Anything else (put on the card by hand, or changed there) has its own session-only namespace under a
+  publisher made of its hash, and `Persist::Persistent` is `ENOTSUP`.
+- **Lifecycle.** An update by the same publisher moves the pin and keeps the secrets. `pkg app remove` and `forget`, and a
+  system app's `Purge`, wipe what the app kept and its pin. A pin under another publisher purges first.
+- **Session secrets** live in a kernel PSRAM block until reboot; 8 per app, 32 in all.
+- **Persisted secrets:** 8 per app, 12 in all; 12 pinned apps. Keys up to 32 bytes, values up to 192. A write is a sector
+  erase, so apps get 16 and then one a minute (`EAGAIN`); putting the value already there costs nothing.
+- **No leaks:** values are wiped on overwrite, delete and purge, message buffers included; nothing prints a name, a key or
+  a value.
+
+## Storage
+
+Three sysdata sector pairs (`lichen_kcore::sysdata`): `SECRETS`, `SECRETS_KEY` (32 bytes from the hardware noise source,
+made at the first persisted write or pin) and `SECRET_PINS`. Each entry is one ChaCha20-Poly1305 message (its counter and
+the store's domain as nonce), rewritten to the other sector with the header last and read back; then the old sector is
+erased, so a deleted secret leaves no copy. Losing the key starts both stores empty under a new one.
+
+## Threat model
+
+This protects a copied or swapped SD card (nothing secret is on it, and a swapped app gets nothing) and one app from
+another. It does not protect against someone who dumps the internal flash (the key is beside the entries), and someone
+with the dev console can install an app, as they can flash the badge. There is no secure boot or eFuse-backed key on this
+board and no eFuse is read or written; no claim of physical or tamper resistance is made.
+
+## Limits
+
+- Signed install exists only in `sys-dev` images (the console's `pkg` words), so new pins come from there; every slot image
+  honours them.
+- A card app removed by a system app through the fs service is purged only if that app also calls `Secret::purge_app`.
 - For crates that need random numbers (an SSH stack), `lichen_sdk::getrandom_custom_backend!` (docs/sdk.md).
-
-Open: the system process and its attestation of the caller's `AppId` (the publisher id of an installed signed package is to be
-recorded at install, #640); persistence (needs the owner's KDF-cost decision); known_hosts trust and a secure
-input UI, which are separate from confidentiality.
 
 ## Saved Wi-Fi networks (#863)
 

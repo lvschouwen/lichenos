@@ -525,6 +525,10 @@ mod tests {
         assert!(erase_allowed(0xC1_2000) && program_allowed(0xC1_3F00, 64));
         // #863: the Wi-Fi key (sectors 6-7) and the sealed networks (8-9)
         assert!(write_allowed(0xC1_6000, 0x2000) && write_allowed(0xC1_8000, 0x2000) && write_allowed(0xC1_9FFF, 1));
+        // #772: the app secrets, their key and the pins (sectors 12-17)
+        assert!(
+            write_allowed(0xC1_C000, 0x2000) && write_allowed(0xC1_E000, 0x2000) && write_allowed(0xC2_0000, 0x2000)
+        );
         for (o, l) in [
             (0x8FFF, 1),         // the partition table's last byte
             (0x8000, 0x1000),    // the partition table
@@ -537,6 +541,7 @@ mod tests {
             (0x1_1000, 0x1000),  // v2 phy_init
             (0xC1_4000, 0x1000), // sysdata's crash log place: closed
             (0xC1_A000, 0x1000), // sysdata's free sectors
+            (0xC2_2000, 0x1000), // and past the secret places
             (0xC1_5000, 0x2000), // from the crash log into the Wi-Fi key place
             (0xC4_F000, 0x1000), // sysdata's last sector
             (0xC1_1000, 0x2000), // across the install record and the settings

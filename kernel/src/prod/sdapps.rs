@@ -171,6 +171,8 @@ fn start(l: &mut Link, file: &[u8]) {
         return super::plaunch::load_refused(err::EINVAL);
     }
     let name = remember(card.place, id);
+    // who it is for the secret service, from the very bytes that are about to run (#772)
+    super::appsecrets::launched(card.place, id, file);
     // the app-window path a launched core app takes, under this image's own grant (SD origin: SD places, SD heap band)
     match reaper::start_coreapp(l, card.place, card.place, name, card.image, card.grant) {
         Ok(()) => {}
