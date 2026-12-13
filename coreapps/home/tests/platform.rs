@@ -51,13 +51,14 @@ fn record_of(name: &str) -> Option<Vec<u8>> {
     Some(b[..n].to_vec())
 }
 
-/// A card with `/apps/<dir>/app.elf` (100 bytes; none for "Gone") and the record `record_of` says.
+/// A card with `/sd/apps/<dir>/app.elf` (100 bytes; none for "Gone") and the record `record_of` says.
 fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
     let mut pos = 0;
     let mut open_files: Vec<(String, usize)> = Vec::new();
     os.serve(id::FS, move |_, bytes| {
         let (h, req) = msg::decode::<fs::Request>(bytes).unwrap();
-        let app_of = |p: &str| p.strip_prefix("/apps/").and_then(|r| r.split('/').next()).map(str::to_string);
+        // the service's own rule: a path outside the `/sd` mount names nothing
+        let app_of = |p: &str| p.strip_prefix("/sd/apps/").and_then(|r| r.split('/').next()).map(str::to_string);
         match req.unwrap() {
             fs::Request::Card => reply(&h, &fs::Reply::Card(card)),
             fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "Gone") => {

@@ -12,7 +12,10 @@ use crate::fs::Fs;
 use crate::os::{Error, Os, Result};
 use crate::proc::{Proc, Status};
 
-const PATH_CAP: usize = 6 + NAME_MAX + 1 + 8;
+/// The card as the fs service names it: what the kernel's volume path `/apps/...` (`apprec::path`) is to a client.
+const MOUNT: &str = "/sd";
+const APPS: &str = "/sd/apps";
+const PATH_CAP: usize = MOUNT.len() + 6 + NAME_MAX + 1 + 8;
 
 /// One installed (or half-installed) app, owned: its id, the health, and the record bytes when there are some.
 #[derive(Clone, Copy, Debug)]
@@ -54,8 +57,10 @@ impl Default for AppInfo {
 }
 
 fn path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str> {
-    let n = apprec::path(id, file, buf).ok_or(Error::INVAL)?;
-    core::str::from_utf8(&buf[..n]).map_err(|_| Error::INVAL)
+    let m = MOUNT.len();
+    buf[..m].copy_from_slice(MOUNT.as_bytes());
+    let n = apprec::path(id, file, &mut buf[m..]).ok_or(Error::INVAL)?;
+    core::str::from_utf8(&buf[..m + n]).map_err(|_| Error::INVAL)
 }
 
 /// The state of app `id`. ENOENT when there is neither a record nor an ELF.
@@ -92,7 +97,7 @@ pub fn info<O: Os>(fs: &mut Fs<O>, id: &str) -> Result<AppInfo> {
 
 /// Fills `out` with the apps under `/apps` and returns how many (more than `out` holds are left out).
 pub fn list<O: Os>(fs: &mut Fs<O>, out: &mut [AppInfo]) -> Result<usize> {
-    let dir = fs.open("/apps", open::READ | open::DIR)?;
+    let dir = fs.open(APPS, open::READ | open::DIR)?;
     let mut n = 0;
     let r = loop {
         let entry = match fs.read_dir(dir) {

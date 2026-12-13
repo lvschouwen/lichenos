@@ -21,7 +21,18 @@ fn fs_server(os: &MockOs, files: Files) {
     os.serve(id::FS, move |_, bytes| {
         let (h, req) = msg::decode::<FsReq>(bytes).unwrap();
         let mut fs = files.borrow_mut();
-        match req.unwrap() {
+        let req = req.unwrap();
+        // the real service's rule (fs/src/server.rs `volume_path`): every path an app sends starts at the `/sd` mount
+        let outside = |p: &str| !p.starts_with("/sd/") && p != "/sd";
+        let off = match &req {
+            FsReq::Stat { path } | FsReq::Open { path, .. } | FsReq::Remove { path } => outside(path),
+            FsReq::Rename { from, to } => outside(from) || outside(to),
+            _ => false,
+        };
+        if off {
+            return error(&h, crate::abi::err::ENOENT);
+        }
+        match req {
             FsReq::Stat { path } => match fs.get(path) {
                 Some(d) => {
                     reply(&h, &FsReply::Stat(Stat { kind: FileKind::File, size: d.len() as u64, mtime: 0 }), None)
@@ -69,7 +80,7 @@ fn fs_server(os: &MockOs, files: Files) {
             FsReq::ReadDir { dir } => {
                 // directories are the distinct `/apps/<id>` prefixes, in order
                 let mut ids: Vec<&str> =
-                    fs.keys().filter_map(|k| k.strip_prefix("/apps/")?.split('/').next()).collect();
+                    fs.keys().filter_map(|k| k.strip_prefix("/sd/apps/")?.split('/').next()).collect();
                 ids.dedup();
                 let (_, pos) = &mut handles[dir as usize - 1];
                 let e = ids.get(*pos).map(|n| DirEntry { name: n, kind: FileKind::Dir, size: 0, truncated: false });
@@ -121,22 +132,22 @@ fn record(phase: Phase, version: &str, elf_len: u32) -> Vec<u8> {
 
 fn card() -> Files {
     let mut m = BTreeMap::new();
-    m.insert("/apps/tetris/app.elf".to_string(), vec![0u8; 100]);
-    m.insert("/apps/tetris/app.rec".to_string(), record(Phase::Installed, "1.2", 100));
+    m.insert("/sd/apps/tetris/app.elf".to_string(), vec![0u8; 100]);
+    m.insert("/sd/apps/tetris/app.rec".to_string(), record(Phase::Installed, "1.2", 100));
     // a cut update: the record says Installing
-    m.insert("/apps/torn/app.elf".to_string(), vec![0u8; 50]);
-    m.insert("/apps/torn/app.rec".to_string(), record(Phase::Installing, "2.0", 60));
+    m.insert("/sd/apps/torn/app.elf".to_string(), vec![0u8; 50]);
+    m.insert("/sd/apps/torn/app.rec".to_string(), record(Phase::Installing, "2.0", 60));
     // placed by hand
-    m.insert("/apps/hand/app.elf".to_string(), vec![0u8; 10]);
+    m.insert("/sd/apps/hand/app.elf".to_string(), vec![0u8; 10]);
     // a cut remove
-    m.insert("/apps/dangling/app.rec".to_string(), record(Phase::Installed, "1.0", 9));
+    m.insert("/sd/apps/dangling/app.rec".to_string(), record(Phase::Installed, "1.0", 9));
     // L2: a record that does not decode, and one too long to be one, each with an ELF
-    m.insert("/apps/corrupt/app.elf".to_string(), vec![0u8; 10]);
-    m.insert("/apps/corrupt/app.rec".to_string(), vec![0xAB; 40]);
-    m.insert("/apps/huge/app.elf".to_string(), vec![0u8; 10]);
-    m.insert("/apps/huge/app.rec".to_string(), vec![0xAB; MAX_LEN + 50]);
+    m.insert("/sd/apps/corrupt/app.elf".to_string(), vec![0u8; 10]);
+    m.insert("/sd/apps/corrupt/app.rec".to_string(), vec![0xAB; 40]);
+    m.insert("/sd/apps/huge/app.elf".to_string(), vec![0u8; 10]);
+    m.insert("/sd/apps/huge/app.rec".to_string(), vec![0xAB; MAX_LEN + 50]);
     // M2: a removed app: the tombstone, no ELF
-    m.insert("/apps/gone/app.rec".to_string(), record(Phase::Removed, "2.0", 9));
+    m.insert("/sd/apps/gone/app.rec".to_string(), record(Phase::Removed, "2.0", 9));
     Rc::new(RefCell::new(m))
 }
 
@@ -194,10 +205,10 @@ fn remove_leaves_a_tombstone_that_keeps_the_floor_and_not_a_running_app() {
     fs_server(&os, files.clone());
     let mut fs = Fs::connect(&os).unwrap();
     assert_eq!(remove(&mut fs, "tetris", true), Err(Error::BUSY));
-    assert!(files.borrow().contains_key("/apps/tetris/app.elf"));
+    assert!(files.borrow().contains_key("/sd/apps/tetris/app.elf"));
     assert_eq!(remove(&mut fs, "tetris", false), Ok(()));
     // M2: the ELF is gone, the record stays as a tombstone with the floor
-    assert!(!files.borrow().contains_key("/apps/tetris/app.elf"));
+    assert!(!files.borrow().contains_key("/sd/apps/tetris/app.elf"));
     let i = info(&mut fs, "tetris").unwrap();
     assert_eq!(i.health, Health::Removed);
     let r = i.record().unwrap();
@@ -212,6 +223,6 @@ fn remove_leaves_a_tombstone_that_keeps_the_floor_and_not_a_running_app() {
     assert_eq!(info(&mut fs, "hand").unwrap_err(), Error::NOENT);
     // a record that does not decode is refused, the dev console's `forget` clears it
     assert_eq!(remove(&mut fs, "corrupt", false), Err(Error::INVAL));
-    assert!(files.borrow().contains_key("/apps/corrupt/app.elf"));
+    assert!(files.borrow().contains_key("/sd/apps/corrupt/app.elf"));
     assert_eq!(remove(&mut fs, "a/b", false), Err(Error::INVAL));
 }

@@ -14,7 +14,7 @@ use lichen_sdk::{Error, Os};
 /// The apps in flash: always there, whatever the SD card does (storage policy: flash holds the core apps only).
 pub const CORE_APPS: [&str; 3] = ["Status", "Settings", "Updater"];
 /// Where installed apps live, one directory per app (`/apps/<id>/app.elf` and its record, #640).
-pub const APPS_DIR: &str = "/apps";
+pub const APPS_DIR: &str = "/sd/apps";
 
 /// The SD card as Home shows it. Never fatal: Home works without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
