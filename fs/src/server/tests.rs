@@ -3,6 +3,7 @@ extern crate std;
 use super::*;
 use crate::{BlockError, SECTOR};
 use lichen_abi::msg::{encode, HEADER_LEN};
+use lichen_abi::svc::fs::Volume;
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -743,4 +744,61 @@ mod clients {
         assert_eq!(apps::info(&mut fs, "hand").map(|_| ()), Err(Error::NOENT));
         assert_eq!(page.list().unwrap().len(), 0);
     }
+}
+
+/// A system process as the kernel attests it, with the caps its manifest was granted.
+fn role(pid: u32, n: u8, caps: u32) -> Peer {
+    Peer { caps, ..conn(pid, n) }
+}
+
+#[test]
+fn a_core_app_sees_only_what_its_role_needs() {
+    use lichen_abi::manifest::cap;
+    let mut seed: Svc<Sys> = svc();
+    let owner = conn(9, 0);
+    for d in ["/sd/apps", "/sd/apps/x", "/sd/data", "/sd/data/x"] {
+        assert_eq!(call(&mut seed, &owner, Request::MkDir { path: d }), Ok(Out::Done), "{d}");
+    }
+    write_file(&mut seed, &owner, "/sd/apps/x/app.rec", b"record");
+    write_file(&mut seed, &owner, "/sd/data/x/secret", b"private");
+    assert_eq!(call(&mut seed, &owner, Request::Sync), Ok(Out::Done));
+    let (disk, state) = (seed.medium().disk.clone(), seed.medium().state);
+    let mut s: Svc<CoreRoles> = Server::new(Ram { disk, state, attaches: 0, failures: 0 }, CoreRoles);
+
+    // Home, the launcher (SHELL and SPAWN): reads the installed apps, writes none of them, sees no app's data
+    let home = role(1, 0, cap::SHELL | cap::SPAWN);
+    let f = opened(call(&mut s, &home, Request::Open { path: "/sd/apps/x/app.rec", flags: open::READ }));
+    assert_eq!(call(&mut s, &home, Request::Read { file: f, len: 16 }), Ok(Out::Data(b"record".to_vec())));
+    assert!(matches!(call(&mut s, &home, Request::Open { path: "/sd/apps", flags: open::DIR }), Ok(Out::Opened(_))));
+    let rw = open::WRITE | open::CREATE | open::TRUNC;
+    assert_eq!(call(&mut s, &home, Request::Open { path: "/sd/apps/x/app.rec", flags: rw }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &home, Request::Remove { path: "/sd/apps/x/app.rec" }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &home, Request::Rename { from: "/sd/apps/x", to: "/sd/apps/y" }), Err(err::EACCES));
+    for p in ["/sd/data/x/secret", "/sd", "/sd/data", "/sd/apps/../data/x/secret"] {
+        let r = call(&mut s, &home, Request::Stat { path: p });
+        assert!(matches!(r, Err(err::EACCES | err::EINVAL)), "{p}: {r:?}");
+    }
+
+    // a system process without that role (Status, Settings, a service): no path at all, only the card's state
+    let status = role(2, 1, cap::POWER);
+    assert_eq!(call(&mut s, &status, Request::Stat { path: "/sd/apps" }), Err(err::EACCES));
+    assert_eq!(
+        call(&mut s, &status, Request::Open { path: "/sd/apps/x/app.rec", flags: open::READ }),
+        Err(err::EACCES)
+    );
+    assert!(matches!(call(&mut s, &status, Request::Card), Ok(Out::Card(_))));
+
+    // destroying or walking the card is nobody's over the wire: the console's kernel job does that
+    for who in [home, status, role(3, 2, u32::MAX)] {
+        assert_eq!(call(&mut s, &who, Request::Check { deep: false }), Err(err::EACCES));
+        assert_eq!(call(&mut s, &who, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+    }
+}
+
+#[test]
+fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
+    use lichen_abi::manifest::cap;
+    let mut s: Svc<CoreRoles> = Server::new(card(true), CoreRoles);
+    let sd = Peer { caps: cap::SPAWN, ..app(5, 0) };
+    assert_eq!(call(&mut s, &sd, Request::Stat { path: "/sd/apps" }), Err(err::EACCES), "not system: no role");
 }

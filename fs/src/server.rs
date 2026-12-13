@@ -34,6 +34,7 @@ use crate::{
 pub use crate::{MountToken, Rights};
 use app::App;
 use lichen_abi::err;
+use lichen_abi::manifest::cap;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
 use lichen_abi::svc::blk::APP_MAX;
 use lichen_abi::svc::fs::{
@@ -148,6 +149,19 @@ pub struct SystemOnly;
 impl Policy for SystemOnly {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)> {
         p.system.then_some(("/", Rights::READ_WRITE))
+    }
+}
+
+/// What a system process may do over the wire (#838): the role its manifest was granted (the kernel attests both the
+/// origin and the caps), never more than it needs. The launcher (`SHELL` or `SPAWN`: Home) reads the installed apps;
+/// every other system process has no path at all (Status only asks about the card). Nobody writes `/apps`, reads
+/// another app's data or destroys the card over IPC: installs, format and check are the kernel's jobs. A compromised
+/// core app can therefore not rewrite an app's record and image together to lower its version floor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoreRoles;
+impl Policy for CoreRoles {
+    fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)> {
+        (p.system && p.caps & (cap::SPAWN | cap::SHELL) != 0).then_some(("/apps", Rights::READ))
     }
 }
 

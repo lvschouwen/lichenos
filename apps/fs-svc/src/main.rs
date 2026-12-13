@@ -26,7 +26,7 @@ use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::MaybeUninit;
 use lichen_abi as abi;
 use lichen_fs::blkclient::{BlkClient, BlkMedium, Shared, Transport};
-use lichen_fs::server::{CardState, Medium, Peer, Server, SystemOnly, CARD_LAYOUT};
+use lichen_fs::server::{CardState, Medium, Peer, Server, CARD_LAYOUT};
 use lichen_fs::{HybridBackend, HybridToken};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -110,7 +110,14 @@ static CLIENT: Static<Shared<Wire>> = Static(RefCell::new(BlkClient::new(Wire { 
 type Dev = lichen_fs::blkclient::BlkDev<'static, Wire>;
 type Tok = HybridToken<Dev, FILES>;
 static TOKEN: Static<UnsafeCell<Tok>> = Static(UnsafeCell::new(Tok::new()));
-type Srv = Server<'static, BlkMedium<'static, Wire, Tok>, SystemOnly, FILES, HybridBackend<'static, Dev, FILES>>;
+/// Who may do what: the core apps' roles (#838). The bench self-test writes the whole card as a system peer of its own, so
+/// its image keeps the whole-card policy.
+#[cfg(not(feature = "selftest"))]
+use lichen_fs::server::CoreRoles as Roles;
+#[cfg(feature = "selftest")]
+use lichen_fs::server::SystemOnly as Roles;
+
+type Srv = Server<'static, BlkMedium<'static, Wire, Tok>, Roles, FILES, HybridBackend<'static, Dev, FILES>>;
 static SERVER: Static<UnsafeCell<MaybeUninit<Srv>>> = Static(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// The mount token for one mount at a time: the server asks only while nothing is mounted (`Medium::attach`).
@@ -236,7 +243,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     // place, never on the 4 KB stack.
     let srv: &mut Srv = unsafe {
         let p = (*SERVER.0.get()).as_mut_ptr();
-        Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), SystemOnly);
+        Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), Roles::default());
         &mut *p
     };
     let mut buf = [0u8; MSG_MAX];
