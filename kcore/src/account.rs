@@ -5,6 +5,24 @@
 //! right while it is shorter than 2^32 cycles (107 s at 40 MHz). A process cannot run that long between two traps:
 //! the 1 ms tick ends every span.
 use crate::image::Slot;
+use lichen_abi::manifest::Origin;
+
+/// The CPU an SD app may burn without ever waiting before it is ended as a runaway (#708): 10 s of core 1 at 360 MHz.
+pub const RUNAWAY_CYCLES: u64 = 3_600_000_000;
+
+/// The runaway watchdog (#708) as a cycle budget: `Share` only orders a spinner behind the others; this ends it. For an SD
+/// app, the meter total at which it is over, `RUNAWAY_CYCLES` past `waited` (the total when it last **waited**; 0 at its
+/// start). The kernel sets it at the start and again each time the process blocks, so it counts the process's own
+/// cycles (time spent preempted costs nothing) since the last wait: a yield or a wait that returns at once is not a
+/// wait, so a polling loop cannot reset it, while an event loop that blocks in its wait never gets near it, however
+/// long it lives. None for the system's processes: they are flash images, and ending one (Home, a service) does more
+/// harm than a spin that `Share` already demotes. It takes no memory of its own (`Pcb::cycle_budget`).
+pub const fn runaway_budget(origin: Origin, waited: u64) -> Option<u64> {
+    match origin {
+        Origin::Sd => Some(waited.saturating_add(RUNAWAY_CYCLES)),
+        Origin::System => None,
+    }
+}
 
 /// CPU time of one process: cycles from the point the kernel resumed it to its next trap entry. The kernel's restore
 /// and mret path after the resume stamp counts as process time (the stamp is taken before it), and so does the service
@@ -63,6 +81,10 @@ impl Share {
     pub const UNLIMITED: Share = Share { permille: 1000, start: 0, used: 0, seen: 0 };
     pub const fn new(permille: u16) -> Share {
         Share { permille, start: 0, used: 0, seen: 0 }
+    }
+    /// A new share (#880: focus changed) over the same window: what was used stays used.
+    pub fn set_permille(&mut self, permille: u16) {
+        self.permille = permille;
     }
     /// Does the share need any bookkeeping? (A process without one is never charged or rolled.)
     pub const fn limited(&self) -> bool {
@@ -354,5 +376,43 @@ mod spin_repro {
         let mut sh = [Share::new(900), Share::new(100)];
         let t = run(&mut sh, 0, 4 * WINDOW, 0, 0);
         assert!(t[1] > 0 && t[0] > t[1] * 4, "{t:?}");
+    }
+
+    /// #708: an SD app that never waits is ended after `RUNAWAY_CYCLES` of CPU; waiting starts the count again.
+    #[test]
+    fn a_runaway_ends_and_a_waiting_app_never_does() {
+        use lichen_abi::manifest::Origin;
+        let budget = |waited| runaway_budget(Origin::Sd, waited);
+        // a spinner: any number of traps and yields, never a wait
+        assert!(!over_cycles(RUNAWAY_CYCLES, budget(0)));
+        assert!(over_cycles(RUNAWAY_CYCLES + 1, budget(0)));
+        // an event loop: it uses most of the allowance, waits, and starts again from there
+        let b = budget(RUNAWAY_CYCLES - 1);
+        assert!(!over_cycles(2 * RUNAWAY_CYCLES - 1, b));
+        assert!(over_cycles(2 * RUNAWAY_CYCLES, b));
+        // a long-lived app that waits now and then is never over, however much it has used in total
+        for round in 1..1000u64 {
+            let total = round * RUNAWAY_CYCLES;
+            assert!(!over_cycles(total + RUNAWAY_CYCLES, budget(total)));
+        }
+        // the system's own processes are trusted: no watchdog
+        assert_eq!(runaway_budget(Origin::System, 0), None);
+        assert_eq!(budget(u64::MAX), Some(u64::MAX), "no wrap");
+    }
+
+    /// #880: the share changes with focus and keeps what it has used in this window, so a focus flap is no way to a fresh
+    /// window.
+    #[test]
+    fn a_changed_share_keeps_its_window() {
+        let mut s = Share::new(1000);
+        s.set_permille(500);
+        s.charge(WINDOW / 1000 * 300, true);
+        assert!(!s.over());
+        s.set_permille(250);
+        assert!(s.over(), "what was used counts against the new share");
+        s.set_permille(1000);
+        assert!(!s.over() && !s.limited());
+        s.set_permille(250);
+        assert!(s.over(), "and is still there");
     }
 }

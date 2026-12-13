@@ -134,3 +134,14 @@ proptest! {
         }
     }
 }
+
+/// #880 slice 2: who has the focus decides each process's share; with no focus owner nobody is slowed.
+#[test]
+fn the_share_follows_the_focus() {
+    let sd = |pid, focus| permille_for(500, Origin::Sd, pid, focus);
+    assert_eq!(sd(7, Some(7)), 500, "focused");
+    assert_eq!(sd(7, Some(9)), BG_PERMILLE, "behind another");
+    assert_eq!(sd(7, None), 500, "no owner: nobody is in the background");
+    assert_eq!(permille_for(100, Origin::Sd, 7, Some(9)), 100, "never raised");
+    assert_eq!(permille_for(900, Origin::System, 7, Some(9)), 900, "a flash app keeps its grant");
+}
