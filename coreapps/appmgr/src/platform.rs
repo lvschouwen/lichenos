@@ -5,6 +5,7 @@ use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, 
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::Fs;
+use lichen_sdk::secret::Secret;
 use lichen_sdk::{Error, Os};
 
 /// How many apps the page shows.
@@ -88,11 +89,13 @@ pub trait Platform {
 /// The real platform over the SDK's fs client; a system app's fs policy covers `/apps`.
 pub struct SdkPlatform<O: Os> {
     fs: Option<Fs<O>>,
+    /// None where there is no secret service: no app can have kept anything there.
+    secrets: Option<Secret<O>>,
 }
 
 impl<O: Os> SdkPlatform<O> {
     pub fn connect(os: O) -> Self {
-        SdkPlatform { fs: Fs::connect(os).ok() }
+        SdkPlatform { fs: Fs::connect(os).ok(), secrets: Secret::connect(os).ok() }
     }
 }
 
@@ -141,12 +144,16 @@ impl<O: Os> Platform for SdkPlatform<O> {
         Ok(out)
     }
 
-    /// The tombstone first (the version floor stays, `apprec` module doc), then the ELF. A record that does not decode is
+    /// What the app kept in the secret service goes first (#772: a remove that then fails can be run again, one that
+    /// left secrets behind could not be noticed). Then the tombstone (the version floor stays, `apprec` module doc), then the ELF. A record that does not decode is
     /// refused (only the dev console's `pkg app forget` clears it); an app placed by hand only loses its ELF. The page
     /// cannot know whether another launcher runs the app: removing its file does not touch the process, which holds its
     /// image in memory. Data under `/data/<id>` is kept.
     fn remove(&mut self, id: &str) -> Result<(), Error> {
         let (mut buf, mut p) = ([0u8; MAX_LEN], [0u8; PATH_CAP]);
+        if let Some(s) = &mut self.secrets {
+            s.purge_app(id)?;
+        }
         if let Some(n) = self.record(id, &mut buf)? {
             let old = AppRecord::decode(&buf[..n]).map_err(|_| Error::INVAL)?;
             if old.phase != Phase::Removed {

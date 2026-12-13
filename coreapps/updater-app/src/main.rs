@@ -24,9 +24,10 @@ use lichen_updater::{SdkPlatform, Updater};
 const SPEC: Spec = Spec {
     name: "Updater",
     version: "0.1.0",
-    // UPDATE: the system service refuses UPDATER_INSTALL and UPDATER_ABORT without it; POWER: Restart now
-    caps: cap::UPDATE | cap::POWER,
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS]),
+    // UPDATE: the system service refuses UPDATER_INSTALL and UPDATER_ABORT without it; POWER: Restart now; APP_SECRETS:
+    // removing an app forgets what it kept (#772)
+    caps: cap::UPDATE | cap::POWER | cap::APP_SECRETS,
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS, id::SECRET]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,
