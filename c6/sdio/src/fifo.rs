@@ -48,8 +48,14 @@ impl<T: Copy, const N: usize> Fifo<T, N> {
         self.len = self.len.wrapping_sub(1);
         Some(v)
     }
+    /// Slot by slot: `*self = Self::new()` builds a whole queue on the stack first, and the net queue's is larger than
+    /// the SDIO thread's stack (#897).
     pub fn clear(&mut self) {
-        *self = Self::new();
+        for slot in &mut self.items {
+            *slot = None;
+        }
+        self.head = 0;
+        self.len = 0;
     }
 }
 
@@ -80,5 +86,18 @@ mod tests {
         let _ = f.push(1);
         f.clear();
         assert_eq!((f.len(), f.peek()), (0, None));
+    }
+
+    /// The SDIO thread has a 4 KiB stack and the net queues hold 1.5 KiB frames: `clear` must not build a queue there
+    /// (#897). Here the queue is 64 KiB and the thread has 48.
+    #[test]
+    fn clearing_a_large_queue_takes_no_stack_for_it() {
+        let mut f = std::boxed::Box::new(Fifo::<[u8; 16 * 1024], 4>::new());
+        let _ = f.push([1; 16 * 1024]);
+        let t = std::thread::Builder::new().stack_size(48 * 1024).spawn(move || {
+            f.clear();
+            f.len()
+        });
+        assert_eq!(t.unwrap().join().unwrap(), 0);
     }
 }
