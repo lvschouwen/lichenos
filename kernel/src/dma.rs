@@ -1,6 +1,6 @@
 //! The kernel's one DMA map (#622, review-622 A4): every DMA buffer the kernel hands an engine comes from
 //! `map().buf(..)`, checked against the kernel image and NOLOAD memory minus the U stub page, and against every range
-//! a process can be granted (the U stub page, both app slots, both PSRAM arenas). No kernel driver uses `buf` yet;
+//! a process can be granted (the U stub page, a check image's two app slots, both PSRAM arenas). No kernel driver uses `buf` yet;
 //! the first one goes through here.
 //!
 //! The display framebuffer (#684) is the one PSRAM range a DMA engine may read: `buf` still refuses it, `scanout`

@@ -7,11 +7,11 @@
  *           its trampoline (in the handoff page at 0x4FF00000, below) copies it here (#615). That download mode
  *           leaves 0x4FF00000..0x4FF10000 alone is what the #740 probe-low image checks on the badge; esptool's own
  *           rev1 stub keeps its text at 0x4FF10000.
- *  - NOLOAD from 0x4FF40000: the kernel's bss and stacks below 0x4FF60000, then the fixed L2MEM app slots up to the L2
- *           cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads the real size at boot and CHECKs
- *           it). Only the check images use the slots (build.rs defines __lichen_check for them); prod links nothing
- *           there since its apps run in PSRAM (#662b, #659), so the 128 KB stay free. Zeroed by the kernel itself,
- *           untouched while loading.
+ *  - NOLOAD from 0x4FF40000 up to the L2 cache carve (0x4FF80000 for the 256 KB reset-state cache; the kernel reads
+ *           the real size at boot and CHECKs it): the kernel's bss and stacks. Only a check image (build.rs defines
+ *           __lichen_check for it) has the fixed L2MEM app slots, from 0x4FF60000, and ends bss and stacks below them.
+ *           Every other image's apps run in PSRAM (#662b, #659) and its bss and stacks may run into that range (#852).
+ *           Zeroed by the kernel itself, untouched while loading.
  * .text.trap stays in the script so #612 does not have to edit it. */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
@@ -62,7 +62,8 @@ SECTIONS {
   /* Core 1 (#612 checkpoint 3): its own kernel, trap and fault stacks; _start1 and nested_trap pick them by mhartid. */
   .stack1 (NOLOAD) : ALIGN(16) { . += 8K; _stack1_top = .; . += 4K; _trap_stack1_top = .; . += 2K; _fault_stack1_top = .; _noload_end = .; } > NOLOAD
   /* U data page for the stubs (#612): the first data slot of the plan (0x4FF70000), 4 KB of it, check images only: in
-     prod the section is empty (#662b; tools/check_image.py --prod fails a prod image that has anything in the slots). */
+     prod the section is empty (#662b). An empty section at a fixed address inside prod's stacks or bss is harmless
+     (#852); tools/check_image.py --prod allows only the kernel's own NOLOAD sections there. */
   .udata 0x4FF70000 (NOLOAD) : { _udata = .; . += DEFINED(__lichen_check) ? 4K : 0; _eudata = .; } > NOLOAD
   /* The task vector's kernel-fault stack (trap.S task_kernel_trap): nested_trap's, which cannot run once the harness
      owns the hart (the bring-up vector is no longer installed then). */

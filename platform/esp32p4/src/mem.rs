@@ -3,8 +3,8 @@
 //! `docs/v3-memory-map.md` is the table and names the assert behind each row.
 //!
 //! L2MEM, low to high: the stage's handoff page, the loaded kernel (`LOAD_BASE..LOAD_LIMIT`), the ROM's data and
-//! stack, the kernel's NOLOAD memory (bss, stacks), the fixed L2MEM app slots (check image only, retired by #662b) and
-//! the L2 cache carve. The regions tile L2MEM without a gap or an overlap (asserted below). #740 moved the handoff
+//! stack, the kernel's NOLOAD memory (bss, stacks), the fixed L2MEM app slots and the L2 cache carve. Only a check image has
+//! app slots; in every other image the kernel's NOLOAD memory runs on through them to the carve (#852). The regions tile L2MEM without a gap or an overlap (asserted below). #740 moved the handoff
 //! page to the base of L2MEM and the load window down to just above it (the free 60 KB went to the kernel).
 
 /// Start of L2MEM.
@@ -23,7 +23,8 @@ pub const LOAD_LIMIT: usize = 0x4FF3_ABD0;
 /// NOLOAD memory starts here: nothing the ROM writes while loading reaches it. `LOAD_LIMIT..NOLOAD_BASE` is the ROM's
 /// data and stack (rev < 3), never written.
 pub const NOLOAD_BASE: usize = 0x4FF4_0000;
-/// The kernel's own NOLOAD memory (bss, both harts' stacks) ends here; the L2MEM app slots follow.
+/// A check image's kernel NOLOAD memory (bss, both harts' stacks) ends here, where its app slots begin. Every other
+/// image may run on to `NOLOAD_LIMIT` (#852), so nothing may be placed at a fixed address above this one there.
 pub const KERNEL_NOLOAD_LIMIT: usize = 0x4FF6_0000;
 /// The fixed L2MEM app slots (`lichen_kcore::slots`; check images only, #662b): text at 0x4FF60000, data at 0x4FF70000
 /// (the U data page). In every other image the kernel's bss and stacks may run into this range (#852).
@@ -63,7 +64,8 @@ const _: () =
 const _: () = assert!(PSRAM_DISPLAY_FB.1.is_multiple_of(crate::psram::map::PAGE_BYTES));
 const _: () = assert!(PSRAM_DISPLAY_FB.0 + PSRAM_DISPLAY_FB.1 <= crate::psram::map::EXCLUDED_START);
 
-/// The L2MEM regions in address order, `(start, end, name)`; consecutive and covering `L2MEM_BASE..L2MEM_END`.
+/// The L2MEM regions in address order, `(start, end, name)`; consecutive and covering `L2MEM_BASE..L2MEM_END`. These
+/// are a check image's: elsewhere "slots" is more kernel NOLOAD memory (#852).
 pub const L2MEM_REGIONS: [(usize, usize, &str); 6] = [
     (HANDOFF_BASE, LOAD_BASE, "handoff"),
     (LOAD_BASE, LOAD_LIMIT, "load"),

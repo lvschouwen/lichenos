@@ -99,7 +99,7 @@ impl KernelBuf {
 }
 
 /// The one table every kernel DMA buffer is checked against (review-622 A4): DMA may use the kernel image and its
-/// NOLOAD memory except the U stub page; it may never touch the U stub page, any app slot or the PSRAM arena.
+/// NOLOAD memory except the U stub page; it may never touch the U stub page, any app slot (check images only, #852) or the PSRAM arena.
 ///
 /// One exception (#684, #632): the two display framebuffers, fixed regions of kernel PSRAM inside the arena span. `buf`
 /// still refuses them like any PSRAM; only `display`, given the once-per-boot `DisplayFb` capability, returns them, as
@@ -117,7 +117,7 @@ pub struct DmaMap {
 
 impl DmaMap {
     /// `image` = the kernel's loaded image through its NOLOAD end, `utext` = the U stub page inside it, `slots` =
-    /// every app slot (text and data), `arena` = the PSRAM memory processes are granted (the whole cached window: the
+    /// every app slot (text and data; empty in an image without them, #852), `arena` = the PSRAM memory processes are granted (the whole cached window: the
     /// deny `buf` uses). `exec` and `data` = the two PSRAM arenas exactly, `fb` = the two display framebuffers (#684,
     /// #632): inside `arena`, apart, touching none of `utext`, `slots`, `exec`, `data` (a const panic otherwise).
     pub const fn new(

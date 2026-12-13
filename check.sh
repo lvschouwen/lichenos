@@ -735,7 +735,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-c6-link-bench kernel-kcold-bench kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app; do
   limit=()
   # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
-  # Prod images link nothing into the L2MEM app slots (#662b): --prod fails one that does.
+  # Prod images have no app slots (#662b): --prod fails one that links anything there but its own bss and stacks (#852).
   if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
     [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
     [ $k = kernel-sys-dev ] || [ $k = kernel-sys-dev-prod ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ] || [ $k = kernel-sys-fs-bench ] || [[ $k == kernel-sd-* ]] || [ $k = kernel-rng-dump ] || [ $k = kernel-wifi-bench ] || [ $k = kernel-ext-app ]; then limit=(--prod); fi

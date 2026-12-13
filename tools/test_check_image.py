@@ -422,6 +422,14 @@ class ProdProfileTests(unittest.TestCase):
         self.assertTrue(ci.check_map_bytes(e, prod=False), "a check image keeps its bss and stacks below the slots")
         self.assertTrue(any(".stack" in x for x in ci.check_map_bytes(e)), "the default is the strict rule")
 
+    def test_prod_stacks_may_span_the_empty_u_data_page(self):
+        # review-852-noload L2: the empty .udata keeps its fixed address, inside a stack that has grown past it
+        secs = [(b".text", False, 0x4FF01000, 0x1000), (b".bss", True, 0x4FF40000, 0x2F000),
+                (b".stack1", True, 0x4FF6F000, 0x3800), (b".udata", True, 0x4FF70000, 0)]
+        e = mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF72800, **self.EMPTY_PAGE})
+        self.assertEqual(ci.check_map_bytes(e, prod=True), [])
+        self.assertEqual(ci.check_prod_bytes(e), [])
+
     def test_prod_bss_stops_at_the_l2_cache_carve(self):
         secs = [(b".text", False, 0x4FF01000, 0x1000), (b".bss", True, 0x4FF40000, 0x40001)]
         e = mapped_elf(sections=secs, syms={b"_noload_end": 0x4FF80001, **self.EMPTY_PAGE})
