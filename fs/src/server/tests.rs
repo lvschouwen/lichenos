@@ -656,6 +656,77 @@ fn op_16_is_reserved_and_answers_enotsup() {
     }
 }
 
+#[test]
+fn the_updater_may_remove_an_app_and_change_nothing_else_under_apps() {
+    use lichen_abi::manifest::cap;
+    let mut s = rooted(
+        &["/sd/apps", "/sd/apps/x", "/sd/apps/y", "/sd/data", "/sd/data/x"],
+        &[
+            ("/sd/apps/x/app.rec", b"installed"),
+            ("/sd/apps/x/app.elf", b"elf-x"),
+            ("/sd/apps/x/app.pkg", b"pkg-x"),
+            ("/sd/apps/y/app.elf", b"elf-y"),
+            ("/sd/data/x/secret", b"private"),
+        ],
+    );
+    let up = role(4, 0, cap::UPDATE | cap::POWER);
+    let rw = open::WRITE | open::CREATE | open::TRUNC;
+
+    // the list and a record
+    assert!(matches!(call(&mut s, &up, Request::Open { path: "/sd/apps", flags: open::DIR }), Ok(Out::Opened(_))));
+    assert_eq!(call(&mut s, &up, Request::Stat { path: "/sd/apps/x/app.elf" }), Ok(Out::Stat(FileKind::File, 5)));
+    let f = opened(call(&mut s, &up, Request::Open { path: "/sd/apps/x/app.rec", flags: open::READ }));
+    assert_eq!(call(&mut s, &up, Request::Read { file: f, len: 32 }), Ok(Out::Data(b"installed".to_vec())));
+    assert_eq!(call(&mut s, &up, Request::Close { file: f }), Ok(Out::Done));
+
+    // `lichen_sdk::apps::remove`: the room, the tombstone by `save_atomic` (temp, sync, rename, sync), then the ELF
+    assert!(!matches!(call(&mut s, &up, Request::StatFs { path: "/sd/apps/x/app.rec" }), Err(err::EACCES)));
+    write_file(&mut s, &up, "/sd/apps/x/app.rec.tmp", b"tombstone");
+    assert_eq!(call(&mut s, &up, Request::Sync), Ok(Out::Done));
+    let mv = |from, to| Request::Rename { from, to };
+    assert_eq!(call(&mut s, &up, mv("/sd/apps/x/app.rec.tmp", "/sd/apps/x/app.rec")), Ok(Out::Done));
+    assert_eq!(call(&mut s, &up, Request::Sync), Ok(Out::Done));
+    assert_eq!(call(&mut s, &up, Request::Remove { path: "/sd/apps/x/app.elf" }), Ok(Out::Done));
+    assert_eq!(call(&mut s, &up, Request::Remove { path: "/sd/apps/x/app.pkg" }), Ok(Out::Done));
+    // the apps page writes the tombstone in place
+    write_file(&mut s, &up, "/sd/apps/x/app.rec", b"tombstone");
+
+    // nothing else: no new ELF or package, no other file or directory, no record or directory removed, no data
+    for p in [
+        "/sd/apps/x/app.elf",
+        "/sd/apps/x/app.pkg",
+        "/sd/apps/x/assets",
+        "/sd/apps/x/other",
+        "/sd/apps/app.rec",
+        "/sd/apps/x/sub/app.rec",
+        "/sd/apps/x/APP.REC",
+        "/sd/data/x/secret",
+    ] {
+        assert_eq!(call(&mut s, &up, Request::Open { path: p, flags: rw }), Err(err::EACCES), "{p}");
+    }
+    assert_eq!(call(&mut s, &up, Request::MkDir { path: "/sd/apps/z" }), Err(err::EACCES));
+    for p in ["/sd/apps/x/app.rec", "/sd/apps/x", "/sd/apps/y", "/sd/data/x/secret"] {
+        assert_eq!(call(&mut s, &up, Request::Remove { path: p }), Err(err::EACCES), "{p}");
+    }
+    for (from, to) in [
+        ("/sd/apps/x/app.rec.tmp", "/sd/apps/y/app.rec"),
+        ("/sd/apps/x/app.rec", "/sd/apps/x/app.rec.tmp"),
+        ("/sd/apps/y/app.elf", "/sd/apps/x/app.elf"),
+        ("/sd/apps/x/app.rec.tmp", "/sd/apps/x/app.elf"),
+        ("/sd/apps/y", "/sd/apps/z"),
+    ] {
+        assert_eq!(call(&mut s, &up, mv(from, to)), Err(err::EACCES), "{from} -> {to}");
+    }
+    for p in ["/sd/data/x/secret", "/sd/data", "/sd", "/sd/apps/../data/x/secret"] {
+        let r = call(&mut s, &up, Request::Stat { path: p });
+        assert!(matches!(r, Err(err::EACCES | err::EINVAL)), "{p}: {r:?}");
+    }
+    assert_eq!(call(&mut s, &up, Request::Check { deep: false }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &up, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+    // the other app is as it was
+    assert_eq!(call(&mut s, &up, Request::Stat { path: "/sd/apps/y/app.elf" }), Ok(Out::Stat(FileKind::File, 5)));
+}
+
 /// #891: the app-side clients name installed apps by the paths this server maps (`/sd/apps/...`), and their grant (a
 /// system peer, `id::FS`) reads and removes there. Their own tests use mocks, which once accepted `/apps/...`.
 mod clients {
@@ -670,13 +741,13 @@ mod clients {
     use lichen_sdk::mock::{Answer, MockOs};
     use lichen_sdk::Error;
 
-    /// The SDK's mock kernel with the real server behind `id::FS`, as a core app's system connection.
-    fn serve(os: &MockOs) {
-        let mut s = svc();
+    /// The SDK's mock kernel with the real server behind `id::FS`: `peer` is the process the kernel attests.
+    fn serve<P: Policy + 'static>(os: &MockOs, server: &Rc<RefCell<Svc<P>>>, peer: Peer) {
+        let server = server.clone();
         os.serve(id::FS, move |_, bytes| {
             let mut buf = [0u8; MSG_MAX];
             buf[..bytes.len()].copy_from_slice(bytes);
-            let len = s.serve(&conn(7, 1), &mut buf, bytes.len());
+            let len = server.borrow_mut().serve(&peer, &mut buf, bytes.len());
             Answer::from(buf[..len].to_vec())
         });
     }
@@ -702,23 +773,34 @@ mod clients {
         b[..n].to_vec()
     }
 
-    /// What the kernel's install leaves on the volume (`/apps/<id>/`), written through the service's own names.
-    fn install(os: &MockOs) {
-        let mut fs = Fs::connect(os).unwrap();
+    /// What the kernel's install leaves on the volume (`/apps/<id>/`), written by a whole-card peer before the roles
+    /// take over; the server the core apps then see, under `CoreRoles`.
+    fn installed() -> Rc<RefCell<Svc<CoreRoles>>> {
+        let (os, seed) = (MockOs::new(), Rc::new(RefCell::new(svc())));
+        serve(&os, &seed, conn(7, 1));
+        let mut fs = Fs::connect(&os).unwrap();
         for dir in ["/sd/apps", "/sd/apps/tetris", "/sd/apps/hand"] {
             fs.mkdir(dir).unwrap();
         }
         fs.write_file("/sd/apps/tetris/app.elf", &[0; 10]).unwrap();
         fs.write_file("/sd/apps/tetris/app.rec", &record()).unwrap();
         fs.write_file("/sd/apps/hand/app.elf", &[0; 10]).unwrap();
+        fs.sync().unwrap();
+        let (disk, state) = {
+            let mut s = seed.borrow_mut();
+            (s.medium().disk.clone(), s.medium().state)
+        };
+        Rc::new(RefCell::new(Server::new(Ram { disk, state, attaches: 0, failures: 0 }, CoreRoles)))
     }
 
     #[test]
-    fn the_sdk_home_and_the_apps_page_see_installed_apps_and_remove_them() {
-        let os = MockOs::new();
-        serve(&os);
-        install(&os);
-        let mut fs = Fs::connect(&os).unwrap();
+    fn the_sdk_home_and_the_apps_page_see_installed_apps_and_remove_them_under_their_roles() {
+        use lichen_abi::manifest::cap;
+        let server = installed();
+        let (home_os, up_os) = (MockOs::new(), MockOs::new());
+        serve(&home_os, &server, role(1, 0, cap::SHELL | cap::SPAWN));
+        serve(&up_os, &server, role(4, 1, cap::UPDATE | cap::POWER));
+        let mut fs = Fs::connect(&home_os).unwrap();
         // the bug: a volume path is nothing to an app
         assert_eq!(fs.stat("/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
 
@@ -728,22 +810,40 @@ mod clients {
         got.sort_by_key(|g| g.0);
         assert_eq!(got, [("hand", Health::Unregistered), ("tetris", Health::Ready)]);
 
-        let mut home = lichen_home::platform::SdkPlatform::connect(&os);
+        let mut home = lichen_home::platform::SdkPlatform::connect(&home_os);
         let mut list = lichen_home::apps::AppList::new();
         home.list_apps(&mut list);
         let names: Vec<&str> = (0..list.len()).filter_map(|i| list.get(i)).collect();
         assert!(names.contains(&"tetris") && names.contains(&"hand"), "{names:?}");
+        // Home only reads
+        assert!(apps::remove(&mut fs, "hand", false).is_err());
 
-        let mut page = lichen_appmgr::SdkPlatform::connect(&os);
+        let mut page = lichen_appmgr::SdkPlatform::connect(&up_os);
         assert_eq!(page.list().unwrap().len(), 2);
         page.remove("tetris").unwrap();
-        assert_eq!(apps::info(&mut fs, "tetris").unwrap().health, Health::Removed);
-        assert_eq!(fs.stat("/sd/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
-        // the SDK's own remove (its temporary file and rename) over the same grant
-        apps::remove(&mut fs, "hand", false).unwrap();
-        assert_eq!(apps::info(&mut fs, "hand").map(|_| ()), Err(Error::NOENT));
+        let mut up_fs = Fs::connect(&up_os).unwrap();
+        assert_eq!(apps::info(&mut up_fs, "tetris").unwrap().health, Health::Removed);
+        assert_eq!(up_fs.stat("/sd/apps/tetris/app.elf").map(|_| ()), Err(Error::NOENT));
+        // the SDK's own remove (its temporary file and rename) under the same role
+        apps::remove(&mut up_fs, "hand", false).unwrap();
+        assert_eq!(apps::info(&mut up_fs, "hand").map(|_| ()), Err(Error::NOENT));
         assert_eq!(page.list().unwrap().len(), 0);
     }
+}
+
+/// A `CoreRoles` server over a card that holds `dirs` and `files`, put there by a whole-card system peer.
+fn rooted(dirs: &[&str], files: &[(&str, &[u8])]) -> Svc<CoreRoles> {
+    let mut seed: Svc<Sys> = svc();
+    let owner = conn(9, 0);
+    for d in dirs {
+        assert_eq!(call(&mut seed, &owner, Request::MkDir { path: d }), Ok(Out::Done), "{d}");
+    }
+    for (p, data) in files {
+        write_file(&mut seed, &owner, p, data);
+    }
+    assert_eq!(call(&mut seed, &owner, Request::Sync), Ok(Out::Done));
+    let (disk, state) = (seed.medium().disk.clone(), seed.medium().state);
+    Server::new(Ram { disk, state, attaches: 0, failures: 0 }, CoreRoles)
 }
 
 /// A system process as the kernel attests it, with the caps its manifest was granted.
@@ -754,16 +854,10 @@ fn role(pid: u32, n: u8, caps: u32) -> Peer {
 #[test]
 fn a_core_app_sees_only_what_its_role_needs() {
     use lichen_abi::manifest::cap;
-    let mut seed: Svc<Sys> = svc();
-    let owner = conn(9, 0);
-    for d in ["/sd/apps", "/sd/apps/x", "/sd/data", "/sd/data/x"] {
-        assert_eq!(call(&mut seed, &owner, Request::MkDir { path: d }), Ok(Out::Done), "{d}");
-    }
-    write_file(&mut seed, &owner, "/sd/apps/x/app.rec", b"record");
-    write_file(&mut seed, &owner, "/sd/data/x/secret", b"private");
-    assert_eq!(call(&mut seed, &owner, Request::Sync), Ok(Out::Done));
-    let (disk, state) = (seed.medium().disk.clone(), seed.medium().state);
-    let mut s: Svc<CoreRoles> = Server::new(Ram { disk, state, attaches: 0, failures: 0 }, CoreRoles);
+    let mut s = rooted(
+        &["/sd/apps", "/sd/apps/x", "/sd/data", "/sd/data/x"],
+        &[("/sd/apps/x/app.rec", b"record"), ("/sd/data/x/secret", b"private")],
+    );
 
     // Home, the launcher (SHELL and SPAWN): reads the installed apps, writes none of them, sees no app's data
     let home = role(1, 0, cap::SHELL | cap::SPAWN);

@@ -33,6 +33,7 @@ use crate::{
 };
 pub use crate::{MountToken, Rights};
 use app::App;
+use lichen_abi::apprec;
 use lichen_abi::err;
 use lichen_abi::manifest::cap;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
@@ -140,6 +141,11 @@ impl VolumeState {
 /// What a connection may do on the card: a prefix of the volume (`/` = all of it) and rights, or None.
 pub trait Policy {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)>;
+    /// Whether `p`, which holds a scope with write rights, may make this change inside it. A policy that does not
+    /// narrow by name allows everything the scope does.
+    fn allows(&self, _p: &Peer, _change: Change<'_>) -> bool {
+        true
+    }
 }
 
 /// The whole card, read and write, for a kernel-attested system peer; nothing for anyone else, until #634 inc2 gives an
@@ -153,15 +159,63 @@ impl Policy for SystemOnly {
 }
 
 /// What a system process may do over the wire (#838): the role its manifest was granted (the kernel attests both the
-/// origin and the caps), never more than it needs. The launcher (`SHELL` or `SPAWN`: Home) reads the installed apps;
-/// every other system process has no path at all (Status only asks about the card). Nobody writes `/apps`, reads
-/// another app's data or destroys the card over IPC: installs, format and check are the kernel's jobs. A compromised
-/// core app can therefore not rewrite an app's record and image together to lower its version floor.
+/// origin and the caps), never more than it needs.
+/// - The updater (`UPDATE`, the installed-apps page): reads `/apps`, and changes only what removing an app takes
+///   (`removal_allows`): the record (tombstone) and its temporary file, and the image or package. It cannot create an
+///   image or package, nor remove a record or a directory.
+/// - The launcher (`SHELL` or `SPAWN`: Home): reads `/apps`.
+/// - Every other system process: no path at all (Status only asks about the card).
+///
+/// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs, format and check are
+/// the kernel's jobs. So a core app cannot put an image beside a record that lowers its version floor. The service does
+/// not parse records: the updater could still write a wrong one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoreRoles;
 impl Policy for CoreRoles {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)> {
-        (p.system && p.caps & (cap::SPAWN | cap::SHELL) != 0).then_some(("/apps", Rights::READ))
+        let rights = match p.caps {
+            _ if !p.system => return None,
+            c if c & cap::UPDATE != 0 => Rights::READ_WRITE,
+            c if c & (cap::SPAWN | cap::SHELL) != 0 => Rights::READ,
+            _ => return None,
+        };
+        Some(("/apps", rights))
+    }
+
+    fn allows(&self, p: &Peer, change: Change<'_>) -> bool {
+        p.caps & cap::UPDATE == 0 || removal_allows(change)
+    }
+}
+
+/// A change to the volume a request asks for, by volume path.
+#[derive(Clone, Copy, Debug)]
+pub enum Change<'a> {
+    /// Open with any of the write flags.
+    Write(&'a str),
+    Remove(&'a str),
+    Rename(&'a str, &'a str),
+    MkDir,
+}
+
+/// The id and file of `/apps/<id>/<file>`; None for anything deeper, shallower or elsewhere.
+fn app_file(path: &str) -> Option<(&str, &str)> {
+    let (id, file) = path.strip_prefix("/apps/")?.split_once('/')?;
+    (!matches!(id, "" | "." | "..") && !file.contains('/')).then_some((id, file))
+}
+
+/// The changes `apps::remove` (tombstone by `save_atomic` or written in place, then the image and package) makes.
+fn removal_allows(change: Change<'_>) -> bool {
+    use apprec::{ELF_FILE, REC_FILE};
+    const REC_TMP: &str = "app.rec.tmp";
+    const PKG_FILE: &str = "app.pkg";
+    match change {
+        Change::Write(p) => matches!(app_file(p), Some((_, f)) if f == REC_FILE || f == REC_TMP),
+        Change::Remove(p) => matches!(app_file(p), Some((_, f)) if f == ELF_FILE || f == PKG_FILE || f == REC_TMP),
+        Change::Rename(from, to) => matches!(
+            (app_file(from), app_file(to)),
+            (Some((a, f)), Some((b, t))) if a == b && f == REC_TMP && t == REC_FILE
+        ),
+        Change::MkDir => false,
     }
 }
 
@@ -454,11 +508,35 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
             self.drop_mount();
         }
+        self.vet(c, &req)?;
         let i = self.cap(c)?;
         let faults = self.medium.faults();
         let r = self.op(i, req, scratch);
         self.note(r.as_ref().err().copied(), faults);
         r.map_err(Fail::errno)
+    }
+
+    /// A policy peer's changes by name (`Policy::allows`), before anything touches the volume. An app has no policy
+    /// scope: its two capabilities bound it.
+    fn vet(&self, c: &Peer, req: &Request<'_>) -> Result<(), isize> {
+        if self.policy.scope(c).is_none() {
+            return Ok(());
+        }
+        let vol = |p| volume_path(p).map_err(Fail::errno);
+        let change = match *req {
+            Request::Open { path, flags } if flags & (open::WRITE | open::CREATE | open::TRUNC | open::APPEND) != 0 => {
+                Change::Write(vol(path)?)
+            }
+            Request::Remove { path } => Change::Remove(vol(path)?),
+            Request::Rename { from, to } => Change::Rename(vol(from)?, vol(to)?),
+            Request::MkDir { .. } => Change::MkDir,
+            _ => return Ok(()),
+        };
+        if self.policy.allows(c, change) {
+            Ok(())
+        } else {
+            Err(err::EACCES)
+        }
     }
 
     /// Book a request's outcome (`faults`: the medium's count before it): `IO_STREAK` device faults in a row drop the
