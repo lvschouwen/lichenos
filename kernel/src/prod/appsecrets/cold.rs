@@ -35,10 +35,12 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
                 *w = who;
             }
         }
+        #[cfg(feature = "sys-dev")]
         Cmd::Installed { app, publisher, sha, wanted, ok } => {
             let done = with_vault(|v| if *wanted { v.pin(app, *publisher, sha) } else { v.unpin(app) });
             **ok = done.is_ok();
         }
+        #[cfg(feature = "sys-dev")]
         Cmd::Removed { app } => {
             if let Some(s) = session() {
                 s.purge_where(|o| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER);

@@ -158,3 +158,34 @@ fn the_wire_and_the_store_agree_on_their_limits() {
     ask(&mut f, &mut s, &a, r).unwrap();
     assert_eq!(ask(&mut f, &mut s, &a, GET), Ok((0, full.to_vec())));
 }
+
+/// A persisted store that holds an old value and cannot remove it (the write budget is spent).
+struct Stuck;
+
+impl Persisted for Stuck {
+    fn get(&mut self, _: &AppId, _: &str, out: &mut [u8]) -> Result<Option<usize>, Errno> {
+        out[..3].copy_from_slice(b"old");
+        Ok(Some(3))
+    }
+    fn put(&mut self, _: &AppId, _: &str, _: &[u8]) -> Result<(), Errno> {
+        Err(err::EAGAIN)
+    }
+    fn delete(&mut self, _: &AppId, _: &str) -> Result<bool, Errno> {
+        Err(err::EAGAIN)
+    }
+    fn count_of(&mut self, _: &AppId) -> Result<usize, Errno> {
+        Ok(1)
+    }
+    fn purge(&mut self, _: &str) -> Result<usize, Errno> {
+        Err(err::EIO)
+    }
+}
+
+#[test]
+fn a_newer_session_value_wins_over_a_persisted_one_that_could_not_be_removed() {
+    let (mut s, a) = (Store::new(), app("a", 1));
+    let mut out = [0u8; secret::VALUE_MAX];
+    let r = handle(&mut s, Some(&mut Stuck), &a, put("k", b"new", Session), &mut out);
+    assert_eq!(r.map(|_| ()), Err(err::EAGAIN));
+    assert_eq!(handle(&mut s, Some(&mut Stuck), &a, GET, &mut out), Ok(Reply::Value { data: b"new" }));
+}

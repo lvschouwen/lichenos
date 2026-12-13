@@ -81,13 +81,19 @@ pub fn handle<'o, P: Persisted>(
             Ok(Reply::Stored)
         }
         Request::Get { key } => {
-            if let Some(p) = persisted {
-                if let Some(n) = p.get(id, key, out)? {
-                    return Ok(Reply::Value { data: &out[..n] });
+            // the session first: it is the newer one when a persisted copy could not be removed
+            match store.get(id, caps, key, out) {
+                Ok(n) => Ok(Reply::Value { data: &out[..n] }),
+                Err(StoreError::NotFound) => {
+                    let n = match persisted {
+                        Some(p) => p.get(id, key, out)?,
+                        None => None,
+                    };
+                    let n = n.ok_or(err::ENOENT)?;
+                    Ok(Reply::Value { data: &out[..n] })
                 }
+                Err(e) => Err(errno(e)),
             }
-            let n = store.get(id, caps, key, out).map_err(errno)?;
-            Ok(Reply::Value { data: &out[..n] })
         }
         Request::Delete { key } => {
             let gone = match persisted {
