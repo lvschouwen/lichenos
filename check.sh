@@ -137,19 +137,15 @@ step "release build: esp32p4 kcold-bench (#793: prod plus the KCOLD boot install
 ./build.sh esp32p4 kcold-bench
 step "system image: esp32p4 sys-home (#805: Home linked for core app place 0; sysbundle.py accepts it as a core app in that place)"
 ./build.sh esp32p4 sys-home
-step "release build: esp32p4 sys-bench (the #782 slot image: the kernel plus the echo-svc and rogue-svc stand-ins in the bundle)"
-./build.sh esp32p4 sys-bench
-./build.sh esp32p4 sys-bench-echo # echo-svc alone: the #791 GOOD row
-step "system image: esp32p4 net-svc-elf (#770: the net service linked at system place 7, the 128 KiB text place; the kernel does not serve its frame link yet)"
-./build.sh esp32p4 net-svc-elf
+step "release build: esp32p4 service profiles (tools/service-profiles.txt: sys-bench and sys-bench-echo with the #782 stand-ins, net-svc-elf #770, sys-fs-bench #630, sd-image #840; bench only)"
+while read -r profile _; do
+  case $profile in '' | '#'*) continue ;; esac
+  ./build.sh esp32p4 "$profile" </dev/null
+done <tools/service-profiles.txt
 step "system image: esp32p4 ext-app (#627: an app built outside the workspace, from a temp dir, as core app 0 in a slot image)"
 ./build.sh esp32p4 ext-app
-step "release build: esp32p4 sys-fs-bench (#630: fs-svc with its bench self-test alone in a prod-kernel slot image)"
-./build.sh esp32p4 sys-fs-bench
 step "release build: esp32p4 sd-absent, sd-init, sd-read (#831: the prod bundle and kernel with the card driver faking a missing or unresponsive card; bench only)"
 for m in absent init read; do ./build.sh esp32p4 sd-$m; done
-step "release build: esp32p4 sd-image (#840: the prod kernel with the card replaced by a RAM disk and fs-svc provisioning it; bench only)"
-./build.sh esp32p4 sd-image
 step "release build: esp32p4 rng-dump (#773: the prod bundle and kernel printing raw noise-source words for the bench; bench only)"
 ./build.sh esp32p4 rng-dump
 step "release build: esp32p4 wifi-bench (#770: the prod bundle and kernel sending the gate's dummy network as JOIN; bench only)"
@@ -169,40 +165,7 @@ step "perf lab (#648): perflab + probe-perf, own gate"
 ./probe-perf/check.sh
 
 step "clippy -D warnings"
-CL=(cargo clippy --locked -q --target-dir target/clippy)
-"${CL[@]}" -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-ui -p lichen-link -p lichen-fs -p lichen-rng -p meshcore-proto --all-targets --target $HOST -- -D warnings
-"${CL[@]}" -p lichen-link --target $TARGET -- -D warnings # no_std proof (#721)
-"${CL[@]}" -p lichen-fs --target $TARGET -- -D warnings # no_std proof for the FAT service (#630)
-"${CL[@]}" -p lichen-gfx --target $TARGET -- -D warnings
-"${CL[@]}" -p lichen-ui --target $TARGET -- -D warnings # no_std proof (#652)
-"${CL[@]}" -p meshcore-proto --target $TARGET -- -D warnings # no_std proof (#878)
-"${CL[@]}" -p lichen-platform-esp32p4 --target $TARGET -- -D warnings
-"${CL[@]}" -p lichen-platform-esp32p4 --all-targets --target $HOST -- -D warnings
-"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $TARGET -- -D warnings
-"${CL[@]}" -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --all-targets --target $HOST -- -D warnings
-"${CL[@]}" -p lichen-probe-psram --target $TARGET -- -D warnings
-LICHEN_PROBE_LOW_MODE=load "${CL[@]}" -p lichen-probe-low --target $TARGET -- -D warnings
-for app in heartbeat attacker; do
-  LICHEN_APP_LD=$PWD/target/lichen/qemu-virt/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
-done
-for app in worker rogue; do
-  LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
-done
-LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-fs-svc.ld "${CL[@]}" -p fs-svc --features benchfmt --target $TARGET -- -D warnings # #840 bench provisioning
-for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc net-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service, the #773 rng service and the #770 net service, linked in the system window
-  LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld "${CL[@]}" -p $app --target $TARGET -- -D warnings
-done
-LICHEN_APP_HEARTBEAT=$PWD/target/lichen/qemu-virt/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/target/lichen/qemu-virt/attacker.bin \
-  LICHEN_APP_ATTACKER2=$PWD/target/lichen/qemu-virt/attacker2.bin \
-  "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt -- -D warnings
-# Every esp32p4 profile (#659): prod, prod + perf, check (both halves; + perf), the two bench halves, the probe.
-for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,perf esp32p4,check-b,perf esp32p4,check-c,perf \
-  esp32p4,check-a,perf,probe-622 esp32p4,health-bench esp32p4,c6-dev esp32p4,compositor-bench esp32p4,sys-dev esp32p4,kcold,blk,sys-dev esp32p4,kcold,blk,sys-dev,c6-mgr esp32p4,svc-kill esp32p4,c6-link-bench esp32p4,kcold esp32p4,kcold,blk esp32p4,kcold,blk,c6-mgr esp32p4,kcold,blk,sd-image \
-  esp32p4,crash-test,kcold esp32p4,crash-test-late,kcold esp32p4,display-bench,kcold esp32p4,gfx-bench,kcold \
-  esp32p4,gfx-bench-l2-64,kcold; do
-  "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features $f -- -D warnings
-done
-LICHEN_WIFI_FILE=$WIFI_DUMMY "${CL[@]}" -p lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,wifi-bench -- -D warnings
+tools/gate_clippy.sh # #894: the invocations, shared with --affected
 
 step "bench-experiments stays out of the kernel"
 tree=$(for f in esp32p4 esp32p4,check,perf; do cargo tree --locked -p lichen-kernel --no-default-features --features $f -e features; done)

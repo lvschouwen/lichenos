@@ -19,10 +19,17 @@ WORKSPACES = [".", "boot", "c6", "sdk", "coreapps", "bench"]
 HOST = "x86_64-unknown-linux-gnu"
 TARGET = "riscv32imac-unknown-none-elf"
 # The crates the full gate tests on the host (check.sh, "host tests") and lints with --all-targets on the host.
-HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-fs", "lichen-platform-esp32p4"]
+HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-fs", "lichen-rng", "meshcore-proto", "lichen-platform-esp32p4"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
-IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc"}
-INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
+INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+
+
+def service_profiles(path=os.path.join(ROOT, "tools", "service-profiles.txt")):
+    """[(profile, {services})] of the build profiles that link system services their own way; check.sh builds them all."""
+    with open(path) as f:
+        rows = [line.split() for line in f if line.strip() and not line.startswith("#")]
+    return [(r[0], set(r[1:])) for r in rows]
 
 
 def run(cmd, cwd=ROOT):
@@ -95,11 +102,15 @@ def plan(files, pkgs):
     if host:
         pa = [a for c in host for a in ("-p", c)]
         cmds.append(["cargo", "test", "--locked", "-q", *pa, "--target", HOST])
-        cmds.append(["cargo", "clippy", "--locked", "-q", "--target-dir", "target/clippy", *pa, "--all-targets", "--target", HOST, "--", "-D", "warnings"])
     if affected & IMAGE_CRATES:
         cmds.append(["./build.sh", "qemu-virt"])
         cmds.append(["./build.sh", "esp32p4"])
-        notes.append("images: prod and check profiles only; the bench/probe profiles, the stays-out guards, image/stack checks and the QEMU harness are the full gate's")
+        cmds += [["./build.sh", "esp32p4", profile] for profile, services in service_profiles() if services & affected]
+        notes.append("images: prod, check and changed services' profiles only; the other bench/probe profiles, the stays-out guards, image/stack checks and the QEMU harness are the full gate's")
+    # after the builds: the app and service lines lint against the linker scripts the builds write
+    root = [n for n in sorted(affected) if by_name[n]["ws"] == "."]
+    if root:
+        cmds.append(["tools/gate_clippy.sh", *root])
     for ws in WORKSPACES[1:]:
         if any(by_name[n]["ws"] == ws for n in affected):
             cmds.append([f"./{ws}/check.sh"])

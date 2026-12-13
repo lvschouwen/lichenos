@@ -1,0 +1,8 @@
+# The esp32p4 build profiles that link a system service their own way (other features, or another bundle than prod's),
+# and the services they link (#894): profile, then crates. check.sh builds every profile; `check.sh --affected` builds
+# those of a changed service. tools/test_check_affected.py holds this to build.sh's `slink` lines.
+sys-bench echo-svc rogue-svc gfx-svc
+sys-bench-echo echo-svc
+net-svc-elf net-svc
+sys-fs-bench fs-svc
+sd-image fs-svc
