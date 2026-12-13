@@ -12,6 +12,8 @@
 //! - **Writes.** A change is written whole to the other sector (kept slots copied as they are, the changed one sealed anew),
 //!   header last, read back, and only then is the old sector erased: a cut leaves the old or the new content, and a deleted or
 //!   replaced secret leaves no earlier copy.
+//! - **Nonces.** The next counter is one past the highest the flash shows: header, slots and marks. A rewrite records that
+//!   highest in the new header, and first marks it in the sector it keeps when only the sector it erases shows it.
 //! - **Threat.** As the Wi-Fi store: a copied SD card holds none of it; a flash dump holds the key and the entries.
 use crate::c6rom::crc32;
 use crate::secrets::{AppId, KEY_MAX, NAME_MAX, PER_APP_MAX, VALUE_MAX};
@@ -32,6 +34,10 @@ const HEADER: usize = 16;
 const SECTOR: u32 = crate::settings::SECTOR;
 const MAGIC: u32 = u32::from_le_bytes(*b"LSEC");
 const USED: u8 = 0xA5;
+/// The sector's tail after the slots: counter marks (`counter, !counter`), written before an erase would drop the only
+/// trace of a counter a cut write used.
+const MARKS: u32 = (HEADER + SLOTS * SLOT) as u32;
+const MARK: u32 = 8;
 /// Nonce domains: the secrets and the app pins are two stores under one key, each with its own counter.
 pub const SECRETS_DOMAIN: [u8; 4] = *b"SEC1";
 pub const PINS_DOMAIN: [u8; 4] = *b"PIN1";
@@ -259,8 +265,30 @@ impl<'a, F: Flash> SecretStore<'a, F> {
                     max = max.max(le32(&h));
                 }
             }
+            for at in (MARKS..=SECTOR - MARK).step_by(MARK as usize) {
+                let mut m = [0u8; MARK as usize];
+                self.flash.read(sector * SECTOR + at, &mut m)?;
+                if le32(&m) == !le32(&m[4..]) {
+                    max = max.max(le32(&m));
+                }
+            }
         }
         Ok(max.wrapping_add(1).max(1))
+    }
+
+    /// Writes `counter` into the first free mark of `sector`. No room (dozens of cut writes) stops the store.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn mark(&mut self, sector: u32, counter: u32) -> Result<(), Error> {
+        for at in (MARKS..=SECTOR - MARK).step_by(MARK as usize) {
+            let mut m = [0u8; MARK as usize];
+            self.flash.read(sector * SECTOR + at, &mut m)?;
+            if m == [0xFF; MARK as usize] {
+                m[..4].copy_from_slice(&counter.to_le_bytes());
+                m[4..].copy_from_slice(&(!counter).to_le_bytes());
+                return Ok(self.flash.program(sector * SECTOR + at, &m)?);
+            }
+        }
+        Err(Error::Full)
     }
 
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -286,6 +314,12 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         add: Option<Added<'_>>,
     ) -> Result<(), Error> {
         let target = a.map_or(0, |a| 1 - a.sector);
+        // the erase below may drop the only trace of a counter a cut write used: keep it first
+        let high = self.next_counter(a)?.wrapping_sub(1);
+        if high > a.map_or(0, |a| a.counter) {
+            self.mark(1 - target, high)?;
+        }
+        let counter = counter.max(high);
         self.flash.erase(target * SECTOR)?;
         if let Some(a) = a {
             for i in 0..SLOTS {
