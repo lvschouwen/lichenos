@@ -15,12 +15,16 @@ pure and host-tested: `kcore::secretsvc` (the request), `secrets` (session), `se
   is never asked. Anything else (put on the card by hand, or changed there) has its own session-only namespace under a
   publisher made of its hash, and `Persist::Persistent` is `ENOTSUP`.
 - **Lifecycle.** An update by the same publisher moves the pin and keeps the secrets. `pkg app remove` and `forget`, and a
-  system app's `Purge`, wipe what the app kept and its pin. A pin under another publisher purges first.
+  system app's `Purge`, wipe what the app kept and its pin; an instance still running gets `EPERM` from then on. A pin
+  under another publisher purges first.
 - **Session secrets** live in a kernel PSRAM block until reboot; 8 per app, 32 in all.
-- **Persisted secrets:** 8 per app, 12 in all; 12 pinned apps. Keys up to 32 bytes, values up to 192. A write is a sector
-  erase, so apps get 16 and then one a minute (`EAGAIN`); putting the value already there costs nothing.
-- **No leaks:** values are wiped on overwrite, delete and purge, message buffers included; nothing prints a name, a key or
-  a value.
+- **Persisted secrets:** 8 per app, 12 in all; 12 pinned apps. Keys up to 32 bytes, values up to 192. A write erases both
+  sectors of the pair once, so all apps together get 8 writes and then one every 10 minutes (`EAGAIN`): at most 144
+  erases a day under an app that never stops, about two years to 100,000 cycles (a reboot refills the burst). Putting the
+  value already there is free; an install's pin is not counted. One app can spend everyone's writes.
+- **No leaks:** values are wiped on overwrite, delete and purge; the secret service wipes its own copies and the request
+  in the message buffer; nothing prints a name, a key or a value. A `Get` reply stays in the kernel's per-process message
+  buffer (kernel memory only) until later messages of that process overwrite it.
 
 ## Storage
 

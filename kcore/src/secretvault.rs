@@ -16,15 +16,16 @@ use lichen_abi::{err, Errno};
 const PIN_KEY: &[u8] = b"pin";
 const PIN_LEN: usize = 8 + 32;
 
-/// Flash writes apps may cause: a burst, then one a minute. An app in a loop must not wear the sectors out.
+/// Flash writes apps may cause, all apps together: a burst (one app's whole quota), then one every ten minutes. Each write
+/// erases both sectors of the pair once, so an app in a loop makes at most 144 erases a day of each.
 pub struct WriteBudget {
     left: u8,
     at_ms: u32,
 }
 
 impl WriteBudget {
-    pub const BURST: u8 = 16;
-    pub const REFILL_MS: u32 = 60_000;
+    pub const BURST: u8 = 8;
+    pub const REFILL_MS: u32 = 600_000;
 
     pub const fn new() -> Self {
         WriteBudget { left: Self::BURST, at_ms: 0 }
@@ -59,6 +60,42 @@ pub struct Attested {
     pub publisher: [u8; 8],
     /// Whether it may persist.
     pub attested: bool,
+}
+
+/// Who the card app at each process index is for the secret service. None: no secret service for it (it asked for no
+/// secrets, or what it kept was removed while it ran).
+pub struct Instances<const N: usize>([Option<Attested>; N]);
+
+impl<const N: usize> Instances<N> {
+    pub const fn new() -> Self {
+        Instances([None; N])
+    }
+
+    /// Set at every launch, so that nothing of the place's earlier app is left.
+    pub fn set(&mut self, place: usize, who: Option<Attested>) {
+        if let Some(w) = self.0.get_mut(place) {
+            *w = who;
+        }
+    }
+
+    pub fn get(&self, place: usize) -> Option<Attested> {
+        self.0.get(place).copied().flatten()
+    }
+
+    /// The places `gone` names lose their identity: a removed app that still runs cannot keep anything again.
+    pub fn revoke(&mut self, gone: impl Fn(usize) -> bool) {
+        for (i, w) in self.0.iter_mut().enumerate() {
+            if gone(i) {
+                *w = None;
+            }
+        }
+    }
+}
+
+impl<const N: usize> Default for Instances<N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub struct Vault<'a, F: Flash> {
@@ -157,6 +194,16 @@ impl<F: Flash> Vault<'_, F> {
         pins.delete(&key, &owner, PIN_KEY).map(|_| ()).map_err(errno)
     }
 
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn holds(&mut self, caller: &AppId, key: &str, value: &[u8]) -> Result<bool, Errno> {
+        let Some(k) = self.key()? else { return Ok(false) };
+        let mut old = [0u8; crate::secrets::VALUE_MAX];
+        let n = self.store()?.get(&k, caller, key.as_bytes(), &mut old).map_err(errno)?;
+        let same = n.is_some_and(|n| old[..n] == *value);
+        lichen_abi::wipe(&mut old);
+        Ok(same)
+    }
+
     fn store(&mut self) -> Result<SecretStore<'_, F>, Errno> {
         SecretStore::new(self.secrets, self.scratch, SECRETS_DOMAIN).ok_or(err::EIO)
     }
@@ -179,6 +226,10 @@ impl<F: Flash> Persisted for Vault<'_, F> {
 
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn put(&mut self, caller: &AppId, key: &str, value: &[u8]) -> Result<(), Errno> {
+        // the value already there: nothing to write, nothing to charge
+        if self.holds(caller, key, value)? {
+            return Ok(());
+        }
         self.charge()?;
         let k = self.key_or_make()?;
         self.store()?.put(&k, caller, key.as_bytes(), value).map_err(errno)

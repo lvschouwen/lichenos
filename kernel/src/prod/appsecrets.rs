@@ -22,7 +22,7 @@ pub(crate) enum Cmd<'a> {
     Launched {
         place: usize,
         app: &'a str,
-        image: &'a [u8],
+        image: Option<&'a [u8]>,
     },
     /// Only the dev console installs and removes apps.
     #[cfg(feature = "sys-dev")]
@@ -49,10 +49,11 @@ fn run(mut cmd: Cmd<'_>) -> bool {
     cold_run((&raw mut cmd).cast()).is_ok()
 }
 
-/// A card app's image is about to start at process index `place`: who it is gets decided from its bytes.
+/// A card app's image is about to start at process index `place`: who it is gets decided from its bytes (None: its
+/// grant asks for no secrets, and the place gets no identity).
 #[cfg(feature = "blk")]
 #[allow(dead_code)] // the images without the card start none
-pub(super) fn launched(place: usize, app: &str, image: &[u8]) {
+pub(super) fn launched(place: usize, app: &str, image: Option<&[u8]>) {
     run(Cmd::Launched { place, app, image });
 }
 
