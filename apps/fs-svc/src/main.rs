@@ -243,7 +243,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     // place, never on the 4 KB stack.
     let srv: &mut Srv = unsafe {
         let p = (*SERVER.0.get()).as_mut_ptr();
-        Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), Roles::default());
+        Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), Roles);
         &mut *p
     };
     let mut buf = [0u8; MSG_MAX];
