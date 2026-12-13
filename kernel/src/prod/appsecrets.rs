@@ -12,12 +12,31 @@ use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 mod cold;
 
 /// One thing asked of the cold code.
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code, reason = "only the dev console installs and removes apps"))]
 pub(crate) enum Cmd<'a> {
-    Call { c: &'a ConnInfo, buf: &'a mut [u8; MSG_MAX], len: usize, out: &'a mut SvcOut },
-    Launched { place: usize, app: &'a str, image: &'a [u8] },
-    Installed { app: &'a str, publisher: [u8; 8], sha: &'a [u8; 32], wanted: bool, ok: &'a mut bool },
-    Removed { app: &'a str },
+    Call {
+        c: &'a ConnInfo,
+        buf: &'a mut [u8; MSG_MAX],
+        len: usize,
+        out: &'a mut SvcOut,
+    },
+    Launched {
+        place: usize,
+        app: &'a str,
+        image: &'a [u8],
+    },
+    /// Only the dev console installs and removes apps.
+    #[cfg(feature = "sys-dev")]
+    Installed {
+        app: &'a str,
+        publisher: [u8; 8],
+        sha: &'a [u8; 32],
+        wanted: bool,
+        ok: &'a mut bool,
+    },
+    #[cfg(feature = "sys-dev")]
+    Removed {
+        app: &'a str,
+    },
 }
 
 crate::kcold_fn!(17, __kcold_entry_17, cold_run(cmd: *mut Cmd<'static>) -> () {

@@ -14,7 +14,11 @@ partition. A range across two places is refused even when both are writable.
 | 4, 5    | 0x4000..0x6000    | `CRASH_LOG`  | no       | reserved for the crash record should it ever move to flash   |
 | 6, 7    | 0x6000..0x8000    | `WIFI_KEY`   | yes      | the device key of the saved Wi-Fi networks (#863, `kcore/src/wifistore.rs`) |
 | 8, 9    | 0x8000..0xA000    | `WIFI_NETS`  | yes      | the saved Wi-Fi networks, ChaCha20-Poly1305 sealed (#863)    |
-| 10..63  | 0xA000..0x40000   | free         | no       | closed until an issue gives them an owner                    |
+| 10, 11  | 0xA000..0xC000    | free         | no       | closed until an issue gives them an owner (#886 asks)        |
+| 12, 13  | 0xC000..0xE000    | `SECRETS`    | yes      | the persisted app secrets, sealed (#772, `kcore/src/secretstore.rs`) |
+| 14, 15  | 0xE000..0x10000   | `SECRETS_KEY` | yes     | the device key for them and the pins (#772)                  |
+| 16, 17  | 0x10000..0x12000  | `SECRET_PINS` | yes     | the card app images the kernel vouches for, sealed (#772, `kcore/src/secretvault.rs`) |
+| 18..63  | 0x12000..0x40000  | free         | no       | closed until an issue gives them an owner                    |
 
 The crash record itself is unchanged: two LP_STORE words (`kcore/src/crash.rs`). The separate `crash` partition
 (0xC50000) stays write-disabled. A kernel user's base is `layout::SYSDATA.offset + <place>.offset()`.
