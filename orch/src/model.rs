@@ -222,6 +222,9 @@ pub struct Job {
     pub unit: String,
     #[serde(default)]
     pub cgroup: String,
+    /// `-j` for cargo: the job's share of the host at its start, at least its reservation
+    #[serde(default)]
+    pub parallel: u32,
     #[serde(default)]
     pub boot: String,
     /// why it waits, or why it ended the way it did
@@ -248,7 +251,7 @@ impl Job {
     pub fn vouches_for(&self) -> Option<&str> {
         let o = self.outcome.as_ref()?;
         (self.state == State::Passed && o.key_start.is_some() && o.key_start == o.key_end)
-            .then(|| o.key_start.as_deref())
+            .then_some(o.key_start.as_deref())
             .flatten()
     }
 }

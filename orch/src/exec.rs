@@ -53,7 +53,7 @@ pub fn exec(dir: &Path, id: u64) -> io::Result<i32> {
         .envs(job.env.iter().cloned())
         .env("TMPDIR", &tmp)
         .env("TERM", "dumb")
-        .env("CARGO_BUILD_JOBS", job.need.cpus.max(1).to_string())
+        .env("CARGO_BUILD_JOBS", job.parallel.max(1).to_string())
         // a tree from before #900 still takes the old host lock in its scripts: give it one of its own
         .env("LICHEN_LOCK_DIR", &jd)
         .status();

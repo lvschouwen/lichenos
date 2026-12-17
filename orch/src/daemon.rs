@@ -143,6 +143,7 @@ impl Inner {
             started: None,
             ended: None,
             cgroup: String::new(),
+            parallel: 0,
             boot: host::boot_id(),
             reason: String::new(),
             outcome: None,
@@ -279,6 +280,13 @@ impl Inner {
             }
         }
         self.launching.extend(&start);
+        // a job alone gets the whole host; weights sort out the overlap when more join later
+        let heavy =
+            running.iter().filter(|r| !r.light).count() + start.iter().filter(|id| !self.jobs[id].work.light()).count();
+        for id in &start {
+            let j = self.jobs.get_mut(id).expect("queued job");
+            j.parallel = (self.limits.cpus / heavy.max(1) as u32).max(j.need.cpus);
+        }
         start
     }
 
