@@ -37,9 +37,11 @@ pub const VERSION_MAJOR: u8 = 1;
 /// Minor 4 (#637): channel 3 (`Lora`) bodies, see `lora`.
 ///
 /// Minor 3 (#870): channel 7 (`Net`, raw Ethernet frames) and one more HELLO credit (channel 7's) after the build id.
-/// A HELLO of minor 3 is 2 bytes longer than a minor-2 one, which a minor-2 peer refuses: the P4 and the C6 are
-/// installed as a pair, so both speak minor 3 or both minor 2. Channel 7 is enabled only when both ends' capability
-/// bitmaps carry bit 7.
+/// A HELLO of minor 3 is 2 bytes longer than a minor-2 one, which a minor-2 device refuses in silence. The minor-2
+/// HELLO (33 bytes) is therefore frozen and every device accepts it: a host whose HELLO goes unanswered falls back to
+/// it (`Link::set_compat`, #899), because the recovery image in the P4's `c6rec` region is not rewritten with the P4.
+/// A later minor must not lengthen the HELLO again (add a control message after the handshake instead). Channel 7 is
+/// enabled only when both ends' capability bitmaps carry bit 7.
 pub const VERSION_MINOR: u8 = 4;
 /// First minor that understands the minor-1 control messages and the window reserve.
 pub const MINOR_DELTAS: u8 = 1;

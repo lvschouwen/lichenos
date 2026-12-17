@@ -132,7 +132,9 @@ fn step(want: Levels) {
 fn on_event(n: &mut Net, e: HostEvent) {
     match e {
         HostEvent::Up { peer_build } => {
-            kprintln!("c6: link up, firmware {peer_build:#010x}");
+            // a device that only answered the minor-2 HELLO runs an image older than this P4 (#899): no Wi-Fi, LoRa or net
+            let old = if n.session.compat() { ", minor-2 contract (stale c6rec)" } else { "" };
+            kprintln!("c6: link up, firmware {peer_build:#010x}{old}");
             n.card.healthy();
             n.light.lost();
             STATE.store(2, Relaxed);
