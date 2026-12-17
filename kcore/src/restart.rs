@@ -55,6 +55,14 @@ impl Restarter {
         matches!(self.state, State::Failed | State::Gone)
     }
 
+    /// A `Never` role that has not ended yet gets the backoff policy (#863: Home after the boot's GOOD, so a Home that
+    /// ends later comes back instead of leaving a dead screen). One that already ended, or is out of restarts, stays so.
+    pub fn allow_restarts(&mut self) {
+        if self.policy == Restart::Never && !self.is_failed() {
+            self.policy = Restart::Backoff;
+        }
+    }
+
     /// The process is running (the first start, or a restart `poll` asked for).
     pub fn started(&mut self) {
         if matches!(self.state, State::Idle | State::Starting) {

@@ -166,6 +166,8 @@ mod svc {
     pub(super) fn may_confirm_good() -> bool {
         true
     }
+    #[cfg_attr(feature = "health-bench", allow(dead_code))]
+    pub(super) fn good_written() {}
 }
 #[cfg(all(
     feature = "blk",
@@ -209,6 +211,12 @@ pub(crate) mod plaunch {
 #[cfg_attr(feature = "health-bench", allow(dead_code))] // its bench confirms against a RAM copy, no service gate
 pub fn may_confirm_good() -> bool {
     svc::may_confirm_good()
+}
+
+/// `health`: the boot's GOOD is written (or this boot is not a trial): a core app that ends from now on comes back (#863).
+#[cfg_attr(feature = "health-bench", allow(dead_code))]
+pub fn good_written() {
+    svc::good_written()
 }
 
 /// `svckill` (#797, `svc-kill` images only): end the process behind service id `service`.
