@@ -12,9 +12,9 @@ WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
 . tools/orch-enter.sh
 # #887: the same clean tree is never gated twice; a stamped tree (this script, agent-check) ends the run before the coordinator is asked
 . tools/gate-stamp.sh
-full_run=1; case " $* " in *" --affected "*|*" --dry-run "*) full_run=0 ;; esac
+full_run=1; case " $* " in *" --affected "*|*" --dry-run "*|*" --steps "*) full_run=0 ;; esac
 if [ "$full_run" = 1 ] && gs_valid; then echo "check.sh: OK (green stamp for tree $(gs_tree | cut -c1-12); LICHEN_CHECK_FORCE=1 reruns)"; exit 0; fi
-case " $* " in *" --dry-run "*|*" --json "*) ;; *) orch_enter check "$@" ;; esac
+case " $* " in *" --dry-run "*|*" --json "*|*" --steps "*) ;; *) orch_enter check "$@" ;; esac
 tree_start=$(gs_tree); clean_start=0; gs_clean && clean_start=1
 # #853, #887: target dirs are on disk; a RAM link (opt-in, LICHEN_RAM_TARGET=1) is repaired once per outermost run
 if [ -z "${LICHEN_RAM_GUARDED:-}" ]; then tools/ram-target.sh --guard .; export LICHEN_RAM_GUARDED=1; fi
@@ -47,23 +47,10 @@ no_tmp_leaks() {
   fi
 }
 
-step() { printf '\n== %s\n' "$*"; }
-export CARGO_TERM_COLOR=never
-
-# --all covers every workspace member; boot/ is its own workspace and runs fmt in boot/check.sh.
-step "rustfmt"
-cargo fmt --all -- --check
-
-# rev-634 M1: a committed binary (an ELF fixture, an image) must not carry a host path: this repository is public, and
-# a build path names the user and the machine's layout. kcore/src/elf/regen.sh remaps them.
-step "no host path in a committed binary (whole repository since #776)"
-bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; do
-  grep -qa -e /home/ -e /Users/ "$f" && echo "$f"; done || true)
-[ -z "$bad" ] || { printf 'a committed binary holds a host path:\n%s\n' "$bad" >&2; exit 1; }
-
 # Everything that does not need another's result runs side by side (#900, tools/par.py): the suites, the images, the
 # workspaces with a gate of their own. One line a step: label, the steps it waits for, command. The order is the order
-# of starting, so the long ones come first. What reads the images as a whole (the guards below) follows, one by one.
+# of starting: quick suites, so a failure shows early, then the long ones. `./check.sh --steps` prints the plan, which
+# tools/test_check_affected.py holds to what must be in it. What reads the images as a whole (the guards below) follows, one by one.
 #
 # - the gate and guard suites: nothing guards the guards otherwise (#666, #679, #686, #726, #614, #776)
 # - miri (optional, #619): the SPSC mailbox under its data race detector; skipped with a note without the nightly component
@@ -76,6 +63,9 @@ IMAGES="prod check-a check-b check-c probe-622 health-bench crash-test crash-tes
   $(sed '/^#/d; s/ .*//; /^$/d' tools/service-profiles.txt)"
 gate_steps() {
   local t images=
+  printf 'python-tests\t-\tpython3 -I -m unittest discover -s tools -p "test_*.py"\n'
+  printf 'gate-select\t-\tpython3 -I tools/gate/test_select.py\n'
+  printf 'review-records\t-\tpython3 -I orchestration/tools/test_records.py\n'
   for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test orch_enter_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
     printf '%s\t-\tbash tools/tests/%s.sh\n' "$t" "$t"
   done
@@ -99,9 +89,6 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
   printf 'bench\t-\t./bench/check.sh\n'
   printf 'orch\t-\t./orch/check.sh\n'
   printf 'miri\t-\t%s\n' "if cargo +nightly miri --version >/dev/null 2>&1; then cargo +nightly miri test --locked -q -p lichen-kcore --target $HOST --target-dir target/miri mailbox; else echo 'skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)'; fi"
-  printf 'python-tests\t-\tpython3 -I -m unittest discover -s tools -p "test_*.py"\n'
-  printf 'gate-select\t-\tpython3 -I tools/gate/test_select.py\n'
-  printf 'review-records\t-\tpython3 -I orchestration/tools/test_records.py\n'
   for t in v3_load_ram_test load_ram_run_test serial_log_test; do printf '%s\t-\tpython3 -I tools/tests/%s.py\n' "$t" "$t"; done
   printf 'probe-p4\t-\tLICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target %s --target-dir target/probe-p4\n' "$TARGET"
   printf 'probe-psram\t-\tLICHEN_PSRAM_STAGE=all cargo build --locked -q --release -p lichen-probe-psram --target %s --target-dir target/probe-psram\n' "$TARGET"
@@ -110,6 +97,22 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
   done
   printf 'clippy\t%simage-wifi-bench,image-qemu\ttools/gate_clippy.sh\n' "$images"
 }
+if [ "${1:-}" = --steps ]; then gate_steps; exit 0; fi
+
+step() { printf '\n== %s\n' "$*"; }
+export CARGO_TERM_COLOR=never
+
+# --all covers every workspace member; boot/ is its own workspace and runs fmt in boot/check.sh.
+step "rustfmt"
+cargo fmt --all -- --check
+
+# rev-634 M1: a committed binary (an ELF fixture, an image) must not carry a host path: this repository is public, and
+# a build path names the user and the machine's layout. kcore/src/elf/regen.sh remaps them.
+step "no host path in a committed binary (whole repository since #776)"
+bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; do
+  grep -qa -e /home/ -e /Users/ "$f" && echo "$f"; done || true)
+[ -z "$bad" ] || { printf 'a committed binary holds a host path:\n%s\n' "$bad" >&2; exit 1; }
+
 step "suites, images and workspaces, side by side (#900)"
 gate_steps | python3 -I tools/par.py
 

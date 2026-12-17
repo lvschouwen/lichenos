@@ -97,11 +97,38 @@ class SharedWithTheGate(unittest.TestCase):
         self.assertTrue(all("riscv32imac" in line and "-D warnings" in line for line in one))
         self.assertEqual(self.clippy_calls("boot-core"), [])
 
-    def test_check_sh_runs_the_shared_clippy_and_profiles(self):
-        sh = read("check.sh")
-        self.assertIn("tools/gate_clippy.sh", sh)
-        self.assertNotIn("cargo clippy", sh)
-        self.assertIn("done <tools/service-profiles.txt", sh)
+    def steps(self):
+        """{label: (labels it waits for, command)} of the plan check.sh really runs."""
+        out = subprocess.run(["./check.sh", "--steps"], cwd=ca.ROOT, check=True, capture_output=True, text=True).stdout
+        rows = [line.split("\t") for line in out.splitlines()]
+        return {r[0]: (r[1].split(","), r[2]) for r in rows}
+
+    def test_the_gate_runs_every_profile_suite_and_workspace(self):
+        steps = self.steps()
+        commands = [c for _, c in steps.values()]
+        for profile, _ in ca.service_profiles():
+            self.assertIn(f"./build.sh esp32p4 {profile} --linked", commands)
+        # every profile build.sh knows, read from its case; `links` and `both`, `check` are sums of others
+        body = read("build.sh").split("case ${2:-both} in", 1)[1].split("\n  esac", 1)[0]
+        known = {p for line in re.findall(r"^    ([a-z0-9-]+(?: \| [a-z0-9-]+)*)\)", body, re.M) for p in line.split(" | ")}
+        self.assertGreater(len(known), 20)
+        for profile in known - {"links", "both", "check"}:
+            self.assertIn(f"image-{profile}", steps)
+            self.assertIn("links", steps[f"image-{profile}"][0])
+        for ws in ca.WORKSPACES[1:]:
+            self.assertIn(f"./{ws}/check.sh", commands)
+        # clippy reads what every image leaves
+        self.assertEqual(steps["clippy"][1], "tools/gate_clippy.sh")
+        self.assertNotIn("cargo clippy", read("check.sh"))
+        self.assertEqual({s for s in steps if s.startswith("image-")}, set(steps["clippy"][0]))
+
+    def test_the_gate_runs_every_tool_test(self):
+        """A test file nobody runs is no test."""
+        commands = "\n".join(c for _, c in self.steps().values())
+        for f in sorted(os.listdir(os.path.join(ca.ROOT, "tools", "tests"))):
+            name, ext = os.path.splitext(f)
+            if ext in (".sh", ".py") and name.endswith("_test"):
+                self.assertIn(f"tools/tests/{f}", commands)
 
     def test_service_profiles_match_build_sh(self):
         linked = {}
@@ -109,10 +136,11 @@ class SharedWithTheGate(unittest.TestCase):
             services = set(re.findall(r"\bslink ([a-z]+-svc)\b", body))
             if services:
                 linked[name] = services
+        linked.pop("links")  # the shared links of all profiles, not a profile (#900)
         self.assertEqual(linked, dict(ca.service_profiles()))
 
     def test_host_tested_is_the_gates_list(self):
-        line = re.search(r"^cargo test --locked -q (-p .*) --target \$HOST$", read("check.sh"), re.M).group(1)
+        line = re.search(r"^cargo test --locked -q (-p [^;]*) --target x86_64-unknown-linux-gnu;", self.steps()["host-tests"][1]).group(1)
         self.assertEqual(set(line.split()[1::2]), set(ca.HOST_TESTED))
 
 
