@@ -70,7 +70,7 @@ _hl_openers() { # lockfile
   for p in /proc/[0-9]*; do
     p=${p#/proc/}
     [ "$p" = "$$" ] && continue
-    if stat -Lc '%d:%i' /proc/"$p"/fd/* 2>/dev/null | grep -qxF "$key"; then
+    if grep -qxF "$key" <<<"$(stat -Lc '%d:%i' /proc/"$p"/fd/* 2>/dev/null)"; then # no pipe: a descriptor that closes meanwhile fails stat, not the search
       out+="${out:+, }$p $(cat /proc/"$p"/comm 2>/dev/null || echo '?')"
       n=$((n + 1)); [ "$n" -ge 5 ] && break
     fi
