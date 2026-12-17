@@ -33,6 +33,7 @@ export PATH
 logs=$HOME/badge-logs
 lock=$logs/bench.lock
 bin=$HOME/.local/state/lichen-orch/bin/lichen-bench
+orch=$HOME/.local/state/lichen-orch/bin/lichen-orch
 port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
@@ -65,12 +66,29 @@ holder() {
     fi
 }
 
+# #900: with lichen-orch installed the lease words go through it (the coordinator records the badge's state, and never
+# grants a lapsed lease of another owner because time passed: only a takeover with a check frees it). The verb checks
+# above and below stay this script's. Its own sha256 must match the one its installer recorded, as lichen-bench's does.
+orch_installed() { [ -x "$orch" ]; }
+via_orch() { # lichen-orch bench words...: its answer, or a refusal with its reason
+    local want out
+    want=$(cut -d' ' -f1 "$orch.source" 2>/dev/null || true)
+    [ -n "$want" ] && [ "$(sha256sum <"$orch" | cut -d' ' -f1)" = "$want" ] ||
+        refuse "the installed lichen-orch does not match its .source sha256: main reinstalls it (tools/orch-install.sh)"
+    if out=$("$orch" bench "$@" 2>&1); then
+        echo "agent-bench: $out"
+    else
+        refuse "${out#lichen-orch: }"
+    fi
+}
+
 write_claim() { printf 'agent %s %s\n' "$1" "$(( $(now) + $2 * 60 ))" >&"${3:-8}"; }
 
 claim() {
     local issue=$1 mins=${2:-30}
     issue_ok "$issue"
     [[ $mins =~ ^[0-9]{1,3}$ ]] && [ "$mins" -ge 1 ] && [ "$mins" -le 120 ] || refuse "minutes must be 1..120"
+    if orch_installed; then via_orch claim "$issue" "$mins"; return; fi
     mkdir -p "$logs"
     # a new claim: O_EXCL through noclobber, so two agents never both create it
     if (set -C; exec 8>"$lock") 2>/dev/null; then
@@ -107,6 +125,7 @@ claim() {
 release() {
     local issue=$1
     issue_ok "$issue"
+    if orch_installed; then via_orch release "$issue" --state unknown --note "released through agent-bench.sh"; return; fi
     [ -e "$lock" ] || { echo "agent-bench: no claim to release"; return; }
     exec 8<"$lock" || { echo "agent-bench: no claim to release"; return; }
     flock -n 8 || refuse "a bench run still holds the badge"
@@ -119,6 +138,7 @@ release() {
 }
 
 status() {
+    if orch_installed; then via_orch show; return; fi
     local who exp
     read -r who exp <<<"$(holder)"
     if [ -z "${who:-}" ]; then echo "free"
