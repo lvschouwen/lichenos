@@ -145,7 +145,7 @@ fn a_missing_sd_card_is_shown_not_fatal() {
 fn the_strip_names_card_battery_and_page() {
     let s = strip(&Status { sd: Sd::Ready, battery_pct: Some(82) }, 1, 3);
     assert_eq!(s.as_str(), format!("SD card ready {SEP} Battery 82% {SEP} Page 2 of 3"));
-    let s = strip(&Status { sd: Sd::Unavailable, battery_pct: None }, 0, 1);
+    let s = strip(&Status { sd: Sd::Unreadable, battery_pct: None }, 0, 1);
     assert!(s.as_str().starts_with("SD card not readable"));
 }
 
@@ -450,4 +450,15 @@ fn a_start_without_the_focus_still_shows_the_first_frame() {
     assert!(h.visible(), "not granted yet is not hidden");
     h.started(true);
     assert!(h.visible());
+}
+
+#[test]
+fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
+    let words = |sd| strip(&Status { sd, battery_pct: None }, 0, 1).as_str().to_string();
+    assert!(words(Sd::Missing).starts_with("No SD card"));
+    assert!(words(Sd::Unreadable).contains("blank, damaged or from another device"));
+    assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
+    assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("Updater"));
+    assert_eq!(lichen_home::home::empty_note(true, 1), None);
+    assert_eq!(lichen_home::home::empty_note(false, 0), None, "no card: the strip says so");
 }

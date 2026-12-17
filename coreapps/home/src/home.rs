@@ -58,7 +58,8 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
     let _ = match status.sd {
         Sd::Ready => l.write_str("SD card ready"),
         Sd::Missing => l.write_str("No SD card: insert one to add apps"),
-        Sd::Unavailable => l.write_str("SD card not readable: take it out and put it back"),
+        Sd::Unreadable => l.write_str("SD card not readable: blank, damaged or from another device"),
+        Sd::Unavailable => l.write_str("Storage is not answering: restart the badge"),
     };
     if let Some(p) = status.battery_pct {
         let _ = write!(l, " {SEP} Battery {p}%");
@@ -67,6 +68,11 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
         let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
     }
     l
+}
+
+/// What an empty list of card apps says (R11): only with a readable card, since every other card state has its own strip.
+pub fn empty_note(card_ready: bool, installed: usize) -> Option<&'static str> {
+    (card_ready && installed == 0).then_some("No apps installed yet: add them from the SD card in Updater.")
 }
 
 /// A failed launch: why, and what next (R3).
@@ -309,6 +315,8 @@ impl<P: Platform> Home<P> {
         let strip_line = strip(&self.status, self.page, self.pages());
         let hint_line = hint(self.pages(), self.child());
         let (apps, page, notice) = (&self.apps, self.page, self.notice);
+        let ready = self.status.sd == Sd::Ready;
+        let installed = apps.len().saturating_sub(crate::platform::CORE_APPS.len());
         let line = |row: i32| Rect::new(MARGIN, b.h - 150 + row * 30, b.w - 2 * MARGIN, 20);
         let out = Ui::frame(s, &mut self.ui, key, |ui| {
             ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Home");
@@ -317,8 +325,9 @@ impl<P: Platform> Home<P> {
                 let Some(name) = apps.get(first + slot) else { break };
                 ui.card(slot as u16, grid.cell(slot), name, hue(first + slot));
             }
-            if apps.is_empty() {
-                ui.label(grid.cell(0), "No apps yet: copy some onto the SD card.", TextSize::Body, true);
+            // the core apps are always there: an empty list means no card app is installed (R11 says how to get one)
+            if let Some(text) = empty_note(ready, installed).filter(|_| notice.as_str().is_empty()) {
+                ui.label(line(2), text, TextSize::Body, true);
             }
             parts(ui, line(0), strip_line.as_str(), 0);
             ui.label(line(1), notice.as_str(), TextSize::Body, false);
