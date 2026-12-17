@@ -1,0 +1,22 @@
+# lichen-orch (#900): the host-side coordinator for builds, gates, worktrees and the bench. Its own workspace, like
+# bench/: nothing here reaches the kernel's feature unification or lock file. Host only.
+[workspace]
+resolver = "2"
+members = ["."]
+
+[package]
+name = "lichen-orch"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lichen host-side build, gate, worktree and bench coordinator"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[profile.release]
+debug = 1
