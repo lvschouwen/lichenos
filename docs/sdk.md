@@ -1,6 +1,6 @@
 # Lichen v3 app SDK (#627)
 
-Rust-first, `no_std`. Everything lives in `sdk/`, its own Cargo workspace with its own gate (`v3/sdk/check.sh`, run by `v3/check.sh`). The contract it builds on is `v3/abi` and `v3/docs/abi.md`; the SDK only reads it.
+Rust-first, `no_std`. Everything lives in `sdk/`, its own Cargo workspace with its own gate (`sdk/check.sh`, run by `check.sh`). The contract it builds on is `abi/` and `docs/abi.md`; the SDK only reads it.
 
 | crate | what |
 |-------|------|
