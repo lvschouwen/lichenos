@@ -679,11 +679,14 @@ impl<B: Backlight> Engine<B> {
             Stats::bump(&mut self.stats.net_bad);
             return false;
         }
-        let mut slot = NetSlot { len: frame.len() as u16, data: [0; lichen_link::net::MAX_ETH] };
-        if let Some(d) = slot.data.get_mut(..frame.len()) {
-            d.copy_from_slice(frame);
-        }
-        let ok = self.net_out.push(slot).is_ok();
+        // built in the queue's own slot: a NetSlot is 1.5 KiB and the SDIO thread's stack is 4 KiB (#897)
+        static BLANK: NetSlot = NetSlot { len: 0, data: [0; lichen_link::net::MAX_ETH] };
+        let ok = self.net_out.push_with(&BLANK, |slot| {
+            slot.len = frame.len() as u16;
+            if let Some(d) = slot.data.get_mut(..frame.len()) {
+                d.copy_from_slice(frame);
+            }
+        });
         if !ok {
             Stats::bump(&mut self.stats.net_drop_full);
         }
@@ -881,7 +884,7 @@ impl<B: Backlight> Engine<B> {
                     Stats::bump(&mut self.stats.net_notup);
                     return Some(n);
                 }
-                let slot = self.net_out.peek()?;
+                let slot = self.net_out.peek_ref()?;
                 let n = self.link.send(Channel::Net, slot.data.get(..usize::from(slot.len))?, out).ok()?;
                 self.net_out.pop();
                 Stats::bump(&mut self.stats.net_tx);
