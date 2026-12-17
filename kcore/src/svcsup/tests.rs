@@ -302,10 +302,54 @@ fn a_core_app_is_in_the_health_window_so_good_waits_for_it() {
         h.observe(&s, t);
     }
     assert!(h.may_confirm_good(t0 + WINDOW_MS + 1000), "all three up for the window");
-    // Home ends and never restarts: GOOD is out for the boot
+    // Home ends before GOOD (a trial) and never restarts: GOOD is out for the boot (#863: after GOOD it does restart)
     s.ended(0, t0 + WINDOW_MS + 1100);
     h.observe(&s, t0 + WINDOW_MS + 1200);
     assert!(!h.may_confirm_good(t0 + WINDOW_MS + 1200));
+}
+
+#[test]
+fn home_ending_before_good_is_gone_for_good_and_after_good_it_comes_back_with_backoff() {
+    // before GOOD: the old rule, one end and it is failed
+    let mut trial = sup_with_home();
+    let home = core_key(0);
+    while trial.next(0).is_some() {}
+    trial.started(ECHO);
+    trial.started(home);
+    trial.started(FS);
+    assert_eq!(trial.ended(0, 50_000), Ended::Failed { service: home, bound: true });
+    assert!(trial.failed(home));
+    // after GOOD: three restarts with the services' 1, 4 and 16 s, then it is failed for good
+    let mut s = sup_with_home();
+    while s.next(0).is_some() {}
+    s.started(ECHO);
+    s.started(home);
+    s.started(FS);
+    s.good_written();
+    let mut now = 50_000;
+    for wait in crate::restart::BACKOFF_MS {
+        assert_eq!(s.ended(0, now), Ended::Restarting(home));
+        assert_eq!(s.next(now + wait - 1), None, "not before its backoff");
+        assert_eq!(s.next(now + wait), Some(Start { index: 0, entry: 1, place: 0, service: home }));
+        s.started(home);
+        now += wait + 100;
+    }
+    assert_eq!(s.ended(0, now), Ended::Failed { service: home, bound: true });
+    assert!(s.failed(home));
+}
+
+#[test]
+fn a_core_app_that_already_failed_is_not_revived_by_good() {
+    let mut s = sup_with_home();
+    let home = core_key(0);
+    while s.next(0).is_some() {}
+    s.started(ECHO);
+    s.started(home);
+    s.started(FS);
+    s.ended(0, 50_000);
+    s.good_written();
+    assert!(s.failed(home));
+    assert_eq!(s.next(1_000_000), None);
 }
 
 #[test]

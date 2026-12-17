@@ -235,6 +235,15 @@ impl Supervisor {
         self.end_of(s, now)
     }
 
+    /// The boot's GOOD is written (#863): from now on a core app that ends is started again with the services' backoff.
+    /// Before GOOD it is not: a Home that ends during a trial is gone for good and withholds GOOD, so a bad image rolls
+    /// back. Call it once, at the moment GOOD is behind the boot.
+    pub fn good_written(&mut self) {
+        for e in self.ents.iter_mut().flatten().filter(|e| is_core_key(e.service)) {
+            e.r.allow_restarts();
+        }
+    }
+
     /// Whether a service (not a core app) has yet to come up: not started, starting or waiting for a restart.
     fn service_pending(&self) -> bool {
         use crate::restart::State::{Idle, Starting, Waiting};
