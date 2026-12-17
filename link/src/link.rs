@@ -148,6 +148,8 @@ struct Session {
     last_session: u16,
     /// The peer's protocol minor (0 while down); minor-1 messages and the window reserve need >= 1.
     peer_minor: u8,
+    /// The minor this end announces: [`VERSION_MINOR`], or [`COMPAT_MINOR`] after [`Link::set_compat`] (host).
+    minor: u8,
     /// The clock as of the last [`Link::tick`], the last accepted frame and the last frame built (ms, wrapping).
     now: u32,
     last_rx: u32,
@@ -158,6 +160,12 @@ struct Session {
 }
 
 const _: () = assert!(core::mem::size_of::<Chan>() <= 16);
+
+/// The minor a host falls back to for a device that does not answer minor 3 or later (#899): the last with the short HELLO.
+pub const COMPAT_MINOR: u8 = MINOR_TIME;
+/// The channels the minor-2 contract defined (bodies of Wifi, Hci, Lora and Net came later).
+pub const COMPAT_CAPS: u32 =
+    (1 << Channel::Control as u32) | (1 << Channel::Diag as u32) | (1 << Channel::Backlight as u32);
 const _: () = assert!(core::mem::size_of::<Session>() <= 80);
 
 /// Counters for diagnostics; never reset by the link.
@@ -315,6 +323,7 @@ impl Link {
                 recent_pos: 0,
                 last_session: 0,
                 peer_minor: 0,
+                minor: VERSION_MINOR,
                 now: 0,
                 last_rx: 0,
                 last_tx: 0,
@@ -405,13 +414,13 @@ impl Link {
     }
 
     fn hdr0(&self, session: u16, ch: Channel, seq: u32, ack: u32, credit: u16) -> Header {
-        Header { major: VERSION_MAJOR, minor: VERSION_MINOR, channel: ch, session, seq, ack, credit }
+        Header { major: VERSION_MAJOR, minor: self.s.minor, channel: ch, session, seq, ack, credit }
     }
 
     fn hello_body(&self, caps: u32, max_frame: u16) -> Hello {
         Hello {
             major: VERSION_MAJOR,
-            minor: VERSION_MINOR,
+            minor: self.s.minor,
             caps,
             max_frame,
             window: self.cfg.window,
@@ -429,6 +438,29 @@ impl Link {
         encode(&self.hdr0(0, Channel::Control, 0, 0, 0), payload, out).ok()
     }
 
+    /// Host: announce the minor-2 contract (`COMPAT_MINOR`) in the next HELLO and in every frame of the session, with
+    /// only the channels that contract defined (control, diag, backlight). A device image that predates minor 3 (the
+    /// `c6rec` recovery image in flash is only rewritten when its fw_id changes) refuses the longer minor-3 HELLO in
+    /// silence (#899); this is how a current P4 still reaches it. Off restores the full contract.
+    pub fn set_compat(&mut self, on: bool) {
+        if self.s.role == Role::Host {
+            self.s.minor = if on { COMPAT_MINOR } else { VERSION_MINOR };
+        }
+    }
+
+    /// Whether the next HELLO announces the minor-2 contract.
+    pub fn compat(&self) -> bool {
+        self.s.minor != VERSION_MINOR
+    }
+
+    fn announced_caps(&self) -> u32 {
+        if self.compat() {
+            KNOWN_CAPS & COMPAT_CAPS
+        } else {
+            KNOWN_CAPS
+        }
+    }
+
     /// Host: builds HELLO into `out` and waits for the answer. `nonce` must be fresh for every attempt.
     pub fn start(&mut self, nonce: u32, out: &mut [u8]) -> Result<usize, SendError> {
         if self.s.role != Role::Host || !self.cfg.usable() {
@@ -436,7 +468,7 @@ impl Link {
         }
         let prev = self.s.nonce;
         self.s.nonce = nonce;
-        let hello = Control::Hello(self.hello_body(self.cfg.caps & KNOWN_CAPS, self.cfg.max_frame));
+        let hello = Control::Hello(self.hello_body(self.cfg.caps & self.announced_caps(), self.cfg.max_frame));
         match self.handshake_frame(&hello, out) {
             Some(n) => {
                 if self.s.state == State::Up {

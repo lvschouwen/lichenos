@@ -1373,3 +1373,43 @@ fn net_ranks_below_wifi_and_above_diag() {
     assert_eq!(s.pick(&h, c(Channel::Wifi, Channel::Net)), Some(Channel::Wifi));
     assert_eq!(Scheduler::new().pick(&h, c(Channel::Net, Channel::Diag)), Some(Channel::Net));
 }
+
+/// A device built before minor 3 (the `c6rec` in flash, #899): its HELLO decoder takes only the 33-byte form and
+/// answers a longer one with nothing.
+fn legacy_device_takes(frame: &[u8]) -> bool {
+    frame.get(crate::frame::HEADER_LEN..).is_some_and(|p| p.len() == 33)
+}
+
+#[test]
+fn compat_hello_reaches_a_device_that_predates_minor_three() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    let n = h.start(1, &mut b).unwrap();
+    assert!(!legacy_device_takes(&b[..n]), "the current HELLO is the longer form: a legacy device stays silent");
+    h.set_compat(true);
+    assert!(h.compat());
+    d.set_nonce(2);
+    let n = h.start(3, &mut b).unwrap();
+    assert!(legacy_device_takes(&b[..n]), "the compat HELLO is the minor-2 form");
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == COMPAT_MINOR));
+    assert!(matches!(h.on_frame(&r[..rx.reply], &mut b).unwrap().event, Event::Up(_)));
+    // only the minor-2 channels are granted: nothing of Net, Lora, Wifi or Hci is sent to a device that predates them
+    assert_eq!(h.caps(), COMPAT_CAPS);
+    assert_eq!(d.caps(), COMPAT_CAPS);
+    assert_eq!(h.send(Channel::Net, b"x", &mut b), Err(SendError::ChannelOff));
+    assert_eq!(h.send(Channel::Lora, b"x", &mut b), Err(SendError::ChannelOff));
+    assert!(h.send(Channel::Diag, b"x", &mut b).is_ok());
+    // off again: the next HELLO is the full contract
+    h.set_compat(false);
+    let n = h.start(4, &mut b).unwrap();
+    assert!(!legacy_device_takes(&b[..n]));
+}
+
+#[test]
+fn compat_is_a_host_setting_only() {
+    let mut d = Link::new(Role::Device, cfg(ALL));
+    d.set_compat(true);
+    assert!(!d.compat());
+}

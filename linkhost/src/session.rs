@@ -33,6 +33,8 @@ pub const RESYNC_WAIT_MS: u32 = 30;
 pub const BUS_POLL_MS: u32 = 2;
 /// A HELLO that is not answered in this long starts over (with a fresh nonce, after a resync).
 pub const HELLO_MS: u32 = 1000;
+/// Unanswered HELLOs before the HELLO form alternates (#899).
+pub const COMPAT_AFTER: u8 = 2;
 /// A host with a committed frame and no slave buffer for this long starts over.
 pub const STUCK_MS: u32 = 2000;
 /// After a bus error: this long before step 1 again.
@@ -180,6 +182,8 @@ pub struct Stats {
     pub reboots_seen: u32,
     pub bus_errors: u32,
     pub hello_sent: u32,
+    /// Times the HELLO form switched between the full and the minor-2 contract after unanswered HELLOs (#899).
+    pub compat_flips: u32,
     pub up: u32,
     pub down: u32,
     pub rx_frames: u32,
@@ -331,6 +335,7 @@ impl Stats {
             reboots_seen: 0,
             bus_errors: 0,
             hello_sent: 0,
+            compat_flips: 0,
             up: 0,
             down: 0,
             rx_frames: 0,
@@ -361,6 +366,11 @@ pub struct Session {
     phase: Phase,
     ctr: Counters,
     stats: Stats,
+    hello_misses: u8,
+    /// The C6 boot generation of the last resync: a different one is another boot, maybe another image.
+    seen_gen: Option<u32>,
+    /// A compat link was already restarted as a full one in this boot (a device cannot flip-flop the session).
+    bounced: bool,
     nonce: u32,
     /// The frame in `tx` (`out_len` bytes) is committed in the link and waits for a slave buffer.
     tx: [u8; MAX_FRAME],
@@ -524,6 +534,9 @@ impl Session {
             phase: Phase::WaitReady,
             ctr: Counters::new(),
             stats: Stats::new(),
+            hello_misses: 0,
+            seen_gen: None,
+            bounced: false,
             nonce: 0,
             tx: [0; MAX_FRAME],
             out_len: 0,
@@ -765,6 +778,13 @@ impl Session {
 
     fn probe<W: Wire>(&mut self, w: &mut W, now: u32) -> Result<(), W::Err> {
         let (reg0, boot_gen) = Self::read_regs(w)?;
+        if self.seen_gen != Some(boot_gen) {
+            // a new boot may be another image: the full contract first (a replaced C6 never stays on the compat form)
+            self.seen_gen = Some(boot_gen);
+            self.hello_misses = 0;
+            self.bounced = false;
+            self.link.set_compat(false);
+        }
         w.send_slave_intr(INTR_RESYNC)?;
         self.stats.resyncs = self.stats.resyncs.saturating_add(1);
         self.last_poll = now;
@@ -780,6 +800,9 @@ impl Session {
         let (r, g) = Self::read_regs(w)?;
         if g != boot_gen {
             self.stats.reboots_seen = self.stats.reboots_seen.saturating_add(1);
+            // a rebooted C6 may be another image: try the full contract first
+            self.hello_misses = 0;
+            self.link.set_compat(false);
             self.event(HostEvent::Rebooted { boot_gen: g });
             self.phase = Phase::WaitReady;
         } else if r != reg0 {
@@ -817,6 +840,29 @@ impl Session {
         Ok(())
     }
 
+    /// A device that predates minor 3 drops the longer HELLO without a word (#899), and an old `c6rec` in flash is not
+    /// rewritten while its fw_id is unchanged: after [`COMPAT_AFTER`] unanswered HELLOs the form alternates between the
+    /// minor-2 contract and the full one, so either generation of device is reached and neither has to be configured.
+    fn hello_unanswered(&mut self) {
+        self.hello_misses = self.hello_misses.saturating_add(1);
+        if self.hello_misses >= COMPAT_AFTER {
+            self.hello_misses = 0;
+            let on = !self.link.compat();
+            self.link.set_compat(on);
+            self.stats.compat_flips = self.stats.compat_flips.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_compat_for_test(&mut self) {
+        self.link.set_compat(true);
+    }
+
+    /// Whether the next HELLO is the minor-2 form (a device that predates minor 3 was assumed).
+    pub fn compat(&self) -> bool {
+        self.link.compat()
+    }
+
     fn send_hello<W: Wire>(&mut self, w: &mut W, now: u32, since: u32) -> Result<(), W::Err> {
         if now.wrapping_sub(since) >= HELLO_MS {
             self.fail(now, DownWhy::HelloTimeout, None);
@@ -840,6 +886,7 @@ impl Session {
 
     fn hello<W: Wire>(&mut self, w: &mut W, now: u32, since: u32) -> Result<(), W::Err> {
         if now.wrapping_sub(since) >= HELLO_MS {
+            self.hello_unanswered();
             self.fail(now, DownWhy::HelloTimeout, None);
             return Ok(());
         }
@@ -942,8 +989,16 @@ impl Session {
             self.out_since = now;
         }
         match rx.event {
+            Event::Up(e) if self.link.compat() && !self.bounced && e.peer_minor >= lichen_link::MINOR_NET => {
+                // a current device that merely missed the first HELLOs: do not stay on the minor-2 channels
+                self.link.set_compat(false);
+                self.bounced = true;
+                self.hello_misses = 0;
+                self.fail(now, DownWhy::Refused, None);
+            }
             Event::Up(e) => {
                 self.stats.up = self.stats.up.saturating_add(1);
+                self.hello_misses = 0;
                 self.phase = Phase::Up;
                 self.event(HostEvent::Up { peer_build: e.peer_build });
             }
