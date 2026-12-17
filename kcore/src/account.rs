@@ -24,6 +24,21 @@ pub const fn runaway_budget(origin: Origin, waited: u64) -> Option<u64> {
     }
 }
 
+/// What the runaway watchdog decides at the end of a trap (#708): the process's budget afterwards and whether it is over.
+/// `waited` is true when the process blocked in this trap or an EVENT_WAIT with a timeout consumed an event
+/// (`event_wait_restarts`); `spent` is its meter total including this trap. Only an SD app has a budget to restart.
+pub fn after_trap(alive: bool, is_idle: bool, origin: Origin, waited: bool, spent: u64, budget: Option<u64>) -> (Option<u64>, bool) {
+    let budget = if waited && origin == Origin::Sd { runaway_budget(origin, spent) } else { budget };
+    (budget, alive && !is_idle && over_cycles(spent, budget))
+}
+
+/// An EVENT_WAIT that did not block still counts as waiting when it had a real timeout and found its event pending
+/// (`result` = the bits taken): an app that sleeps on a periodic timer between long computations is an event loop, and a
+/// zero-timeout poll is not a wait (#708, review M2). `TIMEOUT_POLL` is 0.
+pub const fn event_wait_restarts(timeout_us: u32, result: isize) -> bool {
+    timeout_us != lichen_abi::calls::TIMEOUT_POLL && result > 0
+}
+
 /// CPU time of one process: cycles from the point the kernel resumed it to its next trap entry. The kernel's restore
 /// and mret path after the resume stamp counts as process time (the stamp is taken before it), and so does the service
 /// time of a trap that returns to the same process (`keep_running`). The kernel's own work for a trap that switches
@@ -85,6 +100,11 @@ impl Share {
     /// A new share (#880: focus changed) over the same window: what was used stays used.
     pub fn set_permille(&mut self, permille: u16) {
         self.permille = permille;
+    }
+    /// Note the meter total without charging it: a process that is unlimited is never charged, so when its share becomes
+    /// limited (focus lost, #880) only what it uses from then on counts, not its whole lifetime.
+    pub fn skip_to(&mut self, total: u64) {
+        self.seen = self.seen.max(total);
     }
     /// Does the share need any bookkeeping? (A process without one is never charged or rolled.)
     pub const fn limited(&self) -> bool {
@@ -317,7 +337,7 @@ mod spin_repro {
             sh[cur].charge(TICK, others);
             sh.iter_mut().for_each(|s| s.roll(now));
             let ready = |i: usize| i == 0 || now >= arrive;
-            cur = pick_shared(2, cur, None, ready, |i| sh[i].over()).unwrap();
+            cur = pick_shared(2, cur, None, ready, |i| sh[i].over(), |i| i == 0).unwrap();
             ticks[cur] += 1;
         }
         ticks
@@ -398,6 +418,46 @@ mod spin_repro {
         // the system's own processes are trusted: no watchdog
         assert_eq!(runaway_budget(Origin::System, 0), None);
         assert_eq!(budget(u64::MAX), Some(u64::MAX), "no wrap");
+    }
+
+    /// #708 over a sequence of traps (the wiring the kernel does at every trap): a spinner is ended, a process that
+    /// blocks, or whose timed EVENT_WAIT consumes an event, starts again, a poll does not, the system is never watched.
+    #[test]
+    fn the_watchdog_over_a_sequence_of_traps() {
+        use lichen_abi::manifest::Origin::{Sd, System};
+        let mut budget = runaway_budget(Sd, 0);
+        let mut at = |spent: u64, waited: bool, b: &mut Option<u64>| {
+            let (nb, ends) = after_trap(true, false, Sd, waited, spent, *b);
+            *b = nb;
+            ends
+        };
+        // yields and polls (not waits) for 9 s: alive
+        assert!(!at(RUNAWAY_CYCLES * 9 / 10, event_wait_restarts(0, 1), &mut budget));
+        // a timed wait that consumed an event: the count restarts there
+        assert!(!at(RUNAWAY_CYCLES * 9 / 10 + 1, event_wait_restarts(20_000, 1), &mut budget));
+        assert!(!at(RUNAWAY_CYCLES * 17 / 10, false, &mut budget), "8 s since the restart");
+        assert!(at(RUNAWAY_CYCLES * 19 / 10 + 2, false, &mut budget), "10 s since the restart: ended");
+        // blocking restarts it too
+        let mut b = runaway_budget(Sd, 0);
+        assert!(!at(RUNAWAY_CYCLES, true, &mut b));
+        assert!(!at(RUNAWAY_CYCLES * 19 / 10, false, &mut b));
+        // a timed wait that timed out or a poll is no wait
+        assert!(!event_wait_restarts(20_000, -62) && !event_wait_restarts(0, 4));
+        // the system and the idle process are not watched; a dead process is not ended again
+        assert_eq!(after_trap(true, false, System, true, u64::MAX, None), (None, false));
+        assert!(!after_trap(true, true, Sd, false, RUNAWAY_CYCLES + 1, runaway_budget(Sd, 0)).1);
+        assert!(!after_trap(false, false, Sd, false, RUNAWAY_CYCLES + 1, runaway_budget(Sd, 0)).1);
+    }
+
+    /// Review L3: a share that was unlimited and becomes limited does not owe the cycles it used before.
+    #[test]
+    fn a_share_that_becomes_limited_starts_from_now() {
+        let mut s = Share::UNLIMITED;
+        s.skip_to(WINDOW * 3);
+        s.set_permille(250);
+        s.roll(0);
+        s.account(WINDOW * 3 + 10, true);
+        assert!(!s.over());
     }
 
     /// #880: the share changes with focus and keeps what it has used in this window, so a focus flap is no way to a fresh
