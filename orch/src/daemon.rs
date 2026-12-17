@@ -319,9 +319,13 @@ pub fn unit_prefix(dir: &Path) -> String {
     format!("lichen-job-{}", instance(dir))
 }
 
+/// Whether this is the state of the one real instance.
+pub fn is_default(dir: &Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|h| dir == PathBuf::from(h).join(".local/state/lichen-orch/orch"))
+}
+
 fn instance(dir: &Path) -> String {
-    let real = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/lichen-orch/orch"));
-    if real.as_deref() == Some(dir) {
+    if is_default(dir) {
         return String::new();
     }
     format!("t{}-", content::short(&dir.to_string_lossy()))

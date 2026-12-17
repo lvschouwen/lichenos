@@ -1,6 +1,7 @@
 //! The shim: the main process of a job's unit. It names the content, runs the command, measures the unit and leaves
 //! `result.json`, written whole before it exits. Killed before that, it leaves nothing, and nothing is never green.
 use crate::content;
+use crate::daemon;
 use crate::host;
 use crate::model::{Job, Outcome};
 use std::io;
@@ -46,8 +47,8 @@ pub fn exec(dir: &Path, id: u64) -> io::Result<i32> {
     });
     let key_start = content::key(&job.tree, &job.work, &job.env);
     let argv = job.work.command();
-    let status = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .current_dir(job.tree.join(job.work.dir()))
         .env_clear()
         .envs(job.env.iter().cloned())
@@ -55,9 +56,12 @@ pub fn exec(dir: &Path, id: u64) -> io::Result<i32> {
         .env("TERM", "dumb")
         .env("CARGO_BUILD_JOBS", job.parallel.max(1).to_string())
         // a tree from before #900 still takes the old host lock in its scripts: give it one of its own
-        .env("LICHEN_LOCK_DIR", &jd)
-        .status();
-    let exit = match status {
+        .env("LICHEN_LOCK_DIR", &jd);
+    if let (false, Some(d)) = (daemon::is_default(dir), dir.parent()) {
+        // a client inside a job of a test instance must reach that instance, never the real one
+        cmd.env("LICHEN_ORCH_DIR", d);
+    }
+    let exit = match cmd.status() {
         Ok(s) => s.code().unwrap_or(128 + std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(0)),
         Err(e) => {
             println!("lichen-orch: cannot run {argv:?}: {e}");
