@@ -144,7 +144,11 @@ mod tests {
             at = pick_shared(4, at, Some(3), all, |_| false, |_| false).unwrap();
             assert_ne!(at, 3, "idle only when nothing else can run");
         }
-        assert_eq!(pick_shared(4, 0, Some(3), all, |i| i < 3, |_| false), Some(1), "all over: they still run before idle");
+        assert_eq!(
+            pick_shared(4, 0, Some(3), all, |i| i < 3, |_| false),
+            Some(1),
+            "all over: they still run before idle"
+        );
     }
 
     #[test]

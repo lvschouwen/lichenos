@@ -27,7 +27,14 @@ pub const fn runaway_budget(origin: Origin, waited: u64) -> Option<u64> {
 /// What the runaway watchdog decides at the end of a trap (#708): the process's budget afterwards and whether it is over.
 /// `waited` is true when the process blocked in this trap or an EVENT_WAIT with a timeout consumed an event
 /// (`event_wait_restarts`); `spent` is its meter total including this trap. Only an SD app has a budget to restart.
-pub fn after_trap(alive: bool, is_idle: bool, origin: Origin, waited: bool, spent: u64, budget: Option<u64>) -> (Option<u64>, bool) {
+pub fn after_trap(
+    alive: bool,
+    is_idle: bool,
+    origin: Origin,
+    waited: bool,
+    spent: u64,
+    budget: Option<u64>,
+) -> (Option<u64>, bool) {
     let budget = if waited && origin == Origin::Sd { runaway_budget(origin, spent) } else { budget };
     (budget, alive && !is_idle && over_cycles(spent, budget))
 }
@@ -426,7 +433,7 @@ mod spin_repro {
     fn the_watchdog_over_a_sequence_of_traps() {
         use lichen_abi::manifest::Origin::{Sd, System};
         let mut budget = runaway_budget(Sd, 0);
-        let mut at = |spent: u64, waited: bool, b: &mut Option<u64>| {
+        let at = |spent: u64, waited: bool, b: &mut Option<u64>| {
             let (nb, ends) = after_trap(true, false, Sd, waited, spent, *b);
             *b = nb;
             ends

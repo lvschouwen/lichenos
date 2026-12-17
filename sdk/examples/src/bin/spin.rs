@@ -1,7 +1,7 @@
 //! A runaway on purpose (#708, a bench app): it spins and never waits, calling YIELD every few thousand rounds (a yield is
 //! not a wait), so the kernel's watchdog ends it after about 10 s of its own CPU (`ended: budget`). Its share is 400
-//! permille, above the 250 an app behind the focused one gets (#880): behind another app it is held to the quarter, so
-//! its 10 s take longer on the wall clock. The other apps keep running while it does.
+//! permille, above the 250 an app behind the focused one gets (#880): behind a busy focused app its 10 s take longer on
+//! the wall clock, behind an idle one it has the whole CPU. The other apps keep running while it does.
 #![no_std]
 #![no_main]
 
