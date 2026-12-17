@@ -17,6 +17,7 @@ const ELF: &[u8] = b"\x7fELF not really, but bytes";
 fn manifest_for<'a>(kp: &KeyPair, elf: &[u8], name: &'a str) -> PkgManifest<'a> {
     PkgManifest {
         publisher: publisher_id(&pubkey(kp)),
+        key: pubkey(kp),
         min_abi: 2,
         elf_len: elf.len() as u32,
         elf_sha256: Sha256::digest(elf).into(),
@@ -245,4 +246,51 @@ fn the_install_span_names_the_elf_the_signer_and_the_id() {
     let mut bad = pkg.clone();
     *bad.last_mut().unwrap() ^= 1;
     assert_eq!(install_span(&bad, "hello", &s, 2), Err(Error::HashMismatch));
+}
+
+/// #864: the signature is checked under the key the package carries, so an unknown publisher's package can be judged
+/// genuine before the owner is asked; the question is only ever put for a `Signed` one.
+#[test]
+fn a_package_is_signed_or_refused_before_any_trust_question() {
+    let stranger = pair(9);
+    let pkg = package(&stranger);
+    let s = signed(&pkg, 2).expect("genuine, though nobody trusts it");
+    assert!(!s.trusted_by(&TrustStore::new()));
+    assert!(s.trusted_by(&store(&[&stranger])));
+    assert_eq!(s.manifest().key, pubkey(&stranger));
+    // a flipped manifest byte, a flipped ELF byte and a signature from another key never reach the question
+    let mut bad = pkg.clone();
+    bad[20] ^= 1;
+    assert!(signed(&bad, 2).is_err());
+    let mut bad = pkg.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(signed(&bad, 2), Err(Error::HashMismatch));
+    let other = pair(8);
+    let m = manifest_for(&stranger, ELF, "hello");
+    assert_eq!(signed(&package_in(Domain::App, &other, &m, ELF), 2), Err(Error::BadSignature));
+    // a firmware-domain signature is no package signature
+    assert_eq!(signed(&package_in(Domain::Firmware, &stranger, &m, ELF), 2), Err(Error::BadSignature));
+}
+
+/// Trust follows the key, never the id alone: a package that names a trusted publisher's id but carries another key
+/// does not decode.
+#[test]
+fn a_trusted_id_with_another_key_embedded_does_not_decode() {
+    let (trusted, evil) = (pair(1), pair(2));
+    let m = PkgManifest { key: pubkey(&evil), ..manifest_for(&trusted, ELF, "hello") };
+    let mut b = [0u8; MANIFEST_MAX];
+    assert!(m.encode(&mut b).is_err());
+    // the same by hand: the id of one key, the key of another, signed by the second
+    let honest = package(&evil);
+    let mut forged = honest.clone();
+    forged[6..14].copy_from_slice(&publisher_id(&pubkey(&trusted)));
+    assert_eq!(signed(&forged, 2), Err(Error::Format));
+    assert_eq!(verify_signature(&forged, &store(&[&trusted]), 2), Err(Error::Format));
+}
+
+#[test]
+fn format_two_packages_are_refused() {
+    let mut pkg = package(&pair(1));
+    pkg[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(signed(&pkg, 2), Err(Error::Format));
 }

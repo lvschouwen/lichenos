@@ -49,9 +49,11 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 - App packages (#516) need an app-scoped key policy: a separate issue.
 
 ## App packages (#875): a separate authority
-`app.pkg` = package manifest (format 2: publisher id, min ABI, ELF length and SHA-256, name, version, title, icon) ||
+`app.pkg` = package manifest (format 3: publisher id, the publisher's 32-byte key (its hash is the id), min ABI, ELF length and SHA-256, name, version, title, icon) ||
 64-byte signature || ELF; `kcore::apppkg`, built by `lichen-pack package <app.elf> <app.bin> --seed-file F --title T -o app.pkg`
 (`lichen-pack publisher-id --seed-file F` prints the id and public key for a trust store).
+- Format 3 (#864) replaces format 2; no image accepts both. The signature is checked under the key the package carries
+  (`apppkg::signed`), before any trust question; trust follows the full key (`Signed::trusted_by`), never the id alone.
 - Signature domain `lichen/app-pkg/v1`; firmware is `lichen/fw-update/v1`. Key types differ too (`PublisherKey`,
   `FirmwareKey`), and no function takes both. Tests: a publisher key's signature is no firmware manifest, a firmware-domain
   signature is no package, a firmware-only key publishes nothing.
