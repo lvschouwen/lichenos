@@ -112,14 +112,22 @@ pub fn reason(r: &str) -> [Line; 2] {
         "sig_length" | "sig_format" => ("manifest.sig is not a valid update manifest.", "Copy it to /update/ again."),
         "sig_link_major" => ("The update needs another C6 software generation.", "Use the matching update."),
         "manifest_read" => ("Could not read /update/manifest.sig.", "Check the SD card and the file, then try again."),
-        "not_confirmed" => ("This start has not been confirmed yet.", "Wait a minute, then try again."),
+        "not_confirmed" | "not_good" => ("This start has not been confirmed yet.", "Wait a minute, then try again."),
         "nofs" | "notready" => ("The SD card is not available.", "Insert it and try again."),
         "short" | "sd_timeout" | "window_lost" => {
             ("The card ended before the image did.", "Check p4.bin and try again.")
         }
-        "image" | "image_len" | "no_c6_manifest" | "c6_manifest_ambiguous" | "no_version" | "version_ambiguous" => {
-            ("p4.bin is not a valid system image.", "Copy it to /update/ again.")
-        }
+        "image"
+        | "image_len"
+        | "p4_image"
+        | "p4_no_manifest"
+        | "p4_manifest_ambiguous"
+        | "no_c6_manifest"
+        | "c6_manifest_ambiguous"
+        | "no_version"
+        | "version_ambiguous" => ("p4.bin is not a valid system image.", "Copy it to /update/ again."),
+        "sd_read" => ("The card could not be read.", "Check the card and try again."),
+        "bundle_header" | "bundle_layout" => ("c6.bundle is not a valid C6 bundle.", "Copy it to /update/ again."),
         "aborted" => ("The update was cancelled.", "The running system is unchanged."),
         "busy" | "c6_installing" => ("Something else is using the card.", "Try again in a moment."),
         _ => ("The update stopped.", ""),

@@ -26,9 +26,9 @@ fn record_of(name: &str) -> Option<Vec<u8>> {
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Phase};
     use lichen_sdk::abi::manifest::Limits;
     let phase = match name {
-        "Fine" => Phase::Installed,
-        "Half" => Phase::Installing,
-        "Gone" => Phase::Removed,
+        "fine" => Phase::Installed,
+        "half" => Phase::Installing,
+        "gone" => Phase::Removed,
         _ => return None,
     };
     let r = AppRecord {
@@ -51,7 +51,7 @@ fn record_of(name: &str) -> Option<Vec<u8>> {
     Some(b[..n].to_vec())
 }
 
-/// A card with `/sd/apps/<dir>/app.elf` (100 bytes; none for "Gone") and the record `record_of` says.
+/// A card with `/sd/apps/<dir>/app.elf` (100 bytes; none for "gone") and the record `record_of` says.
 fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
     let mut pos = 0;
     let mut open_files: Vec<(String, usize)> = Vec::new();
@@ -61,7 +61,7 @@ fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
         let app_of = |p: &str| p.strip_prefix("/sd/apps/").and_then(|r| r.split('/').next()).map(str::to_string);
         match req.unwrap() {
             fs::Request::Card => reply(&h, &fs::Reply::Card(card)),
-            fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "Gone") => {
+            fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "gone") => {
                 reply(&h, &fs::Reply::Stat(fs::Stat { kind: FileKind::File, size: 100, mtime: 0 }))
             }
             fs::Request::Stat { .. } => error(&h, lichen_sdk::abi::err::ENOENT),
@@ -134,19 +134,19 @@ const READY: Card = Card { present: true, mounted: true, read_only: false, capac
 #[test]
 fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
     let os = MockOs::new();
-    serve_fs(&os, READY, &["Doom", "Status", "Notes", "Fine", "Half", "Gone"]);
+    serve_fs(&os, READY, &["doom", "Status", "notes", "fine", "half", "gone", "Hand Made"]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
     p.list_apps(&mut l);
     let names: Vec<_> = (0..l.len()).map(|i| l.get(i).unwrap()).collect();
-    // a torn install ("Half") and a removed app ("Gone") are not offered; a signed one ("Fine") and a hand-placed one are
-    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], "Doom", "Notes", "Fine"]);
+    // torn ("half"), removed ("gone") and kernel-refused names ("Status", "Hand Made") are not offered; a signed app and a hand-placed one are
+    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], "doom", "notes", "fine"]);
 }
 
 #[test]
 fn no_card_still_lists_the_core_apps() {
     let os = MockOs::new();
-    serve_fs(&os, Card { present: false, mounted: false, read_only: false, capacity: 0 }, &["Doom"]);
+    serve_fs(&os, Card { present: false, mounted: false, read_only: false, capacity: 0 }, &["doom"]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
     p.list_apps(&mut l);
