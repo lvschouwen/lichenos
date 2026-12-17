@@ -37,6 +37,17 @@ It refuses images without a SHA-256, a swapped pair and a kernel the stage would
 stage (no status write, always DIO): `boot/target/c6stage/stage-c6-dio.bin`. The recovery kernel for `c6rec` is the
 radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192 B; screen and link, no radio).
 
+## A recovery image that predates the link contract (#899)
+
+`c6rec` lives in the C6's flash and is rewritten only when its fw_id (the complement of its build) differs from the P4
+image's own `c6rec`. A `c6rec` built before minor 3 refuses the longer minor-3 HELLO in silence (its decoder takes
+only the 33-byte form), so a current P4 resynced before every HELLO and heard nothing. The host session now
+alternates the HELLO form after two unanswered HELLOs (`COMPAT_AFTER`): the minor-2 form announces only control,
+diag and backlight (`lichen_link::link::COMPAT_CAPS`), which is all a radio-less recovery image offers. A new boot
+generation, or an answer that proves a minor-3+ device, returns to the full contract. To refresh a stale `c6rec`
+rebuild it (`c6/check.sh`), pack it with `--label` and write it to the `c6rec` region; the manager then sees a
+different fw_id and rewrites the C6 slot from it.
+
 ## The P4's C6 manager (#734)
 
 Logic in `lichen_kcore::c6mgr` (host-tested on an A/B model, cuts at every step), glue in `kernel/src/c6/mgr.rs`:

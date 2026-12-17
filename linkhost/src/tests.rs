@@ -51,6 +51,9 @@ struct Slave {
     gen_counter: u32,
     /// The C6 handles each frame the moment it lands (as the hardware's DMA and ISR do): its ring never runs dry.
     inline_service: bool,
+    /// The device image predates minor 3 (the `c6rec` of #899): a HELLO longer than the minor-2 form is not understood
+    /// and gets no answer, which the model makes by letting the frame arrive damaged.
+    legacy: bool,
 }
 
 impl Slave {
@@ -72,6 +75,7 @@ impl Slave {
             host_frames: 0,
             gen_counter: 42,
             inline_service: false,
+            legacy: false,
         }
     }
 
@@ -178,6 +182,9 @@ impl Wire for Slave {
         let len = frame.len().div_ceil(4) * 4;
         let buf = &mut self.bufs.rx[usize::from(b)];
         buf[..frame.len()].copy_from_slice(frame);
+        if self.legacy && frame.len() > lichen_link::HEADER_LEN + 33 && frame.get(lichen_link::HEADER_LEN) == Some(&1) {
+            buf[lichen_link::HEADER_LEN] ^= 0xFF;
+        }
         buf[frame.len()..len].fill(0xEE);
         self.eng.rx_done(len as u16, true);
         if self.inline_service {
@@ -630,3 +637,36 @@ fn init_in_place_matches_new() {
 }
 
 mod lora;
+
+#[test]
+fn a_device_that_predates_minor_three_is_reached_after_two_silent_hellos() {
+    let mut r = Rig::new();
+    r.s.legacy = true;
+    r.until("up on the minor-2 contract", 20_000, |r| r.h.is_up());
+    assert!(r.h.compat(), "the link runs on the minor-2 HELLO");
+    assert!(r.h.stats().hello_sent > crate::session::COMPAT_AFTER as u32, "full HELLOs went unanswered first");
+    // the model device answers minor 4 even to a compat HELLO, so the link restarts once as a full one first
+    assert!(r.h.stats().compat_flips >= 1);
+}
+
+#[test]
+fn a_current_device_never_sees_the_compat_form_and_a_reboot_into_one_returns_to_the_full_contract() {
+    let mut r = Rig::up();
+    assert!(!r.h.compat());
+    assert_eq!(r.h.stats().compat_flips, 0);
+    // the C6 is replaced by an image that predates minor 3, then by a current one again
+    r.s.legacy = true;
+    r.s.reset_c6(200);
+    r.until("back up on compat", 30_000, |r| r.h.is_up() && r.h.compat());
+    r.s.legacy = false;
+    r.s.reset_c6(200);
+    r.until("back up on the full contract", 30_000, |r| r.h.is_up() && !r.h.compat());
+}
+
+#[test]
+fn a_current_device_that_missed_the_first_hellos_does_not_stay_on_compat() {
+    let mut r = Rig::new();
+    r.h.force_compat_for_test();
+    r.until("up", 5_000, |r| r.h.is_up());
+    assert!(!r.h.compat(), "the device answered minor 4: the full HELLO follows");
+}
