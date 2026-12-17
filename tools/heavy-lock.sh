@@ -81,7 +81,7 @@ _hl_openers() { # lockfile
 _hl_wait_msg() { # info lockfile label
   if _hl_holder_alive "$1"; then
     printf 'heavy lock: waiting for %s (this run: %s in %s)' "$(_hl_describe "$1")" "$3" "$PWD"
-    case $1 in
+    case $(sed -n 's/^cmd=//p' <<<"$1") in # the cmd line only: a tree path with the word is no coordinator
       *switchyard* | *coordinator*) printf '. A build coordinator holds the lock for its managed builds: run this build through the coordinator instead' ;;
     esac
   else
@@ -102,9 +102,9 @@ _hl_take() { # label
       if [ "$(stat -Lc %i "/proc/self/fd/$fd")" = "$(stat -c %i "$lock" 2>/dev/null)" ]; then break; fi
       exec {fd}>&-; continue
     fi
+    exec {fd}>&- # before any $(...): a subshell would inherit the descriptor and show up as a holder
     info=$(_hl_info)
     [ $((i % 12)) = 0 ] && echo "$(_hl_wait_msg "$info" "$lock" "$1")" >&2
-    exec {fd}>&-
     if [ "$waited" -ge "$wait_s" ]; then
       echo "heavy lock: gave up after $waited s; $(_hl_wait_msg "$info" "$lock" "$1" | sed 's/^heavy lock: //'). Retry later or set LICHEN_LOCK_WAIT_S" >&2
       return 1

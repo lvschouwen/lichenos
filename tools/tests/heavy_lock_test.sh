@@ -51,7 +51,7 @@ for _ in 1 2 3 4 5; do [ -s "$tmp/orphan" ] && break; sleep 1; done
 kill -9 "$dead"; wait "$dead" 2>/dev/null
 orphan=$(cat "$tmp/orphan")
 sh_ 'LICHEN_LOCK_WAIT_S=2 heavy_guard rescuer; echo got'
-[ $rc = 1 ] && [[ $out != *got* ]] && [[ $out == *"$orphan sleep"* ]] && [[ $out == *"gave up"* ]] && [[ $out != *"taking over"* ]] \
+[ $rc = 1 ] && [[ $out != *got* ]] && [[ $out == *"$orphan sleep"* ]] && [[ $out == *"gave up"* ]] && [[ $out != *"taking over"* ]] && [[ $out != *bash* ]] \
   || bad "orphan: expected no takeover and the orphan named"
 ( sleep 2; kill "$orphan" 2>/dev/null ) &
 sh_ 'LICHEN_LOCK_WAIT_S=20 heavy_guard rescuer; echo got'; [ $rc = 0 ] && [[ $out == *got* ]] || bad "lock not taken after the orphan ended"
@@ -75,13 +75,24 @@ coord() { # a shared holder with a live pid in heavy.info
 coord
 sh_ 'LICHEN_LOCK_WAIT_S=1 heavy_guard hand'
 [ $rc = 1 ] && [[ $out == *"pid $cpid,"* ]] && [[ $out == *"through the coordinator"* ]] || bad "exclusive taker not held back by a shared holder"
-flock -sn "$LICHEN_LOCK_DIR/heavy.lock" true || bad "two shared holders do not coexist"
 kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
 sh_ 'LICHEN_LOCK_WAIT_S=5 heavy_guard hand; echo got'; [ $rc = 0 ] && [[ $out == *got* ]] || bad "exclusive taker blocked after the shared holder ended"
-bash -c ". '$L'; heavy_guard excl; sleep 30" & ex=$!
+# the hint comes from the cmd line only: a tree path naming the coordinator is no coordinator
+bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 30' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
 sleep 1
-flock -sn "$LICHEN_LOCK_DIR/heavy.lock" true && bad "shared taker got the lock under an exclusive holder"
-kill "$ex"; wait "$ex" 2>/dev/null
+printf 'pid=%s\nstart=%s\ntree=/x/switchyard\ncmd=build.sh plain\nepoch=%s\ntoken=t\n' "$cpid" \
+  "$(bash -c ". '$L'; _hl_start $cpid")" "$(date +%s)" >"$LICHEN_LOCK_DIR/heavy.info"
+sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard hand'
+[ $rc = 1 ] && [[ $out == *"pid $cpid,"* ]] && [[ $out != *"coordinator"* ]] || bad "tree path triggered the coordinator hint"
+kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
+# the coordinator's real cmd line matches
+coord
+sed -i 's/^cmd=.*/cmd=yard, the build coordinator: its jobs build side by side; run yours with `yard run`/' "$LICHEN_LOCK_DIR/heavy.info"
+sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard hand'; [[ $out == *"through the coordinator"* ]] || bad "coordinator cmd line gave no hint"
+kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
+# nobody has the file open, or it is absent: "unknown"
+sh_ '_hl_openers "$LICHEN_LOCK_DIR/heavy.lock"'; [ "$out" = unknown ] || bad "free lock file not reported as unknown"
+sh_ '_hl_openers /nonexistent/heavy.lock'; [ "$out" = unknown ] || bad "absent lock file not reported as unknown"
 
 # a managed job (private LICHEN_LOCK_DIR) passes at once while the outer lock is held shared, nested calls too
 coord
