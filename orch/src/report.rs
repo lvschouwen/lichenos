@@ -249,7 +249,7 @@ type Check = (bool, &'static str, String);
 
 fn doctor_checks() -> Vec<Check> {
     let mut c: Vec<Check> = vec![];
-    let sock = orch_dir().join("sock");
+    let sock = crate::client::socket(&orch_dir());
     let up = UnixStream::connect(&sock).is_ok();
     c.push((
         up,

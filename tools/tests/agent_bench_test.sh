@@ -215,7 +215,7 @@ if [ -z "${AGENT_BENCH_TEST_ORCH:-}" ]; then
     { echo "FAIL: cannot build lichen-orch" >&2; exit 1; }
 fi
 orch=$tmp/.local/state/lichen-orch/bin/lichen-orch
-export LICHEN_ORCH_DIR=$tmp/orchstate LICHEN_ORCH_LIMITS=disk=100,tmp=100
+export LICHEN_ORCH_DIR=$tmp/orchstate LICHEN_ORCH_LIMITS=disk=0,tmp=0
 trap '"$orch" quit >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 rm -f "$lock"
 cp "$orch_src" "$orch"

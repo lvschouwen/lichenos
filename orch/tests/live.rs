@@ -17,7 +17,7 @@ impl World {
         let dir = PathBuf::from(format!("/tmp/orch-live-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
-        World { dir, limits: format!("disk=100,tmp=100,{limits}") }
+        World { dir, limits: format!("disk=0,tmp=0,{limits}") }
     }
 
     /// A git tree with a Lichen tree's entry points. `build.sh` logs its span and writes its output directory.
@@ -355,4 +355,19 @@ fn only_typed_work_in_a_lichen_tree_is_accepted() {
     bad(&["build", "x;y"]);
     std::fs::remove_file(a.join("Cargo.toml")).unwrap();
     bad(&["build", "x"]);
+}
+
+#[test]
+fn a_daemon_without_its_state_directory_leaves() {
+    let w = World::new("gone", "");
+    w.orch(&["jobs"]);
+    let pid = w.daemon_pid().to_string();
+    assert!(alive(&pid));
+    std::fs::remove_dir_all(&w.dir).unwrap();
+    w.cmd(&["jobs"]).output().unwrap(); // any request wakes it before its idle minute is over
+    let end = Instant::now() + Duration::from_secs(5);
+    while alive(&pid) {
+        assert!(Instant::now() < end, "still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

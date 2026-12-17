@@ -25,5 +25,5 @@ mv -f "$dir/lichen-orch.new" "$dir/lichen-orch"
 printf '%s %s %s\n' "$(sha256sum "$dir/lichen-orch" | cut -d' ' -f1)" "$commit" "$(date -u +%FT%TZ)" >"$dir/lichen-orch.source.new"
 mv -f "$dir/lichen-orch.source.new" "$dir/lichen-orch.source"
 # a daemon that is up runs the old binary: ask it to leave (never start one just to stop it)
-if [ -S "$state/orch/sock" ]; then "$dir/lichen-orch" quit || echo "orch-install: the old daemon did not take quit; see lichen-orch doctor" >&2; fi
+if systemctl --user -q is-active lichen-orchd.service; then "$dir/lichen-orch" quit || echo "orch-install: the old daemon did not take quit; see lichen-orch doctor" >&2; fi
 echo "installed lichen-orch from $commit"

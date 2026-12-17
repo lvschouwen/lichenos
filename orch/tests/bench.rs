@@ -29,7 +29,7 @@ impl Env {
             .args(args)
             .env("HOME", &self.home)
             .env("LICHEN_ORCH_DIR", self.home.join("state"))
-            .env("LICHEN_ORCH_LIMITS", "disk=100,tmp=100")
+            .env("LICHEN_ORCH_LIMITS", "disk=0,tmp=0")
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));

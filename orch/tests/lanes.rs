@@ -67,7 +67,7 @@ impl Fx {
             .args(args)
             .current_dir(&self.repo)
             .env("LICHEN_ORCH_DIR", &self.state)
-            .env("LICHEN_ORCH_LIMITS", "disk=100,tmp=100")
+            .env("LICHEN_ORCH_LIMITS", "disk=0,tmp=0")
             .env_remove("LICHEN_ORCH_OWNER")
             .env_remove("LICHEN_CHECK_FORCE")
             .output()

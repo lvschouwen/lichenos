@@ -388,8 +388,8 @@ impl Daemon {
     fn work(self: &Arc<Self>) {
         loop {
             let mut g = self.lock();
-            if g.quit {
-                return;
+            if g.quit || !g.dir.is_dir() {
+                return; // told to, or its state was removed (a test that was killed): nothing left to serve
             }
             let now = host::now();
             g.reap();
@@ -581,7 +581,7 @@ pub fn serve(dir: &Path) -> io::Result<()> {
     let d = Arc::new(Daemon::open(dir)?);
     // who can reach the socket can run builds as this user: nobody else
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let sock = dir.join("sock");
+    let sock = crate::client::socket(dir);
     let _ = std::fs::remove_file(&sock); // the journal's lock is ours, so no other daemon listens on it
     let listener = UnixListener::bind(&sock)?;
     // A server someone else started can idle out in the middle of a gate. The next compiler would start one inside its
@@ -610,5 +610,6 @@ pub fn serve(dir: &Path) -> io::Result<()> {
     d.work();
     // let the answer to `quit` and the last wait lines out
     std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::remove_file(&sock);
     Ok(())
 }

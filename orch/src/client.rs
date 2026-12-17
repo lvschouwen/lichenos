@@ -25,6 +25,17 @@ pub fn orch_dir() -> PathBuf {
     state_dir().join("orch")
 }
 
+/// The daemon's socket: in the user's runtime directory, which is private and short. A socket's path has at most 107
+/// bytes, and a state directory below some nested temp directory is longer.
+pub fn socket(orch_dir: &Path) -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(run) => {
+            PathBuf::from(run).join(format!("lichen-orch-{}.sock", content::short(&orch_dir.to_string_lossy())))
+        }
+        None => orch_dir.join("sock"),
+    }
+}
+
 /// The binary the daemon runs from: the one main installed, never the build of some worktree. A test instance (its own
 /// LICHEN_ORCH_DIR) runs the binary under test.
 fn daemon_exe() -> Res<PathBuf> {
@@ -53,7 +64,7 @@ fn start_daemon() -> Res<()> {
 }
 
 fn connect() -> Res<UnixStream> {
-    let sock = orch_dir().join("sock");
+    let sock = socket(&orch_dir());
     if let Ok(s) = UnixStream::connect(&sock) {
         return Ok(s);
     }

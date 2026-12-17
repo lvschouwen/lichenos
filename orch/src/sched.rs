@@ -47,6 +47,7 @@ pub struct Limits {
     pub mem_mb: u64,
     /// left for everything else on the host
     pub min_avail_mb: u64,
+    /// 0 switches the check off, for temp space as for disk (tests with trees that write nothing)
     pub min_tmp_mb: u64,
     pub min_disk_mb: u64,
     pub max_pressure: f64,
@@ -143,13 +144,13 @@ fn lacking(i: &Item, sum: &Sum, host: &Host, lim: &Limits) -> Option<String> {
     if host.mem_pressure > lim.max_pressure {
         return Some(format!("host memory pressure {:.0} %", host.mem_pressure));
     }
-    if host.tmp_free_mb < sum.tmp + n.tmp_mb + lim.min_tmp_mb {
+    if lim.min_tmp_mb > 0 && host.tmp_free_mb < sum.tmp + n.tmp_mb + lim.min_tmp_mb {
         return Some(format!(
             "temp space: {} MB free, {} promised, needs {} and {} must stay free",
             host.tmp_free_mb, sum.tmp, n.tmp_mb, lim.min_tmp_mb
         ));
     }
-    if i.disk_free_mb < sum.disk + n.disk_mb + lim.min_disk_mb {
+    if lim.min_disk_mb > 0 && i.disk_free_mb < sum.disk + n.disk_mb + lim.min_disk_mb {
         return Some(format!(
             "disk: {} MB free, {} promised, needs {} and {} must stay free",
             i.disk_free_mb, sum.disk, n.disk_mb, lim.min_disk_mb
