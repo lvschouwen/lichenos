@@ -12,9 +12,8 @@ use crate::handles::Handles;
 use crate::trap::Context;
 use crate::{csr, kprintln, platform, pmp, syscall};
 use core::mem::MaybeUninit;
-use lichen_abi::manifest::Origin;
 use lichen_kcore::account::Share;
-use lichen_kcore::account::{over_cycles, reclaim_ranges, runaway_budget, Meter};
+use lichen_kcore::account::{after_trap, over_cycles, reclaim_ranges, Meter};
 use lichen_kcore::forward::Calls;
 use lichen_kcore::grant::{Grant, Pids};
 use lichen_kcore::ipc::client::Client;
@@ -620,11 +619,17 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
     // A caller that just blocked is checked too: its forwarding work was billed to it (`forward`).
     let spent = spent.max(k.procs[cur].meter.cycles());
     let p = &mut k.procs[cur];
-    // a process that waits starts its runaway count again (#708, `account::runaway_budget`)
-    if p.state == State::Blocked && p.grant.origin == Origin::Sd {
-        p.cycle_budget = runaway_budget(Origin::Sd, spent);
-    }
-    if p.state.alive() && Some(cur) != k.idle && over_cycles(spent, p.cycle_budget) {
+    // the runaway watchdog (#708, `account::after_trap`): a process that waits starts its count again
+    let (budget, ends) = after_trap(
+        p.state.alive(),
+        Some(cur) == k.idle,
+        p.grant.origin,
+        p.state == State::Blocked,
+        spent,
+        p.cycle_budget,
+    );
+    p.cycle_budget = budget;
+    if ends {
         end_proc(k, cur, End::Budget);
     }
     account_share(k, cur);
@@ -685,6 +690,8 @@ fn apply_focus(k: &mut Kernel) {
 /// syscall's service time, a forwarded call. Only time another process wanted the CPU counts (`account::Share`).
 fn account_share(k: &mut Kernel, cur: usize) {
     if !k.procs[cur].share.limited() {
+        let total = k.procs[cur].meter.cycles();
+        k.procs[cur].share.skip_to(total);
         return;
     }
     let contended = (0..MAX_PROCS).any(|i| i != cur && Some(i) != k.idle && k.procs[i].state == State::Ready);
@@ -746,7 +753,9 @@ pub fn schedule(k: &mut Kernel) -> *mut Context {
         let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);
         let ready = |i: usize| k.procs[i].state == State::Ready;
         let over = |i: usize| Some(i) != k.idle && k.procs[i].share.over();
-        if let Some(i) = pick_shared(MAX_PROCS, k.current, idle, ready, over) {
+        let focus = focus_pid();
+        let focused = |i: usize| focus.is_some_and(|f| k.procs[i].pid == f);
+        if let Some(i) = pick_shared(MAX_PROCS, k.current, idle, ready, over, focused) {
             break i;
         }
         Sup::nothing_runnable(k);

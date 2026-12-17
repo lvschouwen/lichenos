@@ -1,11 +1,13 @@
-//! A runaway on purpose (#708, a bench app): it spins and never waits, yielding now and then, so the kernel's watchdog
-//! ends it after about 10 s of CPU (`ended: budget`). The other apps keep running while it does.
+//! A runaway on purpose (#708, a bench app): it spins and never waits, calling YIELD every few thousand rounds (a yield is
+//! not a wait), so the kernel's watchdog ends it after about 10 s of its own CPU (`ended: budget`). Its share is 400
+//! permille, above the 250 an app behind the focused one gets (#880): behind another app it is held to the quarter, so
+//! its 10 s take longer on the wall clock. The other apps keep running while it does.
 #![no_std]
 #![no_main]
 
 use lichen_sdk::manifest::Spec;
 use lichen_sdk::rt::Args;
-use lichen_sdk::{entry, manifest, println};
+use lichen_sdk::{entry, manifest, println, Os, Sys};
 
 const SPEC: Spec = Spec {
     name: "spin",
@@ -15,14 +17,19 @@ const SPEC: Spec = Spec {
     heap_max: 16 * 1024,
     shm_max: 0,
     handles: 4,
-    cpu_permille: 50,
+    cpu_permille: 400,
 };
 manifest!(SPEC);
 
 fn main(_: Args) {
     println!("spin: never waiting; the watchdog should end me");
+    let mut rounds = 0u32;
     loop {
         core::hint::spin_loop();
+        rounds = rounds.wrapping_add(1);
+        if rounds % 4096 == 0 {
+            Sys.yield_now();
+        }
     }
 }
 entry!(main);

@@ -210,6 +210,8 @@ pub trait Os: Copy {
     fn sleep_us(self, us: u32) -> Result<()> {
         self.int(sys::SLEEP, [us as usize, 0, 0, 0]).map(drop)
     }
+    /// Gives up the rest of the time slice. It is **not** a wait for the runaway watchdog: an SD app that only computes and
+    /// yields is ended after 10 s of its own CPU (docs/sdk.md, #708); `sleep_us(1)` or a service call is a wait.
     fn yield_now(self) {
         let _ = self.int(sys::YIELD, [0; 4]);
     }

@@ -9,16 +9,19 @@ pub fn pick_next(n: usize, current: usize, idle: Option<usize>, runnable: impl F
 
 /// `pick_next` with CPU shares (#626): a process over its share (`over(i)`) runs only when no process within its share
 /// is runnable, so a hog cannot starve the others, yet a lone app still gets the whole CPU (work conserving) and the
-/// idle process still runs only when nothing else can.
+/// idle process still runs only when nothing else can. When every runnable process is over its share the focused one goes
+/// first (#880): the user's app is not left behind a background one, which still got its share while it was within it.
 pub fn pick_shared(
     n: usize,
     current: usize,
     idle: Option<usize>,
     runnable: impl Fn(usize) -> bool,
     over: impl Fn(usize) -> bool,
+    focused: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     // idle is always Ready, so it is kept out of the within-share round robin: it runs only when nothing else can
     pick_next(n, current, None, |i| Some(i) != idle && runnable(i) && !over(i))
+        .or_else(|| pick_next(n, current, None, |i| Some(i) != idle && runnable(i) && focused(i)))
         .or_else(|| pick_next(n, current, idle, &runnable))
 }
 
@@ -102,24 +105,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn with_everyone_over_its_share_the_focused_one_goes_first_and_the_other_still_runs_while_within() {
+        let ready = |i: usize| i < 2;
+        // both over: the focused one (0), whoever ran last
+        assert_eq!(pick_shared(3, 1, Some(2), ready, |_| true, |i| i == 0), Some(0));
+        assert_eq!(pick_shared(3, 0, Some(2), ready, |_| true, |i| i == 0), Some(0));
+        // the one behind is within its share: it runs, the focused one over its own waits
+        assert_eq!(pick_shared(3, 0, Some(2), ready, |i| i == 0, |i| i == 0), Some(1));
+        // the focused one is not runnable: the other runs, over or not, before idle
+        assert_eq!(pick_shared(3, 0, Some(2), |i| i == 1, |_| true, |i| i == 0), Some(1));
+        // a window: focus 100 permille, behind 250: the one behind gets its quarter, the focused one the rest
+        let (mut used, mut ran) = ([0u32; 2], [0u32; 2]);
+        let cap = [100u32, 250];
+        for _ in 0..1000 {
+            let over = |i: usize| i < 2 && used[i] >= cap[i];
+            let at = pick_shared(3, 0, Some(2), ready, over, |i| i == 0).unwrap();
+            used[at] += 1;
+            ran[at] += 1;
+        }
+        assert_eq!(ran, [750, 250], "focused 75 %, background its 25 %");
+    }
+
+    #[test]
     fn a_process_over_its_share_waits_for_the_others_but_not_for_idle() {
         let ready = |i: usize| i < 3;
         // 0 is over: 1 and 2 run, round robin
-        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0), Some(1));
-        assert_eq!(pick_shared(4, 1, Some(3), ready, |i| i == 0), Some(2));
-        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0), Some(1), "never 0 while 1 can run");
+        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0, |_| false), Some(1));
+        assert_eq!(pick_shared(4, 1, Some(3), ready, |i| i == 0, |_| false), Some(2));
+        assert_eq!(pick_shared(4, 2, Some(3), ready, |i| i == 0, |_| false), Some(1), "never 0 while 1 can run");
         // everyone over: the hogs still run before idle (a lone app keeps the whole CPU)
-        assert_eq!(pick_shared(4, 0, Some(3), ready, |_| true), Some(1));
-        assert_eq!(pick_shared(4, 0, Some(3), |_| false, |_| true), Some(3), "nothing ready: idle");
-        assert_eq!(pick_shared(4, 0, None, |_| false, |_| false), None);
+        assert_eq!(pick_shared(4, 0, Some(3), ready, |_| true, |_| false), Some(1));
+        assert_eq!(pick_shared(4, 0, Some(3), |_| false, |_| true, |_| false), Some(3), "nothing ready: idle");
+        assert_eq!(pick_shared(4, 0, None, |_| false, |_| false, |_| false), None);
         // rev-626 M1: idle is Ready too, and must not take turns with apps that are within their share
         let all = |_: usize| true;
         let mut at = 0;
         for _ in 0..6 {
-            at = pick_shared(4, at, Some(3), all, |_| false).unwrap();
+            at = pick_shared(4, at, Some(3), all, |_| false, |_| false).unwrap();
             assert_ne!(at, 3, "idle only when nothing else can run");
         }
-        assert_eq!(pick_shared(4, 0, Some(3), all, |i| i < 3), Some(1), "all over: they still run before idle");
+        assert_eq!(pick_shared(4, 0, Some(3), all, |i| i < 3, |_| false), Some(1), "all over: they still run before idle");
     }
 
     #[test]

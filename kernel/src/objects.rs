@@ -3,6 +3,7 @@
 //! through the router (`ipc`). The contract is v3/docs/abi.md, "Kernel objects".
 use crate::sched::{Kernel, Pcb, State, MAX_PROCS};
 use lichen_abi::sys;
+use lichen_kcore::account::{after_trap, event_wait_restarts};
 use lichen_kcore::handles::Handles;
 use lichen_kcore::handles::Obj;
 use lichen_kcore::objects::{Machine, Objects, Step};
@@ -106,7 +107,17 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
         sys::HANDLE_INFO => done(lichen_abi::rights::info(o.kind, o.rights)),
         sys::NOTIFY_CREATE => done(ob.notify_create(cur, h)),
         sys::NOTIFY_SIGNAL => done(ob.signal(o, a[1] as u32, &mut m)),
-        sys::EVENT_WAIT => ob.event_wait(cur, o, a[1] as u32, now_us()),
+        sys::EVENT_WAIT => {
+            let step = ob.event_wait(cur, o, a[1] as u32, now_us());
+            // a timed wait that found its event pending is a wait for the runaway watchdog (#708, review M2)
+            if let Step::Done(bits) = step {
+                if event_wait_restarts(a[1] as u32, bits) {
+                    let p = &mut k.procs[cur];
+                    p.cycle_budget = after_trap(true, false, p.grant.origin, true, p.meter.cycles(), p.cycle_budget).0;
+                }
+            }
+            step
+        }
         sys::TIMER_CREATE => done(ob.timer_create(cur, o, a[1] as u32, h)),
         sys::TIMER_SET => {
             let deadline = (a[2] as u32 as u64) << 32 | a[1] as u32 as u64;
