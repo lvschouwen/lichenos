@@ -849,6 +849,26 @@ mod clients {
         assert_eq!(apps::info(&mut up_fs, "hand").map(|_| ()), Err(Error::NOENT));
         assert_eq!(page.list().unwrap().len(), 0);
     }
+
+    /// The launch half of #891: Home offers only names the kernel's launch accepts (`sd_name_ok`), and the path it
+    /// then builds fits the kernel's buffer.
+    #[test]
+    fn home_offers_only_names_the_kernel_launches() {
+        use lichen_abi::manifest::cap;
+        let server = installed();
+        let os = MockOs::new();
+        serve(&os, &server, role(1, 0, cap::SHELL | cap::SPAWN));
+        let mut list = lichen_home::apps::AppList::new();
+        lichen_home::platform::SdkPlatform::connect(&os).list_apps(&mut list);
+        for n in (0..list.len()).filter_map(|i| list.get(i)) {
+            let core = lichen_home::platform::CORE_APPS.iter().any(|c| c.eq_ignore_ascii_case(n));
+            assert!(core || lichen_kcore::procman::sd_name_ok(n), "{n}");
+        }
+        for n in ["Hand", "a b", "", "ok-1.x_y", &"x".repeat(33), &"x".repeat(32)] {
+            assert_eq!(lichen_home::platform::launchable_name(n), lichen_kcore::procman::sd_name_ok(n), "{n:?}");
+        }
+        assert!(lichen_abi::svc::blk::APP_MAX >= lichen_abi::svc::proc::NAME_MAX);
+    }
 }
 
 /// A `CoreRoles` server over a card that holds `dirs` and `files`, put there by a whole-card system peer.

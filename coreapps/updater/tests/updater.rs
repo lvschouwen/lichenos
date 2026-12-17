@@ -105,6 +105,10 @@ fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
         ("sig_rollback", "older than the system running"),
         ("not_confirmed", "not been confirmed"),
         ("manifest_read", "/update/manifest.sig"),
+        ("sd_read", "card could not be read"),
+        ("bundle_layout", "c6.bundle"),
+        ("p4_no_manifest", "p4.bin"),
+        ("not_good", "not been confirmed"),
     ] {
         let l = text::reason(reason);
         let all = format!("{} {}", l[0].as_str(), l[1].as_str());

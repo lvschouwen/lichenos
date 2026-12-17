@@ -16,6 +16,14 @@ pub const CORE_APPS: [&str; 3] = ["Status", "Settings", "Updater"];
 /// Where installed apps live, one directory per app (`/apps/<id>/app.elf` and its record, #640).
 pub const APPS_DIR: &str = "/sd/apps";
 
+/// Whether the kernel would start an app of this name (`kcore::procman::sd_name_ok`: 1..=32 of `[a-z0-9._-]`). A directory
+/// a hand copy named otherwise (capitals, spaces) has an ELF but every launch of it is refused, so Home leaves it out
+/// instead of offering a card that can only fail.
+pub fn launchable_name(name: &str) -> bool {
+    (1..=lichen_sdk::abi::svc::proc::NAME_MAX).contains(&name.len())
+        && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+}
+
 /// The SD card as Home shows it. Never fatal: Home works without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sd {
@@ -127,7 +135,7 @@ impl<O: Os> SdkPlatform<O> {
     fn list_installed(fs: &mut Fs<O>, out: &mut AppList) {
         let Ok(dir) = fs.open(APPS_DIR, open::DIR) else { return };
         while let Ok(Some(e)) = fs.read_dir(dir) {
-            if e.kind != FileKind::Dir || e.truncated {
+            if e.kind != FileKind::Dir || e.truncated || !launchable_name(e.name()) {
                 continue;
             }
             if matches!(apps::info(fs, e.name()), Ok(i) if matches!(i.health, Health::Ready | Health::Unregistered)) {
