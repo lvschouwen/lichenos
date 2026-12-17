@@ -1,6 +1,6 @@
 # Lichen v3 app SDK (#627)
 
-Rust-first, `no_std`. Everything lives in `v3/sdk/`, its own Cargo workspace with its own gate (`v3/sdk/check.sh`, run by `v3/check.sh`). The contract it builds on is `v3/abi` and `v3/docs/abi.md`; the SDK only reads it.
+Rust-first, `no_std`. Everything lives in `sdk/`, its own Cargo workspace with its own gate (`v3/sdk/check.sh`, run by `v3/check.sh`). The contract it builds on is `v3/abi` and `v3/docs/abi.md`; the SDK only reads it.
 
 | crate | what |
 |-------|------|
@@ -50,7 +50,14 @@ entry!(main);
 
 ## Building and loading addresses
 
-The SDK's `build.rs` writes `lichen-app.ld` (the layout of `v3/apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 8 (text 0x48400000, data 0x48700000, 64 KiB), the first place an SD app may run at: places 0-7 are the core apps' and the services' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. One card app runs at a time, so apps linked for one place do not clash until the packager assigns places (#756). The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+The SDK's `build.rs` writes `lichen-app.ld` (the layout of `apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 8 (text 0x48400000, data 0x48700000, 64 KiB), the first place an SD app may run at: places 0-7 are the core apps' and the services' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. One card app runs at a time, so apps linked for one place do not clash until the packager assigns places (#756). The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+
+**An app over 64 KiB (#749).** The default place is 64 KiB for text and for data. A bigger app sets `LICHEN_APP_LEN` for its build
+(a power of two, `0x20000`, `0x40000` or `0x80000`, at least the larger of its text and its data; MeshCore, about 140 KB, builds
+with `0x40000`). The length goes into the image header as the place len and the kernel takes a group of that many 64 KiB places;
+the default addresses are place 8's, where a group of every size fits, so nothing else changes in the build or in the package.
+The package install does not look at the size: the launch does (`LoadError::PlaceLen` if the header's place len is not the slot's,
+and the group must be free). This path has run in the host loader tests; the first run on a badge is MeshCore's.
 
 After the build, `llvm-objcopy -O binary app app.bin` gives the flat image and `lichen-pack app app.bin -o app.manifest` checks it: the manifest decodes with the kernel's decoder, its ABI equals the header's, the header's image end is the text start plus the file length, and the header's place len is a power of two the image fits in.
 
@@ -66,7 +73,7 @@ On a development image (`sys-dev-prod`) the file goes over the USB console as an
 
 ## Soft float versus imafc
 
-Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kernel. `riscv32imafc-unknown-none-elf` is a rustup target for the pinned toolchain (`rustup target list` shows it, so `rustup target add` suffices; not verified by a build here). In this tree the kernel has no floating-point save or restore: a grep of `v3/` finds no FP register or mstatus.FS handling, and the attacker test app notes mstatus.FS is off. So an imafc app would take an illegal-instruction trap on its first FP instruction. Moving to imafc needs, before the SDK freeze: FP context save and restore with mstatus.FS handling in the kernel, an ilp32f ABI for the SDK and every app (ilp32 and ilp32f objects do not link together), and a check of the target's tier and library support. The SDK itself uses no floating point.
+Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kernel. `riscv32imafc-unknown-none-elf` is a rustup target for the pinned toolchain (`rustup target list` shows it, so `rustup target add` suffices; not verified by a build here). In this tree the kernel has no floating-point save or restore: a grep of the tree finds no FP register or mstatus.FS handling, and the attacker test app notes mstatus.FS is off. So an imafc app would take an illegal-instruction trap on its first FP instruction. Moving to imafc needs, before the SDK freeze: FP context save and restore with mstatus.FS handling in the kernel, an ilp32f ABI for the SDK and every app (ilp32 and ilp32f objects do not link together), and a check of the target's tier and library support. The SDK itself uses no floating point.
 
 ## What only has compile coverage
 
@@ -164,6 +171,12 @@ lichen-pack publisher-id --seed-file ~/myapp.seed               # prints the key
 lichen-pack package target/riscv32imac-unknown-none-elf/release/myapp myapp.bin \
     --seed-file ~/myapp.seed --title "My app" [--icon icon.bin] [--min-abi 2] -o app.pkg
 ```
+
+**The publisher seed.** It is a file of 64 hex digits (32 random bytes). `od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > seed` makes
+one; keep it out of every repository and out of backups you share, since whoever holds it can publish as you, and `chmod 600` it. The
+reference apps' `build.sh` (`lichen-tetris`, `lichen-supaplex`, `lichen-meshcore`) read `$LICHEN_PUBLISHER_SEED`, else
+`~/.config/lichen-apps/publisher.seed`, make it on first use and end in `target/<name>.pkg`: the pattern for an outside app. The
+firmware's own development key is a different authority (`docs/update-trust.md`) and is never an app publisher's.
 
 Strip the ELF first when its size matters (keep the manifest section, see above). On a `sys-dev` badge the owner trusts the publisher once (`pkg add <key>`, kept until reboot) and sends the package with `fs put <len> /apps/<name>/app.pkg`. A package grants nothing by itself: the capabilities are those of the ELF's manifest, cut to what an SD app may have.
 
