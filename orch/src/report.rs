@@ -84,8 +84,7 @@ pub fn gather() -> Res<Snap> {
     };
     let revs = pending_reviews(&state_dir(), repo.as_deref(), &lane_recs);
     let lanes = lanes::rows(repo.as_deref(), lane_recs);
-    // no bench module (yet) answers as an error: that is "no information", not a failure
-    let bench = ask("bench.status", json!({})).ok();
+    let bench = crate::bench::snapshot().map_err(|e| warnings.push(format!("bench: {e}"))).ok();
     Ok(Snap { jobs, lanes, cands, reviews: revs, wts, bench, warnings })
 }
 
@@ -178,7 +177,8 @@ pub fn status_text(s: &Snap) -> String {
         }))
     ));
     if let Some(b) = &s.bench {
-        o.push(format!("bench:  {}", b["summary"].as_str().map_or_else(|| b.to_string(), String::from)));
+        let t = crate::bench::text(b);
+        o.push(format!("bench:  {}", t.lines().take(2).collect::<Vec<_>>().join(", ")));
     }
     let a = actions(s);
     o.push(if a.is_empty() { "nothing needs a decision".into() } else { "needs a decision:".into() });
@@ -219,7 +219,7 @@ pub fn recover_text(s: &Snap, md: bool) -> String {
     o.extend(s.wts.iter().filter(|w| !w.main).map(|w| format!("  {}", worktrees::line(w))));
     if let Some(b) = &s.bench {
         o.push(h("bench"));
-        o.push(format!("  {b}"));
+        o.extend(crate::bench::text(b).lines().map(|l| format!("  {l}")));
     }
     o.push(h("next"));
     let a = actions(s);

@@ -131,7 +131,7 @@ impl Inner {
         let need = self.stats.get(&s.work.class()).map_or(s.work.default_need(), |t| t.need(s.work.default_need()));
         let job = Job {
             id,
-            unit: format!("lichen-job-{}{id}", instance(&self.dir)),
+            unit: format!("{}{id}", unit_prefix(&self.dir)),
             work: s.work,
             tree: s.tree,
             owner: s.owner,
@@ -314,7 +314,11 @@ impl Inner {
     }
 }
 
-/// Tells the units of a test instance apart from the real one's.
+/// How the job units of this instance start: a test instance's are told apart from the real one's.
+pub fn unit_prefix(dir: &Path) -> String {
+    format!("lichen-job-{}", instance(dir))
+}
+
 fn instance(dir: &Path) -> String {
     let real = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/lichen-orch/orch"));
     if real.as_deref() == Some(dir) {

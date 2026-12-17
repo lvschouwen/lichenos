@@ -144,7 +144,7 @@ pub fn land(id: u64, json: bool) -> Res<i32> {
     may_land(
         std::env::var("LICHEN_ORCH_OWNER").ok().as_deref(),
         std::env::var("USER").ok().as_deref(),
-        host::inside_job(),
+        host::inside_job(&crate::daemon::unit_prefix(&crate::client::orch_dir())),
     )?;
     let b = ask("integrate.land_begin", json!({"id": id}))?;
     let c: Cand = serde_json::from_value(b["cand"].clone()).map_err(|e| e.to_string())?;

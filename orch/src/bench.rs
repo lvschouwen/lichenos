@@ -573,6 +573,16 @@ fn render(v: &Value) -> String {
     out.join("\n")
 }
 
+/// The lease, the badge and the open requests, for the reports.
+pub fn snapshot() -> Res<Value> {
+    Ok(ask("bench.show", json!({"logs": logs_dir()?}))?["show"].clone())
+}
+
+/// What `bench` prints, for the reports.
+pub fn text(snapshot: &Value) -> String {
+    render(snapshot)
+}
+
 pub fn cli(cmd: Option<Cmd>, json: bool) -> Res<i32> {
     let mut arg = json!({"logs": logs_dir()?});
     let put = |a: &mut Value, k: &str, v: Value| a[k] = v;

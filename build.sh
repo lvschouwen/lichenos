@@ -87,7 +87,8 @@ ABI=$(sed -n 's/^pub const ABI_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' abi/src/li
 . tools/app_ld_flags.sh
 keep_same() { if cmp -s "$2" "$1"; then rm -f "$2"; else mv -f "$2" "$1"; fi; }
 # stable <dst> <cmd...>: run cmd with a temporary output path as its last argument, then keep_same.
-stable() { local dst=$1; shift; "$@" "$dst.new" && keep_same "$dst" "$dst.new"; }
+# The temporary name is this process's own: the gate builds several profiles side by side (#900).
+stable() { local dst=$1; shift; pool_end; "$@" "$dst.new.$$" && keep_same "$dst" "$dst.new.$$"; }
 # Keep every kernel ELF under its build id so a crash log from a flashed image decodes with the exact ELF (#808,
 # tools/decode_crash.py, `lichen-bench decode-crash`). Newest LICHEN_ELF_KEEP (default 5) build ids stay; `off` disables.
 archive_elf() { # elf name
@@ -98,7 +99,30 @@ archive_elf() { # elf name
   mkdir -p "$root/$LICHEN_BUILD_ID" && cp -f "$1" "$root/$LICHEN_BUILD_ID/$2.elf" || return 0
   ls -1t "$root" | tail -n +$((${LICHEN_ELF_KEEP:-5} + 1)) | while IFS= read -r old; do rm -rf -- "${root:?}/$old"; done
 }
-link() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
+# `./build.sh esp32p4 links` builds every image that more than one profile embeds; `./build.sh esp32p4 <profile> --linked`
+# then takes those as they are (#900). The gate links them once and builds its profiles side by side, instead of checking
+# some 25 links again for every profile. An argument, not a variable: nobody's environment can leave a stale link in.
+LINKED=; [ "${3:-}" = --linked ] && LINKED=1
+[ $# -le 2 ] || [ -n "$LINKED" ] || { echo "unknown argument $3" >&2; exit 2; }
+linked() { # output file: 0 when this run takes it as it is
+  [ -n "$LINKED" ] || return 1
+  [ -s "$1" ] || { echo "--linked: $1 is missing, run ./build.sh $PLAT links first" >&2; exit 1; }
+}
+# Every link has a target directory of its own, so they run side by side: `pool` starts one, `pool_end` waits for all and
+# fails when one failed (told by a marker: a status that nobody waited for is easily lost).
+POOL=${CARGO_BUILD_JOBS:-$(nproc)}
+POOL_FAILED=$OUT/.pool-failed.$$
+rm -f -- "$POOL_FAILED"
+pool() {
+  while [ "$(jobs -rp | wc -l)" -ge "$POOL" ]; do wait -n || true; done
+  (trap '[ $? -eq 0 ] || : >"$POOL_FAILED"' EXIT; "$@") &
+}
+pool_end() {
+  wait
+  [ ! -e "$POOL_FAILED" ] || { rm -f -- "$POOL_FAILED"; echo "build.sh: a link failed, see above" >&2; exit 1; }
+}
+link() { linked "$OUT/$2.bin" || pool link_one "$@"; }
+link_one() { # crate output text data len text-window-start text-window-end data-window-start data-window-end
   local ld=$PWD/$OUT/$2.ld
   # app.ld.in asserts the regions lie inside their windows; the build fails at link time otherwise.
   sed -e "s/@TEXT@/$(printf 0x%x "$3")/" -e "s/@DATA@/$(printf 0x%x "$4")/" -e "s/@LEN@/$(printf 0x%x "$5")/" \
@@ -169,7 +193,14 @@ STACK=$(sed -n 's/^pub const STACK_RESERVE: usize = \([0-9][0-9]*\);$/\1/p' kcor
 [ -n "$STACK" ] || { echo "STACK_RESERVE not found in kcore/src/image.rs" >&2; exit 2; }
 SIMAGES=$(python3 -I tools/sysbundle.py places)
 CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
-slink() { # crate index [bin [name]]: the system image of crate at system place index, output sys-<name>.elf, the name defaulting to the
+SHARED_SYS="gfx-svc fs-svc rng-svc net-svc echo-svc rogue-svc home settings status updater"
+slink() { # as slink_one
+  local n=${4:-$1}
+  # a service's bench build and an app from outside the tree belong to one profile, which links them itself
+  case " $SHARED_SYS " in *" $n "*) linked "$OUT/sys-$n.elf" && return 0 ;; esac
+  pool slink_one "$@"
+}
+slink_one() { # crate index [bin [name]]: the system image of crate at system place index, output sys-<name>.elf, the name defaulting to the
   # crate's (bin: a coreapps crate; SLINK_FEATURES: cargo features of an SDK-style crate, e.g. fs-svc's bench self-test, #630)
   # PLACECMD=coreplace links for the app window's core app place index instead (#814: core apps there, services in the system window)
   local n=${4:-$1}
@@ -201,6 +232,7 @@ if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
   app attacker 1
   app attacker 2 attacker2
+  pool_end
   LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
   LICHEN_APP_ATTACKER2=$PWD/$OUT/attacker2.bin \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt \
@@ -243,6 +275,7 @@ else
   # LICHEN_C6_MANIFEST (#734): the 64-byte file of `lichen-bench c6img manifest` for the C6 images this kernel's slot goes
   # with; kernel/build.rs embeds it. Unset: the kernel carries none. It reaches cargo through the environment.
   kernel() { # profile features output-name [kcold: a slot-boot profile whose .text.kcold is dumped into the slot blob, #793]
+    pool_end
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
@@ -337,6 +370,14 @@ else
     SYSTABLE=$empty
   }
   case ${2:-both} in
+    links) # everything in SHARED_SYS, as the profiles below link it, and the two tables most of them share
+      slink gfx-svc 1; slink fs-svc 0; slink rng-svc 3; slink net-svc 7; slink echo-svc 4; slink rogue-svc 5
+      PLACECMD=coreplace slink lichen-home-app 0 home
+      PLACECMD=coreplace slink lichen-settings-app 1 settings
+      PLACECMD=coreplace slink lichen-status-app 2 status
+      PLACECMD=coreplace slink lichen-updater-app 3 updater
+      stable "$PWD/$OUT/sysimg-prod.bin" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT" ;;
+    check-a | check-b | check-c) kernel "$2" "esp32p4,$2,perf" "kernel-$2" ;;
     prod) prod_image ;;
     sys-dev-prod) sys_dev_prod ;;
     sd-absent) prod_variant sd-absent sd-fault-absent ;;
@@ -398,7 +439,8 @@ else
     net-svc-elf)
       # The net service's system image alone (#770): S7 (128 KiB text, 8 KiB data), no kernel and no slot. It needs the kernel's frame
       # service (`svc::netlink`, not in any kernel image yet) to do anything; this profile proves it links in its place and measures it.
-      slink net-svc 7 ;;
+      slink net-svc 7
+      pool_end ;;
     sys-fs-bench)
       # The fs service with its bench self-test alone in the slot bundle (#630): a prod kernel (the card driver and the block
       # service) whose table holds only it, so the card gets first light with no display service in the way. It writes, reads
@@ -427,6 +469,7 @@ else
       ext=$(mktemp -d)
       sdk/new-app.sh "$ext/extapp" extapp >/dev/null
       SLINK_EXTDIR="$ext/extapp" PLACECMD=coreplace slink extapp 0 extapp
+      pool_end
       rm -rf -- "$ext"
       SYSTABLE=$PWD/$OUT/sysimg-ext-app.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/ext-app.json "$OUT"
@@ -436,6 +479,7 @@ else
     sys-home)
       # Home as the core-app image for core app place 0 (#805, #814): the image and its table only, no kernel; the gate packs it
       PLACECMD=coreplace slink lichen-home-app 0 home
+      pool_end
       python3 -I tools/sysbundle.py table apps/sys-home.json "$OUT" "$OUT/sysimg-home.bin" ;;
     c6-link-bench)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \

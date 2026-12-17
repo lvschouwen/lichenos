@@ -116,7 +116,7 @@ fn go(cli: Cli) -> Res<i32> {
         Word::Daemon => daemon::serve(&dir).map(|()| 0).map_err(|e| e.to_string()),
         Word::Exec { id } => exec::exec(&dir, id).map_err(|e| e.to_string()),
         Word::Run { tree, fresh, detach, work } => {
-            if host::inside_job() {
+            if host::inside_job(&daemon::unit_prefix(&dir)) {
                 return Err("already inside a managed job: call the command itself".into());
             }
             let work = match work {

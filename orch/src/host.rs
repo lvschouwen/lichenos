@@ -99,10 +99,16 @@ pub fn cgroup_busy(cg: &str) -> bool {
     }
 }
 
-/// True when this process already runs inside a managed job. The cgroup cannot be inherited by accident, unlike a
-/// variable.
-pub fn inside_job() -> bool {
-    cgroup_of("self").is_some_and(|c| c.split('/').any(|p| p.starts_with("lichen-job-")))
+/// True when this process already runs inside a job of the instance whose units start with `prefix`. The cgroup cannot
+/// be inherited by accident, unlike a variable. The gate tests the coordinator with instances of its own, from inside a
+/// job of the real one: that is no nesting.
+pub fn inside_job(prefix: &str) -> bool {
+    cgroup_of("self").is_some_and(|c| is_job_of(&c, prefix))
+}
+
+fn is_job_of(cgroup: &str, prefix: &str) -> bool {
+    let id = |part: &str| part.strip_prefix(prefix).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    cgroup.split('/').any(id)
 }
 
 #[cfg(test)]
@@ -114,6 +120,15 @@ mod tests {
         assert_eq!(field("MemTotal: 5 kB\nMemAvailable:   1234 kB\n", "MemAvailable:"), Some(1234));
         assert_eq!(field("usage_usec 77\nuser_usec 1\n", "usage_usec "), Some(77));
         assert_eq!(pressure("some avg10=12.50 avg60=0.00 avg300=0.00 total=1\nfull avg10=9.00"), Some(12.5));
+    }
+
+    #[test]
+    fn nesting_is_judged_per_instance() {
+        let (real, test) = ("lichen-job-", "lichen-job-tabc-");
+        assert!(is_job_of("/user.slice/background.slice/lichen-job-12.service", real));
+        assert!(is_job_of("/x/lichen-job-tabc-3.service/sub", test));
+        assert!(!is_job_of("/x/lichen-job-tabc-3.service", real) && !is_job_of("/x/lichen-job-12.service", test));
+        assert!(!is_job_of("/x/lichen-orchd.service", real));
     }
 
     #[test]

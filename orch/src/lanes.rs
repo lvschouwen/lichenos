@@ -125,7 +125,10 @@ pub fn set_key(l: &mut Lane, k: &str, v: &str, others: &[Lane]) -> Result<(), St
         "owner" => {
             if !v.is_empty() {
                 word(k, v, "")?;
-                held(&|o| o.owner == v, &format!("owner {v}"))?;
+                // main directs several lanes at once; an agent has one
+                if v != "main" {
+                    held(&|o| o.owner == v, &format!("owner {v}"))?;
+                }
             }
             l.owner = v.into();
         }
