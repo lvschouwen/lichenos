@@ -13,10 +13,14 @@ when the run ends. The old wave logs are in git history (before #483).
   (`~/.config/why2025-badge/owner-onair.sh`, `owner-token.sh`).
 - Security checklist for briefs and risk reviews: `orchestration/plans/epic-395.md` section 6.
 
+## Yard (#901)
+`yard` owns builds, gate evidence, work items, slots, integration and the bench lease (`yard.toml`; `yard recover` after a /clear;
+`tools/managed.sh <task>` runs a task through it). What follows about `merge-one.sh`, `lane.py`, `recover.sh` and `agent-wt`
+applies only to the lanes paused in wt-1..4 until they are merged. Review records (`review.py`) stay: the pre-push gate reads them.
+
 ## Merging
-- `orchestration/tools/merge-one.sh <slot> <branch> <tag>` merges one branch: rebases it onto main (a conflict in
-  the workspace `Cargo.toml` member list is union-merged by `union.py`), fast-forwards, runs the full check (`./check.sh`).
-  It stops on any other conflict: resolve it in the slot, `git rebase --continue`, run it again. `SOAK_SCRATCH` = a dir for its logs.
+- Yard: `yard integrate submit` (rebase on main, the gate on the candidate); main lands. Paused lanes: `orchestration/tools/merge-one.sh <slot> <branch> <tag>`
+  (rebase, `union.py` for the `Cargo.toml` member list, ff-only, `./check.sh`; stops on any other conflict, `SOAK_SCRATCH` = a dir for its logs).
 - Conflict files: `Cargo.toml` (workspace members), `Cargo.lock`, `check.sh` (the per-profile build and guard lists), `THIRD_PARTY_NOTICES.txt` (regenerate with `tools/gen_notices.py`), `tools/gate/*`.
 - After `cd` into a slot, prefix main's commands with `cd /home/lucas/coding/why2025-badge &&`.
 
@@ -57,18 +61,15 @@ checkpoints (a #724 comment), not continuously.
 ## Recovery after a /clear
 Records and format: `orchestration/records.md`. Nothing below deletes, resets or cleans a slot.
 1. Agents: `ListAgents`; note who is still running and who finished but shows running.
-2. `orchestration/tools/recover.sh`: worktrees, lane and review records reconciled against git, the next actions.
-3. Reconcile every FLAG it prints (checkpoint not on branch, branch missing, slot dirty but ready, stale record): fix the record with `lane.py set`, or message the owner.
-4. Reviews, if any ran: a pending record blocks its issue at push; finish it as a delta or close it; post finished ones with `orchestration/tools/publish-review.sh <file>` (main runs the printed command).
-5. Merge-ready: lanes listed under READY TO MERGE (no wip commits, no open review): rebase, gate, merge one at a time.
-6. Resume: for each PRESERVE slot or interrupted lane, restart the owner from its wip checkpoint and `next:` line in the same slot; never reset a slot with unfinished work.
-7. Bench jobs: the BENCH section (lock, `lichen-bench job list`); wait for the holder before any badge work.
-8. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
+2. `yard recover`; for the paused lanes also `orchestration/tools/recover.sh` and its FLAGs (fix a record with `lane.py set`, or message the owner).
+3. Reviews, if any ran: a pending record blocks its issue at push; finish it as a delta or close it; post finished ones with `orchestration/tools/publish-review.sh <file>` (main runs the printed command).
+4. Merge-ready and interrupted work: yard's `next` steps; a paused lane resumes from its wip checkpoint in the same slot, never reset a slot with unfinished work. Bench: `tools/agent-bench.sh status`; wait for the holder.
+5. Critical path: `gh issue list --label now` and `--label needs-lucas` (the latest comment is the state), then pick the next wave.
 
 ## Worktree pool (owner, 2026-12-07, #729)
-- Main owns the slots (`agent-wt`). At most 2 idle warm slots; add a slot only for a parallel lane. One owner per slot; `agent-wt done` right after the merge, then reuse the slot with `agent-wt reset`.
+- Slots are yard's (`yard item claim --branch`, `yard wt finish`); `agent-wt` only for the paused lanes. At most 2 idle warm slots; one owner per slot.
 - Keep the build caches: no routine `cargo clean`, no shared CARGO_TARGET_DIR. One sccache is shared by all slots (owner 12-09, #808); ccache stays shared.
-- Audit after every /clear (with recover.sh) and at merge checkpoints: `agent-wt list`, `du -sh .claude/worktrees/*`. Slots run ~7.5 GB; legacy v2 build dirs (`firmware/build`, `firmware/build-release`, `c6/build`, ~2.1 GB; ignored on purpose, #776) stay in slots that ran the v2 gate: the owner deletes them once that lane is merged (`rm -rf` is denied to Claude), never while a v2 gate runs there.
+- Slots run ~7.5 GB (`du -sh .claude/worktrees/*`); legacy v2 build dirs (`firmware/build`, `c6/build`, ignored on purpose, #776) are the owner's to delete once that lane is merged.
 - Never discard dirty or unmerged work in a slot without assessing it first.
 
 ## Live (2026-12-08 resumed; lane state in the latest #724 comment)
@@ -81,10 +82,6 @@ Records and format: `orchestration/records.md`. Nothing below deletes, resets or
 - **History (owner 12-07):** v3 lanes never edited the v2/v1 trees; since #776 those trees are gone from the active line and live on `legacy/v2` and `legacy/v1`.
 - The Rust line is `main` (#776, 12-08; repo `lvschouwen/lichenos`). Branch `v3` is deleted: never push to it. Lane branches
   are pushed to origin as backups (`feat/<issue>-*`); rewritten branches are backed up as `backup/<issue>-<sha>` (no force push).
-- Slots (12-10): wt-1 #831 fault bench (impl-831), wt-3 #836 (impl-834), wt-4 #840 (impl-840), wt-6 #822 (impl-822), wt-9 old #630 (PRESERVE, read-only); the rest are detached
-  and free. Bench holder: firmware-bench-4. Run `recover.sh` for the live map.
-- Main merges a lane whose slot has a running agent from a copy in a free slot (`checkout -B merge/<n> <tip>`, rebase onto
-  origin/main, gate, push `HEAD:main`). Release a slot with `agent-wt done wt-N` once its branch is in main.
 - Agents cannot write GitHub issues (hook): they draft in the scratchpad, main posts.
 - Standing decisions: ABI_VERSION_MIN stays 1; compositor/input owner id = pid; #632 single-buffer present, no core-0 IRQ
   model change; option D for services (ADR-001, docs/adr-001-system-services.md, owner Q1-Q6 on #630).

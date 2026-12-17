@@ -5,6 +5,7 @@
 # (firmware/build) and v3 (v3/target) stamp locations are gone with their trees (#776), so they must NOT count.
 # Written by main: the agent guard keeps stamp names out of agent-written files.
 set -uo pipefail
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixtures/no-yard:$PATH"; export PATH # #901: a call to the real yard fails the suite (tripwire)
 # shellcheck disable=SC2046
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them (#671)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../gate" && pwd)
@@ -18,6 +19,8 @@ mkdir -p "$r/tools/gate"
 cp "$here/check.sh" "$here/select.py" "$r/tools/gate/"
 printf 'target/\n' > "$r/.gitignore"
 printf '#!/bin/sh\nexit 0\n' > "$r/check.sh"; chmod +x "$r/check.sh"
+# the default rust command is tools/managed.sh gate (its own suite: managed_test); here it just runs ./check.sh, never yard (#901)
+printf '#!/bin/sh\necho "$*" >> "${MANAGED_LOG:-/dev/null}"\nexec ./check.sh\n' > "$r/tools/managed.sh"; chmod +x "$r/tools/managed.sh"
 git -C "$r" add -A && git -C "$r" commit -qm init
 tree=$(git -C "$r" rev-parse 'HEAD^{tree}')
 common=$(git -C "$r" rev-parse --path-format=absolute --git-common-dir)
@@ -71,12 +74,20 @@ for g in rust v3 v2; do
 done
 git -C "$r" checkout -q HEAD~1 -- check.sh && git -C "$r" commit -qm "restore check.sh"
 tree=$(git -C "$r" rev-parse 'HEAD^{tree}')
+# no tools/managed.sh either: the rust gate fails closed instead of running something else
+git -C "$r" rm -q tools/managed.sh && git -C "$r" commit -qm "drop managed.sh"
+(cd "$r" && env -u GATE_TEST_ROOT tools/gate/check.sh rust >"$tmp/o" 2>&1) && fail "rust gate passed without tools/managed.sh"
+grep -q "managed.sh is missing" "$tmp/o" || fail "the refusal for a missing managed.sh does not say why: $(cat "$tmp/o")"
+git -C "$r" checkout -q HEAD~1 -- tools/managed.sh && git -C "$r" commit -qm "restore managed.sh"
+tree=$(git -C "$r" rev-parse 'HEAD^{tree}')
 
 # bogus or non-absolute GATE_TEST_ROOT: no override, so the real command (the repo's own ./check.sh, exit 0) runs
 # while the override says false
 for bad in /nonexistent relative /; do
   rm -f "$common/agent-green/.green-rust-$tree"
-  run "$bad" false rust >/dev/null || fail "GATE_TEST_ROOT=$bad enabled the override"
+  rm -f "$tmp/managed.log"
+  MANAGED_LOG=$tmp/managed.log run "$bad" false rust >/dev/null || fail "GATE_TEST_ROOT=$bad enabled the override"
+  [ "$(cat "$tmp/managed.log" 2>/dev/null)" = gate ] || fail "the default rust gate is not 'tools/managed.sh gate': $(cat "$tmp/managed.log" 2>/dev/null)"
 done
 rm -f "$common/agent-green/.green-rust-$tree" "$tmp/.gate-test-root"
 run "$tmp" false rust >/dev/null || fail "a root without the marker file enabled the override"

@@ -60,7 +60,8 @@ TARGET=riscv32imac-unknown-none-elf
 OUT=target/lichen/$PLAT
 OBJCOPY=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy
 mkdir -p "$OUT"
-LICHEN_BUILD_ID=${LICHEN_PIN_BUILD_ID:-$(git rev-parse --short=8 HEAD)$(git diff --quiet HEAD -- . || echo -dirty)}
+. tools/archive-elf.sh
+LICHEN_BUILD_ID=$(lichen_build_id)
 export LICHEN_BUILD_ID
 case $PLAT in
   qemu-virt) TEXT0=$((0x80400000)); DATA0=$((0x80800000)); LEN=$((0x10000)) ;;
@@ -89,16 +90,6 @@ keep_same() { if cmp -s "$2" "$1"; then rm -f "$2"; else mv -f "$2" "$1"; fi; }
 # stable <dst> <cmd...>: run cmd with a temporary output path as its last argument, then keep_same.
 # The temporary name is this process's own: the gate builds several profiles side by side (#865).
 stable() { local dst=$1; shift; pool_end; "$@" "$dst.new.$$" && keep_same "$dst" "$dst.new.$$"; }
-# Keep every kernel ELF under its build id so a crash log from a flashed image decodes with the exact ELF (#808,
-# tools/decode_crash.py, `lichen-bench decode-crash`). Newest LICHEN_ELF_KEEP (default 5) build ids stay; `off` disables.
-archive_elf() { # elf name
-  local root=${LICHEN_ELF_ARCHIVE:-$HOME/.local/state/lichen-elfs}
-  [ "$root" = off ] && return 0
-  # the #770 wifi-bench kernel carries the bench network's credentials: it stays in target/, never in the archive
-  case $2 in *wifi-bench*) return 0 ;; esac
-  mkdir -p "$root/$LICHEN_BUILD_ID" && cp -f "$1" "$root/$LICHEN_BUILD_ID/$2.elf" || return 0
-  ls -1t "$root" | tail -n +$((${LICHEN_ELF_KEEP:-5} + 1)) | while IFS= read -r old; do rm -rf -- "${root:?}/$old"; done
-}
 # `./build.sh esp32p4 links` builds every image that more than one profile embeds; `./build.sh esp32p4 <profile> --linked`
 # then takes those as they are (#865). The gate links them once and builds its profiles side by side, instead of checking
 # some 25 links again for every profile. An argument, not a variable: nobody's environment can leave a stale link in.
@@ -308,7 +299,7 @@ else
       echo "slot image: $OUT/$3.slot.bin ($(stat -c %s "$OUT/$3.slot.bin") bytes, blob at 0x1bf000)"
     fi
     echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
-    archive_elf "$OUT/$3.elf" "$3"
+    lichen_archive_elf "$OUT/$3.elf" "$3" # shared with tools/managed.sh
   }
   checks() {
     kernel check-a esp32p4,check-a,perf kernel-check-a

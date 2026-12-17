@@ -82,7 +82,7 @@ gate_steps() {
   printf 'gate-select\t-\tpython3 -I tools/gate/test_select.py\n'
   printf 'review-records\t-\tpython3 -I orchestration/tools/test_records.py\n'
   while IFS= read -r t; do printf 'gitdir-%s\t-\tbash tools/tests/gate_gitdir_test.sh %s\n' "$t" "$t"; done <<<"$GITDIR_PARTS" # long ones first
-  for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test pool_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+  for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test pool_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test managed_test; do
     printf '%s\t-\tbash tools/tests/%s.sh\n' "$t" "$t"
   done
   printf 'links\t-\t./build.sh esp32p4 links\n'

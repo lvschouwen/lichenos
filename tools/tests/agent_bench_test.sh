@@ -6,6 +6,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 W=$here/../agent-bench.sh
 tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT
 export HOME=$tmp XDG_CONFIG_HOME=$tmp/.config
+# #901: the wrapper holds the yard lease on the badge when yard is on PATH. This suite never reaches the real coordinator:
+# its first part runs with a PATH that holds no yard (checked here), the yard cases at the end put a stub first.
+PATH=/usr/local/bin:/usr/bin:/bin
+if command -v yard >/dev/null; then echo "agent_bench_test: a yard is installed in $PATH; cannot prove the cases without yard" >&2; exit 1; fi
 mkdir -p "$tmp/.local/state/lichen-orch/bin" "$tmp/.config/why2025-badge"
 fake=$tmp/.local/state/lichen-orch/bin/lichen-bench
 lock=$tmp/badge-logs/bench.lock
@@ -204,5 +208,77 @@ check 3 "verb under main's lock" 726 diag PORT mem; has "held by main"
 check 3 "release main's lock" release 726
 [ -e "$lock" ] || { echo "FAIL: main's lock was removed" >&2; fail=1; }
 check 0 "status main" status; has "main holds"
+
+# --- the yard lease (#901): a claim also holds the lease `badge` as bench-<issue>; the file stays the truth ---------------
+repo=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir) && repo=${repo%/.git}
+d=$tmp/stub && mkdir -p "$d" "$tmp/stubbin" && cp "$here/fixtures/yard-stub.sh" "$tmp/stubbin/yard" && chmod +x "$tmp/stubbin/yard"
+export YARD_STUB_DIR=$d YARD_STUB_REPO=$repo
+BASEPATH=$PATH
+reset_stub() { rm -rf "$d"; mkdir -p "$d"; rm -f "$lock"; PATH=$tmp/stubbin:$BASEPATH; }
+calls() { cat "$d/calls" 2>/dev/null; }
+ncalls() { calls | grep -c "$1" || true; }
+held() { grep -c " $1 held$" "$d/leases" 2>/dev/null || true; }
+nofile() { [ -e "$lock" ] && { echo "FAIL: $1: the claim file is there: $(cat "$lock")" >&2; fail=1; }; return 0; }
+
+reset_stub
+check 0 "claim with yard" claim 726 30
+[ "$(ncalls '^lease acquire badge --as bench-726 --for 30m ')" = 1 ] || { echo "FAIL: no lease acquired: $(calls)" >&2; fail=1; }
+[ "$(held bench-726)" = 1 ] || { echo "FAIL: lease not held" >&2; fail=1; }
+grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: claim file: $(cat "$lock")" >&2; fail=1; }
+check 0 "extend with yard" claim 726 90
+[ "$(ncalls '^lease renew 41 --for 90m --as bench-726')" = 1 ] && [ "$(ncalls '^lease acquire')" = 1 ] || { echo "FAIL: extend did not renew the one lease: $(calls)" >&2; fail=1; }
+check 3 "second claimer with yard" claim 627; has "#726 holds"
+[ "$(ncalls '^lease acquire')" = 1 ] || { echo "FAIL: a refused claim reached yard: $(calls)" >&2; fail=1; }
+check 3 "release of another's claim with yard" release 627
+[ "$(held bench-726)" = 1 ] || { echo "FAIL: a refused release gave the lease back" >&2; fail=1; }
+check 0 "release with yard" release 726
+[ "$(held bench-726)" = 0 ] && [ ! -e "$lock" ] || { echo "FAIL: release left the lease or the file" >&2; fail=1; }
+
+# a lease held by somebody else refuses a new claim and leaves nothing behind
+reset_stub; echo "50 bench-999 held" >"$d/leases"
+check 3 "claim while another holds the lease" claim 726; has "not available"
+nofile "claim refused by yard"
+[ "$(held bench-726)" = 0 ] || { echo "FAIL: a lease was taken after the refusal" >&2; fail=1; }
+# the same for an extension: the file stays as it was, lease untouched
+reset_stub; printf 'agent 726 %s\n' "$(( $(date +%s) + 600 ))" >"$lock"; before=$(cat "$lock"); echo "50 bench-999 held" >"$d/leases"
+check 3 "extend while another holds the lease" claim 726 90
+[ "$(cat "$lock")" = "$before" ] || { echo "FAIL: a refused extension changed the file: $(cat "$lock")" >&2; fail=1; }
+# the own lease cannot be renewed: the file is not touched
+reset_stub; check 0 "claim" claim 726 30; before=$(cat "$lock"); : >"$d/renew_fail"
+check 3 "renew fails" claim 726 90; has "renew"
+[ "$(cat "$lock")" = "$before" ] || { echo "FAIL: a failed renew changed the file" >&2; fail=1; }
+# yard that cannot answer: no claim at all
+reset_stub; : >"$d/list_fail"
+check 3 "project list fails" claim 726; has "no answer"
+nofile "yard silent"
+reset_stub; : >"$d/list_fail_lease"
+check 3 "lease list fails" claim 726; has "lease list"
+nofile "lease list failed"
+# a release yard refuses leaves the claim whole, and it can be tried again
+reset_stub; check 0 "claim" claim 726 30; : >"$d/release_fail"
+check 3 "release refused by yard" release 726; has "release"
+[ -e "$lock" ] && [ "$(held bench-726)" = 1 ] || { echo "FAIL: a failed release left a half state" >&2; fail=1; }
+rm "$d/release_fail"; check 0 "release again" release 726
+[ ! -e "$lock" ] && [ "$(held bench-726)" = 0 ] || { echo "FAIL: second release left something" >&2; fail=1; }
+# a lease without a claim file (the claim lapsed) goes back with a release
+reset_stub; check 0 "claim" claim 726 30; rm -f "$lock"
+check 0 "release without a file" release 726
+[ "$(held bench-726)" = 0 ] || { echo "FAIL: a lease without a file stayed" >&2; fail=1; }
+# an expired claim of another issue is taken over, with a lease of its own
+reset_stub; printf 'agent 627 1\n' >"$lock"
+check 0 "take over expired with yard" claim 726; has "expired claim of #627"
+[ "$(held bench-726)" = 1 ] || { echo "FAIL: no lease after the takeover" >&2; fail=1; }
+# not registered: as before, yard is never asked for a lease
+reset_stub; : >"$d/unregistered"
+check 0 "claim, repository not registered" claim 726
+[ "$(ncalls '^lease')" = 0 ] && grep -q '^agent 726 ' "$lock" || { echo "FAIL: unregistered repository: $(calls)" >&2; fail=1; }
+check 0 "release, repository not registered" release 726
+[ "$(ncalls '^lease')" = 0 ] || { echo "FAIL: release asked yard: $(calls)" >&2; fail=1; }
+# an inherited YARD_BIN names no yard
+reset_stub; PATH=$BASEPATH
+YARD_BIN=$tmp/stubbin/yard check 0 "claim, yard absent, YARD_BIN inherited" claim 726
+[ -z "$(calls)" ] || { echo "FAIL: an inherited YARD_BIN was used: $(calls)" >&2; fail=1; }
+PATH=$BASEPATH
+
 [ "$fail" = 0 ] && echo "agent_bench_test: ok"
 exit "$fail"

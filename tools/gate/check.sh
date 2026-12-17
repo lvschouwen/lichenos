@@ -4,7 +4,8 @@
 #   tools/gate/check.sh <docs|rust|v3|v2> [BASE]
 #
 #   docs  `git --attr-source=BASE diff --check BASE HEAD` (a pushed .gitattributes cannot switch the check off) + the private-data scan of added doc lines (select.py scan); needs BASE
-#   rust  ./check.sh (boot, kernel integration, bench, host, QEMU); fails closed when ./check.sh is missing here
+#   rust  ./check.sh (boot, kernel integration, bench, host, QEMU) through tools/managed.sh gate: `yard run gate` when yard has
+#         this repository registered, ./check.sh directly otherwise; fails closed when ./check.sh or managed.sh is missing here
 #   v3, v2  aliases of rust (#776): an older base's select.py still names them, and each runs the full rust gate;
 #         the stamp is the rust one, so a push that selects both runs it once. Neither passes because a directory
 #         is absent.
@@ -54,7 +55,7 @@ cmd_for() {
   if [ -n "$override" ] && [ -n "${!var:-}" ]; then printf '%s' "${!var}"; return; fi
   if [ -n "$override" ] && [ -n "${!avar:-}" ]; then printf '%s' "${!avar}"; return; fi
   case $1 in
-    rust) printf '%s' './check.sh' ;;
+    rust) printf '%s' 'tools/managed.sh gate' ;; # yard when this repository is registered, ./check.sh itself otherwise (#901)
   esac
 }
 
@@ -97,6 +98,10 @@ case $gate in
   rust)
     if [ -z "$override" ] && [ ! -x ./check.sh ]; then
       echo "gate $requested: ./check.sh is missing in this checkout; failing closed" >&2
+      exit 1
+    fi
+    if [ -z "$override" ] && [ ! -x tools/managed.sh ]; then
+      echo "gate $requested: tools/managed.sh is missing in this checkout; failing closed" >&2
       exit 1
     fi
     bash -c "$(cmd_for rust)"

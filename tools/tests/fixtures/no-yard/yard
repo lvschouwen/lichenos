@@ -1,0 +1,5 @@
+#!/bin/sh
+# Tripwire (#901): the suites that put this directory first on PATH must never reach the real yard coordinator. A call
+# to it is a test failure, on purpose: it exits 97 and says so.
+echo "TRIPWIRE: a test called yard $* (suites must not reach the real coordinator)" >&2
+exit 97

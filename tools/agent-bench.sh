@@ -28,6 +28,8 @@
 # outputs) reaches the binary as a private copy in the run dir. The binary must match
 # the sha256 its installer recorded (it is installed 0555). Exit: lichen-bench's own codes; 2 usage, 3 refused.
 set -euo pipefail
+# yard is found on the caller's PATH, once, before PATH is pinned (it lives outside the pinned dirs); never taken from the environment
+YARD_BIN=$(command -v yard 2>/dev/null || true)
 PATH=/usr/local/bin:/usr/bin:/bin
 export PATH
 logs=$HOME/badge-logs
@@ -37,6 +39,8 @@ port_file=${XDG_CONFIG_HOME:-$HOME/.config}/why2025-badge/port
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
 case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
+# shellcheck source=tools/yard-lib.sh
+. "$here/yard-lib.sh"
 verbs=' write-region read-region run load-ram deploy recover loop diag set-trial scenario '
 # flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
 rowflags=' --require '
@@ -65,6 +69,66 @@ holder() {
     fi
 }
 
+# The yard side of a claim (#901): when yard is present and registers this repository, a claim also holds the yard
+# lease on `badge` (owner bench-<issue>, the claim's duration) and a release gives it back; the file stays the truth for
+# lichen-bench. A lease somebody else holds refuses the claim, a yard that cannot answer refuses it too, and neither
+# side is left half done. Without yard (or unregistered) nothing here runs.
+yard_on() {
+    local rc=0
+    yard_managed "$main_root" || rc=$?
+    case $rc in 0) return 0 ;; 1) return 1 ;; *) refuse "yard is installed but gave no answer; the badge lease cannot be decided" ;; esac
+}
+# yard_call <args>: runs yard; stdout in YOUT, stderr in YERR (kept apart so a warning never breaks a JSON answer)
+yard_call() {
+    local errf rc=0
+    errf=$(mktemp) || { YOUT=''; YERR='no temp file'; return 1; }
+    YOUT=$("$YARD_BIN" "$@" 2>"$errf") || rc=$?
+    YERR=$(head -c 400 "$errf")
+    rm -f -- "$errf"
+    return "$rc"
+}
+# LEASE_ID = the id of the badge lease bench-<issue> holds, empty when it holds none; 1 when yard fails
+LEASE_ID=''
+LEASE_NEW=''
+LEASE_ERR=''
+lease_find() { # issue
+    LEASE_ID=''
+    yard_call lease list --json --as "bench-$1" || { LEASE_ERR="yard lease list: $YERR"; return 1; }
+    LEASE_ID=$(printf '%s' "$YOUT" | python3 -I -c '
+import json, sys
+owner = sys.argv[1]
+try:
+    for l in json.load(sys.stdin):
+        if l.get("owner") == owner and l.get("state") == "held" and any(c.get("resource") == "badge" for c in l.get("claims", [])):
+            print(l["id"])
+            break
+except Exception:
+    sys.exit(2)
+' "bench-$1") || { LEASE_ERR="yard lease list: unreadable answer"; return 1; }
+}
+# renew the lease of this issue, or acquire it; LEASE_NEW is the id this call acquired (undone by lease_undo)
+lease_take() { # issue minutes
+    LEASE_NEW=''
+    lease_find "$1" || return 1
+    if [ -n "$LEASE_ID" ]; then
+        yard_call lease renew "$LEASE_ID" --for "${2}m" --as "bench-$1" || { LEASE_ERR="yard lease renew: $YERR"; return 1; }
+        return 0
+    fi
+    yard_call lease acquire badge --as "bench-$1" --for "${2}m" --purpose "bench claim #$1" --json ||
+        { LEASE_ERR="the yard lease on the badge is not available: $YERR"; return 1; }
+    LEASE_NEW=$(printf '%s' "$YOUT" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') ||
+        { LEASE_ERR="yard lease acquire: unreadable answer"; return 1; }
+}
+lease_undo() { # issue
+    [ -z "$LEASE_NEW" ] || yard_call lease release "$LEASE_NEW" --as "bench-$1" || true
+    LEASE_NEW=''
+}
+lease_give() { # issue: gives the lease back, nothing to do when there is none
+    lease_find "$1" || return 1
+    [ -z "$LEASE_ID" ] && return 0
+    yard_call lease release "$LEASE_ID" --as "bench-$1" || { LEASE_ERR="yard lease release: $YERR"; return 1; }
+}
+
 write_claim() { printf 'agent %s %s\n' "$1" "$(( $(now) + $2 * 60 ))" >&"${3:-8}"; }
 
 claim() {
@@ -72,10 +136,17 @@ claim() {
     issue_ok "$issue"
     [[ $mins =~ ^[0-9]{1,3}$ ]] && [ "$mins" -ge 1 ] && [ "$mins" -le 120 ] || refuse "minutes must be 1..120"
     mkdir -p "$logs"
+    local yard=''
+    yard_on && yard=1
     # a new claim: O_EXCL through noclobber, so two agents never both create it
     if (set -C; exec 8>"$lock") 2>/dev/null; then
         exec 8>"$lock"
-        write_claim "$issue" "$mins"
+        # the empty file reads as main's until the claim is written: undo it when yard refuses
+        if [ -n "$yard" ] && ! lease_take "$issue" "$mins"; then
+            rm -f -- "$lock"
+            refuse "$LEASE_ERR"
+        fi
+        write_claim "$issue" "$mins" || { lease_undo "$issue"; rm -f -- "$lock"; refuse "cannot write the claim"; }
         echo "agent-bench: #$issue holds the badge for $mins min"
         return
     fi
@@ -97,23 +168,34 @@ claim() {
     elif [ "$who" != "$issue" ] && [ "$exp" -gt "$(now)" ]; then
         refuse "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
     fi
+    # the lease before the file: a refusal leaves the file as it was
+    if [ -n "$yard" ] && ! lease_take "$issue" "$mins"; then refuse "$LEASE_ERR"; fi
     [ "$who" = "$issue" ] || [ "$who" = run ] || echo "agent-bench: taking over the expired claim of #$who" >&2
     # write through the locked inode itself (/proc/self/fd/8 reaches it even if unlinked meanwhile), never by path
     exec 9>/proc/self/fd/8
-    write_claim "$issue" "$mins" 9
+    write_claim "$issue" "$mins" 9 || { lease_undo "$issue"; refuse "cannot write the claim"; }
     echo "agent-bench: #$issue holds the badge for $mins min"
 }
 
 release() {
     local issue=$1
     issue_ok "$issue"
-    [ -e "$lock" ] || { echo "agent-bench: no claim to release"; return; }
+    local yard=''
+    yard_on && yard=1
+    # no file, but a lease of this issue (an expired or half-released claim): the lease goes back too
+    if [ ! -e "$lock" ]; then
+        if [ -n "$yard" ]; then lease_give "$issue" || refuse "$LEASE_ERR"; fi
+        echo "agent-bench: no claim to release"
+        return
+    fi
     exec 8<"$lock" || { echo "agent-bench: no claim to release"; return; }
     flock -n 8 || refuse "a bench run still holds the badge"
     [ /proc/self/fd/8 -ef "$lock" ] || refuse "the bench lock changed while releasing: try again"
     local who exp
     read -r who exp <<<"$(holder)"
     [ "$who" = "$issue" ] || refuse "the claim is not #$issue's ($who)"
+    # the lease first: when yard refuses the claim stays whole and the release can be tried again
+    if [ -n "$yard" ]; then lease_give "$issue" || refuse "$LEASE_ERR"; fi
     rm -f -- "$lock"
     echo "agent-bench: #$issue released the badge"
 }

@@ -2,6 +2,7 @@
 # tools/gate/prepush.sh in temp repos with fake gate commands (#666, #776: gates docs and rust): which gates run for a range, the stamp skip,
 # the wip guard, a failing gate, a missing or zero base. Standalone: bash tools/tests/gate_prepush_test.sh
 set -uo pipefail
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixtures/no-yard:$PATH"; export PATH # #901: a call to the real yard fails the suite (tripwire)
 # shellcheck disable=SC2046
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them (#671)
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)

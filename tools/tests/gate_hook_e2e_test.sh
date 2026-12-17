@@ -4,6 +4,7 @@
 # it the stamp skips everything (the control, proving the test bites). Written by main: the agent guard keeps stamp
 # names out of agent-written files. Skips (exit 0) when the hook is not installed.
 set -uo pipefail
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixtures/no-yard:$PATH"; export PATH # #901: a call to the real yard fails the suite (tripwire)
 # shellcheck disable=SC2046
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$') # a hook exports these; -C does not override them (#671)
 hook=${AGENT_PRE_PUSH:-$HOME/.claude/bin/agent-pre-push}

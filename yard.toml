@@ -1,0 +1,310 @@
+# switchyard configuration for LichenOS: the authority for managed development (#901). It is registered explicitly by
+# main with `yard project add`; an edit counts only when main registers it again (the running coordinator keeps the
+# registered copy). tools/managed.sh maps each task to the script it runs without yard. Every choice names the file it
+# comes from; "GUESS" marks a number nobody measured yet (the scheduler replaces needs with measured peaks after a few
+# runs). No addresses, host names or ids appear here: the badge's port lives in the owner's own config.
+version = 1
+
+[project]
+name = "lichenos"
+main = "main"   # CLAUDE.md: "Branch `main` is the Rust line"; `v3` is a retired pointer, never pushed
+remote = "origin"
+
+# --- resources ---------------------------------------------------------------------------------------------------
+
+# The development badge. Exclusive, host scope: one device, whoever asks. The file ~/badge-logs/bench.lock stays the truth
+# for lichen-bench and tools/v3-load-ram.sh; `tools/agent-bench.sh claim` holds this lease too (owner bench-<issue>) and
+# refuses while somebody else holds it. guard_paths stays empty on purpose: the
+# badge hangs off a remote flash host (tools/badge.sh, ORCHESTRATION.md "Bench"), so there is no local device node to
+# watch. With a locally attached badge add its by-id path here: guard_paths = ["/dev/serial/by-id/<badge>"].
+[resources.badge]
+scope = "host"
+description = "the development badge: console, RAM load, flash; one owner at a time (CLAUDE.md, Never)"
+
+# The host lock of tools/heavy-lock.sh, for builds started by hand and for trees whose scripts do not know yard. Every job
+# that builds holds the file shared, so yard alone decides which of its jobs run together, and a hand-started build (it
+# takes the file exclusively) runs when no job does, and the reverse. yard looks at the lock before it starts a job: a job
+# waits in the queue, with nothing reserved. The note is the script's own format; it names the coordinator, which outlives
+# every job, so a script from before lichenos#901 does not mistake a held lock for a stale one and delete it.
+# Inside a job the scripts lock a directory of the job's own (LICHEN_LOCK_DIR): check.sh -> build.sh nests as always.
+[resources.heavy-lock]
+description = "tools/heavy-lock.sh: hand-started heavy builds exclude yard's jobs and the reverse"
+lock_file = "~/.local/state/lichen-orch/heavy.lock"
+[resources.heavy-lock.lock_note]
+file = "~/.local/state/lichen-orch/heavy.info"
+text = """
+pid=${pid}
+start=${start}
+tree=(any)
+cmd=yard, the build coordinator: its jobs build side by side; run yours with `yard run`
+epoch=${epoch}
+token=none
+"""
+
+# --- tasks -------------------------------------------------------------------------------------------------------
+# What every cached task has in common, stated once as comments because TOML has no anchors:
+#  toolchain: `rustc -Vv` (rust-toolchain.toml pins 1.99.1 with the riscv32imac target, llvm-tools; the shim in
+#     ~/.cargo/bin resolves it in the task's directory), `cargo -V`, `qemu-system-riscv32 --version` (check.sh runs the
+#     QEMU harness), `python3 --version` (every tools/*.py runs `python3 -I`). `cc --version` is a GUESS: build scripts
+#     of dependencies may call the host C compiler; the repository has no C of its own since #776.
+#  extra_inputs: ~/.cargo/config.toml (the sccache wrapper and anything else cargo reads there; the repository's own
+#     .cargo/config.toml is tracked and already part of the content). A missing extra input makes the key uncacheable.
+#  inputs: everything tracked or untracked. check.sh's gate tests read .claude/hooks, tools/gate, orchestration/tools,
+#     the notices and the licence files, so narrowing the globs is a measured step for later, not a guess now.
+
+# The gate. Source: check.sh (never --workspace; fmt, host tests, every image profile, clippy, guards, QEMU, licences,
+# notices, boot/ c6/ sdk/ coreapps/ bench/ probe-perf/ through their own check.sh). Runs at integration and push.
+[tasks.gate]
+description = "./check.sh: the full gate, its steps side by side (223 s at 12 at once, measured in #865)"
+run = ["./check.sh"]
+# Dependencies none: the sub-workspace checks below are steps OF this script, not inputs to it.
+priority = "low"   # interactive builds go first
+# cpus is the least it should get beside more urgent work; alone it gets every CPU of the budget. CARGO_BUILD_JOBS hands
+# the script its share at the start: it bounds the steps at once, build.sh's link pool and each cargo's -j, and the cargos
+# of one job share its CPU tokens, which follow the load while it runs. Figures: docs/lichenos-measurements.md. check.sh
+# also refuses to start below LICHEN_MIN_MEM_MB 6144 / LICHEN_MIN_DISK_MB 20480 (tools/heavy-lock.sh preflight).
+needs = { cpus = 4, memory = "3G", tmp = "2G", disk = "10G" }
+# agent_bench_test accepts files only below /tmp and the slots (tools/agent-bench.sh), so the gate's temp files go there.
+system_tmp = true
+timeout = "2h"   # a cold gate in a new slot (#900: first run 991 s) fits with room
+# Every target dir the script writes: root target/ (images, clippy, miri, probe dirs, bench-experiments), each separate
+# workspace's own target (boot/check.sh, c6/check.sh, sdk/check.sh, coreapps/check.sh, bench/check.sh) and the sdk
+# examples crate (sdk/check.sh: `cd examples && cargo clippy --target-dir target/clippy`). c6/check.sh runs boot's
+# verify example in boot/, so boot/target is written by c6 too; coreapps/check.sh writes sdk/target/pack (the packer).
+writes = ["target", "boot/target", "c6/target", "sdk/target", "sdk/examples/target", "coreapps/target", "bench/target"]
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "rustc +nightly -Vv", "qemu-system-riscv32 --version", "python3 --version", "cc --version"]   # nightly: the miri step
+extra_inputs = ["~/.cargo/config.toml"]
+# check.sh exits 1 when LICHEN_WIFI_FILE is set (a bench network's credentials must never reach a gate image): it is
+# deliberately NOT passed. LICHEN_PIN_BUILD_ID only changes the banner id of images, not a verdict; not passed either.
+pass_env = []
+env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+# The development speed-up. Source: check.sh --affected -> tools/check_affected.py (reverse-dependency closure over the six
+# workspaces, never stamps). It reads git state outside the content (merge-base with origin/main), so it is never cached.
+# Extra arguments accepted: --base REF, --dry-run (check_extra_arg allows letters, digits and -_.,:/=+@%*).
+[tasks.affected]
+description = "./check.sh --affected [--base REF]: targeted checks for the packages a change touches"
+run = ["./check.sh", "--affected"]
+extra_args = true
+system_tmp = true   # it may pick agent_bench_test, see gate
+needs = { cpus = 4, memory = "4G", tmp = "2G", disk = "4G" }   # GUESS: a subset of the gate
+timeout = "1h"
+writes = ["target", "boot/target", "c6/target", "sdk/target", "sdk/examples/target", "coreapps/target", "bench/target"]   # it may run any of them; the plan is only known at run time
+cache = "none"
+env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+# The separate workspaces, each through its own check.sh. They do NOT source tools/heavy-lock.sh (checked: only build.sh
+# and check.sh at the root do), so no flock is involved. Each sub-directory is its own cargo workspace and owns its
+# target dir; the cross-writes noted per task make some of them exclude one another automatically.
+
+[tasks.boot]
+description = "./boot/check.sh: stage bootloaders (P4 and C6), host tests, packing, licences"
+run = ["./boot/check.sh"]
+needs = { cpus = 2, memory = "3G", tmp = "1G", disk = "3G" }   # GUESS; #900: boot/ host tests alone took 68 s
+timeout = "1h"
+writes = ["boot/target"]   # every `--target-dir target/...` in boot/check.sh is relative to boot/
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+# boot/check.sh reads ../kernel/src/bringup.rs, ../platform/esp32p4/src/mem.rs, ../c6/kernel/src/main.rs and
+# ../boot/boot-core, and runs ../tools/check_licences.py: the content is the whole tree (inputs default). It stamps
+# LICHEN_STAGE_BUILD from `git rev-parse --short=8 HEAD` into the stage image, which the verdict does not depend on.
+
+[tasks.c6]
+description = "./c6/check.sh: C6 firmware workspace; packs with ../boot/pack-c6.sh"
+run = ["./c6/check.sh"]
+needs = { cpus = 2, memory = "3G", tmp = "1G", disk = "3G" }   # GUESS
+timeout = "1h"
+# c6/check.sh line 96: `cd ../boot && cargo run -p boot-core --example verify` writes boot/target. So c6 and boot never
+# run together in one worktree; the claim says it, nobody has to remember it.
+writes = ["c6/target", "boot/target"]
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+[tasks.sdk]
+description = "./sdk/check.sh: lichen-sdk, lichen-pack, example apps; builds into root target/ for the slot image"
+run = ["./sdk/check.sh"]
+needs = { cpus = 2, memory = "3G", tmp = "2G", disk = "4G" }   # GUESS
+timeout = "1h"
+# sdk/check.sh: target/pack and target/clippy below sdk/, examples/target, and `cd .. && --target-dir target/elfcheck`,
+# `--target-dir "$PWD/../target/slot"` at the repository root.
+writes = ["sdk/target", "sdk/examples/target", "target/elfcheck", "target/slot"]
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+[tasks.coreapps]
+description = "./coreapps/check.sh: Home, status, settings, updater, appmgr on the SDK"
+run = ["./coreapps/check.sh"]
+needs = { cpus = 2, memory = "3G", tmp = "1G", disk = "3G" }   # GUESS
+timeout = "1h"
+# the packer is built from ../sdk (sdk/target/pack): this and the sdk task exclude each other (sdk/target contains it).
+writes = ["coreapps/target", "sdk/target/pack"]
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+[tasks.bench-tool]
+description = "./bench/check.sh: lichen-bench host tool, fake badge, remote/capture.py tests"
+run = ["./bench/check.sh"]
+needs = { cpus = 2, memory = "2G", tmp = "1G", disk = "2G" }   # GUESS
+timeout = "1h"
+writes = ["bench/target"]
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+[tasks.probe-perf]
+description = "./probe-perf/check.sh: perflab maths and every switch value of the perf probe image"
+run = ["./probe-perf/check.sh"]
+needs = { cpus = 2, memory = "3G", tmp = "1G", disk = "3G" }   # GUESS; #900: probe-perf images took 22 s
+timeout = "1h"
+writes = ["target"]   # a root-workspace member: it cds to the repository root and uses target/clippy and target/ for its images
+cache = "evidence"
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version"]
+extra_inputs = ["~/.cargo/config.toml"]
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+# Image builds. Source: build.sh (usage comment at its top). build.sh takes the heavy lock itself (line 12-13) and writes
+# target/lichen/<platform>, target/app-*-<platform>, target/kernel-*; per-profile dirs cannot be listed (writes takes no
+# globs), so the whole target/ is claimed: one image build per worktree at a time, as today. Profile is an extra argument
+# (prod|check|sys-dev|sys-bench|... see build.sh).
+[tasks.image-qemu]
+description = "./build.sh qemu-virt: the #607 isolation harness image"
+run = ["./build.sh", "qemu-virt"]
+extra_args = true   # `run` after the platform starts the harness: allowed, but only plain words
+needs = { cpus = 4, memory = "4G", tmp = "1G", disk = "4G" }   # GUESS; #900: "about 20 s of work" for a warm prod build
+timeout = "1h"
+writes = ["target"]
+cache = "artifacts"
+outputs = ["target/lichen/qemu-virt"]
+toolchain = ["rustc -Vv", "cargo -V", "git rev-parse --short=8 HEAD"]
+# The last toolchain line is not a tool: build.sh stamps LICHEN_BUILD_ID = fw-<sha> (-dirty) into the image banner, so
+# the same tree on another commit builds other bytes. The content key sees a tree, not a commit; naming the commit as a
+# "toolchain" command is the only way this format can say it (see the gaps list in docs/migration-lichenos.md).
+extra_inputs = ["~/.cargo/config.toml"]
+# LICHEN_PIN_BUILD_ID pins the id for byte-identity proofs (CLAUDE.md); it changes the image, so it is part of the key.
+# NOT passed: LICHEN_WIFI_FILE and LICHEN_WIFI_OUT (the wifi-bench image is not a task here: a bench network's
+# credentials stay out of every cached or shared path), LICHEN_ELF_ARCHIVE and LICHEN_ELF_KEEP (side effect only).
+pass_env = ["LICHEN_PIN_BUILD_ID"]
+env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+[tasks.image-esp32p4]
+description = "./build.sh esp32p4 [profile]: RAM-only and slot images for the badge (prod and check halves by default)"
+run = ["./build.sh", "esp32p4"]
+extra_args = true
+needs = { cpus = 4, memory = "4G", tmp = "1G", disk = "6G" }   # GUESS
+timeout = "1h"
+writes = ["target"]
+# artifacts: an agent that asks for kernel.bin gets it restored by content. build.sh also archives each kernel ELF in
+# ~/.local/state/lichen-elfs for `lichen-bench decode-crash`: a cache hit restores target/ but runs nothing, so
+# tools/managed.sh image-esp32p4 archives the restored ELFs afterwards (tools/archive-elf.sh, shared with build.sh).
+cache = "artifacts"
+outputs = ["target/lichen/esp32p4"]
+toolchain = ["rustc -Vv", "cargo -V", "python3 --version", "git rev-parse --short=8 HEAD"]
+extra_inputs = ["~/.cargo/config.toml"]
+pass_env = ["LICHEN_PIN_BUILD_ID"]
+env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
+uses = [{ resource = "heavy-lock", mode = "shared" }]
+
+# One approval-gated step that touches the badge: a RAM load of an image already built. Source:
+# tools/v3-load-ram.sh (checks segments against L2MEM, one run at a time by flock on ~/badge-logs/v3-load-ram.lock,
+# refuses while ~/badge-logs/bench.lock exists). Nothing is written to flash; the script ends in a hard reset.
+# `approval` holds each run until a person lets it go; the `badge` claim keeps it from running beside any other
+# badge work. Flash, erase and OTA are not tasks: CLAUDE.md reserves them to the bench owner.
+[tasks.load-ram]
+description = "tools/v3-load-ram.sh <image>: RAM-load an image on the development badge (needs approval)"
+run = ["tools/v3-load-ram.sh"]
+extra_args = true   # the image path, e.g. target/lichen/esp32p4/kernel.bin; --timeout N is accepted too
+needs = { cpus = 1, memory = "512M", tmp = "256M", disk = "256M" }
+timeout = "20m"
+approval = true
+cache = "none"
+uses = [{ resource = "badge", mode = "exclusive" }]
+# BADGE_PORT is read by the script when set, else the first line of ~/.config/why2025-badge/port. It names a device, so it
+# is not put in the configuration; the script finds it itself, as it does today.
+
+# --- integration -------------------------------------------------------------------------------------------------
+
+# orchestration/tools/merge-one.sh and ORCHESTRATION.md "Merging": rebase onto main, fast-forward, the full check, then push.
+[integration]
+strategy = "rebase"
+checks = ["gate"]
+land = "manual"       # a person lands; the pre-push hook (tools/gate/prepush.sh) still judges the push
+push = false          # stays off until stage 4 of the migration: today only main pushes HEAD:main by hand
+refuse_subjects = ["wip"]   # tools/gate/prepush.sh refuses subjects starting with wip, in any case
+
+# --- worktrees ---------------------------------------------------------------------------------------------------
+
+# .claude/agent-wt.conf and ORCHESTRATION.md "Worktree pool": slots wt-N below .claude/worktrees (warm target dirs,
+# about 7.5 GB each); at most four implementation worktrees (CLAUDE.md, owner 12-12).
+[worktrees]
+dir = ".claude/worktrees"
+prefix = "wt-"
+max = 4
+# Ignored build output that may go with a slot (nothing else ignored ever goes). `legacy` v2 build dirs stay out on
+# purpose: ORCHESTRATION.md says the owner deletes them by hand once their lane is merged.
+disposable = ["target/**", "boot/target/**", "c6/target/**", "sdk/target/**", "sdk/examples/target/**", "coreapps/target/**", "bench/target/**", "**/__pycache__/**"]
+
+# --- review ------------------------------------------------------------------------------------------------------
+# CLAUDE.md "Product invariants": kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract
+# (#234), DMA and cache coherence, gates that must not fail open, anything that changes what the badge transmits, eFuses.
+# Reviews are the exception (ORCHESTRATION.md "Economy"): one pass, only on a concrete risk, so one approval each.
+
+[[review.rules]]
+paths = ["kernel/**", "kcore/**", "abi/**"]   # traps, PMP, syscall checks, task and memory books, the app ABI
+role = "kernel-reviewer"
+
+[[review.rules]]
+paths = ["link/**", "c6/**", "boot/**"]   # the P4 <-> C6 contract (#234) and the stage loaders
+role = "contract-reviewer"
+
+[[review.rules]]
+paths = ["platform/esp32p4/**", "gfx/**", "rng/**"]   # DMA and cache coherence, entropy
+role = "hardware-reviewer"
+
+[[review.rules]]
+paths = ["check.sh", "build.sh", "tools/gate/**", "tools/heavy-lock.sh", "tools/gate-stamp.sh", ".claude/agent-wt.conf", ".claude/hooks/**", "tools/onair_guard.sh", "tools/agent-bench.sh"]
+role = "gate-reviewer"   # gates that must not fail open; the guards that keep agents off the badge and the air
+
+[[review.rules]]
+paths = ["net/**", "meshcore-proto/**", "tools/sign_update.py", "tools/check_update_images.py"]
+role = "transmit-reviewer"   # anything that changes what the badge transmits, and the update trust chain (#866)
+
+[[review.rules]]
+paths = ["**/*efuse*", "**/*eFuse*"]   # eFuse writes need the owner's explicit word (CLAUDE.md, Never)
+role = "efuse-reviewer"
+
+[roles.kernel-reviewer]
+description = "reviews changes to traps, PMP, syscalls, task and memory books"
+brief = "Read CLAUDE.md product invariants and docs/v3-memory-map.md. Look for a path that fails open, a check moved after its use, and unchecked user pointers."
+
+[roles.contract-reviewer]
+description = "reviews the P4 <-> C6 link and stage loaders"
+brief = "The contract is #234; link/ and c6/ must agree byte for byte. Check both ends changed together."
+
+[roles.hardware-reviewer]
+description = "reviews DMA, cache coherence and entropy code"
+brief = "Look for a buffer used by DMA without writeback or invalidate, and for a register sequence that differs from the platform notes."
+
+[roles.gate-reviewer]
+description = "reviews the gate and the guards"
+brief = "A gate must fail closed: a missing tool, base or file is a failure, never a skip. Check the tests of the gate still prove that."
+
+[roles.transmit-reviewer]
+description = "reviews what the badge may transmit"
+brief = "Nothing may send on air or over Wi-Fi outside the agreed channel; credentials never enter an image or a log."
+
+[roles.efuse-reviewer]
+description = "reviews anything near eFuses"
+brief = "No eFuse write or burn without the owner's explicit permission for that write. Reading a summary is fine."
