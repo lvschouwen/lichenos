@@ -568,9 +568,23 @@ impl Inner {
 
 pub fn serve(dir: &Path) -> io::Result<()> {
     let d = Arc::new(Daemon::open(dir)?);
+    // who can reach the socket can run builds as this user: nobody else
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let sock = dir.join("sock");
     let _ = std::fs::remove_file(&sock); // the journal's lock is ours, so no other daemon listens on it
     let listener = UnixListener::bind(&sock)?;
+    // A server someone else started can idle out in the middle of a gate. The next compiler would start one inside its
+    // job, where it dies with the job: keep one up for as long as anything runs.
+    std::thread::spawn({
+        let d = d.clone();
+        move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let live = d.lock().jobs.values().any(|j| j.state.live());
+            if live {
+                unit::ensure_sccache();
+            }
+        }
+    });
     std::thread::spawn({
         let d = d.clone();
         move || {
