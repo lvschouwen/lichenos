@@ -33,6 +33,25 @@ impl<T: Copy, const N: usize> Fifo<T, N> {
         self.len = self.len.wrapping_add(1);
         Ok(())
     }
+    /// Queues a value built in the slot itself: `blank` is copied from static memory and `fill` edits it there, so a
+    /// large item never exists on the caller's stack (the SDIO thread's is 4 KiB, #897). Refuses when full.
+    pub fn push_with(&mut self, blank: &'static T, fill: impl FnOnce(&mut T)) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        let at = self.head.wrapping_add(self.len).checked_rem(N).unwrap_or(0);
+        let Some(slot) = self.items.get_mut(at) else { return false };
+        fill(slot.insert(*blank));
+        self.len = self.len.wrapping_add(1);
+        true
+    }
+    /// The oldest item by reference: `peek` copies it, which a 1.5 KiB net slot must not do on the SDIO stack.
+    pub fn peek_ref(&self) -> Option<&T> {
+        if self.is_empty() {
+            return None;
+        }
+        self.items.get(self.head)?.as_ref()
+    }
     pub fn peek(&self) -> Option<T> {
         if self.is_empty() {
             return None;
@@ -90,6 +109,16 @@ mod tests {
 
     /// The SDIO thread has a 4 KiB stack and the net queues hold 1.5 KiB frames: `clear` must not build a queue there
     /// (#897). Here the queue is 64 KiB and the thread has 48.
+    #[test]
+    fn push_with_fills_in_place_and_refuses_when_full() {
+        static BLANK: [u8; 4] = [0; 4];
+        let mut f = Fifo::<[u8; 4], 2>::new();
+        assert!(f.push_with(&BLANK, |v| v[0] = 7));
+        assert!(f.push_with(&BLANK, |v| v[1] = 8));
+        assert!(!f.push_with(&BLANK, |v| v[2] = 9));
+        assert_eq!((f.pop(), f.pop(), f.pop()), (Some([7, 0, 0, 0]), Some([0, 8, 0, 0]), None));
+    }
+
     #[test]
     fn clearing_a_large_queue_takes_no_stack_for_it() {
         let mut f = std::boxed::Box::new(Fifo::<[u8; 16 * 1024], 4>::new());
