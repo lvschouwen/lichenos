@@ -39,14 +39,16 @@ radio-less build (`--no-default-features`, `c6/target/kernel-c6-rec.bin`, 70,192
 
 ## A recovery image that predates the link contract (#899)
 
-`c6rec` lives in the C6's flash and is rewritten only when its fw_id (the complement of its build) differs from the P4
-image's own `c6rec`. A `c6rec` built before minor 3 refuses the longer minor-3 HELLO in silence (its decoder takes
-only the 33-byte form), so a current P4 resynced before every HELLO and heard nothing. The host session now
-alternates the HELLO form after two unanswered HELLOs (`COMPAT_AFTER`): the minor-2 form announces only control,
-diag and backlight (`lichen_link::link::COMPAT_CAPS`), which is all a radio-less recovery image offers. A new boot
-generation, or an answer that proves a minor-3+ device, returns to the full contract. To refresh a stale `c6rec`
-rebuild it (`c6/check.sh`), pack it with `--label` and write it to the `c6rec` region; the manager then sees a
-different fw_id and rewrites the C6 slot from it.
+`c6rec` is a 512 KiB data partition of the P4's flash (0xCD0000, `boot-core` `layout::C6REC`, `docs/v3-memory-map.md`), not part
+of a P4 kernel slot and not in the C6's flash. The manager copies its stage and kernel into the paired C6 slot when the C6
+has to be rescued, and takes the C6 as running when its fw_id equals c6rec's label. Nothing in a P4 update rewrites the
+partition: a `c6rec` written at an older link contract stays as it was, and the C6 that runs it stays on it, because its
+fw_id still matches. A `c6rec` built before minor 3 refuses the longer minor-3 HELLO in silence (its decoder takes only
+the 33-byte form), so a current P4 resynced before every HELLO and heard nothing. The host session now alternates the
+HELLO form after two unanswered HELLOs (`COMPAT_AFTER`): the minor-2 form announces only control, diag and backlight
+(`lichen_link::link::COMPAT_CAPS`), which is all a radio-less recovery image offers. A new boot generation, or an answer
+that proves a minor-3+ device, returns to the full contract. The fallback makes a stale `c6rec` reachable; refreshing it
+means writing the `c6rec` partition (pack with `--label`, see Bundle above) so the manager sees the new fw_id.
 
 ## The P4's C6 manager (#734)
 
