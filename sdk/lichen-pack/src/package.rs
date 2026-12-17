@@ -45,6 +45,7 @@ pub fn package(elf: &[u8], bin: &[u8], o: &Options) -> Result<Vec<u8>, String> {
     let (key, id) = publisher(o.seed);
     let pm = PkgManifest {
         publisher: id,
+        key,
         min_abi: o.min_abi.unwrap_or(m.abi),
         elf_len: u32::try_from(elf.len()).map_err(|_| "the ELF is over 4 GiB")?,
         elf_sha256: lichen_kcore::sha::sha256_parts(&[elf]),

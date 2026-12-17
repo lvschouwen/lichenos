@@ -21,6 +21,7 @@ fn pkg(kp: &KeyPair, version: &str) -> Vec<u8> {
 fn pkg_named(kp: &KeyPair, version: &str, name: &str) -> Vec<u8> {
     let m = PkgManifest {
         publisher: publisher_id(&PublisherKey(*kp.pk)),
+        key: PublisherKey(*kp.pk),
         min_abi: 2,
         elf_len: HELLO.len() as u32,
         elf_sha256: Sha256::digest(HELLO).into(),

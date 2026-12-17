@@ -15,8 +15,9 @@
 //! | field | type | meaning |
 //! |---|---|---|
 //! | magic | 4 | `LPKG` |
-//! | format | u16 | `FORMAT` (2: the app manifest blob in the ELF is format 1) |
+//! | format | u16 | `FORMAT` (3: carries the publisher's key; the app manifest blob in the ELF is format 1) |
 //! | publisher | 8 | `publisher_id` of the signing key (first 8 bytes of its SHA-256) |
+//! | key | 32 | the signing key itself: the signature can be checked before the publisher is trusted (#864); the id must be its hash |
 //! | min_abi | u32 | the lowest ABI version the app needs |
 //! | elf_len, elf_sha256 | u32, 32 | the ELF that follows |
 //! | name, version, title | str | name 1..=`NAME_MAX`, version <= `VERSION_MAX`, title <= `TITLE_MAX` |
@@ -31,7 +32,7 @@ use lichen_abi::wire::{Reader, WireError, WireResult, Writer};
 use sha2::{Digest, Sha256};
 
 pub const MAGIC: [u8; 4] = *b"LPKG";
-pub const FORMAT: u16 = 2;
+pub const FORMAT: u16 = 3;
 pub const TITLE_MAX: usize = 32;
 pub const ICON_MAX: usize = 512;
 pub const ID_LEN: usize = 8;
@@ -83,6 +84,8 @@ impl Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PkgManifest<'a> {
     pub publisher: [u8; ID_LEN],
+    /// The signing key; `publisher` must be its id (encode and decode both refuse a package where it is not).
+    pub key: PublisherKey,
     pub min_abi: u32,
     pub elf_len: u32,
     pub elf_sha256: [u8; 32],
@@ -100,7 +103,11 @@ impl<'a> PkgManifest<'a> {
         let mut w = Writer::new(buf);
         w.raw(&MAGIC)?;
         w.u16(FORMAT)?;
+        if publisher_id(&self.key) != self.publisher {
+            return Err(WireError::BadValue);
+        }
         w.raw(&self.publisher)?;
+        w.raw(&self.key.0)?;
         w.u32(self.min_abi)?;
         w.u32(self.elf_len)?;
         w.raw(&self.elf_sha256)?;
@@ -122,11 +129,18 @@ impl<'a> PkgManifest<'a> {
         }
         let mut publisher = [0u8; ID_LEN];
         publisher.copy_from_slice(r.raw(ID_LEN)?);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(r.raw(32)?);
+        let key = PublisherKey(key);
+        if publisher_id(&key) != publisher {
+            return Err(WireError::BadValue);
+        }
         let (min_abi, elf_len) = (r.u32()?, r.u32()?);
         let mut elf_sha256 = [0u8; 32];
         elf_sha256.copy_from_slice(r.raw(32)?);
         let m = PkgManifest {
             publisher,
+            key,
             min_abi,
             elf_len,
             elf_sha256,
@@ -171,16 +185,32 @@ pub fn verify<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32, out: &mut [u8]) -
     Ok(v)
 }
 
-/// Verify `pkg` (manifest || signature || ELF) against the user's `store` for a kernel running `abi`: the publisher,
-/// the signature, the ABI and the ELF's hash, nothing of the ELF's content (the packer's self-check; the install calls
-/// `verify`).
-pub fn verify_signature<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Result<Verified<'a>, Error> {
+/// A package whose signature is valid under the key it carries, and whose ELF matches the signed length and hash: it is
+/// genuine, not yet trusted. The question "do you trust this publisher?" is only ever asked about one of these (#864).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signed<'a>(Verified<'a>);
+
+impl<'a> Signed<'a> {
+    pub fn manifest(&self) -> &PkgManifest<'a> {
+        &self.0.manifest
+    }
+    pub fn elf(&self) -> &'a [u8] {
+        self.0.elf
+    }
+    /// Whether `store` trusts exactly this key (an id match alone is no trust).
+    pub fn trusted_by(&self, store: &TrustStore) -> bool {
+        store.find(&self.0.manifest.publisher) == Some(&self.0.manifest.key)
+    }
+}
+
+/// The signature, ABI and hash checks of `pkg` (manifest || signature || ELF) against the key it carries. Nothing of
+/// the ELF's content, and no trust decision.
+pub fn signed<'a>(pkg: &'a [u8], abi: u32) -> Result<Signed<'a>, Error> {
     let (m, n) = PkgManifest::decode(pkg).map_err(|_| Error::Format)?;
     let manifest_bytes = &pkg[..n];
     let rest = &pkg[n..];
     let (sig, elf) = rest.split_at_checked(SIG_LEN).ok_or(Error::Format)?;
-    let key = store.find(&m.publisher).ok_or(Error::UnknownPublisher)?;
-    if !sigdomain::verify(Domain::App, &key.0, manifest_bytes, sig) {
+    if !sigdomain::verify(Domain::App, &m.key.0, manifest_bytes, sig) {
         return Err(Error::BadSignature);
     }
     // only now are the fields the publisher's
@@ -193,7 +223,18 @@ pub fn verify_signature<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Resu
     if Sha256::digest(elf).as_slice() != m.elf_sha256 {
         return Err(Error::HashMismatch);
     }
-    Ok(Verified { manifest: m, elf })
+    Ok(Signed(Verified { manifest: m, elf }))
+}
+
+/// Verify `pkg` against the user's `store` for a kernel running `abi`: the publisher is trusted, the signature, the ABI
+/// and the ELF's hash, nothing of the ELF's content (the packer's self-check; the install calls `verify`).
+pub fn verify_signature<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32) -> Result<Verified<'a>, Error> {
+    let s = signed(pkg, abi)?;
+    if !s.trusted_by(store) {
+        // an unknown publisher is reported before a bad signature only when the signature is good: `signed` ran first
+        return Err(Error::UnknownPublisher);
+    }
+    Ok(s.0)
 }
 
 /// Where the install's ELF is in the package bytes, and who signed it.
