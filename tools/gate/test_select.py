@@ -71,7 +71,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(self.gates("docs/a.txt", "NOTES.md", ".claude/rules/x.md"), ["docs"])
 
     def test_rust_trees(self):
-        for p in ("kernel/src/a.rs", "boot/main.rs", "Cargo.toml", "NOTICE", "LICENSE", "coreapps/home/src/main.rs", "sdk/lichen-sdk/src/a.rs", "probe-p4/src/a.rs"):
+        for p in ("kernel/src/a.rs", "boot/main.rs", "Cargo.toml", "NOTICE", "LICENSE", "coreapps/home/src/main.rs", "sdk/lichen-sdk/src/a.rs", "probe-p4/src/a.rs", "orch/src/a.rs"):
             with self.subTest(p):
                 self.assertEqual(gs.classify(p), (["rust"], "rust"))
 

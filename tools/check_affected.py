@@ -3,7 +3,7 @@
 
 Development speed-up only. It is NOT the gate: `./check.sh` (or `--full`) stays the gate at integration and push, and
 this never leaves a stamp. The plan comes from `cargo metadata` of every workspace (root, boot, c6, sdk, coreapps,
-bench): changed files map to the local package that owns them, the reverse dependency closure is the affected set,
+bench, orch): changed files map to the local package that owns them, the reverse dependency closure is the affected set,
 and each affected workspace runs its own check.sh (the root workspace runs the targeted steps below). Files outside
 every package (tools, build.sh, check.sh, hooks) are classified by prefix; infra files say "run the full gate".
 
@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WORKSPACES = [".", "boot", "c6", "sdk", "coreapps", "bench"]
+WORKSPACES = [".", "boot", "c6", "sdk", "coreapps", "bench", "orch"]
 HOST = "x86_64-unknown-linux-gnu"
 TARGET = "riscv32imac-unknown-none-elf"
 # The crates the full gate tests on the host (check.sh, "host tests") and lints with --all-targets on the host.
