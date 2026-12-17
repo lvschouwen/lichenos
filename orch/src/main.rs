@@ -121,6 +121,8 @@ fn go(cli: Cli) -> Res<i32> {
             }
             let work = match work {
                 RunWork::Build { args } => Work::Build { args },
+                // two spellings of the full gate, one piece of work
+                RunWork::Check { args } if args == ["--full"] => Work::Check { args: vec![] },
                 RunWork::Check { args } => Work::Check { args },
                 RunWork::Sub { ws } => Work::Sub { ws },
                 RunWork::Cargo { ws, args } => Work::Cargo { ws, args },

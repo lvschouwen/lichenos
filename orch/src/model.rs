@@ -69,7 +69,7 @@ impl Work {
     }
 
     pub fn is_full_gate(&self) -> bool {
-        matches!(self, Work::Check { args } if args.is_empty() || args == &["--full"])
+        matches!(self, Work::Check { args } if args.is_empty())
     }
 
     /// The group whose measured cost predicts this job's.
