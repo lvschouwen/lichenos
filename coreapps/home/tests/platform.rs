@@ -155,6 +155,17 @@ fn no_card_still_lists_the_core_apps() {
 }
 
 #[test]
+fn a_card_that_is_there_but_not_mounted_is_unreadable_not_missing() {
+    let os = MockOs::new();
+    serve_fs(&os, Card { present: true, mounted: false, read_only: false, capacity: 1 << 30 }, &[]);
+    let mut p = SdkPlatform::connect(&os);
+    let mut l = AppList::new();
+    p.list_apps(&mut l);
+    assert_eq!(l.len(), CORE_APPS.len(), "an unmounted card lists no card apps");
+    assert_eq!(p.status().sd, Sd::Unreadable);
+}
+
+#[test]
 fn no_services_at_all_is_not_fatal() {
     let os = MockOs::base_only();
     let mut p = SdkPlatform::connect(&os);

@@ -30,7 +30,9 @@ pub enum Sd {
     Ready,
     /// No card in the slot.
     Missing,
-    /// A card is there but cannot be read, or the answer did not come.
+    /// A card is there but Lichen cannot mount it (blank, damaged or from another device).
+    Unreadable,
+    /// The storage service did not answer.
     Unavailable,
 }
 
@@ -120,6 +122,7 @@ impl<O: Os> SdkPlatform<O> {
         match self.fs.as_mut().map(|f| f.card()) {
             Some(Ok(c)) if !c.present => Sd::Missing,
             Some(Ok(c)) if c.mounted => Sd::Ready,
+            Some(Ok(_)) => Sd::Unreadable,
             _ => Sd::Unavailable,
         }
     }
