@@ -70,7 +70,7 @@ slotenv() { (cd "$tmp/slot" && env GIT_DIR="$wtdir" GATE_TEST_ROOT="$tmp" "$@");
 run_suite() { # suite command, mode
   local suite=$1 mode=$2 out
   # shellcheck disable=SC2086
-  out=$($mode $suite 2>&1) || fail "'$suite' failed under $mode: $(tail -n 5 <<<"$out")"
+  out=$($mode $suite 2>&1) || fail "'$suite' failed under $mode: $(tail -n 40 <<<"$out")"
   [ "$(snap)" = "$before" ] || fail "'$suite' changed the sacrificial repository under $mode: $(diff <(echo "$before") <(snap) | head -n 8)"
 }
 

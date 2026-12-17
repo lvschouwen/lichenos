@@ -290,11 +290,16 @@ class Recover(Base):
         self.assertIn("OWNER-GONE?", out)
         self.assertIn("heavy lock: free", out)
         sleeper = subprocess.Popen(["sleep", "30"], cwd=slot)
-        locker = subprocess.Popen(["flock", os.path.join(self.orch, "heavy.lock"), "sleep", "30"])
+        # --no-fork: the kill below ends the holder itself; a child left behind keeps the output pipe of this suite open
+        lock = os.path.join(self.orch, "heavy.lock")
+        locker = subprocess.Popen(["flock", "--no-fork", lock, "sleep", "30"])
         with open(os.path.join(self.orch, "heavy.info"), "w") as f:
             f.write("pid=1\nstart=2\ntree=/x\ncmd=build.sh t\nepoch=3\n")
         try:
-            time.sleep(1)
+            end = time.monotonic() + 20
+            while subprocess.run(["flock", "-n", lock, "true"]).returncode == 0:
+                self.assertLess(time.monotonic(), end, "flock never took the lock")
+                time.sleep(0.05)
             out = run(["bash", os.path.join(HERE, "recover.sh"), "--repo", self.repo], env=env)
         finally:
             sleeper.kill(); locker.kill(); sleeper.wait(); locker.wait()
