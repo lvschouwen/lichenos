@@ -1413,3 +1413,60 @@ fn compat_is_a_host_setting_only() {
     d.set_compat(true);
     assert!(!d.compat());
 }
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+/// The HELLO and HELLO_ACK frames of a3d3621c's `link/vectors/handshake.txt` (the build the `c6rec` in flash is made
+/// from, #899), copied byte for byte. They are the contract a device of that age speaks, and they never change.
+const LEGACY_HELLO: &str =
+    "0102000021000000000000000000000000006e5cba400101023f00000000060400020002000200040004000200000044332211ddccbbaa";
+const LEGACY_ACK: &str = "0102000027000000000000000000000000000b6d00a20201023f00000000060400020002000200040004000200000088776655ddccbbaa443322113be6";
+
+#[test]
+fn compat_hello_keeps_the_frozen_minor_two_layout_and_the_old_ack_brings_the_link_up() {
+    let mut c = cfg(0x3F);
+    c.credits = [2, 2, 2, 4, 4, 2, 0, 0];
+    c.window = 4;
+    c.max_frame = 1536;
+    c.build_id = 0xAABB_CCDD;
+    let mut h = Link::new(Role::Host, c);
+    h.set_compat(true);
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    let n = h.start(0x1122_3344, &mut b).unwrap();
+    // the old HELLO offered channels 0..=5; the compat one offers only 0..=2 (COMPAT_CAPS), in the same 33-byte layout
+    let old = unhex(LEGACY_HELLO);
+    assert_eq!(n, old.len());
+    let (a, o) = (&b[crate::frame::HEADER_LEN..n], &old[crate::frame::HEADER_LEN..]);
+    assert_eq!(a.first(), o.first(), "HELLO type");
+    assert_eq!((a.get(1..3), a.get(7..9)), (o.get(1..3), o.get(7..9)), "major, minor, max_frame");
+    assert_eq!(a.get(a.len() - 8..), o.get(o.len() - 8..), "nonce and build id");
+    assert_eq!(b.get(..2), old.get(..2), "header major and minor");
+    let ack = unhex(LEGACY_ACK);
+    let rx = h.on_frame(&ack, &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 2 && e.peer_build == 0xAABB_CCDD), "{:?}", rx.event);
+    assert_eq!(h.state(), State::Up);
+    assert!(h.compat(), "no bounce: the device spoke minor 2");
+}
+
+#[test]
+fn a_current_device_still_takes_the_legacy_hello() {
+    let mut d = Link::new(Role::Device, cfg(0x3F));
+    d.set_nonce(0x5566_7788);
+    let mut r = [0u8; 2048];
+    let hello = unhex(LEGACY_HELLO);
+    let rx = d.on_frame(&hello, &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 2));
+}
+
+#[test]
+fn the_minor_two_hello_layout_is_frozen() {
+    // The forward rule (#899): the minor-2 HELLO (33 bytes) is frozen and every later device accepts it; a host that is
+    // not answered falls back to it. A device decodes a HELLO exactly, so a newer minor must not lengthen it again.
+    let mut b = [0u8; 64];
+    let n = Control::Hello(Hello { minor: 2, ..base_hello(1) }).encode(&mut b).unwrap();
+    assert_eq!(n, 33);
+    assert!(matches!(Control::decode(&b[..n]), Some(Control::Hello(h)) if h.minor == 2));
+}
