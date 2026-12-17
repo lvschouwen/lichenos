@@ -12,9 +12,9 @@ WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
 . tools/heavy-lock.sh
 # #887: the same clean tree is never gated twice; a stamped tree (this script, agent-check) ends the run before and after the lock wait
 . tools/gate-stamp.sh
-full_run=1; case " $* " in *" --affected "*|*" --dry-run "*) full_run=0 ;; esac
+full_run=1; case " $* " in *" --affected "*|*" --dry-run "*|*" --steps "*) full_run=0 ;; esac
 if [ "$full_run" = 1 ] && gs_valid; then echo "check.sh: OK (green stamp for tree $(gs_tree | cut -c1-12); LICHEN_CHECK_FORCE=1 reruns)"; exit 0; fi
-case " $* " in *" --dry-run "*) ;; *) heavy_guard "check.sh $*" ;; esac
+case " $* " in *" --dry-run "*|*" --steps "*) ;; *) heavy_guard "check.sh $*" ;; esac
 if [ "$full_run" = 1 ] && gs_valid; then echo "check.sh: OK (stamped while this run waited for the lock)"; exit 0; fi
 tree_start=$(gs_tree); clean_start=0; gs_clean && clean_start=1
 # #853, #887: target dirs are on disk; a RAM link (opt-in, LICHEN_RAM_TARGET=1) is repaired once per outermost run
@@ -55,26 +55,63 @@ no_tmp_leaks() {
   fi
 }
 
+# Everything that does not need another's result runs side by side (#865, tools/par.py): the suites, the images, the
+# workspaces with a gate of their own. One line a step: label, the steps it waits for, command. The order is the order
+# of starting: quick suites, so a failure shows early, then the long ones. `./check.sh --steps` prints the plan, which
+# tools/test_check_affected.py holds to what must be in it. What reads the images as a whole (the guards below) follows, one by one.
+#
+# - the gate and guard suites: nothing guards the guards otherwise (#666, #679, #686, #726, #614, #776)
+# - miri (optional, #619): the SPSC mailbox under its data race detector; skipped with a note without the nightly component
+# - images (#659 and the profile notes in build.sh): `links` builds what several profiles embed, then one step a profile;
+#   the service profiles come from tools/service-profiles.txt. The wifi image holds the gate's dummy network (#770)
+# - c6 packs with boot's tools and coreapps with sdk's lichen-pack, so each waits for the other's gate
+# - clippy needs the linker scripts and images the builds leave (tools/gate_clippy.sh, #894)
+IMAGES="prod check-a check-b check-c probe-622 health-bench crash-test crash-test-late display-bench gfx-bench c6-dev
+  compositor-bench c6-link-bench sys-dev sys-dev-prod kcold-bench sys-home ext-app sd-absent sd-init sd-read rng-dump
+  $(sed '/^#/d; s/ .*//; /^$/d' tools/service-profiles.txt)"
+gate_steps() {
+  local t images=
+  printf 'python-tests\t-\tpython3 -I -m unittest discover -s tools -p "test_*.py"\n'
+  printf 'gate-select\t-\tpython3 -I tools/gate/test_select.py\n'
+  printf 'review-records\t-\tpython3 -I orchestration/tools/test_records.py\n'
+  for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test pool_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+    printf '%s\t-\tbash tools/tests/%s.sh\n' "$t" "$t"
+  done
+  printf 'links\t-\t./build.sh esp32p4 links\n'
+  printf 'boot\t-\t./boot/check.sh\n'
+  printf 'host-tests\t-\t%s\n' "cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-ui -p lichen-link -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-platform-esp32p4 --target $HOST; \
+cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST"
+  printf 'c6\tboot\t./c6/check.sh\n'
+  for t in $IMAGES; do
+    case $t in
+      wifi-bench) ;; # below, with its file
+      *) printf 'image-%s\tlinks\t./build.sh esp32p4 %s --linked\n' "$t" "$t" ;;
+    esac
+    images+="image-$t,"
+  done
+  printf 'image-wifi-bench\tlinks\tLICHEN_WIFI_FILE=%q ./build.sh esp32p4 wifi-bench --linked\n' "$WIFI_DUMMY"
+  printf 'image-qemu\t-\t./build.sh qemu-virt\n'
+  printf 'probe-perf\t-\t./probe-perf/check.sh\n'
+  printf 'sdk\t-\t./sdk/check.sh\n'
+  printf 'coreapps\tsdk\t./coreapps/check.sh\n'
+  printf 'bench\t-\t./bench/check.sh\n'
+  printf 'miri\t-\t%s\n' "if cargo +nightly miri --version >/dev/null 2>&1; then cargo +nightly miri test --locked -q -p lichen-kcore --target $HOST --target-dir target/miri mailbox; else echo 'skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)'; fi"
+  for t in v3_load_ram_test load_ram_run_test serial_log_test; do printf '%s\t-\tpython3 -I tools/tests/%s.py\n' "$t" "$t"; done
+  printf 'probe-p4\t-\tLICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target %s --target-dir target/probe-p4\n' "$TARGET"
+  printf 'probe-psram\t-\tLICHEN_PSRAM_STAGE=all cargo build --locked -q --release -p lichen-probe-psram --target %s --target-dir target/probe-psram\n' "$TARGET"
+  for t in load arm verify; do
+    printf 'probe-low-%s\t-\tLICHEN_PROBE_LOW_MODE=%s cargo build --locked -q --release -p lichen-probe-low --target %s --target-dir target/probe-low-%s\n' "$t" "$t" "$TARGET" "$t"
+  done
+  printf 'clippy\t%simage-wifi-bench,image-qemu\ttools/gate_clippy.sh\n' "$images"
+}
+if [ "${1:-}" = --steps ]; then gate_steps; exit 0; fi
+
 step() { printf '\n== %s\n' "$*"; }
 export CARGO_TERM_COLOR=never
 
 # --all covers every workspace member; boot/ is its own workspace and runs fmt in boot/check.sh.
 step "rustfmt"
 cargo fmt --all -- --check
-
-step "host tests (kcore, abi, link; proptest; platform register maths)"
-cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-ui -p lichen-link -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-platform-esp32p4 --target $HOST
-# The probe-only platform code (psram::dma, the #622 probe clocks) has host tests too.
-cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST
-
-# Optional (#619, review L-f): the SPSC mailbox under miri's data race detector and weak-memory emulation. Needs the
-# nightly toolchain with the miri component; without it the step is skipped with a note, never a failure.
-step "miri: kcore mailbox (optional)"
-if cargo +nightly miri --version >/dev/null 2>&1; then
-  cargo +nightly miri test --locked -q -p lichen-kcore --target $HOST --target-dir target/miri mailbox
-else
-  echo "skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)"
-fi
 
 # rev-634 M1: a committed binary (an ELF fixture, an image) must not carry a host path: this repository is public, and
 # a build path names the user and the machine's layout. kcore/src/elf/regen.sh remaps them.
@@ -83,89 +120,11 @@ bad=$(git ls-files -z -- . | xargs -0 grep -IL -e '' -- | while IFS= read -r f; 
   grep -qa -e /home/ -e /Users/ "$f" && echo "$f"; done || true)
 [ -z "$bad" ] || { printf 'a committed binary holds a host path:\n%s\n' "$bad" >&2; exit 1; }
 
-step "python tests (bench report, image check, licence check, notices)"
-python3 -I -m unittest discover -s tools -p 'test_*.py'
+step "suites, images and workspaces, side by side (#865)"
+gate_steps | python3 -I tools/par.py
 
-# The pre-push gate selector and its tests (#666); cheap, and a wrong selector would let a push through unchecked.
-step "pre-push gate tests (#666)"
-python3 -I tools/gate/test_select.py
-for t in gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test gate_review_test; do bash "tools/tests/$t.sh"; done
-# the review records and the gate that reads them (#679, #686)
-python3 -I orchestration/tools/test_records.py
-
-# The badge and agent guards and the bench tooling (#726, #614, #776): until #776 the legacy ctest ran these (host_tests/
-# CMakeLists.txt, as add_test in the v2 gate). Each kept tool's test runs here: nothing guards the guard otherwise.
-step "guard and bench tool tests (agent guard, on-air guard, agent-bench, load-ram, badge console, serial log)"
-for t in guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
-  bash "tools/tests/$t.sh"
-done
-for t in v3_load_ram_test load_ram_run_test serial_log_test; do python3 -I "tools/tests/$t.py"; done
-
-step "tests leave no temp files behind (#820)"
+step "steps leave no temp files behind (#820)"
 no_tmp_leaks
-
-step "release build: qemu-virt (apps first, then the kernel)"
-./build.sh qemu-virt
-step "release build: esp32p4, both profiles (#659: prod kernel.bin, check kernel-check-a.bin + kernel-check-b.bin + kernel-check-c.bin; RAM-only)"
-./build.sh esp32p4
-step "release build: esp32p4 probe-622 (the #622 APM probe bench image)"
-./build.sh esp32p4 probe-622
-step "release build: esp32p4 health-bench (the #659 health bench image, #676)"
-./build.sh esp32p4 health-bench
-step "release build: esp32p4 crash-test (the #681 checklist kernel, #685)"
-./build.sh esp32p4 crash-test
-step "release build: esp32p4 crash-test-late (the #681 stable-clears-the-count bench image)"
-./build.sh esp32p4 crash-test-late
-step "release build: esp32p4 display-bench (the #684 display stop bench image)"
-./build.sh esp32p4 display-bench
-step "release build: esp32p4 gfx-bench (the #689 graphics bench images: prod's 128 B L2 lines, and 64 B, #701)"
-./build.sh esp32p4 gfx-bench
-step "release build: esp32p4 c6-dev (the #720 C6 dev image: c6 info, write c6img, status, sdio)"
-./build.sh esp32p4 c6-dev
-step "release build: esp32p4 compositor-bench (the #632 compositor bench image)"
-./build.sh esp32p4 compositor-bench
-step "release build: esp32p4 c6-link-bench (the #794 P4 link host end over SDIO: c6link commands)"
-./build.sh esp32p4 c6-link-bench
-
-step "release build: esp32p4 sys-dev (the #757 settings dev image: setting get, set)"
-./build.sh esp32p4 sys-dev
-
-step "release build: esp32p4 sys-dev-prod (#844: the prod slot bundle with the sys-dev console words; bench only)"
-./build.sh esp32p4 sys-dev-prod
-
-step "release build: esp32p4 kcold-bench (#793: prod plus the KCOLD boot install, a slot-boot image; its slot image carries the blob)"
-./build.sh esp32p4 kcold-bench
-step "system image: esp32p4 sys-home (#805: Home linked for core app place 0; sysbundle.py accepts it as a core app in that place)"
-./build.sh esp32p4 sys-home
-step "release build: esp32p4 service profiles (tools/service-profiles.txt: sys-bench and sys-bench-echo with the #782 stand-ins, net-svc-elf #770, sys-fs-bench #630, sd-image #840; bench only)"
-while read -r profile _; do
-  case $profile in '' | '#'*) continue ;; esac
-  ./build.sh esp32p4 "$profile" </dev/null
-done <tools/service-profiles.txt
-step "system image: esp32p4 ext-app (#627: an app built outside the workspace, from a temp dir, as core app 0 in a slot image)"
-./build.sh esp32p4 ext-app
-step "release build: esp32p4 sd-absent, sd-init, sd-read (#831: the prod bundle and kernel with the card driver faking a missing or unresponsive card; bench only)"
-for m in absent init read; do ./build.sh esp32p4 sd-$m; done
-step "release build: esp32p4 rng-dump (#773: the prod bundle and kernel printing raw noise-source words for the bench; bench only)"
-./build.sh esp32p4 rng-dump
-step "release build: esp32p4 wifi-bench (#770: the prod bundle and kernel sending the gate's dummy network as JOIN; bench only)"
-LICHEN_WIFI_FILE=$WIFI_DUMMY ./build.sh esp32p4 wifi-bench
-step "release build: probe-p4 (unchanged PoC, must keep building)"
-LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target $TARGET --target-dir target/probe-p4
-
-step "release build: probe-psram (#620, stage all)"
-LICHEN_PSRAM_STAGE=all cargo build --locked -q --release -p lichen-probe-psram --target $TARGET --target-dir target/probe-psram
-
-step "release build: probe-low (#740, all three modes)"
-for m in load arm verify; do
-  LICHEN_PROBE_LOW_MODE=$m cargo build --locked -q --release -p lichen-probe-low --target $TARGET --target-dir target/probe-low-$m
-done
-
-step "perf lab (#648): perflab + probe-perf, own gate"
-./probe-perf/check.sh
-
-step "clippy -D warnings"
-tools/gate_clippy.sh # #894: the invocations, shared with --affected
 
 step "bench-experiments stays out of the kernel"
 tree=$(for f in esp32p4 esp32p4,check,perf; do cargo tree --locked -p lichen-kernel --no-default-features --features $f -e features; done)
@@ -807,24 +766,6 @@ python3 -I tools/check_licences.py
 
 step "third-party notices are current (#687)"
 python3 -I tools/gen_notices.py --check
-
-step "boot stage (#615): its own workspace and gate"
-./boot/check.sh
-
-step "C6 firmware (#735): the kernel skeleton, its own workspace and gate (after boot/: it packs with boot/pack-c6.sh)"
-./c6/check.sh
-
-step "app SDK (#627): lichen-sdk, lichen-pack and the example apps, own workspace and gate"
-./sdk/check.sh
-
-step "core apps (#635): Home on the SDK and lichen-ui, own workspace and gate"
-./coreapps/check.sh
-
-step "bench tool (#661): lichen-bench, its own workspace and gate"
-./bench/check.sh
-
-step "bench tests leave no temp files behind (#820)"
-no_tmp_leaks
 
 printf '\ncheck.sh: OK\n'
 [ "$full_run" = 1 ] && [ "$#" = 0 ] && gs_write "$tree_start" "$clean_start"

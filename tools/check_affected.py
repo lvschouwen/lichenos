@@ -22,7 +22,7 @@ TARGET = "riscv32imac-unknown-none-elf"
 HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-fs", "lichen-rng", "meshcore-proto", "lichen-platform-esp32p4"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
 IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
-INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/par.py", "tools/pool.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
 
 
 def service_profiles(path=os.path.join(ROOT, "tools", "service-profiles.txt")):
