@@ -11,12 +11,17 @@ use lichen_ui::Key;
 const N: usize = 720;
 const BRIGHTNESS: usize = 0;
 const TIMEOUT: usize = 1;
-const KBD: usize = 3;
+const KBD: usize = 2;
 const AIRPLANE: usize = 4;
 
 fn get(s: &mut impl Store, key: &str) -> Option<String> {
     let mut b = [0u8; 160];
     s.get(key, &mut b).ok().map(|n| String::from_utf8(b[..n].to_vec()).unwrap())
+}
+
+#[test]
+fn no_row_offers_a_setting_nothing_consumes() {
+    assert!(DEFS.iter().all(|d| d.key != "audio.volume"), "no audio service yet (docs/sysdata.md)");
 }
 
 #[test]
@@ -226,7 +231,7 @@ fn the_system_store_maps_the_services_answers() {
             system::Request::SettingSet { key, .. } if key.starts_with("radio.") => {
                 error(&h, lichen_sdk::abi::err::EROFS)
             }
-            system::Request::SettingSet { key: "audio.volume", .. } => error(&h, lichen_sdk::abi::err::EPERM),
+            system::Request::SettingSet { key: "display.timeout", .. } => error(&h, lichen_sdk::abi::err::EPERM),
             system::Request::SettingSet { key: "input.kbd_backlight", .. } => error(&h, lichen_sdk::abi::err::EAGAIN),
             system::Request::SettingSet { key, value } => {
                 held.retain(|(k, _)| k != key);
@@ -241,8 +246,8 @@ fn the_system_store_maps_the_services_answers() {
     assert_eq!(s.change(BRIGHTNESS, Dir::Down, false), Ok(70));
     s.reload();
     assert_eq!(s.value(BRIGHTNESS), 70);
-    assert_eq!(s.change(2, Dir::Up, false), Err(ChangeError::Store(StoreError::Denied)), "no capability");
-    assert_eq!(s.change(3, Dir::Up, false), Err(ChangeError::Store(StoreError::Busy)), "the rate limit");
+    assert_eq!(s.change(TIMEOUT, Dir::Up, false), Err(ChangeError::Store(StoreError::Denied)), "no capability");
+    assert_eq!(s.change(KBD, Dir::Up, false), Err(ChangeError::Store(StoreError::Busy)), "the rate limit");
     assert!(s.available(), "a refused change is not a missing store");
     assert_eq!(get(s.store(), "radio.wifi"), None);
     assert_eq!(s.store().set("radio.wifi", b"1"), Err(StoreError::ReadOnly));
@@ -261,7 +266,7 @@ fn enter_on_the_wifi_row_opens_its_page_and_the_arrows_there_change_nothing() {
     let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
     let mut p = px();
     draw(&mut sc, &mut p, None);
-    for _ in 0..5 {
+    for _ in 0..4 {
         draw(&mut sc, &mut p, Some(Key::Down));
     }
     draw(&mut sc, &mut p, Some(Key::Right));

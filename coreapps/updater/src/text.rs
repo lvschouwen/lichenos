@@ -98,7 +98,7 @@ pub fn notice(st: &UpdaterStatus) -> [Line; 2] {
 pub fn reason(r: &str) -> [Line; 2] {
     let (a, b) = match r {
         "sig_unknown_key" => {
-            ("This badge has no key that trusts this update.", "Only updates signed by its owner install.")
+            ("This build has no key for updates yet.", "It accepts no update until the owner's key is installed.")
         }
         "sig_bad" => ("The update's signature is wrong.", "It was not installed. Get the update again."),
         "sig_rollback" => {
