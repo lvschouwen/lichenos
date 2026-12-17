@@ -68,7 +68,8 @@ impl<T: Copy, const N: usize> Fifo<T, N> {
         Some(v)
     }
     /// Slot by slot: `*self = Self::new()` builds a whole queue on the stack first, and the net queue's is larger than
-    /// the SDIO thread's stack (#897).
+    /// the SDIO thread's stack (#897). Not `fill(None)` either: it takes a whole slot by value.
+    #[allow(clippy::manual_slice_fill)]
     pub fn clear(&mut self) {
         for slot in &mut self.items {
             *slot = None;
