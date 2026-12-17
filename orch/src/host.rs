@@ -19,7 +19,7 @@ fn field(text: &str, name: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().next()?.parse().ok())
 }
 
-fn free_mb(p: &Path) -> u64 {
+pub fn free_mb(p: &Path) -> u64 {
     rustix::fs::statvfs(p).map_or(0, |s| s.f_bavail * s.f_frsize / (1 << 20))
 }
 
@@ -28,11 +28,10 @@ fn pressure(text: &str) -> Option<f64> {
 }
 
 /// A reading that cannot be taken counts as "nothing free", so the scheduler waits instead of guessing.
-pub fn sample(build_dir: &Path) -> Host {
+pub fn sample() -> Host {
     Host {
         avail_mb: read("/proc/meminfo").and_then(|t| field(&t, "MemAvailable:")).unwrap_or(0) / 1024,
         tmp_free_mb: free_mb(&std::env::temp_dir()),
-        disk_free_mb: free_mb(build_dir),
         mem_pressure: read("/proc/pressure/memory").as_deref().and_then(pressure).unwrap_or(0.0),
     }
 }
@@ -142,8 +141,7 @@ mod tests {
 
     #[test]
     fn this_host_can_be_read() {
-        let h = sample(Path::new("/"));
-        assert!(h.avail_mb > 0 && h.disk_free_mb > 0);
+        assert!(sample().avail_mb > 0 && free_mb(Path::new("/")) > 0);
         assert!(!cgroup_busy("/no/such/cgroup"));
         assert!(cgroup_busy(&cgroup_of("self").unwrap()));
     }

@@ -253,6 +253,7 @@ impl Inner {
                 need: j.need,
                 writes: j.work.writes(&j.tree),
                 light: j.work.light(),
+                disk_free_mb: host::free_mb(&j.tree),
             })
             .collect();
         if queue.is_empty() {
@@ -270,7 +271,7 @@ impl Inner {
                 light: j.work.light(),
             })
             .collect();
-        let host = host::sample(&self.dir);
+        let host = host::sample();
         let mut start = vec![];
         for (id, v) in sched::plan(now, &queue, &running, &host, &self.limits) {
             match v {
@@ -494,9 +495,11 @@ impl Daemon {
             "jobs" => Reply::ok(g.jobs.values().map(|j| g.job_json(j)).collect()),
             "job" => g.jobs.get(&id).map_or(Reply::err(format!("no job {id}")), |j| Reply::ok(g.job_json(j))),
             "host" => {
-                let (h, l) = (host::sample(&g.dir), g.limits);
-                Reply::ok(json!({"avail_mb": h.avail_mb, "tmp_free_mb": h.tmp_free_mb, "disk_free_mb": h.disk_free_mb,
-                    "mem_pressure": h.mem_pressure, "max_jobs": l.max_jobs, "cpus": l.cpus, "mem_budget_mb": l.mem_mb}))
+                let (h, l) = (host::sample(), g.limits);
+                Reply::ok(
+                    json!({"avail_mb": h.avail_mb, "tmp_free_mb": h.tmp_free_mb, "disk_free_mb": host::free_mb(&g.dir),
+                    "mem_pressure": h.mem_pressure, "max_jobs": l.max_jobs, "cpus": l.cpus, "mem_budget_mb": l.mem_mb}),
+                )
             }
             "stats" => Reply::ok(json!(g.stats)),
             "quit" => {

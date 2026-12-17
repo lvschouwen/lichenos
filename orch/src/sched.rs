@@ -19,6 +19,8 @@ pub struct Item {
     pub writes: Vec<PathBuf>,
     /// a light job does not count against `max_jobs`
     pub light: bool,
+    /// free on the filesystem its tree is on: trees need not share one, nor sit where the coordinator keeps its state
+    pub disk_free_mb: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +36,6 @@ pub struct Running {
 pub struct Host {
     pub avail_mb: u64,
     pub tmp_free_mb: u64,
-    pub disk_free_mb: u64,
     /// `some avg10` of /proc/pressure/memory, percent
     pub mem_pressure: f64,
 }
@@ -143,10 +144,16 @@ fn lacking(i: &Item, sum: &Sum, host: &Host, lim: &Limits) -> Option<String> {
         return Some(format!("host memory pressure {:.0} %", host.mem_pressure));
     }
     if host.tmp_free_mb < sum.tmp + n.tmp_mb + lim.min_tmp_mb {
-        return Some(format!("temp space: {} MB free", host.tmp_free_mb));
+        return Some(format!(
+            "temp space: {} MB free, {} promised, needs {} and {} must stay free",
+            host.tmp_free_mb, sum.tmp, n.tmp_mb, lim.min_tmp_mb
+        ));
     }
-    if host.disk_free_mb < sum.disk + n.disk_mb + lim.min_disk_mb {
-        return Some(format!("disk: {} MB free, {} must stay free", host.disk_free_mb, lim.min_disk_mb));
+    if i.disk_free_mb < sum.disk + n.disk_mb + lim.min_disk_mb {
+        return Some(format!(
+            "disk: {} MB free, {} promised, needs {} and {} must stay free",
+            i.disk_free_mb, sum.disk, n.disk_mb, lim.min_disk_mb
+        ));
     }
     None
 }
@@ -155,7 +162,7 @@ fn lacking(i: &Item, sum: &Sum, host: &Host, lim: &Limits) -> Option<String> {
 mod tests {
     use super::*;
 
-    const HOST: Host = Host { avail_mb: 40000, tmp_free_mb: 9000, disk_free_mb: 100_000, mem_pressure: 0.0 };
+    const HOST: Host = Host { avail_mb: 40000, tmp_free_mb: 9000, mem_pressure: 0.0 };
     const LIM: Limits = Limits {
         max_jobs: 3,
         cpus: 12,
@@ -171,7 +178,7 @@ mod tests {
     fn item(id: u64, prio: u8, tree: &str, mem: u64, cpus: u32) -> Item {
         let writes = if tree.is_empty() { vec![] } else { vec![PathBuf::from(tree)] };
         let need = Need { mem_mb: mem, cpus, tmp_mb: 100, disk_mb: 1000 };
-        Item { id, prio, queued: 0, need, writes, light: false }
+        Item { id, prio, queued: 0, need, writes, light: false, disk_free_mb: 100_000 }
     }
     fn run(i: &Item, used: u64) -> Running {
         Running { id: i.id, need: i.need, used_mem_mb: used, writes: i.writes.clone(), light: i.light }
@@ -233,13 +240,22 @@ mod tests {
             (Host { avail_mb: 10000, ..HOST }, "host memory"),
             (Host { mem_pressure: 30.0, ..HOST }, "pressure"),
             (Host { tmp_free_mb: 500, ..HOST }, "temp space"),
-            (Host { disk_free_mb: 20500, ..HOST }, "disk"),
         ] {
             match &plan(0, &q, &[], &host, &LIM)[0].1 {
                 Verdict::Wait(why) => assert!(why.contains(word), "{why}"),
                 v => panic!("{v:?} with {word} short"),
             }
         }
+    }
+
+    #[test]
+    fn disk_is_judged_where_the_tree_is() {
+        let mut short = item(1, 1, "/small/a", 3000, 2);
+        short.disk_free_mb = 20500;
+        let p = plan(0, &[short, item(2, 1, "/big/b", 3000, 2)], &[], &HOST, &LIM);
+        assert_eq!(started(&p), [2]);
+        let why = "disk: 20500 MB free, 0 promised, needs 1000 and 20000 must stay free";
+        assert_eq!(p[0].1, Verdict::Wait(why.into()), "the figures explain themselves");
     }
 
     #[test]
