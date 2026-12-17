@@ -250,7 +250,8 @@ class Recover(Base):
             f.write("edit\n")
         self.lane(4, slot="wt-4", branch="feat/4-bare", checkpoint=tip, status="ready-for-review", next="n")
         out = self.recover()
-        self.assertNotIn("missing", out)
+        # only the flag: the live section names the directories of whatever runs on this host, "rustmissing" too (#865)
+        self.assertNotRegex(out, r"FLAG: slot \S+ missing")
         self.assertIn("FLAG: slot dirty (1 files) but record says ready-for-review", out)
         self.lane(4, slot="wt-99")
         self.assertIn("FLAG: slot %s missing" % os.path.join(self.repo, ".claude", "worktrees", "wt-99"),
