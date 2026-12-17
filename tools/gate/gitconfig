@@ -1,0 +1,9 @@
+# The gate's suites make commits in throwaway repositories. With the developer's own global settings each of those may be
+# signed with a real key: thousands of calls to one gpg agent in a gate. Everything else stays as it is set (#865).
+[include]
+	path = ~/.config/git/config
+	path = ~/.gitconfig
+[commit]
+	gpgsign = false
+[tag]
+	gpgsign = false

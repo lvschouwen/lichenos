@@ -14,6 +14,8 @@ for _v in list(os.environ):
               "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_QUARANTINE_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") \
             or _v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
         del os.environ[_v]
+# nor the developer's global settings: they may sign every commit with a real key
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -336,7 +338,8 @@ class Recover(Base):
         self.review("add", "8", "rev-8", "--sev", "low", "--file", "x:1", "--summary", "s", "--fix", "f", "--range", "main...main")
         before = self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")
         # the BUILDS (live) section reads this host's processes and their ages (#887): live by design, never compared
-        live = re.compile(r"== BUILDS \(live\) ==.*?(?=\n== |\Z)", re.S)
+        # neither is the owner-gone note of a lane, which looks for processes inside the slot
+        live = re.compile(r"== BUILDS \(live\) ==.*?(?=\n== |\Z)|\n  OWNER-GONE\?[^\n]*", re.S)
         a, b = self.recover(), self.recover()
         self.assertEqual(live.sub("", a), live.sub("", b))
         self.assertEqual(before, (self.git("status", "--porcelain", cwd=wt), self.git("worktree", "list")))

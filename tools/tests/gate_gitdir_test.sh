@@ -39,7 +39,8 @@ case "${1:-}" in
   --list) parts; exit 0 ;;
   "") only= ;;
   *) only=$1
-     parts | grep -qxF -- "$only" || { echo "gate_gitdir_test: unknown part '$only' (see --list)" >&2; exit 2; } ;;
+     # no pipe: grep -q leaves at the first match, and under pipefail the writer's SIGPIPE would read as "unknown"
+     grep -qxF -- "$only" <<<"$(parts)" || { echo "gate_gitdir_test: unknown part '$only' (see --list)" >&2; exit 2; } ;;
 esac
 
 tmp=$(mktemp -d)

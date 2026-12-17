@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 # #770: the gate builds kernel-wifi-bench from its own dummy file; a bench network's credentials must never reach a gate image
 [ -z "${LICHEN_WIFI_FILE:-}" ] || { echo "check.sh: unset LICHEN_WIFI_FILE (the gate uses tools/tests/wifi-gate-dummy)" >&2; exit 1; }
 WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
+export GIT_CONFIG_GLOBAL=$PWD/tools/gate/gitconfig # the commits of the suites are never signed (#865)
 # #887: one heavy build at a time on the host, after a disk and memory preflight; --dry-run only prints a plan
 . tools/heavy-lock.sh
 # #887: the same clean tree is never gated twice; a stamped tree (this script, agent-check) ends the run before and after the lock wait
