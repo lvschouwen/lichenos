@@ -69,12 +69,19 @@ no_tmp_leaks() {
 IMAGES="prod check-a check-b check-c probe-622 health-bench crash-test crash-test-late display-bench gfx-bench c6-dev
   compositor-bench c6-link-bench sys-dev sys-dev-prod kcold-bench sys-home ext-app sd-absent sd-init sd-read rng-dump
   $(sed '/^#/d; s/ .*//; /^$/d' tools/service-profiles.txt)"
+# gate_gitdir_test runs its suites in two git environments one after another (230 s of one step); each suite in each
+# mode is a part of its own (#865). The list is read here, outside the pipeline, so a failing or empty --list fails the
+# gate under set -e instead of silently dropping the steps.
+GITDIR_PARTS=$(bash tools/tests/gate_gitdir_test.sh --list)
+[ -n "$GITDIR_PARTS" ] || { echo "check.sh: tools/tests/gate_gitdir_test.sh --list printed no parts" >&2; exit 1; }
+
 gate_steps() {
   local t images=
   printf 'python-tests\t-\tpython3 -I -m unittest discover -s tools -p "test_*.py"\n'
   printf 'gate-select\t-\tpython3 -I tools/gate/test_select.py\n'
   printf 'review-records\t-\tpython3 -I orchestration/tools/test_records.py\n'
-  for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_gitdir_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test pool_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+  while IFS= read -r t; do printf 'gitdir-%s\t-\tbash tools/tests/gate_gitdir_test.sh %s\n' "$t" "$t"; done <<<"$GITDIR_PARTS" # long ones first
+  for t in gate_review_test gate_prepush_test gate_legacy_stamp_test gate_hook_e2e_test gate_override_test gate_dirty_test guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test pool_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
     printf '%s\t-\tbash tools/tests/%s.sh\n' "$t" "$t"
   done
   printf 'links\t-\t./build.sh esp32p4 links\n'

@@ -116,6 +116,32 @@ class SharedWithTheGate(unittest.TestCase):
            for m in ("load", "arm", "verify")},
     }
 
+    # gate_gitdir_test.sh: every suite in both git environments, plus what follows them. Dropping a suite from its table
+    # fails here; adding one is an edit of this list.
+    GITDIR_SUITES = ("gate_hook_e2e_test", "gate_prepush_test", "gate_dirty_test", "guard_agent_test", "v3_load_ram_test",
+                     "test_records", "gate_override_test", "gate_legacy_stamp_test", "load_ram_run_test", "test_select")
+    GITDIR_PARTS = [f"{s}.{m}" for s in GITDIR_SUITES for m in ("hookenv", "slotenv")] + ["rest"]
+
+    def test_gitdir_parts_are_all_suites_in_both_modes_and_the_rest(self):
+        out = subprocess.run(["bash", "tools/tests/gate_gitdir_test.sh", "--list"], cwd=ca.ROOT, check=True,
+                             capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(out), 21)
+        self.assertEqual(sorted(out), sorted(self.GITDIR_PARTS))
+        self.assertEqual(len(set(out)), len(out))
+        steps = self.steps()
+        for p in out:
+            self.assertEqual(steps[f"gitdir-{p}"][0], ["-"])
+        self.assertNotIn("gate_gitdir_test", steps)  # only its parts run, never the whole file again
+        bad = subprocess.run(["bash", "tools/tests/gate_gitdir_test.sh", "no.such.part"], cwd=ca.ROOT, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_the_gate_fails_when_the_gitdir_list_does(self):
+        # a --list that fails or prints nothing must stop check.sh, not drop the steps (a failure inside $(...) of a
+        # for does not trip set -e, so check.sh reads the list in an assignment of its own)
+        src = read("check.sh")
+        self.assertRegex(src, r'(?m)^GITDIR_PARTS=\$\(bash tools/tests/gate_gitdir_test\.sh --list\)$')
+        self.assertRegex(src, r'(?m)^\[ -n "\$GITDIR_PARTS" \] \|\| \{')
+
     def test_the_gate_runs_exactly_its_steps(self):
         steps = self.steps()
         want = dict(self.PINNED)
@@ -131,8 +157,10 @@ class SharedWithTheGate(unittest.TestCase):
         # a test file nobody runs is no test
         for f in os.listdir(os.path.join(ca.ROOT, "tools", "tests")):
             name, ext = os.path.splitext(f)
-            if name.endswith("_test") and ext in (".sh", ".py"):
+            if name.endswith("_test") and ext in (".sh", ".py") and name != "gate_gitdir_test":
                 want[name] = ("bash" if ext == ".sh" else "python3 -I") + f" tools/tests/{f}"
+        # gate_gitdir_test runs as one step per part (#865), pinned below
+        want.update({f"gitdir-{p}": f"bash tools/tests/gate_gitdir_test.sh {p}" for p in self.GITDIR_PARTS})
         have = {label: command for label, (_, command) in steps.items()}
         for label in ("host-tests", "miri"):
             self.assertIn("cargo", have.pop(label))  # judged below and by its own skip note
