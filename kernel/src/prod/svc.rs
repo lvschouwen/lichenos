@@ -394,6 +394,15 @@ pub(super) fn may_confirm_good() -> bool {
     ok
 }
 
+/// Core 0, `health`, once the boot's GOOD is behind it (#863): Home and the other core apps are restarted from here on when
+/// they end. Before it a Home that ends withholds GOOD, as a bad image must.
+pub(super) fn good_written() {
+    if let Some(v) = svc() {
+        v.sup.good_written();
+        kprintln!("svc: GOOD is behind this boot, core apps restart when they end");
+    }
+}
+
 /// Core 0, from the `svckill` dev command (#797): end the process behind service id `service`. Its end comes back as
 /// OP_END and the supervisor schedules the restart like any other end.
 #[cfg(feature = "svc-kill")]

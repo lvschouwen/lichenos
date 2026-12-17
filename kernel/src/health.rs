@@ -356,6 +356,9 @@ const WANT_STABLE: u8 = 2;
 /// This boot's confirm ran (its GOOD written, or none due).
 #[cfg(not(feature = "health-bench"))]
 static CONFIRMED: AtomicBool = AtomicBool::new(false);
+/// This boot's stable step ran.
+#[cfg(not(feature = "health-bench"))]
+static STABLE_DONE: AtomicBool = AtomicBool::new(false);
 /// The P4 update set TRIAL for the other slot (#640): no GOOD of the booted slot may follow, it would make the booted
 /// slot preferred again and cancel the trial.
 #[cfg(not(feature = "health-bench"))]
@@ -397,6 +400,12 @@ fn drive() {
     }
     if due & WANT_STABLE != 0 {
         stable();
+        STABLE_DONE.store(true, Ordering::Release);
+    }
+    // this boot's confirm and its stable step are both behind it: a core app that ends from here on is started again,
+    // where before that its end withholds GOOD (#863). Either order of the two reaches this line with both set.
+    if CONFIRMED.load(Ordering::Acquire) && STABLE_DONE.load(Ordering::Acquire) {
+        crate::prod::good_written();
     }
 }
 
