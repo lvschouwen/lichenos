@@ -125,8 +125,15 @@ if [ -n "$agent_id" ]; then
   cw="(^|[;&|(\`'\"{]|\\b(then|do|else|exec|command|env|sudo|time|xargs|nohup|bash|sh|source|timeout[[:space:]]+[0-9.]+[smh]?))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:];&|'\"]*/)?"
   # the agents' lichen-bench is main's install (#726): agents never run the installer or write into its bin dir (a
   # grep or a commit message naming them passes)
-  if printf '%s\n' "$cmd" | grep -qE "${cw}agent-bench-install\.sh|(^|[^[:alnum:]_-])(cp|mv|install|ln|rsync|tee|dd|truncate|chmod)[[:space:]][^;&|]*lichen-orch/bin|>[[:space:]]*[^[:space:];&|]*lichen-orch/bin"; then
-    deny "the agents' lichen-bench binary is installed by main only (tools/agent-bench-install.sh, #726)"
+  if printf '%s\n' "$cmd" | grep -qE "${cw}(agent-bench|orch)-install\.sh|(^|[^[:alnum:]_-])(cp|mv|install|ln|rsync|tee|dd|truncate|chmod)[[:space:]][^;&|]*lichen-orch/bin|>[[:space:]]*[^[:space:];&|]*lichen-orch/bin"; then
+    deny "the lichen-bench and lichen-orch binaries are installed by main only (tools/agent-bench-install.sh #726, tools/orch-install.sh #900)"
+  fi
+  # #900: the coordinator's words that decide for the whole host are main's: landing a change on main, taking a lapsed
+  # bench lease over, retiring a lane, stopping the daemon. The word must follow lichen-orch (global flags allowed) in
+  # command position, so a --title or a commit message that merely names one passes; a guard against mistakes, as above
+  of="${cw}lichen-orch([[:space:]]+--[a-z-]+)*[[:space:]]+"
+  if printf '%s\n' "$cmd" | grep -qE "${of}((integrate[[:space:]]+land|bench[[:space:]]+takeover|(lanes[[:space:]]+)?retire|quit)([\"'[:space:];&|]|\$))"; then
+    deny "lichen-orch integrate land, bench takeover, retire and quit are main's (#900); an agent reports instead"
   fi
   # a slot's own lichen-bench build toward the badge (its badge verbs, also through cargo run with or without -- or with a quote after
   # the name) goes through agent-bench.sh instead (#726); its host-only verbs (report, perf, check-image, c6img) pass.

@@ -58,13 +58,13 @@ Commit locally with a conventional message referencing the issue (`feat(kernel):
 
 - Branches are based on origin/main (the Rust line; the old `v3` name is a pointer until it is retired). The gate is `./check.sh`; `tools/gate/check.sh <docs|rust>` runs one pre-push gate (`v3` and `v2` are aliases of `rust`).
 - Badge access: by default you never touch the badge. The one badge holder is the bench teammate named in your brief (owner 12-07/12-08,
-  `orchestration/bench/firmware-bench.md`). Send it one request: issue, exact SHA, build profile or artefact + sha256, commands,
-  expected lines, pass/fail criteria, flash yes/no, recovery notes. Then carry on with hardware-free work while it runs.
+  `orchestration/bench/firmware-bench.md`). Send it one request with `lichen-orch bench request <issue> --title T --p4 SHA [--artefact PATH] [--needs TEXT] [--person]`
+  (the artefact is stored with its sha256), and put commands, expected lines, pass/fail criteria, flash yes/no and recovery notes in the message. Then carry on with hardware-free work while it runs.
 - Only when the brief explicitly makes you the badge holder (the bench teammate itself), as one plain command with the MAIN checkout's absolute path:
-  - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install (`tools/agent-bench-install.sh`): a lane that changes lichen-bench itself has main bench its new verbs.
+  - `tools/agent-bench.sh claim <issue> [min]`, then `tools/agent-bench.sh <issue> <verb> PORT ...` (write-region, read-region, run, load-ram, deploy, recover --image, loop, diag), then `release <issue>`. One agent holds the badge at a time; a refusal means wait or report, never route around it. A lease that ran out without `release` is never handed on because time passed: main checks the badge and clears it (`bench takeover`, main only), so release when done and `lichen-orch bench beat <issue>` on long work. Flashing, wiping and repartitioning are allowed; no backups, no restoring an older image, leave your latest image on. The binary is main's install (`tools/agent-bench-install.sh`): a lane that changes lichen-bench itself has main bench its new verbs.
   - RAM-only runs too: `tools/agent-bench.sh <issue> load-ram PORT <image>` under the same claim; `tools/v3-load-ram.sh` is main's (#807).
   - Never eFuses: no espefuse, and no image of yours writes the eFuse controller (a review blocker).
 - Economy (owner 12-08): messages to main or a teammate stay under ~150 words and go to one recipient. Never paste a
   whole build or bench log (tail or grep it; the log stays on disk). No status pings; report at a checkpoint, a
   blocker or the end. Don't re-derive decisions the brief or issue already records, and don't scan the whole repo.
-- Commit `wip(<scope>): ... (#n)` checkpoints freely; squash or reword them before hand-back. A resumed agent starts from `recover.sh`.
+- Commit `wip(<scope>): ... (#n)` checkpoints freely; squash or reword them before hand-back. A resumed agent starts from `lichen-orch recover`.

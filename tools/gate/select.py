@@ -25,7 +25,7 @@ ALL = list(ORDER)
 INFRA = ("tools/*", ".claude/hooks/*", ".claude/settings*.json", ".claude/agent-wt.conf",
          "orchestration/tools/*", ".gitignore", ".gitmodules", "check.sh", "build.sh")
 RUST = ("v3/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt",
-        "abi/*", "apps/*", "bench/*", "boot/*", "c6/*", "fs/*", "gfx/*", "kcore/*", "kernel/*", "link/*", "perf/*",
+        "abi/*", "apps/*", "bench/*", "boot/*", "c6/*", "fs/*", "gfx/*", "kcore/*", "kernel/*", "link/*", "orch/*", "perf/*",
         "perflab/*", "platform/*", "probe-*", "sdk/*", "ui/*", "coreapps/*")
 LEGACY = ("firmware/*", "host_tests/*", "sdapps/*", "shared/*", "third_party/*", "meshcore/*", "esp_hosted/*",
           "meshcore", "esp_hosted", "sdkconfig.defaults", "dependencies.lock", ".clang-format")

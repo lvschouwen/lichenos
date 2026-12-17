@@ -20,6 +20,7 @@ PKGS = [
     pkg("lichen-kernel", "kernel", deps=["lichen-kcore", "lichen-abi"]),
     pkg("boot-core", "boot/boot-core", ws="boot"),
     pkg("lichen-bench", "bench", ws="bench", deps=["boot-core"]),
+    pkg("lichen-orch", "orch", ws="orch"),
     pkg("fs-svc", "apps/fs-svc", deps=["lichen-abi", "lichen-fs"]),
 ]
 
@@ -48,6 +49,11 @@ class Plan(unittest.TestCase):
         p = ca.plan(["boot/boot-core/src/x.rs"], PKGS)
         self.assertIn(["./boot/check.sh"], p["commands"])
         self.assertIn(["./bench/check.sh"], p["commands"])
+
+    def test_orch_change_runs_its_own_check_only(self):
+        p = ca.plan(["orch/src/bench.rs"], PKGS)
+        self.assertIn(["./orch/check.sh"], p["commands"])
+        self.assertNotIn(["./bench/check.sh"], p["commands"])
 
     def test_docs_only_runs_nothing(self):
         p = ca.plan(["docs/a.md"], PKGS)

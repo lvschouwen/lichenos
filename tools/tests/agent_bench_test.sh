@@ -204,5 +204,48 @@ check 3 "verb under main's lock" 726 diag PORT mem; has "held by main"
 check 3 "release main's lock" release 726
 [ -e "$lock" ] || { echo "FAIL: main's lock was removed" >&2; fail=1; }
 check 0 "status main" status; has "main holds"
-[ "$fail" = 0 ] && echo "agent_bench_test: ok"
+[ "$fail" = 0 ] || exit 1
+echo "agent_bench_test: ok (shell lease)"
+# #900: with lichen-orch installed the lease words go through it, and a lapsed lease of another owner is not granted
+# because time passed. The real binary runs against this fake HOME and its own state dir (its own daemon, own unit).
+orch_src=${AGENT_BENCH_TEST_ORCH:-$here/../../orch/target/x86_64-unknown-linux-gnu/debug/lichen-orch}
+if [ -z "${AGENT_BENCH_TEST_ORCH:-}" ]; then
+  real_home=$(getent passwd "$UID" | cut -d: -f6)
+  HOME=$real_home cargo build -q --locked --manifest-path "$here/../../orch/Cargo.toml" --target x86_64-unknown-linux-gnu ||
+    { echo "FAIL: cannot build lichen-orch" >&2; exit 1; }
+fi
+orch=$tmp/.local/state/lichen-orch/bin/lichen-orch
+export LICHEN_ORCH_DIR=$tmp/orchstate LICHEN_ORCH_LIMITS=disk=100,tmp=100
+trap '"$orch" quit >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+rm -f "$lock"
+cp "$orch_src" "$orch"
+check 3 "installed orch without a .source" claim 726; has "does not match"
+sha256sum <"$orch" | cut -d' ' -f1 >"$orch.source"
+check 0 "orch: claim" claim 726; has "#726 holds the badge for 30 min"
+grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: orch claim file: $(cat "$lock")" >&2; fail=1; }
+check 0 "orch: status" status; has "lease: #726 for"
+check 3 "orch: second claimer" claim 627; has "#726 holds the badge for"
+check 0 "orch: a verb under the claim" 726 diag PORT mem; has "ARGS diag"
+check 3 "orch: a verb under another claim" 627 diag PORT mem; has "held by 726"
+check 0 "orch: extend own claim" claim 726 90; has "90 min"
+check 3 "orch: release of a claim that is not yours" release 627; has "not #627's"
+check 0 "orch: release" release 726; has "released"
+[ -e "$lock" ] && { echo "FAIL: orch release left the lock" >&2; fail=1; }
+check 0 "orch: status free" status; has "lease: free"
+printf 'agent 7 1\n' >"$lock"
+check 3 "orch: an expired lease of another owner is not granted" claim 8; has "never granted because time passed"
+check 0 "orch: status shows the lapse" status; has "expired"
+[ "$(cat "$lock")" = "agent 7 1" ] || { echo "FAIL: the refusal changed the lock: $(cat "$lock")" >&2; fail=1; }
+check 3 "orch: a verb under an expired lease" 7 diag PORT mem; has expired
+check 0 "orch: the owner of the lapsed lease renews it" claim 7; has "#7 holds"
+check 0 "orch: release by the owner" release 7
+printf 'agent 7 1\n' >"$lock"
+(flock 9; sleep 2) 9<"$lock" &
+sleep 0.3
+check 3 "orch: a run holds the lock" claim 8; has "bench run holds"
+wait
+rm -f "$lock"
+printf '0000\n' >"$orch.source"
+check 3 "orch: a changed binary" claim 726; has "does not match"
+[ "$fail" = 0 ] && echo "agent_bench_test (lichen-orch): ok"
 exit "$fail"

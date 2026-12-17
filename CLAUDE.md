@@ -24,11 +24,11 @@ implicitly or destroys user data (#832, #836).
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
 - Dev loop (#808): one sccache for every worktree (`~/.cargo/config.toml` `build.rustc-wrapper`; bin crates are not cacheable); `lichen-bench image-size|image-diff <elf>` (regions, headroom, top symbols), `lichen-bench decode-crash <log>` (exact ELF by the banner's build id; `build.sh` archives kernel ELFs in `~/.local/state/lichen-elfs`, newest 5 ids).
-- Build safeguards (#887, owner 12-12): target dirs are on disk. RAM targets are opt-in (`tools/ram-target.sh <tree>` plus
-  `LICHEN_RAM_TARGET=1`; without it `build.sh`/`check.sh` move a linked tree back to disk). One heavy build at a time on the
-  host: `build.sh` and `check.sh` take the flock `tools/heavy-lock.sh` (a wait names the holder; `LICHEN_LOCK_WAIT_S`) and
-  refuse to start under `LICHEN_MIN_DISK_MB` / `LICHEN_MIN_MEM_MB`. `orchestration/tools/recover.sh` lists live builds,
-  the lock holder and lanes with no process in their slot. Max four implementation worktrees (owner 12-12, after #887 was verified); the heavy lock is what serialises builds.
+- Host coordinator (#900, `docs/orchestration.md`): `build.sh` and `check.sh` hand over to `lichen-orch` (installed by main with
+  `tools/orch-install.sh`), which queues each by budget (memory, disk, temp), runs it as a systemd job and names it by its
+  content; inside a job they run directly, on a host without it they just run. RAM targets stay opt-in (`tools/ram-target.sh`,
+  `LICHEN_RAM_TARGET=1`). `lichen-orch status` shows what runs and waits, `lichen-orch recover` what a fresh session needs
+  (jobs, lanes, bench lease). Max four implementation worktrees (owner 12-12).
 - A granted permission stays granted: check this file, the issue's comments and memory before asking the owner to
   approve something, and never ask again for what was already approved.
 
@@ -43,5 +43,5 @@ implicitly or destroys user data (#832, #836).
 - Models: Sonnet by default for implementation, orchestration and the bench owner; Haiku for straightforward code and mechanical work; Opus or Fable only when complexity, a failed attempt or a concrete risk justifies it. Effort per task: `low` for routine work and orchestration, `medium` for ordinary implementation, `high` only when justified (pass `effort` on dispatch). At most 6 agents active.
 - Product invariants (hold on every task; an independent review only on a concrete risk to one): kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract (#234), DMA and cache coherence, gates that must not fail open, anything that changes what the badge transmits, eFuses.
 - Pre-push gates are `docs` and `rust` (`tools/gate/check.sh <docs|rust>`; `v3` and `v2` are aliases of `rust` while old bases exist). Branch `main` is the Rust line; `v3` stays gated as a pointer until retired (#776).
-- Records (`orchestration/records.md`) live in `~/.local/state/lichen-orch`, written through `orchestration/tools/` (`lane.py`, `review.py`). After a /clear run `orchestration/tools/recover.sh`.
+- Lanes, jobs and the bench lease are `lichen-orch` state (`~/.local/state/lichen-orch`); review records stay `orchestration/tools/review.py`. After a /clear run `lichen-orch recover`.
 - Conflict files: `Cargo.toml` (members), `Cargo.lock`, `check.sh`, `THIRD_PARTY_NOTICES.txt`, `tools/gate/*`, `.claude/agent-wt.conf`.

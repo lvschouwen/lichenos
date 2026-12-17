@@ -8,27 +8,19 @@ cd "$(dirname "$0")"
 # #770: the gate builds kernel-wifi-bench from its own dummy file; a bench network's credentials must never reach a gate image
 [ -z "${LICHEN_WIFI_FILE:-}" ] || { echo "check.sh: unset LICHEN_WIFI_FILE (the gate uses tools/tests/wifi-gate-dummy)" >&2; exit 1; }
 WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
-# #887: one heavy build at a time on the host, after a disk and memory preflight; --dry-run only prints a plan
-. tools/heavy-lock.sh
-# #887: the same clean tree is never gated twice; a stamped tree (this script, agent-check) ends the run before and after the lock wait
+# #900: the host coordinator queues and budgets the run; a plan (--dry-run, --json) never goes through it
+. tools/orch-enter.sh
+# #887: the same clean tree is never gated twice; a stamped tree (this script, agent-check) ends the run before the coordinator is asked
 . tools/gate-stamp.sh
 full_run=1; case " $* " in *" --affected "*|*" --dry-run "*) full_run=0 ;; esac
 if [ "$full_run" = 1 ] && gs_valid; then echo "check.sh: OK (green stamp for tree $(gs_tree | cut -c1-12); LICHEN_CHECK_FORCE=1 reruns)"; exit 0; fi
-case " $* " in *" --dry-run "*) ;; *) heavy_guard "check.sh $*" ;; esac
-if [ "$full_run" = 1 ] && gs_valid; then echo "check.sh: OK (stamped while this run waited for the lock)"; exit 0; fi
+case " $* " in *" --dry-run "*|*" --json "*) ;; *) orch_enter check "$@" ;; esac
 tree_start=$(gs_tree); clean_start=0; gs_clean && clean_start=1
 # #853, #887: target dirs are on disk; a RAM link (opt-in, LICHEN_RAM_TARGET=1) is repaired once per outermost run
 if [ -z "${LICHEN_RAM_GUARDED:-}" ]; then tools/ram-target.sh --guard .; export LICHEN_RAM_GUARDED=1; fi
 # Every test's temp files land in one private dir that goes on exit (#819): several suites leave theirs behind and /tmp
 # is a RAM tmpfs. A nested check.sh reuses the outer dir.
 if [ -z "${LICHEN_CHECK_TMP:-}" ]; then
-  # The one shared sccache server (#808) keeps the TMPDIR of whoever starts it: started under the private dir below, it
-  # outlives that dir and every later build in every slot fails "Failed to create temp dir" (#839). Start it first, on a
-  # stable dir; when it is already running this does nothing.
-  if command -v sccache >/dev/null 2>&1; then
-    sccache_tmp=${XDG_CACHE_HOME:-$HOME/.cache}/sccache-tmp
-    mkdir -p "$sccache_tmp" && TMPDIR=$sccache_tmp heavy_fd sccache --start-server >/dev/null 2>&1 || true
-  fi
   LICHEN_CHECK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lichen-check.XXXXXX")
   export LICHEN_CHECK_TMP TMPDIR=$LICHEN_CHECK_TMP
   trap 'chmod -R u+rwx -- "$LICHEN_CHECK_TMP" 2>/dev/null; rm -rf -- "$LICHEN_CHECK_TMP"' EXIT
@@ -96,7 +88,7 @@ python3 -I orchestration/tools/test_records.py
 # The badge and agent guards and the bench tooling (#726, #614, #776): until #776 the legacy ctest ran these (host_tests/
 # CMakeLists.txt, as add_test in the v2 gate). Each kept tool's test runs here: nothing guards the guard otherwise.
 step "guard and bench tool tests (agent guard, on-air guard, agent-bench, load-ram, badge console, serial log)"
-for t in guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test heavy_lock_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
+for t in guard_agent_test guard_onair_test agent_bench_test ci_run_test ram_target_test orch_enter_test gate_stamp_test elf_archive_test app_ld_flags_test badge_usage_test badge_log_test badge_sd_route_test badge_console_ctrl_test; do
   bash "tools/tests/$t.sh"
 done
 for t in v3_load_ram_test load_ram_run_test serial_log_test; do python3 -I "tools/tests/$t.py"; done
@@ -822,6 +814,9 @@ step "core apps (#635): Home on the SDK and lichen-ui, own workspace and gate"
 
 step "bench tool (#661): lichen-bench, its own workspace and gate"
 ./bench/check.sh
+
+step "host coordinator (#900): lichen-orch, its own workspace and gate"
+./orch/check.sh
 
 step "bench tests leave no temp files behind (#820)"
 no_tmp_leaks
