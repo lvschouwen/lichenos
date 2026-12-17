@@ -7,9 +7,12 @@
 # ~/.local/state/lichen-orch (LICHEN_LOCK_DIR). The holder writes heavy.info next to it (pid, start time, tree, command,
 # epoch). A waiter prints who holds the lock and how long, and gives up after LICHEN_LOCK_WAIT_S (default 5400 s). A
 # nested call (check.sh -> build.sh) sees LICHEN_HEAVY_TOKEN, which names the holder, and passes without waiting.
-# A holder whose pid is dead but whose lock is still held by an orphaned child is stale: the lock file is replaced by a
-# fresh one and the waiters retry on it. The lock file's descriptor is closed for children that can outlive the
-# build (sccache server), see heavy_fd.
+# The kernel flock alone decides: there is no stale takeover. When the recorded holder is dead (an orphaned child still
+# has the lock file open) or heavy.info does not describe the holder, the wait message names the processes that hold the
+# file open and the wait goes on until LICHEN_LOCK_WAIT_S. A build coordinator may hold the lock SHARED for as long as
+# its managed builds run (heavy.info names its own long-lived process); a hand-started build takes it EXCLUSIVE, so
+# hand-started and managed builds wait for each other. The lock file's descriptor is closed for children that can
+# outlive the build (sccache server), see heavy_fd.
 #
 # Preflight (after the lock is taken, a failed one builds nothing): free disk on the target filesystem
 # (LICHEN_MIN_DISK_MB, default 20480) and available memory (LICHEN_MIN_MEM_MB, default 6144). LICHEN_PREFLIGHT=off skips it.
@@ -60,6 +63,33 @@ heavy_preflight() {
   fi
 }
 
+# "pid name" of the processes (other than this one) that have the lock file open, at most five; "unknown" when none is readable
+_hl_openers() { # lockfile
+  local key p n=0 out=""
+  key=$(stat -Lc '%d:%i' "$1" 2>/dev/null) || { printf unknown; return 0; }
+  for p in /proc/[0-9]*; do
+    p=${p#/proc/}
+    [ "$p" = "$$" ] && continue
+    if stat -Lc '%d:%i' /proc/"$p"/fd/* 2>/dev/null | grep -qxF "$key"; then
+      out+="${out:+, }$p $(cat /proc/"$p"/comm 2>/dev/null || echo '?')"
+      n=$((n + 1)); [ "$n" -ge 5 ] && break
+    fi
+  done
+  printf '%s' "${out:-unknown}"
+}
+
+_hl_wait_msg() { # info lockfile label
+  if _hl_holder_alive "$1"; then
+    printf 'heavy lock: waiting for %s (this run: %s in %s)' "$(_hl_describe "$1")" "$3" "$PWD"
+    case $1 in
+      *switchyard* | *coordinator*) printf '. A build coordinator holds the lock for its managed builds: run this build through the coordinator instead' ;;
+    esac
+  else
+    printf 'heavy lock: held by %s; heavy.info does not name a live holder (%s) (this run: %s in %s)' \
+      "$(_hl_openers "$2")" "$([ -n "$1" ] && echo "last recorded: $(_hl_describe "$1")" || echo "none recorded")" "$3" "$PWD"
+  fi
+}
+
 # take the lock for this process (and everything it runs, through the token)
 _hl_take() { # label
   local dir lock fd i=0 waited=0 wait_s=${LICHEN_LOCK_WAIT_S:-5400} info
@@ -68,23 +98,15 @@ _hl_take() { # label
   while :; do
     exec {fd}>>"$lock" || return 1
     if flock -n "$fd"; then
-      # a stale takeover may have replaced the file between open and lock: the lock counts on the current inode only
+      # an older script may have replaced the file between open and lock: the lock counts on the current inode only
       if [ "$(stat -Lc %i "/proc/self/fd/$fd")" = "$(stat -c %i "$lock" 2>/dev/null)" ]; then break; fi
       exec {fd}>&-; continue
     fi
     info=$(_hl_info)
-    if ! _hl_holder_alive "$info"; then
-      # the holder is dead and an orphan keeps the old file locked: replace the file, the orphan's lock is on the old inode
-      if [ $((i % 3)) = 2 ]; then
-        echo "heavy lock: stale holder ($(_hl_describe "$info")), taking over" >&2
-        rm -f "$lock"
-      fi
-    elif [ $((i % 12)) = 0 ]; then
-      echo "heavy lock: waiting for $(_hl_describe "$info") (this run: $1 in $PWD)" >&2
-    fi
+    [ $((i % 12)) = 0 ] && echo "$(_hl_wait_msg "$info" "$lock" "$1")" >&2
     exec {fd}>&-
     if [ "$waited" -ge "$wait_s" ]; then
-      echo "heavy lock: gave up after $waited s; holder: $(_hl_describe "$info"). Retry later or set LICHEN_LOCK_WAIT_S" >&2
+      echo "heavy lock: gave up after $waited s; $(_hl_wait_msg "$info" "$lock" "$1" | sed 's/^heavy lock: //'). Retry later or set LICHEN_LOCK_WAIT_S" >&2
       return 1
     fi
     sleep "${LICHEN_LOCK_POLL_S:-5}"; waited=$((waited + ${LICHEN_LOCK_POLL_S:-5})); i=$((i + 1))
