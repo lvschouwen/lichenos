@@ -168,3 +168,68 @@ pub(super) fn too_big_v6(orig_frame: &[u8], mtu: u32) -> Vec<u8> {
     Icmpv6Packet::new_unchecked(&mut icmp[..]).fill_checksum(&src, &dst);
     f
 }
+
+/// Drops (and keeps) the UDP datagrams the host sends to `REMOTE4` or `REMOTE6`.
+fn eat_udp(w: &W) -> Seen {
+    let seen: Seen = Rc::default();
+    let keep = seen.clone();
+    w.borrow_mut().drop_to_peer = Some(Box::new(move |f: &[u8]| {
+        let v4 = f.get(12..14) == Some(&[0x08, 0x00])
+            && f.get(23) == Some(&17)
+            && f.get(30..34) == Some(&REMOTE4.octets()[..]);
+        let v6 = f.get(12..14) == Some(&[0x86, 0xdd])
+            && f.get(20) == Some(&17)
+            && f.get(38..54) == Some(&REMOTE6.octets()[..]);
+        if v4 || v6 {
+            keep.borrow_mut().push(f.to_vec());
+        }
+        v4 || v6
+    }));
+    seen
+}
+
+#[test]
+fn an_icmp_error_about_the_last_udp_datagram_is_reported_once_and_others_are_not() {
+    let mut l = dual();
+    l.online();
+    let seen = eat_udp(&l.wire);
+    let u = l.net.udp_open(APP, Family::Any).unwrap();
+    let mut buf = [0u8; 16];
+
+    // v4: port unreachable (code 3) -> Refused on the next receive, once
+    l.net.udp_send_to(APP, u, IpAddr::V4(REMOTE4), 9, b"x").unwrap();
+    assert!(l.until(1000, |_| !seen.borrow().is_empty()));
+    let sent = seen.borrow()[0].clone();
+    let f = unreach_v4(&sent, 3);
+    l.wire.borrow_mut().to_host.push_back(f);
+    l.run(50);
+    assert_eq!(l.net.udp_recv_from(APP, u, &mut buf).map(|_| ()), Err(Error::Refused));
+    assert_eq!(l.net.udp_recv_from(APP, u, &mut buf).map(|_| ()), Err(Error::WouldBlock), "reported once");
+
+    // a message about a datagram to another port is not about the last one
+    let mut other = unreach_v4(&sent, 3);
+    other[14 + 20 + 8 + 20 + 2..14 + 20 + 8 + 20 + 4].copy_from_slice(&1234u16.to_be_bytes());
+    other = fix_v4(other);
+    l.wire.borrow_mut().to_host.push_back(other);
+    l.run(50);
+    assert_eq!(l.net.udp_recv_from(APP, u, &mut buf).map(|_| ()), Err(Error::WouldBlock));
+
+    // v6: no route (code 0) -> NoRoute on the next send
+    seen.borrow_mut().clear();
+    l.net.udp_send_to(APP, u, IpAddr::V6(REMOTE6), 9, b"x").unwrap();
+    assert!(l.until(4000, |_| !seen.borrow().is_empty()));
+    let sent6 = seen.borrow()[0].clone();
+    l.wire.borrow_mut().to_host.push_back(unreach_v6(&sent6, None));
+    l.run(50);
+    assert_eq!(l.net.udp_send_to(APP, u, IpAddr::V6(REMOTE6), 9, b"x"), Err(Error::NoRoute));
+    assert_eq!(l.net.udp_send_to(APP, u, IpAddr::V6(REMOTE6), 9, b"x"), Ok(()), "and the socket still works");
+}
+
+/// Recomputes both checksums of an ICMPv4 frame built by `unreach_v4` after a test edited it.
+fn fix_v4(mut f: Vec<u8>) -> Vec<u8> {
+    let icmp = &mut f[14 + 20..];
+    icmp[2] = 0;
+    icmp[3] = 0;
+    Icmpv4Packet::new_unchecked(&mut icmp[..]).fill_checksum();
+    f
+}

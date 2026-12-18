@@ -66,10 +66,15 @@ pub(crate) struct UdpSlot {
     pub gen: u8,
     pub family: Family,
     pub lost: bool,
+    /// Where the last datagram went: an ICMP error is believed only when it is about that one.
+    pub last_dst: Option<(IpAddr, u16)>,
+    /// A router or the peer said the last datagram did not arrive: reported by the next send or receive, once.
+    pub err: Option<Error>,
 }
 
 impl UdpSlot {
-    pub const FREE: UdpSlot = UdpSlot { owner: None, gen: 0, family: Family::Any, lost: false };
+    pub const FREE: UdpSlot =
+        UdpSlot { owner: None, gen: 0, family: Family::Any, lost: false, last_dst: None, err: None };
 }
 
 impl<'a, L: Link> NetStack<'a, L> {
@@ -361,7 +366,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.charge(owner, self.udp_cost())?;
         let slot = &mut self.udp[i];
         let gen = slot.gen;
-        *slot = UdpSlot { owner: Some(owner), gen, family, lost: false };
+        *slot = UdpSlot { owner: Some(owner), gen, family, ..UdpSlot::FREE };
         Ok(Sock { udp: true, idx: i as u8, gen })
     }
 
@@ -384,6 +389,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         if slot.lost {
             return Err(Error::LinkLost);
         }
+        if let Some(e) = self.udp[i].err.take() {
+            return Err(e);
+        }
         if !slot.family.allows(&addr) {
             return Err(Error::Family);
         }
@@ -403,7 +411,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.udp_sock(i).send_slice(data, ep).map_err(|e| match e {
             udp::SendError::BufferFull => Error::WouldBlock,
             udp::SendError::Unaddressable => Error::Invalid,
-        })
+        })?;
+        self.udp[i].last_dst = Some((addr, port));
+        Ok(())
     }
 
     pub fn udp_recv_from(&mut self, owner: OwnerId, s: Sock, buf: &mut [u8]) -> Result<(usize, IpAddr, u16), Error> {
@@ -411,6 +421,12 @@ impl<'a, L: Link> NetStack<'a, L> {
         let slot = self.udp[i];
         if slot.lost {
             return Err(Error::LinkLost);
+        }
+        // a datagram that did arrive wins over an error about an earlier one
+        if !self.udp_sock(i).can_recv() {
+            if let Some(e) = self.udp[i].err.take() {
+                return Err(e);
+            }
         }
         loop {
             let (n, meta) = self.udp_sock(i).recv_slice(buf).map_err(|e| match e {
@@ -531,6 +547,10 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub(crate) fn step_unreachable(&mut self) {
         let msgs = core::mem::take(&mut self.dev.unreach);
         for u in msgs.into_iter().flatten() {
+            if u.proto == 17 {
+                self.udp_unreachable(&u);
+                continue;
+            }
             for i in 0..self.class.tcp {
                 if self.tcp[i].owner.is_none() || self.tcp[i].phase != TcpPhase::Connecting {
                     continue;
@@ -540,8 +560,21 @@ impl<'a, L: Link> NetStack<'a, L> {
                     && s.local_endpoint().is_some_and(|e| e.port == u.sport)
                     && s.remote_endpoint().is_some_and(|e| e.port == u.dport && IpAddr::from(e.addr) == u.dst);
                 if hit {
-                    self.attempt_failed(i, Error::NoRoute);
+                    self.attempt_failed(i, if u.port_closed { Error::Refused } else { Error::NoRoute });
                 }
+            }
+        }
+    }
+
+    /// An unreachable message about a UDP datagram: the socket that sent it from that port to that destination reports
+    /// `Refused` (the peer has no listener) or `NoRoute` on its next send or receive. A message about anything but the
+    /// last datagram sent is ignored.
+    fn udp_unreachable(&mut self, u: &crate::icmperr::Unreach) {
+        for i in 0..self.class.udp {
+            let slot = self.udp[i];
+            let port = self.udp_sock(i).endpoint().port;
+            if slot.owner.is_some() && port == u.sport && slot.last_dst == Some((u.dst, u.dport)) {
+                self.udp[i].err = Some(if u.port_closed { Error::Refused } else { Error::NoRoute });
             }
         }
     }

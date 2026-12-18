@@ -1,4 +1,4 @@
-//! ICMP and ICMPv6 destination-unreachable messages for a TCP connection attempt (smoltcp reads none). A router that
+//! ICMP and ICMPv6 destination-unreachable messages for a TCP connection attempt or a UDP datagram (smoltcp reads none). A router that
 //! says "no route" or "unreachable" ends the attempt at once instead of after the attempt's timeout, so a dual-stack
 //! connect moves on to the next address without waiting out a blackhole. Input comes off the air: every access is
 //! bounds-checked and nothing here can panic.
@@ -20,6 +20,10 @@ use smoltcp::wire::{
 /// The connection attempt an unreachable message names: where it was going and the two ports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unreach {
+    /// The transport of the datagram the message is about: TCP (6) or UDP (17).
+    pub proto: u8,
+    /// The code says the port has no listener (ICMPv4 code 3, ICMPv6 code 4), not that the network cannot be reached.
+    pub port_closed: bool,
     pub dst: IpAddr,
     pub sport: u16,
     pub dport: u16,
@@ -27,6 +31,8 @@ pub struct Unreach {
 
 /// ICMPv4 code 4 is "fragmentation needed" (a path MTU message, not a verdict on the destination).
 const V4_FRAG_NEEDED: u8 = 4;
+const TCP: u8 = 6;
+const UDP: u8 = 17;
 
 /// What a router told us.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,11 +75,12 @@ fn v4(p: &[u8]) -> Option<Msg> {
         let mtu = u16::from_be_bytes([*ip_bytes.get(6)?, *ip_bytes.get(7)?]);
         return (mtu != 0).then_some(Msg::TooBig { dst, mtu });
     }
-    if *o.get(9)? != 6 {
+    let proto = *o.get(9)?;
+    if proto != TCP && proto != UDP {
         return None;
     }
     let (sport, dport) = ports(o.get(ihl..)?)?;
-    Some(Msg::Unreach(Unreach { dst, sport, dport }))
+    Some(Msg::Unreach(Unreach { proto, port_closed: icmp.msg_code() == 3, dst, sport, dport }))
 }
 
 fn v6(p: &[u8]) -> Option<Msg> {
@@ -100,11 +107,12 @@ fn v6(p: &[u8]) -> Option<Msg> {
         let m = u32::from_be_bytes([*payload.get(4)?, *payload.get(5)?, *payload.get(6)?, *payload.get(7)?]);
         return Some(Msg::TooBig { dst, mtu: u16::try_from(m).unwrap_or(u16::MAX) });
     }
-    if *o.get(6)? != 6 {
+    let proto = *o.get(6)?;
+    if proto != TCP && proto != UDP {
         return None;
     }
     let (sport, dport) = ports(o.get(40..)?)?;
-    Some(Msg::Unreach(Unreach { dst, sport, dport }))
+    Some(Msg::Unreach(Unreach { proto, port_closed: icmp.msg_code() == 4, dst, sport, dport }))
 }
 
 fn ports(tcp: &[u8]) -> Option<(u16, u16)> {
