@@ -357,8 +357,8 @@ step "sys-dev stays out of every other image (#757)"
 # The settings dev commands with their synthetic caps: their module's symbols (command is #[inline(never)], the parser
 # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
 # to grep). Prod proves the caps gate with a real manifest (#634).
-sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|prod::jobcmd::|c6upcmd::|c6::mgr::cold::word'
-sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_c6up_cmd'
+sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|pkgcmd::|prod::jobcmd::|c6upcmd::|c6::mgr::cold::word'
+sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_pkg_cmd|bad_c6up_cmd'
 sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
 if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
   echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
