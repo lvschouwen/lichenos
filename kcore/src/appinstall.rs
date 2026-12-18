@@ -50,7 +50,23 @@ pub fn plan<'a>(
     abi: u32,
     old: Option<&AppRecord<'a>>,
 ) -> Result<Plan<'a>, PlanError> {
-    let v = apppkg::verify_signature(pkg, store, abi).map_err(PlanError::Package)?;
+    let s = apppkg::signed(pkg, abi).map_err(PlanError::Package)?;
+    if !s.trusted_by(store) {
+        return Err(PlanError::Package(apppkg::Error::UnknownPublisher));
+    }
+    plan_signed(&s, pkg.len(), id, old)
+}
+
+/// Everything `plan` decides except trust, for a genuine package of `pkg_len` bytes: the name, the ELF's admission
+/// and the record rule. The trust question (#864) is asked only after this passes, so the owner is never asked about an
+/// install that would be refused anyway.
+#[inline(never)]
+pub fn plan_signed<'a>(
+    v: &apppkg::Signed<'a>,
+    pkg_len: usize,
+    id: &str,
+    old: Option<&AppRecord<'a>>,
+) -> Result<Plan<'a>, PlanError> {
     let m = v.manifest();
     if m.name != id {
         return Err(PlanError::Package(apppkg::Error::NameMismatch));
@@ -72,7 +88,7 @@ pub fn plan<'a>(
         title: m.title,
     };
     let elf_len = v.elf().len();
-    let span = Install { elf_offset: pkg.len() - elf_len, elf_len, publisher: m.publisher };
+    let span = Install { elf_offset: pkg_len - elf_len, elf_len, publisher: m.publisher };
     Ok(Plan { action, span, installing: apprec::installing(old, new) })
 }
 
