@@ -118,8 +118,8 @@ pub trait Host {
         Err(err::ENOTSUP)
     }
     /// Start installing app `id`'s package from the card (PKG_INSTALL): EBUSY while one runs, ENOTSUP without the
-    /// card. There is no host method that confirms a publisher: the kernel takes that from its own key scan.
-    fn pkg_install(&mut self, _id: &str) -> Result<(), Errno> {
+    /// card. `pid` is the caller: only it may hold the focus the answer needs. There is no host method that confirms a publisher: the kernel takes that from its own key scan.
+    fn pkg_install(&mut self, _pid: u32, _id: &str) -> Result<(), Errno> {
         Err(err::ENOTSUP)
     }
     /// The install's state, and the question while it asks (PKG_STATUS).
@@ -403,7 +403,7 @@ impl<H: Host> SystemSvc<H> {
                 Reply::UpdaterAborted
             }
             Request::PkgInstall { id } => {
-                self.host.pkg_install(id)?;
+                self.host.pkg_install(pid, id)?;
                 Reply::PkgAccepted
             }
             Request::PkgStatus => Reply::PkgStatus(self.host.pkg_status(val).ok_or(err::ENOTSUP)?),

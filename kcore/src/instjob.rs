@@ -203,11 +203,11 @@ impl InstallJob {
         }
     }
 
-    /// A key event of the kernel's own matrix scan. `staged` is the staging block now, for the binding check.
+    /// A key event of the kernel's own scan (`origin` says whether the matrix produced it). `staged` is the staging block now, for the binding check.
     pub fn input(
         &mut self,
         now_ms: u64,
-        (key, down): (Key, bool),
+        (origin, key, down): (Origin, Key, bool),
         focus: bool,
         staged: &[u8],
         save: impl FnOnce(&apppkg::TrustStore) -> bool,
@@ -216,7 +216,7 @@ impl InstallJob {
             return Step::Wait;
         }
         let before = *self.gate.store();
-        let out = self.gate.input(now_ms, Origin::Matrix, key, down, focus);
+        let out = self.gate.input(now_ms, origin, key, down, focus);
         self.answered(out, staged, before, save)
     }
 
@@ -253,6 +253,14 @@ impl InstallJob {
                 self.phase = Phase::Writing;
                 Step::Write
             }
+        }
+    }
+
+    /// The job cannot go on (the card service is gone, a read was refused): it ends with `reason`.
+    pub fn cancel(&mut self, reason: &'static str) {
+        if matches!(self.phase, Phase::Reading | Phase::Asking | Phase::Writing) {
+            self.gate.cancel();
+            self.fail(reason);
         }
     }
 

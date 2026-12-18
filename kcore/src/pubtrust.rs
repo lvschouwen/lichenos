@@ -155,6 +155,11 @@ impl TrustGate {
         }
     }
 
+    /// Drop an open question without an answer (the install it belonged to ended).
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
     /// The timeout alone (no key): cancel a question left open.
     pub fn tick(&mut self, now_ms: u64) -> Option<Outcome> {
         if self.timed_out(now_ms) {
