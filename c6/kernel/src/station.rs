@@ -32,7 +32,8 @@ fn ms() -> u32 {
 /// The radio thread's loop in every build without `radio-scan`.
 pub fn run() -> ! {
     say(format_args!("c6 wifi: off until the P4 asks (JOIN on the link's Wi-Fi channel)"));
-    let mut st = Station::new();
+    // `tx-fixed-20`: the bench build for the first join row, TX power held at 20 dBm
+    let mut st = if cfg!(feature = "tx-fixed-20") { Station::new().with_fixed_tx() } else { Station::new() };
     let mut ctl: Option<WifiController<'static>> = None;
     let mut rssi_at = 0u32;
     // the station's data path while it is up (#870); dropped with the association
@@ -62,7 +63,12 @@ pub fn run() -> ! {
                     if ms().wrapping_sub(rssi_at) >= RSSI_EVERY_MS {
                         rssi_at = ms();
                         if let Ok(r) = c.rssi() {
-                            st.set_rssi(r.clamp(-128, 127) as i8);
+                            let r = r.clamp(-128, 127) as i8;
+                            st.set_rssi(r);
+                            st.tx_tick(r, ms());
+                        }
+                        if st.take_tx_change() {
+                            apply_tx_power(st.tx().level());
                         }
                     }
                 }
@@ -79,7 +85,7 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
     use esp_radio::wifi::scan::ScanConfig;
     let started_here = ctl.is_none();
     if started_here {
-        match start() {
+        match start(st.tx().level()) {
             Some((w, mac)) => {
                 *ctl = Some(w);
                 st.set_mac(mac);
@@ -136,15 +142,15 @@ fn publish(st: &mut Station) {
         sdio::wifi_status(s);
         // the Ethernet channel follows the association (#870)
         sdio::net_up(s.state == StaState::Up);
-        report(&s);
+        report(&s, st);
         // every join and leave re-creates driver tasks, queues and heap blocks: their high-water marks per change
         crate::radio::status();
     }
 }
 
-fn report(s: &Status) {
+fn report(s: &Status, st: &Station) {
     say(format_args!(
-        "c6 wifi: {} ch={} rssi={} joins={} fails={} reason={}",
+        "c6 wifi: {} ch={} rssi={} joins={} fails={} reason={} tx={} up={} dn={} why={}",
         match s.state {
             StaState::Off => "off",
             StaState::Joining => "joining",
@@ -156,7 +162,11 @@ fn report(s: &Status) {
         s.rssi,
         s.joins,
         s.fails,
-        s.reason
+        s.reason,
+        st.tx().level(),
+        st.tx().ups(),
+        st.tx().downs(),
+        st.tx().why().name()
     ));
 }
 
@@ -165,7 +175,7 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
     st.joining(c);
     publish(st);
     if ctl.is_none() {
-        match start() {
+        match start(st.tx().level()) {
             Some((w, mac)) => {
                 *ctl = Some(w);
                 st.set_mac(mac);
@@ -193,6 +203,9 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         st.failed(0, ms());
         return;
     }
+    // after set_config: it may have restarted the driver, which forgets the limit
+    let tx = apply_tx_power(st.tx().level());
+    say(format_args!("c6 wifi: tx limit {} (0.25 dBm), driver holds {tx}", st.tx().level()));
     match block_on(w.connect_async()) {
         Ok(info) => {
             let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
@@ -217,7 +230,7 @@ fn station_config(c: &Creds) -> Option<Config> {
 }
 
 /// Bring Wi-Fi up as a station (no association yet): the controller, the country, the station's MAC.
-fn start() -> Option<(WifiController<'static>, [u8; 6])> {
+fn start(level: i8) -> Option<(WifiController<'static>, [u8; 6])> {
     crate::tick::line_on(LINE);
     let t0 = now_us();
     // SAFETY: the WIFI peripheral's only user (kmain dropped esp_hal::init's Peripherals unused); a previous controller
@@ -231,7 +244,7 @@ fn start() -> Option<(WifiController<'static>, [u8; 6])> {
         }
     };
     let country = set_country_nl();
-    let (ps, tx) = set_ps_none();
+    let (ps, tx) = set_ps_none(level);
     say(format_args!(
         "c6 wifi: started in {} ms, ps {ps}, max tx {tx} (0.25 dBm), country {country}",
         (now_us() - t0) / 1000
@@ -239,13 +252,9 @@ fn start() -> Option<(WifiController<'static>, [u8; 6])> {
     Some((w, station_mac()))
 }
 
-/// #770 (owner-approved): the TX power limit in 0.25 dBm units, 80 = 20 dBm, the EU 2.4 GHz limit (the driver's
-/// default of 20 = 5 dBm left the join at auth expiry). Never raise it past 80 (country NL).
-const TX_POWER_MAX: i8 = 80;
-
 /// #637: power save NONE after every start (the default modem sleep adds RTT spikes of hundreds of ms), read back; and
 /// the TX power limit the driver holds, read back for the record (esp-radio sets it at start; unit 0.25 dBm).
-fn set_ps_none() -> (&'static str, i8) {
+fn set_ps_none(level: i8) -> (&'static str, i8) {
     use esp_wifi_sys_esp32c6::include::{
         esp_wifi_get_max_tx_power, esp_wifi_get_ps, esp_wifi_set_max_tx_power, esp_wifi_set_ps,
         wifi_ps_type_t_WIFI_PS_NONE,
@@ -255,7 +264,7 @@ fn set_ps_none() -> (&'static str, i8) {
     // SAFETY: the driver is started (WifiController::new starts it); each call reads or writes one caller-owned value.
     let ok = unsafe {
         esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) == 0
-            && esp_wifi_set_max_tx_power(TX_POWER_MAX) == 0
+            && esp_wifi_set_max_tx_power(level.min(lichen_c6_sdio::txpower::MAX_LEVEL)) == 0
             && esp_wifi_get_ps(&mut ps) == 0
             && esp_wifi_get_max_tx_power(&mut tx) == 0
     };
@@ -265,6 +274,23 @@ fn set_ps_none() -> (&'static str, i8) {
         (false, _) => "FAIL",
     };
     (ps, tx)
+}
+
+/// The ladder's level (#770, 0.25 dBm; never past the 20 dBm EU limit) written to the driver and read back: what the
+/// driver holds is what the status line reports. A driver that refuses leaves the old limit (0 here reads as a failure).
+fn apply_tx_power(level: i8) -> i8 {
+    use esp_wifi_sys_esp32c6::include::{esp_wifi_get_max_tx_power, esp_wifi_set_max_tx_power};
+    let mut got = 0i8;
+    // SAFETY: the driver is started (a controller exists); each call reads or writes one caller-owned value.
+    let ok = unsafe {
+        esp_wifi_set_max_tx_power(level.min(lichen_c6_sdio::txpower::MAX_LEVEL)) == 0
+            && esp_wifi_get_max_tx_power(&mut got) == 0
+    };
+    if ok {
+        got
+    } else {
+        0
+    }
 }
 
 /// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d; esp-radio

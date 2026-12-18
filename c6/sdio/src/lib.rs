@@ -7,6 +7,7 @@
 //! - [`engine`]: `lichen_link::Link` as the device end, the channels served (control, diag, backlight), credits as
 //!   backpressure, priority, host-loss handling.
 //! - [`station`]: the Wi-Fi station's policy (#770): join, leave, backoff, what to report.
+//! - [`txpower`]: the Wi-Fi TX power ladder (#770).
 //! - [`stats`]: the counters directive §7 asks for.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -34,6 +35,7 @@ pub mod station;
 pub mod stats;
 pub mod sx1262;
 pub mod tx;
+pub mod txpower;
 
 #[cfg(test)]
 mod tests;

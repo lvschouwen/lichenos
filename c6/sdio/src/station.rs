@@ -8,8 +8,10 @@
 //! - A JOIN for the network in use is a no-op; a JOIN for another network leaves the current one first.
 //! - A failed join or a lost link is retried after a backoff of 1, 4, 16, then 60 s for every later attempt; a join
 //!   resets the backoff. The driver never retries on its own past one attempt (the thread asks it once per `Join`).
+//! - The TX power follows [`crate::txpower`]: a failed join or a lost link may raise it, a calm link lowers it again.
 //! - Every change of what [`Station::status`] reports is published once ([`Station::take_status`]), and a STATUS_REQ
 //!   publishes it again.
+use crate::txpower::Ladder;
 use lichen_link::wifi::{Creds, Request, StaState, Status};
 
 /// Backoff before attempt n+1 after n failures in a row (the last entry repeats).
@@ -38,6 +40,7 @@ pub struct Station {
     retry_at: u32,
     status: Status,
     publish: bool,
+    tx: Ladder,
 }
 
 impl Default for Station {
@@ -61,6 +64,36 @@ impl Station {
             retry_at: 0,
             status: Status::OFF,
             publish: false,
+            tx: Ladder::new(),
+        }
+    }
+
+    /// A station that holds the TX power at the 20 dBm cap (the bench build for the first join row).
+    pub const fn with_fixed_tx(mut self) -> Station {
+        self.tx = Ladder::fixed();
+        self
+    }
+
+    /// The TX power limit for the next attempt (0.25 dBm), and the ladder for the status line.
+    pub fn tx(&self) -> &Ladder {
+        &self.tx
+    }
+
+    /// A change of the TX level since the last call (the radio thread applies it to the driver at once).
+    pub fn take_tx_change(&mut self) -> bool {
+        self.tx.take_changed()
+    }
+
+    /// A signal reading while up, for the ladder's calm clock.
+    pub fn tx_tick(&mut self, rssi: i8, now: u32) {
+        self.tx.rssi(rssi, now);
+        self.note_tx();
+    }
+
+    fn note_tx(&mut self) {
+        // a level change is worth a status line (the host gets the same status again: no ABI change)
+        if self.tx.changed() {
+            self.publish = true;
         }
     }
 
@@ -78,6 +111,9 @@ impl Station {
             Request::Join(c) => {
                 let same = self.want.as_ref() == Some(&c);
                 // a JOIN after a fault, or for a new network, is tried at once; the same network keeps its backoff
+                if !same {
+                    self.tx.reset();
+                }
                 if !same || self.state == StaState::Fault {
                     self.streak = 0;
                     self.retry_at = now;
@@ -118,6 +154,7 @@ impl Station {
         self.streak = 0;
         self.status.joins = self.status.joins.saturating_add(1);
         self.status.reason = 0;
+        self.tx.joined();
         self.status.channel = channel;
         self.status.rssi = rssi;
         self.set(StaState::Up);
@@ -125,6 +162,12 @@ impl Station {
 
     /// The attempt failed, or an up link was lost, with the driver's disconnect reason: retry after the backoff.
     pub fn failed(&mut self, reason: u16, now: u32) {
+        if self.state == StaState::Up {
+            self.tx.link_dropped();
+        } else {
+            self.tx.join_failed(reason);
+        }
+        self.note_tx();
         let wait = BACKOFF_MS.get(self.streak).or(BACKOFF_MS.last()).copied().unwrap_or(60_000);
         self.streak = self.streak.saturating_add(1);
         self.retry_at = now.wrapping_add(wait);
@@ -151,6 +194,7 @@ impl Station {
         // switching networks: the new one is tried at once
         self.retry_at = now;
         self.streak = 0;
+        self.tx.reset();
         self.set(StaState::Off);
     }
 
@@ -316,6 +360,59 @@ mod tests {
         assert_eq!(s.take_status().map(|t| t.rssi), Some(-46));
         s.set_mac([2, 0, 0, 0, 0, 1]);
         assert_eq!(s.take_status().map(|t| t.mac), Some([2, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn join_timeouts_climb_the_tx_power_and_a_drop_does_too_but_a_wrong_passphrase_does_not() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        assert_eq!(s.tx().level(), 34);
+        s.joining(&net(b"a"));
+        s.failed(202, 0);
+        assert_eq!(s.tx().level(), 34, "a refused authentication is not the air");
+        s.joining(&net(b"a"));
+        s.failed(2, 10);
+        assert_eq!(s.tx().level(), 44);
+        assert!(s.take_tx_change());
+        s.joining(&net(b"a"));
+        s.joined(6, -50);
+        s.failed(200, 20_000);
+        assert_eq!(s.tx().level(), 52, "a link drop while up climbs once");
+        assert_eq!(s.take_status().map(|t| t.state), Some(StaState::Retry));
+    }
+
+    #[test]
+    fn a_new_network_or_a_leave_starts_the_tx_power_quiet_and_fixed_holds_the_cap() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.failed(2, 0);
+        assert_eq!(s.tx().level(), 44);
+        s.request(Request::Join(net(b"b")), 5);
+        assert_eq!(s.tx().level(), 34);
+        let mut f = Station::new().with_fixed_tx();
+        f.request(Request::Join(net(b"a")), 0);
+        f.joining(&net(b"a"));
+        f.failed(2, 0);
+        assert_eq!(f.tx().level(), 80);
+    }
+
+    #[test]
+    fn calm_lowers_the_tx_power_through_the_station() {
+        use crate::txpower::CALM_MS;
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.joined(1, -50);
+        s.failed(200, 1);
+        s.joining(&net(b"a"));
+        s.joined(1, -50);
+        assert_eq!(s.tx().level(), 44);
+        let _ = s.take_tx_change();
+        s.tx_tick(-50, 10);
+        s.tx_tick(-50, 10 + CALM_MS);
+        assert_eq!(s.tx().level(), 34);
+        assert!(s.take_tx_change());
     }
 
     #[test]

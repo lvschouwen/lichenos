@@ -47,6 +47,9 @@ spi1 = []
 # radio thread is the station (#770): Wi-Fi starts only when the P4 sends JOIN on the link (main, 2026-12-11: no
 # unrequested radio, power or heap use). The radio code stays built, linked and licence-checked in every image.
 radio-scan = ["radio"]
+# Bench build (#770): the Wi-Fi TX power is held at 20 dBm and never changes (the first join row; the default ladder
+# climbs from 8.5 dBm). Never in the production image.
+tx-fixed-20 = ["radio"]
 # Bench build (#637): the LoRa radio is `Ready` with no driver, and every frame the C6's policy accepts is reported sent without
 # being transmitted (`sdio::lora_dry_step`). Never in the production image.
 lora-dry = ["radio"]

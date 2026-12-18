@@ -1,0 +1,311 @@
+//! The Wi-Fi TX power ladder (#770, owner decisions of 2026-12-17): the station starts quiet and climbs only on
+//! evidence that the air needs more. Pure policy, no driver calls and no clock reads (time is a wrapping ms count).
+//!
+//! Levels are the C6 driver's real steps in its 0.25 dBm unit (the `esp_wifi_set_max_tx_power` header table: a set value
+//! between two steps behaves as the lower one), so one rung is one real change. Start and floor 8.5 dBm, hard cap 20 dBm
+//! (the EU 2.4 GHz limit, country NL); nothing is stored across a reboot.
+//!
+//! Up, one rung at a time:
+//! - a join attempt that fails with an authentication or association timeout from an access point we can hear
+//!   ([`climbs_on`]); an absent network, a failed 4-way handshake, a refused passphrase or a DHCP failure never do;
+//! - a link drop while up (the driver's own beacon-timeout and missing-ack reasons are the evidence that our frames fail).
+//!   RSSI alone never steps up.
+//!
+//! A full failed round (a climbing failure at the cap) starts the next round at the start level again. Down, one rung:
+//! after [`CALM_MS`] with the signal at least [`SPARE_DB`] above [`USABLE_DBM`], never below the level a join needed.
+//! A [`Ladder::fixed`] ladder never moves (the bench build that runs the first join row at 20 dBm).
+
+/// The driver's levels (0.25 dBm): 2, 5, 7, 8.5, 11, 13, 14, 15, 16.5, 18 and 20 dBm.
+pub const LEVELS: [i8; 11] = [8, 20, 28, 34, 44, 52, 56, 60, 66, 72, 80];
+/// The hard cap in 0.25 dBm (20 dBm).
+pub const MAX_LEVEL: i8 = 80;
+/// The start and floor rung: 8.5 dBm.
+pub const START: usize = 3;
+/// The cap rung: 20 dBm.
+pub const CAP: usize = 10;
+/// How long the link must have spare signal before one rung comes off.
+pub const CALM_MS: u32 = 10 * 60 * 1000;
+/// The RSSI (dBm) below which an uplink at the lowest levels is not trusted: the reference for the spare margin.
+pub const USABLE_DBM: i8 = -75;
+/// The spare margin (dB) over [`USABLE_DBM`] that counts as calm.
+pub const SPARE_DB: i8 = 6;
+
+/// Why the level last changed (the status line's `why`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// Nothing has changed since the start.
+    Start,
+    /// A join attempt timed out in authentication or association.
+    JoinTimeout,
+    /// The link dropped.
+    LinkDrop,
+    /// A full failed round: back to the start level.
+    Round,
+    /// The link was calm for [`CALM_MS`].
+    Calm,
+}
+
+impl Why {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Why::Start => "start",
+            Why::JoinTimeout => "join-timeout",
+            Why::LinkDrop => "link-drop",
+            Why::Round => "round",
+            Why::Calm => "calm",
+        }
+    }
+}
+
+/// A join failure that asks for more power: authentication expired (2), a timeout (39), an association expired or failed
+/// (6, 203). Everything else (no AP found 201, 4-way handshake 15 or 204, a refused authentication 202, a MIC failure) says
+/// the air is not the problem.
+pub const fn climbs_on(reason: u16) -> bool {
+    matches!(reason, 2 | 6 | 39 | 203)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ladder {
+    idx: usize,
+    /// The lowest rung a step down may reach: the level a join needed.
+    floor: usize,
+    fixed: bool,
+    /// The climbs in the current round (reset by a join or a restart round).
+    climbed: bool,
+    calm_since: Option<u32>,
+    ups: u16,
+    downs: u16,
+    why: Why,
+    changed: bool,
+}
+
+impl Ladder {
+    pub const fn new() -> Ladder {
+        Ladder {
+            idx: START,
+            floor: START,
+            fixed: false,
+            climbed: false,
+            calm_since: None,
+            ups: 0,
+            downs: 0,
+            why: Why::Start,
+            changed: false,
+        }
+    }
+
+    /// A ladder that holds the cap and never moves.
+    pub const fn fixed() -> Ladder {
+        let mut l = Ladder::new();
+        l.idx = CAP;
+        l.floor = CAP;
+        l.fixed = true;
+        l
+    }
+
+    /// The level to set before the next join attempt or now, in 0.25 dBm.
+    pub fn level(&self) -> i8 {
+        LEVELS.get(self.idx).copied().unwrap_or(MAX_LEVEL)
+    }
+
+    pub fn ups(&self) -> u16 {
+        self.ups
+    }
+
+    pub fn downs(&self) -> u16 {
+        self.downs
+    }
+
+    pub fn why(&self) -> Why {
+        self.why
+    }
+
+    /// Whether the level changed and the change is not yet taken (a peek).
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// True once after any change of the level (the radio thread applies it and reports).
+    pub fn take_changed(&mut self) -> bool {
+        core::mem::take(&mut self.changed)
+    }
+
+    /// A new network or a LEAVE: the next join starts from the start level.
+    pub fn reset(&mut self) {
+        if !self.fixed && self.idx != START {
+            self.idx = START;
+            self.changed = true;
+        }
+        self.floor = if self.fixed { CAP } else { START };
+        self.climbed = false;
+        self.calm_since = None;
+    }
+
+    /// A join attempt failed with the driver's `reason` (while not up).
+    pub fn join_failed(&mut self, reason: u16) {
+        if self.fixed || !climbs_on(reason) {
+            return;
+        }
+        if self.idx >= CAP {
+            // a full round at every rung failed: the next round starts quiet again
+            self.idx = START;
+            self.floor = START;
+            self.climbed = false;
+            self.why = Why::Round;
+            self.changed = true;
+        } else {
+            self.step_up(Why::JoinTimeout);
+            self.climbed = true;
+        }
+    }
+
+    /// An attempt succeeded: a level that needed climbing is the floor.
+    pub fn joined(&mut self) {
+        if self.climbed {
+            self.floor = self.idx;
+            self.climbed = false;
+        }
+        // the calm clock starts with the first spare reading
+        self.calm_since = None;
+    }
+
+    /// An up link dropped: more power for the next join.
+    pub fn link_dropped(&mut self) {
+        self.calm_since = None;
+        if !self.fixed && self.idx < CAP {
+            self.step_up(Why::LinkDrop);
+        }
+    }
+
+    /// A signal reading while up: after [`CALM_MS`] of spare signal, one rung comes off (not below the floor).
+    pub fn rssi(&mut self, rssi: i8, now: u32) {
+        let spare = rssi >= USABLE_DBM.saturating_add(SPARE_DB);
+        let Some(since) = self.calm_since else {
+            self.calm_since = spare.then_some(now);
+            return;
+        };
+        if !spare {
+            self.calm_since = None;
+        } else if now.wrapping_sub(since) >= CALM_MS {
+            self.calm_since = Some(now);
+            if !self.fixed && self.idx > self.floor {
+                self.idx = self.idx.saturating_sub(1);
+                self.downs = self.downs.saturating_add(1);
+                self.why = Why::Calm;
+                self.changed = true;
+            }
+        }
+    }
+
+    fn step_up(&mut self, why: Why) {
+        self.idx = self.idx.saturating_add(1).min(CAP);
+        self.ups = self.ups.saturating_add(1);
+        self.why = why;
+        self.changed = true;
+    }
+}
+
+impl Default for Ladder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_starts_at_8_5_dbm_and_the_table_is_the_drivers() {
+        let l = Ladder::new();
+        assert_eq!(l.level(), 34);
+        assert_eq!(LEVELS[CAP], 80, "the cap is 20 dBm");
+        assert!(LEVELS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn only_a_timeout_from_an_audible_ap_climbs() {
+        for r in [201, 15, 204, 202, 14, 0, 1, 200] {
+            let mut l = Ladder::new();
+            l.join_failed(r);
+            assert_eq!(l.level(), 34, "reason {r}");
+        }
+        for r in [2, 6, 39, 203] {
+            let mut l = Ladder::new();
+            l.join_failed(r);
+            assert_eq!(l.level(), 44, "reason {r}");
+            assert_eq!(l.why(), Why::JoinTimeout);
+        }
+    }
+
+    #[test]
+    fn a_full_failed_round_restarts_at_the_start_level() {
+        let mut l = Ladder::new();
+        for _ in START..CAP {
+            l.join_failed(2);
+        }
+        assert_eq!(l.level(), 80);
+        l.join_failed(2);
+        assert_eq!((l.level(), l.why()), (34, Why::Round));
+    }
+
+    #[test]
+    fn a_drop_climbs_one_rung_and_rssi_alone_never_does() {
+        let mut l = Ladder::new();
+        l.joined();
+        l.rssi(-90, 1_000);
+        l.rssi(-95, 700_000);
+        assert_eq!(l.level(), 34);
+        l.link_dropped();
+        assert_eq!((l.level(), l.why(), l.ups()), (44, Why::LinkDrop, 1));
+    }
+
+    #[test]
+    fn calm_steps_down_after_ten_minutes_but_never_below_the_level_a_join_needed() {
+        let mut l = Ladder::new();
+        l.join_failed(2);
+        l.join_failed(2);
+        assert_eq!(l.level(), 52);
+        l.joined();
+        l.link_dropped();
+        assert_eq!(l.level(), 56);
+        let _ = l.take_changed();
+        l.rssi(-50, 0);
+        l.rssi(-50, CALM_MS - 1);
+        assert_eq!(l.level(), 56, "not yet");
+        l.rssi(-50, CALM_MS);
+        assert_eq!((l.level(), l.downs(), l.why()), (52, 1, Why::Calm));
+        l.rssi(-50, CALM_MS * 2);
+        assert_eq!(l.level(), 52, "52 is the level the join needed");
+    }
+
+    #[test]
+    fn a_weak_reading_restarts_the_calm_clock() {
+        let mut l = Ladder::new();
+        l.joined();
+        l.link_dropped();
+        l.rssi(-50, 1);
+        l.rssi(-72, CALM_MS - 1);
+        l.rssi(-50, CALM_MS);
+        l.rssi(-50, CALM_MS * 2 - 1);
+        assert_eq!(l.level(), 44, "the clock restarted at the weak reading");
+        l.rssi(-50, CALM_MS * 2);
+        assert_eq!(l.level(), 34);
+    }
+
+    #[test]
+    fn a_new_network_starts_quiet_and_fixed_never_moves() {
+        let mut l = Ladder::new();
+        l.link_dropped();
+        l.reset();
+        assert_eq!(l.level(), 34);
+        let mut f = Ladder::fixed();
+        f.join_failed(2);
+        f.link_dropped();
+        f.reset();
+        f.rssi(-40, 0);
+        f.rssi(-40, CALM_MS * 3);
+        assert_eq!(f.level(), 80);
+        assert_eq!((f.ups(), f.downs()), (0, 0));
+    }
+}
