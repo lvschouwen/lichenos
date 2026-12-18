@@ -335,6 +335,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.dhcp_ntp = AddrList::new();
         self.dns_applied = AddrList::new();
         self.had_global6 = false;
+        self.dev.egress.allow_all();
         self.sockets.get_mut::<dns::Socket>(self.dns_h).update_servers(&[]);
         self.abort_all_for_link_loss();
     }
@@ -363,6 +364,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         match self.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
             Some(dhcpv4::Event::Configured(c)) => {
                 // a lease that moved the address strands the connections made from the old one
+                let addr = c.address.address();
                 let moved = iface.ipv4_addr().is_some_and(|old| old != c.address.address());
                 iface.update_ip_addrs(|a| {
                     a.retain(|x| !matches!(x, IpCidr::Ipv4(_)));
@@ -382,6 +384,7 @@ impl<'a, L: Link> NetStack<'a, L> {
                 if moved {
                     self.abort_family(true);
                 }
+                self.dev.egress.allow(IpAddr::V4(addr));
             }
             Some(dhcpv4::Event::Deconfigured) => {
                 iface.update_ip_addrs(|a| a.retain(|x| !matches!(x, IpCidr::Ipv4(_))));
@@ -402,6 +405,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         let now = self.have_global6();
         if self.had_global6 && !now {
             self.abort_family(false);
+        }
+        if now && !self.had_global6 {
+            self.dev.egress.allow_all();
         }
         self.had_global6 = now;
     }

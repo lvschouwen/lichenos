@@ -6,6 +6,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::dev::Link;
+use crate::icmperr::{Inner, Msg};
 use crate::stack::{NetStack, Phase};
 use crate::types::*;
 
@@ -179,6 +180,16 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub(crate) fn tcp_sock(&mut self, i: usize) -> &mut tcp::Socket<'a> {
         let h = self.tcp_h.get(i).copied().flatten().expect("a tcp slot of the class");
         self.sockets.get_mut::<tcp::Socket>(h)
+    }
+
+    fn tcp_sock_ref(&self, i: usize) -> &tcp::Socket<'a> {
+        let h = self.tcp_h.get(i).copied().flatten().expect("a tcp slot of the class");
+        self.sockets.get::<tcp::Socket>(h)
+    }
+
+    fn udp_sock_ref(&self, i: usize) -> &udp::Socket<'a> {
+        let h = self.udp_h.get(i).copied().flatten().expect("a udp slot of the class");
+        self.sockets.get::<udp::Socket>(h)
     }
 
     fn udp_sock(&mut self, i: usize) -> &mut udp::Socket<'a> {
@@ -502,6 +513,10 @@ impl<'a, L: Link> NetStack<'a, L> {
             if !hit {
                 continue;
             }
+            // the RST an abort sends would leave from an address we no longer hold: the egress refuses that source
+            if let Some(a) = self.tcp_sock(i).local_endpoint().map(|e| IpAddr::from(e.addr)) {
+                self.dev.egress.deny(a);
+            }
             if slot.phase == TcpPhase::Connecting {
                 self.attempt_failed(i, Error::NoRoute);
             } else {
@@ -545,23 +560,59 @@ impl<'a, L: Link> NetStack<'a, L> {
     /// follows at once). Only a socket in SYN-SENT whose four-tuple the message names is touched; an off-path forger
     /// needs the random ephemeral port as well.
     pub(crate) fn step_unreachable(&mut self) {
-        let msgs = core::mem::take(&mut self.dev.unreach);
-        for u in msgs.into_iter().flatten() {
-            if u.proto == 17 {
-                self.udp_unreachable(&u);
+        let msgs = core::mem::take(&mut self.dev.icmp);
+        for m in msgs.into_iter().flatten() {
+            match m {
+                Msg::Unreach { inner, port_closed } if inner.proto == 17 => self.udp_unreachable(&inner, port_closed),
+                Msg::Unreach { inner, port_closed } => self.tcp_unreachable(&inner, port_closed),
+                Msg::TooBig { inner, mtu } => {
+                    if self.owns_flow(&inner) {
+                        let link = u16::try_from(self.dev.link.mtu().min(crate::dev::FRAME_MAX).saturating_sub(14))
+                            .unwrap_or(u16::MAX);
+                        self.dev.pmtu.learn(inner.dst, mtu, link, self.now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the flow a message quotes is one of ours: a TCP socket with that four-tuple, or the UDP socket that sent
+    /// its last datagram there. Anything else is not believed (a forged Packet Too Big would shrink paths and evict
+    /// real cache entries).
+    fn owns_flow(&self, f: &Inner) -> bool {
+        if f.proto == 17 {
+            return (0..self.class.udp).any(|i| {
+                self.udp[i].owner.is_some()
+                    && self.udp[i].last_dst == Some((f.dst, f.dport))
+                    && self.udp_sock_ref(i).endpoint().port == f.sport
+            });
+        }
+        (0..self.class.tcp).any(|i| {
+            self.tcp[i].owner.is_some() && {
+                let s = self.tcp_sock_ref(i);
+                s.local_endpoint().is_some_and(|e| e.port == f.sport)
+                    && s.remote_endpoint().is_some_and(|e| e.port == f.dport && IpAddr::from(e.addr) == f.dst)
+            }
+        })
+    }
+
+    /// A router said a connect's destination is unreachable. Believed for a socket in SYN-SENT whose four-tuple is
+    /// quoted and whose quoted sequence number is the one our SYN carried (RFC 5927: an off-path forger does not know it).
+    fn tcp_unreachable(&mut self, u: &Inner, port_closed: bool) {
+        let Some(seq) = self.dev.egress.syn_seq(u.dst, u.sport, u.dport) else { return };
+        if seq != u.seq {
+            return;
+        }
+        for i in 0..self.class.tcp {
+            if self.tcp[i].owner.is_none() || self.tcp[i].phase != TcpPhase::Connecting {
                 continue;
             }
-            for i in 0..self.class.tcp {
-                if self.tcp[i].owner.is_none() || self.tcp[i].phase != TcpPhase::Connecting {
-                    continue;
-                }
-                let s = self.tcp_sock(i);
-                let hit = s.state() == tcp::State::SynSent
-                    && s.local_endpoint().is_some_and(|e| e.port == u.sport)
-                    && s.remote_endpoint().is_some_and(|e| e.port == u.dport && IpAddr::from(e.addr) == u.dst);
-                if hit {
-                    self.attempt_failed(i, if u.port_closed { Error::Refused } else { Error::NoRoute });
-                }
+            let s = self.tcp_sock(i);
+            let hit = s.state() == tcp::State::SynSent
+                && s.local_endpoint().is_some_and(|e| e.port == u.sport)
+                && s.remote_endpoint().is_some_and(|e| e.port == u.dport && IpAddr::from(e.addr) == u.dst);
+            if hit {
+                self.attempt_failed(i, if port_closed { Error::Refused } else { Error::NoRoute });
             }
         }
     }
@@ -569,12 +620,12 @@ impl<'a, L: Link> NetStack<'a, L> {
     /// An unreachable message about a UDP datagram: the socket that sent it from that port to that destination reports
     /// `Refused` (the peer has no listener) or `NoRoute` on its next send or receive. A message about anything but the
     /// last datagram sent is ignored.
-    fn udp_unreachable(&mut self, u: &crate::icmperr::Unreach) {
+    fn udp_unreachable(&mut self, u: &Inner, port_closed: bool) {
         for i in 0..self.class.udp {
             let slot = self.udp[i];
             let port = self.udp_sock(i).endpoint().port;
             if slot.owner.is_some() && port == u.sport && slot.last_dst == Some((u.dst, u.dport)) {
-                self.udp[i].err = Some(if u.port_closed { Error::Refused } else { Error::NoRoute });
+                self.udp[i].err = Some(if port_closed { Error::Refused } else { Error::NoRoute });
             }
         }
     }

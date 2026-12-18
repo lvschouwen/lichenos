@@ -34,7 +34,15 @@ pub(super) fn eat_syns(w: &W, v6: bool) -> Seen {
 /// The router's "unreachable" about `syn` (a frame the host sent), with the destination port changed to `dport` when
 /// given, so a message about another connection can be made.
 pub(super) fn unreach_v6(syn: &[u8], dport: Option<u16>) -> Vec<u8> {
+    unreach_v6_seq(syn, dport, 0)
+}
+
+/// As `unreach_v6`, quoting a sequence number that differs from the SYN's by `flip` (xor).
+pub(super) fn unreach_v6_seq(syn: &[u8], dport: Option<u16>, flip: u32) -> Vec<u8> {
     let mut orig = syn.get(14..14 + 48).unwrap().to_vec();
+    for (b, f) in orig[44..48].iter_mut().zip(flip.to_be_bytes()) {
+        *b ^= f;
+    }
     if let Some(p) = dport {
         orig[42..44].copy_from_slice(&p.to_be_bytes());
     }
@@ -232,4 +240,22 @@ fn fix_v4(mut f: Vec<u8>) -> Vec<u8> {
     icmp[3] = 0;
     Icmpv4Packet::new_unchecked(&mut icmp[..]).fill_checksum();
     f
+}
+
+#[test]
+fn an_unreachable_that_quotes_the_wrong_sequence_number_is_not_believed() {
+    let mut l = dual();
+    l.online();
+    let seen = eat_syns(&l.wire, true);
+    let s = l.net.tcp_open(APP, Family::V6).unwrap();
+    l.net.tcp_connect(APP, s, IpAddr::V6(REMOTE6), 7).unwrap();
+    let _ = answer_first_syn(&mut l, &seen, |f| unreach_v6_seq(f, None, 0x100));
+    l.run(300);
+    assert_eq!(
+        l.net.tcp_status(APP, s).unwrap().phase,
+        TcpPhase::Connecting,
+        "a forger does not know the sequence number"
+    );
+    l.wire.borrow_mut().to_host.push_back(unreach_v6_seq(&seen.borrow()[0], None, 0));
+    assert!(l.until(300, |l| l.net.tcp_status(APP, s).unwrap().phase == TcpPhase::Failed));
 }

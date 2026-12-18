@@ -20,7 +20,22 @@ fn a_lease_that_runs_out_fails_the_v4_connections_only_and_the_next_lease_restor
     l.established(s6);
 
     l.peer.set_dhcp(false);
+    let lost = std::rc::Rc::new(std::cell::Cell::new(false));
+    let late = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    {
+        let (lost, late) = (lost.clone(), late.clone());
+        l.wire.borrow_mut().drop_to_peer = Some(Box::new(move |f: &[u8]| {
+            // a frame from the lost lease's address after the loss: the RST of an aborted connection
+            if lost.get() && f.get(12..14) == Some(&[0x08, 0x00]) && f.get(26..30) == Some(&LEASE4.octets()[..]) {
+                late.set(late.get() + 1);
+            }
+            false
+        }));
+    }
     assert!(l.until(60_000, |l| l.net.status().ipv4.is_none()), "the lease never ran out: {:?}", l.net.status());
+    lost.set(true);
+    l.run(200);
+    assert_eq!(late.get(), 0, "nothing leaves from an address we no longer hold");
     let t = l.net.tcp_status(APP, s4).unwrap();
     assert_eq!((t.phase, t.error), (TcpPhase::Failed, Some(Error::NoRoute)));
     assert_eq!(l.net.tcp_status(APP, s6).unwrap().phase, TcpPhase::Established, "the v6 connection is not touched");

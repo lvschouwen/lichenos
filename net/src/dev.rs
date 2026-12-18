@@ -1,12 +1,12 @@
 //! The [`Link`] a transport implements and the adapter that presents it to smoltcp as a `Device`.
 //! The adapter also sniffs received frames for RDNSS and DAD conflicts (smoltcp has neither).
 
-use core::net::Ipv6Addr;
+use core::net::{IpAddr, Ipv6Addr};
 
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
-use crate::icmperr::{self, Msg, Unreach};
+use crate::icmperr::{self, Msg};
 use crate::pmtu::Pmtu;
 use crate::ra;
 
@@ -16,6 +16,9 @@ pub const FRAME_MAX: usize = 1536;
 pub const RDNSS_MAX: usize = 2;
 /// Unreachable messages remembered between two polls (a flood drops the rest).
 pub const UNREACH_MAX: usize = 4;
+/// Connection attempts whose SYN sequence number is remembered, and source addresses the egress refuses.
+const SYNS_MAX: usize = 8;
+const DENY_MAX: usize = 4;
 
 /// An Ethernet-frame transport: the P4 side of the P4 <-> C6 link carries these as the Ethernet channel.
 pub trait Link {
@@ -46,8 +49,10 @@ pub(crate) struct Dev<L> {
     pub dad_target: Option<Ipv6Addr>,
     pub dad_conflict: bool,
     pub tx_dropped: u32,
-    /// Destination-unreachable messages about TCP attempts, until the stack takes them.
-    pub unreach: [Option<Unreach>; UNREACH_MAX],
+    /// ICMP errors received (unreachable, too big), until the stack has matched them against its sockets.
+    pub icmp: [Option<Msg>; UNREACH_MAX],
+    /// What the egress remembers and refuses.
+    pub egress: Egress,
     /// What routers said about path MTUs (`pmtu`).
     pub pmtu: Pmtu,
 }
@@ -64,7 +69,8 @@ impl<L: Link> Dev<L> {
             dad_target: None,
             dad_conflict: false,
             tx_dropped: 0,
-            unreach: [None; UNREACH_MAX],
+            icmp: [None; UNREACH_MAX],
+            egress: Egress::new(),
             pmtu: Pmtu::new(),
         }
     }
@@ -79,17 +85,10 @@ impl<L: Link> Dev<L> {
                 self.dad_conflict = true;
             }
         }
-        match icmperr::classify(frame) {
-            Some(Msg::Unreach(u)) => {
-                if let Some(slot) = self.unreach.iter_mut().find(|s| s.is_none()) {
-                    *slot = Some(u);
-                }
+        if let Some(m) = icmperr::classify(frame) {
+            if let Some(slot) = self.icmp.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(m);
             }
-            Some(Msg::TooBig { dst, mtu }) => {
-                let link = u16::try_from(self.link.mtu().min(FRAME_MAX).saturating_sub(14)).unwrap_or(u16::MAX);
-                self.pmtu.learn(dst, mtu, link, now_ms);
-            }
-            None => {}
         }
         let mut seen: [Option<(Ipv6Addr, u32)>; 4] = [None; 4];
         let mut k = 0;
@@ -146,8 +145,66 @@ impl<L: Link> Dev<L> {
     }
 }
 
+/// The egress's memory: the sequence numbers of the SYNs we sent (an ICMP error about a connect must quote one) and the
+/// source addresses we no longer hold, from which nothing goes out (a socket aborted after its address went away would
+/// send its RST from it).
+#[derive(Clone, Copy)]
+pub(crate) struct Egress {
+    syns: [Option<(IpAddr, u16, u16, u32)>; SYNS_MAX],
+    next: usize,
+    deny: [Option<IpAddr>; DENY_MAX],
+}
+
+impl Egress {
+    pub const fn new() -> Egress {
+        Egress { syns: [None; SYNS_MAX], next: 0, deny: [None; DENY_MAX] }
+    }
+
+    fn note(&mut self, frame: &[u8]) {
+        if let Some(syn) = crate::mss::syn_of(frame) {
+            let same = self.syns.iter().position(|s| s.is_some_and(|s| (s.0, s.1, s.2) == (syn.0, syn.1, syn.2)));
+            let at = same.unwrap_or_else(|| {
+                let at = self.next % SYNS_MAX;
+                self.next = self.next.wrapping_add(1);
+                at
+            });
+            if let Some(s) = self.syns.get_mut(at) {
+                *s = Some(syn);
+            }
+        }
+    }
+
+    /// The initial sequence number of our SYN to `dst` from `sport` to `dport`.
+    pub fn syn_seq(&self, dst: IpAddr, sport: u16, dport: u16) -> Option<u32> {
+        self.syns.iter().flatten().find(|s| (s.0, s.1, s.2) == (dst, sport, dport)).map(|s| s.3)
+    }
+
+    /// From now on no frame leaves with this source address (until [`Egress::allow`]).
+    pub fn deny(&mut self, a: IpAddr) {
+        if !self.deny.contains(&Some(a)) {
+            if let Some(s) = self.deny.iter_mut().find(|s| s.is_none()) {
+                *s = Some(a);
+            }
+        }
+    }
+
+    pub fn allow(&mut self, a: IpAddr) {
+        for s in self.deny.iter_mut().filter(|s| **s == Some(a)) {
+            *s = None;
+        }
+    }
+
+    pub fn allow_all(&mut self) {
+        self.deny = [None; DENY_MAX];
+    }
+
+    fn denied(&self, frame: &[u8]) -> bool {
+        crate::mss::source_of(frame).is_some_and(|a| self.deny.contains(&Some(a)))
+    }
+}
+
 pub(crate) struct Rx<'a>(&'a [u8]);
-pub(crate) struct Tx<'a, L>(&'a mut L, &'a mut u32);
+pub(crate) struct Tx<'a, L>(&'a mut L, &'a mut u32, &'a mut Egress);
 
 impl RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -161,6 +218,10 @@ impl<L: Link> TxToken for Tx<'_, L> {
         // smoltcp never asks for more than the MTU we advertised (<= FRAME_MAX).
         let slot = buf.get_mut(..len).map_or(&mut [][..], |s| s);
         let r = f(slot);
+        self.2.note(slot);
+        if self.2.denied(slot) {
+            return r;
+        }
         if !self.0.send(slot) {
             *self.1 = self.1.wrapping_add(1);
         }
@@ -184,11 +245,11 @@ impl<L: Link> Device for Dev<L> {
             return None;
         }
         let frame = self.rx.get(..self.rx_len)?;
-        Some((Rx(frame), Tx(&mut self.link, &mut self.tx_dropped)))
+        Some((Rx(frame), Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress)))
     }
 
     fn transmit(&mut self, _ts: Instant) -> Option<Tx<'_, L>> {
-        Some(Tx(&mut self.link, &mut self.tx_dropped))
+        Some(Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

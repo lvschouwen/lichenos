@@ -1,7 +1,7 @@
-//! ICMP and ICMPv6 destination-unreachable messages for a TCP connection attempt or a UDP datagram (smoltcp reads none). A router that
-//! says "no route" or "unreachable" ends the attempt at once instead of after the attempt's timeout, so a dual-stack
-//! connect moves on to the next address without waiting out a blackhole. Input comes off the air: every access is
-//! bounds-checked and nothing here can panic.
+//! ICMP and ICMPv6 destination-unreachable, Packet Too Big and fragmentation-needed messages (smoltcp reads none of them).
+//! What a message says is believed only for a connection or datagram of ours: the caller matches [`Inner`] against its
+//! sockets (and a SYN's sequence number), so a forged message about a flow we never had does nothing. Input comes off the
+//! air: every access is bounds-checked and nothing here can panic.
 #![deny(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -17,31 +17,33 @@ use smoltcp::wire::{
     Ipv6Packet,
 };
 
-/// The connection attempt an unreachable message names: where it was going and the two ports.
+/// The packet the message is about, as far as the message quotes it: the transport, where it went, both ports and (TCP)
+/// the sequence number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Unreach {
-    /// The transport of the datagram the message is about: TCP (6) or UDP (17).
+pub struct Inner {
+    /// TCP (6) or UDP (17).
     pub proto: u8,
-    /// The code says the port has no listener (ICMPv4 code 3, ICMPv6 code 4), not that the network cannot be reached.
-    pub port_closed: bool,
     pub dst: IpAddr,
     pub sport: u16,
     pub dport: u16,
+    /// The TCP sequence number (0 for UDP).
+    pub seq: u32,
+}
+
+/// What a router told us.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Msg {
+    /// The destination is unreachable. `port_closed`: the code says the port has no listener (ICMPv4 code 3, ICMPv6
+    /// code 4), not that the network cannot be reached.
+    Unreach { inner: Inner, port_closed: bool },
+    /// Packets to the destination must be at most `mtu` bytes (ICMPv6 Packet Too Big, ICMPv4 fragmentation needed).
+    TooBig { inner: Inner, mtu: u16 },
 }
 
 /// ICMPv4 code 4 is "fragmentation needed" (a path MTU message, not a verdict on the destination).
 const V4_FRAG_NEEDED: u8 = 4;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
-
-/// What a router told us.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Msg {
-    /// A TCP attempt's destination is unreachable.
-    Unreach(Unreach),
-    /// Packets to `dst` must be at most `mtu` bytes (ICMPv6 Packet Too Big, ICMPv4 fragmentation needed).
-    TooBig { dst: IpAddr, mtu: u16 },
-}
 
 /// The ICMP message a received frame carries, `None` for anything else or anything that fails a check.
 pub fn classify(frame: &[u8]) -> Option<Msg> {
@@ -69,18 +71,14 @@ fn v4(p: &[u8]) -> Option<Msg> {
         return None;
     }
     let dst = IpAddr::V4(Ipv4Addr::new(*o.get(16)?, *o.get(17)?, *o.get(18)?, *o.get(19)?));
+    let inner = inner(*o.get(9)?, dst, o.get(ihl..)?)?;
     if icmp.msg_code() == V4_FRAG_NEEDED {
         // next-hop MTU in the last two bytes of the ICMP header; 0 is an old router that does not say
-        let ip_bytes = ip.payload();
-        let mtu = u16::from_be_bytes([*ip_bytes.get(6)?, *ip_bytes.get(7)?]);
-        return (mtu != 0).then_some(Msg::TooBig { dst, mtu });
+        let h = ip.payload();
+        let mtu = u16::from_be_bytes([*h.get(6)?, *h.get(7)?]);
+        return (mtu != 0).then_some(Msg::TooBig { inner, mtu });
     }
-    let proto = *o.get(9)?;
-    if proto != TCP && proto != UDP {
-        return None;
-    }
-    let (sport, dport) = ports(o.get(ihl..)?)?;
-    Some(Msg::Unreach(Unreach { proto, port_closed: icmp.msg_code() == 3, dst, sport, dport }))
+    Some(Msg::Unreach { inner, port_closed: icmp.msg_code() == 3 })
 }
 
 fn v6(p: &[u8]) -> Option<Msg> {
@@ -102,20 +100,61 @@ fn v6(p: &[u8]) -> Option<Msg> {
     }
     let mut a = [0u8; 16];
     a.copy_from_slice(o.get(24..40)?);
-    let dst = IpAddr::V6(Ipv6Addr::from(a));
+    let inner = inner(*o.get(6)?, IpAddr::V6(Ipv6Addr::from(a)), o.get(40..)?)?;
     if ty == Icmpv6Message::PktTooBig {
         let m = u32::from_be_bytes([*payload.get(4)?, *payload.get(5)?, *payload.get(6)?, *payload.get(7)?]);
-        return Some(Msg::TooBig { dst, mtu: u16::try_from(m).unwrap_or(u16::MAX) });
+        return Some(Msg::TooBig { inner, mtu: u16::try_from(m).unwrap_or(u16::MAX) });
     }
-    let proto = *o.get(6)?;
+    Some(Msg::Unreach { inner, port_closed: icmp.msg_code() == 4 })
+}
+
+/// TCP needs the eight quoted bytes (ports and sequence number), UDP the four of the ports.
+fn inner(proto: u8, dst: IpAddr, t: &[u8]) -> Option<Inner> {
     if proto != TCP && proto != UDP {
         return None;
     }
-    let (sport, dport) = ports(o.get(40..)?)?;
-    Some(Msg::Unreach(Unreach { proto, port_closed: icmp.msg_code() == 4, dst, sport, dport }))
+    let be16 = |i: usize| Some(u16::from_be_bytes([*t.get(i)?, *t.get(i.checked_add(1)?)?]));
+    let seq = if proto == TCP { u32::from_be_bytes([*t.get(4)?, *t.get(5)?, *t.get(6)?, *t.get(7)?]) } else { 0 };
+    Some(Inner { proto, dst, sport: be16(0)?, dport: be16(2)?, seq })
 }
 
-fn ports(tcp: &[u8]) -> Option<(u16, u16)> {
-    let be = |i: usize| Some(u16::from_be_bytes([*tcp.get(i)?, *tcp.get(i.checked_add(1)?)?]));
-    Some((be(0)?, be(2)?))
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_frames_are_none_and_never_panic() {
+        // every prefix of a plausible ICMP error, truncated at each byte, and some noise
+        let ok = std::vec![0u8; 0];
+        assert_eq!(classify(&ok), None);
+        for n in 0..120usize {
+            let mut f = std::vec![0u8; n];
+            for (i, b) in f.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37);
+            }
+            if n > 13 {
+                f[12] = 0x08;
+                f[13] = 0x00;
+            }
+            if n > 14 {
+                f[14] = 0x40; // v4 with ihl 0: not a packet
+            }
+            let _ = classify(&f);
+            if n > 23 {
+                f[14] = 0x45;
+                f[23] = 1;
+            }
+            let _ = classify(&f);
+            if n > 13 {
+                f[12] = 0x86;
+                f[13] = 0xdd;
+            }
+            if n > 20 {
+                f[14] = 0x60;
+                f[20] = 58;
+            }
+            let _ = classify(&f);
+        }
+    }
 }

@@ -9,13 +9,13 @@ fn v6_only() -> Lab {
 }
 
 /// A frame the host sent to REMOTE6, for a router to complain about.
+/// The connection stays: a router's message is believed only about a flow we have.
 fn some_frame_to_remote6(l: &mut Lab) -> std::vec::Vec<u8> {
     let seen = eat_syns(&l.wire, true);
     let s = l.net.tcp_open(APP, Family::V6).unwrap();
     l.net.tcp_connect(APP, s, IpAddr::V6(REMOTE6), 7).unwrap();
     assert!(l.until(3000, |_| !seen.borrow().is_empty()));
     let f = seen.borrow()[0].clone();
-    l.net.tcp_release(APP, s).unwrap();
     l.wire.borrow_mut().drop_to_peer = None;
     f
 }
@@ -121,4 +121,30 @@ fn fragmentation_needed_sets_the_v4_path_mtu_and_zero_is_not_believed() {
         let want = (mtu != 0).then_some(mtu);
         assert_eq!(l.net.dev.pmtu.get(&IpAddr::V4(REMOTE4), l.now), want, "mtu {mtu}");
     }
+}
+
+#[test]
+fn a_packet_too_big_for_a_flow_we_never_had_changes_nothing() {
+    let mut l = v6_only();
+    l.online();
+    let orig = some_frame_to_remote6(&mut l);
+    // the same message about another destination and about another port of ours
+    let mut other_dst = orig.clone();
+    let n = other_dst.len();
+    assert!(n > 14 + 40);
+    other_dst[14 + 39] ^= 0x55; // the destination's last byte (inside the quoted header the builder copies)
+    l.wire.borrow_mut().to_host.push_back(too_big_v6(&other_dst, 1280));
+    let mut other_port = orig.clone();
+    other_port[14 + 40] ^= 0x01; // our source port
+    l.wire.borrow_mut().to_host.push_back(too_big_v6(&other_port, 1280));
+    l.run(100);
+    for last in [0x09u8 ^ 0x55, 0x09] {
+        let mut a = REMOTE6.octets();
+        a[15] = last;
+        assert_eq!(l.net.dev.pmtu.get(&IpAddr::V6(core::net::Ipv6Addr::from(a)), l.now), None);
+    }
+    // while the real one is believed
+    l.wire.borrow_mut().to_host.push_back(too_big_v6(&orig, 1280));
+    l.run(100);
+    assert_eq!(l.net.dev.pmtu.get(&IpAddr::V6(REMOTE6), l.now), Some(1280));
 }
