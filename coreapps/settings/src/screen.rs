@@ -9,8 +9,6 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
-/// Where the trusted publishers are (Settings has no page for them: one place to revoke).
-pub const PUBLISHERS_NOTE: &str = "Trusted publishers: open Apps from Home.";
 pub const HINT: &str = "Up and Down: choose. Left and Right: change. Back: close.";
 
 /// A value in words, as the row shows it.
@@ -20,6 +18,7 @@ pub fn value_text(i: usize, v: u16) -> Line {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
         Kind::Page => l.write_str("Networks"),
+        Kind::Open => l.write_str("Open"),
         Kind::ReadOnlyFlag => l.write_str(if v == 0 { "Off (not changed here)" } else { "On (not changed here)" }),
         Kind::Seconds(_) => match v {
             0 => l.write_str("Never"),
@@ -126,7 +125,7 @@ impl<S: Store> SettingsScreen<S> {
         let focus = (self.ui.focus() != lichen_ui::NONE).then(|| self.ui.focus() as usize).filter(|&i| i < DEFS.len());
         // Left, Right and Enter change the focused value here (Enter steps it round); the library would only move the
         // focus or report the activation after the frame was drawn
-        let on_page = focus.is_some_and(|i| DEFS[i].kind == Kind::Page);
+        let on_page = focus.is_some_and(|i| matches!(DEFS[i].kind, Kind::Page | Kind::Open));
         if on_page && key == Some(Key::Enter) {
             self.page = focus;
         }
@@ -166,8 +165,6 @@ impl<S: Store> SettingsScreen<S> {
             });
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
-            // publishers are managed where apps are installed (#864)
-            ui.label(Rect::new(MARGIN, b.h - 34, b.w - 2 * MARGIN, 20), PUBLISHERS_NOTE, TextSize::Body, true);
         })
     }
 }

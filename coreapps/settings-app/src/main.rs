@@ -6,7 +6,9 @@
 
 extern crate alloc;
 
+use lichen_appmgr::{AppsScreen, InstallScreen, PublishersScreen, SdkPlatform, SdkSystem};
 use lichen_home::present::render_with;
+use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
@@ -21,10 +23,12 @@ use lichen_settings::{Settings, SettingsScreen, SystemStore};
 const SPEC: Spec = Spec {
     name: "Settings",
     version: "0.1.0",
-    // SETTINGS_WRITE: setting writes, and the Wi-Fi page's scan, join and saved networks
-    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE,
-    // NET: the addresses on the Wi-Fi page (ADDRS needs no capability)
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET]),
+    // SETTINGS_WRITE: setting writes, the Wi-Fi page's scan, join and saved networks, and revoking a publisher;
+    // UPDATE: the system service refuses PKG_INSTALL without it; APP_SECRETS: removing an app forgets what it kept
+    // (#772). No capability confirms a publisher: that is the kernel's key scan (#864).
+    caps: cap::SETTINGS_WRITE | cap::UPDATE | cap::APP_SECRETS,
+    // NET: the addresses on the Wi-Fi page (ADDRS needs no capability); FS and SECRET: the installed apps page
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET, id::FS, id::SECRET]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,
@@ -44,6 +48,9 @@ const RETRY_US: u64 = 2_000_000;
 enum Page {
     List,
     Wifi(WifiScreen<SystemPort<Sys>>),
+    Install(InstallScreen<SdkSystem<Sys>>),
+    Installed(AppsScreen<SdkPlatform<Sys>>),
+    Publishers(PublishersScreen<SdkSystem<Sys>>),
 }
 
 fn main(_: Args) -> Result<()> {
@@ -64,8 +71,13 @@ fn main(_: Args) -> Result<()> {
         if show(&mut page, &mut screen, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
             return Ok(());
         }
-        if matches!(page, Page::Wifi(_)) {
-            wifi_timer.set(clock.now()?.as_micros() + WIFI_POLL_US, 0)?;
+        match &page {
+            Page::Wifi(_) => wifi_timer.set(clock.now()?.as_micros() + WIFI_POLL_US, 0)?,
+            // the install's state is read often while it runs, and the question can end by its own timeout
+            Page::Install(p) => {
+                wifi_timer.set(clock.now()?.as_micros() + if p.busy() { INSTALL_POLL_US } else { 5_000_000 }, 0)?
+            }
+            _ => {}
         }
         // Settings changes nothing on its own: wait for a key, the focus or a stepped value to settle; the Wi-Fi page
         // also wakes on its timer.
@@ -76,6 +88,9 @@ fn main(_: Args) -> Result<()> {
                 Event::Key(k) if k.action == KeyAction::Down => presses.push((k.code, k.text)),
                 Event::FocusGained => match &mut page {
                     Page::Wifi(w) => w.refocus(),
+                    Page::Install(p) => p.invalidate(),
+                    Page::Installed(p) => p.invalidate(),
+                    Page::Publishers(p) => p.invalidate(),
                     Page::List => screen.refocus(),
                 },
                 Event::FocusLost => {
@@ -84,8 +99,12 @@ fn main(_: Args) -> Result<()> {
                 Event::Key(_) => {}
             })?;
         }
-        if let (Page::Wifi(w), true) = (&mut page, fired(bits, wifi_bit)) {
-            w.poll(now_ms(&clock)?);
+        if fired(bits, wifi_bit) {
+            match &mut page {
+                Page::Wifi(w) => w.poll(now_ms(&clock)?),
+                Page::Install(p) => p.refresh(),
+                _ => {}
+            }
         }
         if fired(bits, settle) && !screen.settle() && screen.pending() {
             timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
@@ -107,6 +126,8 @@ fn main(_: Args) -> Result<()> {
 
 /// How often the Wi-Fi page reads the radio's state while it is open.
 const WIFI_POLL_US: u64 = 500_000;
+/// How often an install being followed is read.
+const INSTALL_POLL_US: u64 = 300_000;
 
 fn now_ms(clock: &lichen_sdk::time::Clock<Sys>) -> Result<u32> {
     Ok((clock.now()?.as_micros() >> 10) as u32)
@@ -164,16 +185,39 @@ fn show(
             left = f.exit;
             (f.damage, false)
         }
+        Page::Install(p) => app_frame(p.frame(s, key_of(press)), &mut left),
+        Page::Installed(p) => app_frame(p.frame(s, key_of(press)), &mut left),
+        Page::Publishers(p) => app_frame(p.frame(s, key_of(press)), &mut left),
     })?;
     if left {
         *page = Page::List;
         screen.refocus();
-    } else if matches!(page, Page::List) && screen.take_page() == Some("radio.wifi") {
+    } else if matches!(page, Page::List) {
+        let next = match screen.take_page() {
+            Some("radio.wifi") => Page::Wifi(WifiScreen::new(SystemPort::connect(Sys), now)),
+            Some("apps.install") => Page::Install(InstallScreen::new(SdkSystem::connect(Sys))),
+            Some("apps.installed") => Page::Installed(AppsScreen::new(SdkPlatform::connect(Sys))),
+            Some("apps.publishers") => Page::Publishers(PublishersScreen::new(SdkSystem::connect(Sys))),
+            _ => return Ok(ended),
+        };
         screen.settle();
-        *page = Page::Wifi(WifiScreen::new(SystemPort::connect(Sys), now));
+        *page = next;
         return show(page, screen, gfx, surface, None, now);
     }
     Ok(ended)
+}
+
+fn key_of(press: Option<Press>) -> Option<lichen_ui::Key> {
+    match press {
+        Some(Press::Key(k)) => Some(k),
+        _ => None,
+    }
+}
+
+/// An app management page's frame as the loop wants it: its damage, and whether Back left it.
+fn app_frame(f: lichen_appmgr::Frame, left: &mut bool) -> (Option<lichen_ui::Rect>, bool) {
+    *left = f.exit;
+    (f.damage, false)
 }
 
 /// Draws one frame into the surface and presents what changed; `frame` returns the damage and whether Back ended the app.

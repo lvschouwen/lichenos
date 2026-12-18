@@ -9,6 +9,7 @@ description = "Settings as an app image (#822): the event loop over lichen-setti
 [dependencies]
 lichen-home = { path = "../home" }
 lichen-settings = { path = "../settings" }
+lichen-appmgr = { path = "../appmgr" }
 lichen-sdk = { path = "../../sdk/lichen-sdk" }
 lichen-ui = { path = "../../ui" }
 

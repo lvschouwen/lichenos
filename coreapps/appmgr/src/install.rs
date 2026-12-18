@@ -206,7 +206,7 @@ impl<I: Installer> InstallScreen<I> {
     fn draw_run(&mut self, s: &mut Surface) -> Option<Rect> {
         let b = s.bounds();
         let w = b.w - 2 * MARGIN;
-        let Some(run) = self.run else { return None };
+        let run = self.run?;
         let asking = self.question();
         let lines = asking.map(|q| text::question(&q));
         let phase = run.status.map_or(Phase::Reading, |st| st.phase);

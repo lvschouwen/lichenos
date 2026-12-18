@@ -16,6 +16,8 @@ pub enum Kind {
     ReadOnlyFlag,
     /// Opens a page of its own (Wi-Fi, #863): Enter opens it, the arrows do nothing.
     Page,
+    /// Opens a page that keeps no setting (app management, #864): nothing is read or written for it.
+    Open,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +33,7 @@ const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
 /// writes any app may read. There is no Volume row: `audio.volume` is stored but nothing plays sound yet (docs/sysdata.md),
 /// so a row for it would be a control that does nothing (ui-standard 10); it returns with the audio service.
-pub const DEFS: [Def; 7] = [
+pub const DEFS: [Def; 10] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
@@ -39,6 +41,9 @@ pub const DEFS: [Def; 7] = [
     Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Page, default: 0 },
     Def { key: "radio.lora", label: "LoRa", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
+    Def { key: "apps.install", label: "Install an app", kind: Kind::Open, default: 0 },
+    Def { key: "apps.installed", label: "Installed apps", kind: Kind::Open, default: 0 },
+    Def { key: "apps.publishers", label: "Trusted publishers", kind: Kind::Open, default: 0 },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +88,7 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
             };
             list[to]
         }
-        Kind::ReadOnlyFlag | Kind::Page => v,
+        Kind::ReadOnlyFlag | Kind::Page | Kind::Open => v,
     }
 }
 
@@ -95,7 +100,7 @@ fn parse(bytes: &[u8]) -> Option<u16> {
 fn legal(kind: Kind, v: u16) -> bool {
     match kind {
         Kind::Percent { .. } => v <= 100,
-        Kind::Toggle | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
+        Kind::Toggle | Kind::ReadOnlyFlag | Kind::Page | Kind::Open => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
     }
 }
@@ -123,6 +128,9 @@ impl<S: Store> Settings<S> {
         self.available = true;
         self.pending = None;
         for (i, d) in DEFS.iter().enumerate() {
+            if d.kind == Kind::Open {
+                continue;
+            }
             let mut buf = [0u8; 16];
             self.values[i] = match self.store.get(d.key, &mut buf) {
                 Ok(n) => parse(&buf[..n]).filter(|&v| legal(d.kind, v)).unwrap_or(d.default),
@@ -155,7 +163,7 @@ impl<S: Store> Settings<S> {
     /// fails, `i` is not stepped.
     pub fn nudge(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
         let d = DEFS[i];
-        if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page) {
+        if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page | Kind::Open) {
             return Err(ChangeError::ReadOnly);
         }
         if self.pending.is_some_and(|(other, _)| other != i) {

@@ -163,7 +163,7 @@ impl<P: Platform> Updater<P> {
             }
             ui.label(
                 Rect::new(MARGIN, y + 136, b.w - 2 * MARGIN, 24),
-                "Apps and publishers: open Apps from Home.",
+                "Apps and publishers: open Settings.",
                 TextSize::Body,
                 true,
             );

@@ -1,7 +1,7 @@
 # Lichen core apps (#635): SDK app crates, a workspace of their own like sdk/examples (Home first).
 [workspace]
 resolver = "2"
-members = ["home", "home-app", "status", "status-app", "settings", "settings-app", "updater", "updater-app", "appmgr", "apps-app"]
+members = ["home", "home-app", "status", "status-app", "settings", "settings-app", "updater", "updater-app", "appmgr"]
 
 [workspace.package]
 edition = "2021"
@@ -14,9 +14,9 @@ panic = "abort"
 lto = true
 codegen-units = 1
 
-# The Apps app hosts the install, installed apps and publishers pages (#863, #864) in a 64 KiB text place: its event
-# loop, the pages and the ABI codecs are built for size.
-[profile.release.package.lichen-apps-app]
+# Settings hosts the install, installed apps and publishers pages (#863, #864) in a 64 KiB text place: its event loop,
+# the pages and the ABI codecs are built for size.
+[profile.release.package.lichen-settings-app]
 opt-level = "z"
 [profile.release.package.lichen-appmgr]
 opt-level = "z"

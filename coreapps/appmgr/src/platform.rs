@@ -197,34 +197,6 @@ pub trait Trust {
     fn revoke(&mut self, id: PublisherId) -> Result<(), Error>;
 }
 
-/// The three platforms of the Apps app, made when a page opens and dropped when it closes.
-pub trait Make {
-    type Apps: Platform;
-    type Install: Installer;
-    type Trust: Trust;
-    fn apps(&self) -> Self::Apps;
-    fn install(&self) -> Self::Install;
-    fn trust(&self) -> Self::Trust;
-}
-
-/// The real ones over the SDK.
-pub struct SdkMake<O: Os>(pub O);
-
-impl<O: Os> Make for SdkMake<O> {
-    type Apps = SdkPlatform<O>;
-    type Install = SdkSystem<O>;
-    type Trust = SdkSystem<O>;
-    fn apps(&self) -> SdkPlatform<O> {
-        SdkPlatform::connect(self.0)
-    }
-    fn install(&self) -> SdkSystem<O> {
-        SdkSystem::connect(self.0)
-    }
-    fn trust(&self) -> SdkSystem<O> {
-        SdkSystem::connect(self.0)
-    }
-}
-
 /// The system service's install and publisher calls, with the card's `/apps` for the package list.
 pub struct SdkSystem<O: Os> {
     sys: Option<System<O>>,

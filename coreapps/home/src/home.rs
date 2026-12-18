@@ -73,7 +73,7 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
 /// What an empty list of card apps says (R11): only with a readable card, since every other card state has its own strip.
 pub fn empty_note(card_ready: bool, installed: usize) -> Option<&'static str> {
     (card_ready && installed == 0)
-        .then_some("No apps installed yet: copy a package to the SD card, then install it in Apps.")
+        .then_some("No apps installed yet: copy a package to the SD card, then install it in Settings.")
 }
 
 /// A failed launch: why, and what next (R3).

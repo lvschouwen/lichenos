@@ -21,12 +21,12 @@ cargo test --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lic
 
 step "clippy -D warnings"
 cargo clippy --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater -p lichen-appmgr --all-targets --target $HOST --target-dir target/clippy -- -D warnings
-cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app -p lichen-updater -p lichen-updater-app -p lichen-appmgr -p lichen-apps-app --target $TARGET --target-dir target/clippy -- -D warnings
+cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app -p lichen-updater -p lichen-updater-app -p lichen-appmgr --target $TARGET --target-dir target/clippy -- -D warnings
 
 step "app images, checked by lichen-pack"
-cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app -p lichen-updater-app -p lichen-apps-app
+cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app -p lichen-updater-app
 out=$PWD/target/$TARGET/release
-for app in home status settings updater apps; do
+for app in home status settings updater; do
   "$SYSROOT_BIN/llvm-objcopy" -O binary "$out/$app" "$out/$app.bin"
   cargo run --locked -q --manifest-path ../sdk/Cargo.toml -p lichen-pack --target $HOST --target-dir ../sdk/target/pack \
     -- "$out/$app" "$out/$app.bin" -o "$out/$app.manifest"

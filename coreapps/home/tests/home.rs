@@ -458,7 +458,7 @@ fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
     assert!(words(Sd::Missing).starts_with("No SD card"));
     assert!(words(Sd::Unreadable).contains("blank, damaged or from another device"));
     assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
-    assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Apps"));
+    assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Settings"));
     assert_eq!(lichen_home::home::empty_note(true, 1), None);
     assert_eq!(lichen_home::home::empty_note(false, 0), None, "no card: the strip says so");
 }

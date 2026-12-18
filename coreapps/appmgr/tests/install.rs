@@ -1,8 +1,8 @@
 //! The install page, the publishers page and the top page over scripted platforms: the packages listed, an install
 //! followed to its end, the trust question shown and never answered by the page, refusals in words, Revoke asked twice
 //! and its effect said, and that the pages offer no way to add a publisher.
-use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
-use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen, Root};
+use lichen_appmgr::platform::{Installer, Platform, PublisherId, Trust};
+use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::pkginstall::{Phase, PkgStatus};
@@ -98,21 +98,6 @@ impl Platform for Fake {
     }
     fn remove(&mut self, _: &str) -> Result<(), Error> {
         Ok(())
-    }
-}
-
-impl Make for Fake {
-    type Apps = Fake;
-    type Install = Fake;
-    type Trust = Fake;
-    fn apps(&self) -> Fake {
-        self.clone()
-    }
-    fn install(&self) -> Fake {
-        self.clone()
-    }
-    fn trust(&self) -> Fake {
-        self.clone()
     }
 }
 
@@ -321,28 +306,4 @@ fn an_empty_publishers_page_explains_and_back_leaves() {
     pubs(&mut s, &mut px, None);
     assert!(s.publishers().is_empty());
     assert!(pubs(&mut s, &mut px, Some(Key::Back)));
-}
-
-#[test]
-fn the_top_page_opens_the_three_pages_and_back_returns() {
-    let w = world(|w| w.trusted = vec![ID]);
-    let mut px = buf();
-    let mut r = Root::new(w);
-    let mut step = |r: &mut Root<Fake>, k| draw(&mut px, |s| r.frame(s, k));
-    step(&mut r, None);
-    assert_eq!(r.page(), 0);
-    step(&mut r, Some(Key::Enter));
-    assert_eq!(r.page(), 1);
-    assert!(!step(&mut r, Some(Key::Back)));
-    assert_eq!(r.page(), 0);
-    step(&mut r, Some(Key::Down));
-    step(&mut r, Some(Key::Enter));
-    assert_eq!(r.page(), 2);
-    step(&mut r, Some(Key::Back));
-    step(&mut r, Some(Key::Down));
-    step(&mut r, Some(Key::Down));
-    step(&mut r, Some(Key::Enter));
-    assert_eq!(r.page(), 3);
-    step(&mut r, Some(Key::Back));
-    assert!(step(&mut r, Some(Key::Back)), "Back on the top page leaves the app");
 }
