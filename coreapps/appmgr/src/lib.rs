@@ -1,12 +1,18 @@
-//! The installed apps page (#863, #864): what is installed, what each may use, and Remove. A library so that whichever
-//! core app has room hosts it (the Updater does). Logic is `no_std` and host-tested over a `Platform` seam.
+//! The Apps core app's pages (#863, #864): install from the card with the trust question, the installed apps (what each
+//! may use, Remove) and the trusted publishers (Revoke). A library, host-tested over platform seams; `apps-app` hosts it. Logic is `no_std` and host-tested over a `Platform` seam.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod install;
 pub mod platform;
+pub mod publishers;
+pub mod root;
 pub mod screen;
 pub mod text;
 
-pub use platform::{App, Platform, SdkPlatform};
+pub use install::InstallScreen;
+pub use platform::{App, Installer, Make, Platform, SdkMake, SdkPlatform, Trust};
+pub use publishers::PublishersScreen;
+pub use root::Root;
 pub use screen::{AppsScreen, Frame};

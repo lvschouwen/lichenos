@@ -9,7 +9,6 @@ description = "Updater as an app image (#640): the event loop over lichen-update
 [dependencies]
 lichen-home = { path = "../home" }
 lichen-updater = { path = "../updater" }
-lichen-appmgr = { path = "../appmgr" }
 lichen-sdk = { path = "../../sdk/lichen-sdk" }
 lichen-ui = { path = "../../ui" }
 

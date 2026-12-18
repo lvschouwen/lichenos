@@ -13,8 +13,6 @@ const ROW_H: i32 = 44;
 const TOP: i32 = 130;
 /// The widget id of the action button; the rows are 0..ROWS.
 const ACTION: u16 = 20;
-/// The button that opens the installed apps page (`lichen_appmgr`, hosted by this app).
-const APPS: u16 = 21;
 const ROWS: usize = 6;
 const LABELS: [&str; ROWS] = ["Running", "This start", "Other slot", "Next start", "C6 software", "Update"];
 pub const HINT: &str = "Up and Down: choose. Enter: do it. Back: close.";
@@ -55,14 +53,12 @@ pub struct Updater<P: Platform> {
     refusal: Option<[Line; 2]>,
     /// Cancel was pressed once: the next Enter confirms (R3).
     confirming: bool,
-    /// Enter was pressed on Installed apps (`take_apps`).
-    apps: bool,
 }
 
 impl<P: Platform> Updater<P> {
     pub fn new(mut platform: P) -> Self {
         let status = platform.status();
-        Updater { platform, ui: State::new(), status, refusal: None, confirming: false, apps: false }
+        Updater { platform, ui: State::new(), status, refusal: None, confirming: false }
     }
 
     /// Reads the update again (the caller's timer).
@@ -80,11 +76,6 @@ impl<P: Platform> Updater<P> {
 
     pub fn status(&self) -> Option<&UpdaterStatus> {
         self.status.as_ref()
-    }
-
-    /// Whether Installed apps was opened since the last call (once; the app shows the page, Back returns here).
-    pub fn take_apps(&mut self) -> bool {
-        core::mem::take(&mut self.apps)
     }
 
     /// Whether the update is running, so the caller reads it often (a second, not a minute).
@@ -170,10 +161,14 @@ impl<P: Platform> Updater<P> {
                 let hue = if label.starts_with("Cancel") || label.starts_with("Press") { Hue::Coral } else { Hue::Sky };
                 ui.button(ACTION, Rect::new(MARGIN, y + 64, b.w - 2 * MARGIN, 56), label, hue);
             }
-            ui.button(APPS, Rect::new(MARGIN, y + 136, b.w - 2 * MARGIN, 56), "Installed apps", Hue::Sky);
+            ui.label(
+                Rect::new(MARGIN, y + 136, b.w - 2 * MARGIN, 24),
+                "Apps and publishers: open Apps from Home.",
+                TextSize::Body,
+                true,
+            );
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
         });
-        self.apps |= out.activated == Some(APPS);
         if out.activated == Some(ACTION) {
             self.act();
             self.ui.invalidate();

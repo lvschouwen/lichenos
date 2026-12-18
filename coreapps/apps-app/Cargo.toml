@@ -1,0 +1,18 @@
+[package]
+name = "lichen-apps-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Apps as an app image (#863, #864): install from the card with the trust question, installed apps, publishers. Target-only (no_main); the logic is host-tested in lichen-appmgr."
+
+[dependencies]
+lichen-home = { path = "../home" }
+lichen-appmgr = { path = "../appmgr" }
+lichen-sdk = { path = "../../sdk/lichen-sdk" }
+lichen-ui = { path = "../../ui" }
+
+[[bin]]
+name = "apps"
+path = "src/main.rs"
+test = false

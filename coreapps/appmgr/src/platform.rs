@@ -5,7 +5,9 @@ use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, 
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::Fs;
+use lichen_sdk::pkginstall::{PkgStatus, PUBLISHERS_MAX};
 use lichen_sdk::secret::Secret;
+use lichen_sdk::system::System;
 use lichen_sdk::{Error, Os};
 
 /// How many apps the page shows.
@@ -170,5 +172,119 @@ impl<O: Os> Platform for SdkPlatform<O> {
             Ok(()) | Err(Error::NOENT) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+/// How many packages the install page shows.
+pub const MAX_PACKAGES: usize = 16;
+/// A publisher id as the pages show it.
+pub type PublisherId = [u8; lichen_sdk::abi::svc::pkginstall::ID_LEN];
+
+/// What the install page reads and asks of the kernel: the packages on the card and the install job. Nothing here
+/// answers the trust question: that is the kernel's own key scan, so there is no method for it (#864).
+pub trait Installer {
+    /// The app ids whose `/apps/<id>/app.pkg` is on the card (at most `MAX_PACKAGES`).
+    fn packages(&mut self) -> Result<Vec<Line>, Error>;
+    /// Start installing `id`'s package; Ok only means it started.
+    fn install(&mut self, id: &str) -> Result<(), Error>;
+    fn status(&mut self) -> Result<PkgStatus, Error>;
+}
+
+/// The trusted publishers: list and revoke. There is no way to add one here.
+pub trait Trust {
+    /// At most `PUBLISHERS_MAX` ids.
+    fn list(&mut self) -> Result<Vec<PublisherId>, Error>;
+    fn revoke(&mut self, id: PublisherId) -> Result<(), Error>;
+}
+
+/// The three platforms of the Apps app, made when a page opens and dropped when it closes.
+pub trait Make {
+    type Apps: Platform;
+    type Install: Installer;
+    type Trust: Trust;
+    fn apps(&self) -> Self::Apps;
+    fn install(&self) -> Self::Install;
+    fn trust(&self) -> Self::Trust;
+}
+
+/// The real ones over the SDK.
+pub struct SdkMake<O: Os>(pub O);
+
+impl<O: Os> Make for SdkMake<O> {
+    type Apps = SdkPlatform<O>;
+    type Install = SdkSystem<O>;
+    type Trust = SdkSystem<O>;
+    fn apps(&self) -> SdkPlatform<O> {
+        SdkPlatform::connect(self.0)
+    }
+    fn install(&self) -> SdkSystem<O> {
+        SdkSystem::connect(self.0)
+    }
+    fn trust(&self) -> SdkSystem<O> {
+        SdkSystem::connect(self.0)
+    }
+}
+
+/// The system service's install and publisher calls, with the card's `/apps` for the package list.
+pub struct SdkSystem<O: Os> {
+    sys: Option<System<O>>,
+    fs: Option<Fs<O>>,
+}
+
+impl<O: Os> SdkSystem<O> {
+    pub fn connect(os: O) -> Self {
+        SdkSystem { sys: System::connect(os).ok(), fs: Fs::connect(os).ok() }
+    }
+    fn sys(&mut self) -> Result<&mut System<O>, Error> {
+        self.sys.as_mut().ok_or(Error::NODEV)
+    }
+}
+
+impl<O: Os> Installer for SdkSystem<O> {
+    fn packages(&mut self) -> Result<Vec<Line>, Error> {
+        let mut out = Vec::new();
+        let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
+        let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
+            Ok(d) => d,
+            Err(Error::NOENT) => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        while out.len() < MAX_PACKAGES {
+            let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
+            let Some(e) = fs.read_dir(dir)? else { break };
+            if e.kind != FileKind::Dir || e.truncated {
+                continue;
+            }
+            let mut p = [0u8; PATH_CAP];
+            let Ok(path) = app_path(e.name(), "app.pkg", &mut p) else { continue };
+            if fs.stat(path).is_ok() {
+                out.push(line(e.name()));
+            }
+        }
+        let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
+        Ok(out)
+    }
+    fn install(&mut self, id: &str) -> Result<(), Error> {
+        self.sys()?.pkg_install(id)
+    }
+    fn status(&mut self) -> Result<PkgStatus, Error> {
+        self.sys()?.pkg_status()
+    }
+}
+
+impl<O: Os> Trust for SdkSystem<O> {
+    fn list(&mut self) -> Result<Vec<PublisherId>, Error> {
+        let mut out = Vec::new();
+        let sys = self.sys()?;
+        for index in 0..PUBLISHERS_MAX as u8 {
+            match sys.publisher(index)? {
+                (_, Some(id)) => out.push(id),
+                (_, None) => break,
+            }
+        }
+        Ok(out)
+    }
+    fn revoke(&mut self, id: PublisherId) -> Result<(), Error> {
+        self.sys()?.publisher_revoke(id)
     }
 }

@@ -1,0 +1,310 @@
+//! The install page, the publishers page and the top page over scripted platforms: the packages listed, an install
+//! followed to its end, the trust question shown and never answered by the page, refusals in words, Revoke asked twice
+//! and its effect said, and that the pages offer no way to add a publisher.
+use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
+use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen, Root};
+use lichen_home::home::Line;
+use lichen_home::present::render_with;
+use lichen_sdk::pkginstall::{Phase, PkgStatus};
+use lichen_sdk::system::Label;
+use lichen_sdk::Error;
+use lichen_ui::Key;
+use std::cell::RefCell;
+use std::fmt::Write;
+use std::rc::Rc;
+
+const N: u16 = 720;
+const ID: PublisherId = [0xab, 0, 1, 2, 3, 4, 5, 0xff];
+
+fn line(s: &str) -> Line {
+    let mut l = Line::new();
+    l.write_str(s).unwrap();
+    l
+}
+
+fn status(phase: Phase, reason: &str) -> PkgStatus {
+    let asking = phase == Phase::Asking;
+    PkgStatus {
+        phase,
+        reason: Label::new(reason),
+        publisher: if asking { ID } else { [0; 8] },
+        title: Label::new(if asking { "Tetris" } else { "" }),
+        version: Label::new(if asking { "1.2.0" } else { "" }),
+        caps: if asking { lichen_sdk::abi::manifest::cap::NET } else { 0 },
+    }
+}
+
+#[derive(Default)]
+struct World {
+    packages: Vec<&'static str>,
+    start: Option<Error>,
+    /// What status answers, one per call, the last one repeating.
+    script: Vec<PkgStatus>,
+    calls: usize,
+    started: Vec<String>,
+    trusted: Vec<PublisherId>,
+    revoked: Vec<PublisherId>,
+    revoke_fail: Option<Error>,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Rc<RefCell<World>>);
+
+impl Installer for Fake {
+    fn packages(&mut self) -> Result<Vec<Line>, Error> {
+        Ok(self.0.borrow().packages.iter().map(|p| line(p)).collect())
+    }
+    fn install(&mut self, id: &str) -> Result<(), Error> {
+        let mut w = self.0.borrow_mut();
+        if let Some(e) = w.start {
+            return Err(e);
+        }
+        w.started.push(id.into());
+        w.calls = 0;
+        Ok(())
+    }
+    fn status(&mut self) -> Result<PkgStatus, Error> {
+        let mut w = self.0.borrow_mut();
+        let i = w.calls.min(w.script.len() - 1);
+        w.calls += 1;
+        Ok(w.script[i])
+    }
+}
+
+impl Trust for Fake {
+    fn list(&mut self) -> Result<Vec<PublisherId>, Error> {
+        Ok(self.0.borrow().trusted.clone())
+    }
+    fn revoke(&mut self, id: PublisherId) -> Result<(), Error> {
+        let mut w = self.0.borrow_mut();
+        if let Some(e) = w.revoke_fail {
+            return Err(e);
+        }
+        w.revoked.push(id);
+        w.trusted.retain(|t| *t != id);
+        Ok(())
+    }
+}
+
+impl Platform for Fake {
+    fn list(&mut self) -> Result<Vec<App>, Error> {
+        Ok(Vec::new())
+    }
+    fn remove(&mut self, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl Make for Fake {
+    type Apps = Fake;
+    type Install = Fake;
+    type Trust = Fake;
+    fn apps(&self) -> Fake {
+        self.clone()
+    }
+    fn install(&self) -> Fake {
+        self.clone()
+    }
+    fn trust(&self) -> Fake {
+        self.clone()
+    }
+}
+
+fn world(f: impl FnOnce(&mut World)) -> Fake {
+    let w = Fake::default();
+    f(&mut w.0.borrow_mut());
+    w
+}
+
+fn draw(px: &mut [u16], mut frame: impl FnMut(&mut lichen_ui::Surface) -> Frame) -> bool {
+    let mut exit = false;
+    render_with(px, N, N, |s| {
+        let f = frame(s);
+        exit = f.exit;
+        f.damage
+    });
+    exit
+}
+
+fn buf() -> Vec<u16> {
+    vec![0u16; N as usize * N as usize]
+}
+
+fn inst(s: &mut InstallScreen<Fake>, px: &mut [u16], k: Option<Key>) -> bool {
+    draw(px, |surface| s.frame(surface, k))
+}
+
+fn pubs(s: &mut PublishersScreen<Fake>, px: &mut [u16], k: Option<Key>) -> bool {
+    draw(px, |surface| s.frame(surface, k))
+}
+
+#[test]
+fn packages_on_the_card_are_listed_and_an_empty_card_says_so() {
+    let mut px = buf();
+    let mut s = InstallScreen::new(world(|w| w.packages = vec!["tetris", "ssh"]));
+    inst(&mut s, &mut px, None);
+    assert_eq!(s.packages().len(), 2);
+    let mut s = InstallScreen::new(world(|_| {}));
+    inst(&mut s, &mut px, None);
+    assert!(s.packages().is_empty());
+}
+
+#[test]
+fn an_install_is_followed_to_its_end() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Reading, ""), status(Phase::Writing, ""), status(Phase::Done, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w.clone());
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert_eq!(w.0.borrow().started, ["tetris"]);
+    assert!(s.busy());
+    s.refresh();
+    assert!(s.busy());
+    s.refresh();
+    assert!(!s.busy());
+    assert_eq!(s.notice(), "Installed tetris.");
+}
+
+#[test]
+fn the_question_is_shown_and_the_page_never_answers_it() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Asking, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w.clone());
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    let q = s.question().expect("the kernel is asking");
+    let lines = text::question(&q);
+    assert_eq!(lines[0].as_str(), "Publisher ab000102030405ff");
+    assert!(lines[1].as_str().contains("Tetris") && lines[1].as_str().contains("its own words"));
+    assert_eq!(lines[2].as_str(), "May use: network");
+    // keys while it asks start nothing and leave the page where it is (the kernel decides from its own scan)
+    for k in [Key::Enter, Key::Enter, Key::Down] {
+        assert!(!inst(&mut s, &mut px, Some(k)));
+        assert!(s.question().is_some());
+    }
+    assert_eq!(w.0.borrow().started.len(), 1, "no second install from a key at the question");
+    // Back is the kernel's decline: the page does not leave, it shows what came of it
+    w.0.borrow_mut().script = vec![status(Phase::Failed, "not_confirmed")];
+    assert!(!inst(&mut s, &mut px, Some(Key::Back)));
+    assert!(!s.busy());
+    assert_eq!(s.notice(), "Not installed: the publisher was not trusted.");
+}
+
+#[test]
+fn a_refusal_is_in_words() {
+    for (reason, word) in [
+        ("pkg_sig_bad", "The signature is not valid. The package was refused."),
+        ("pkg_downgrade", "A newer version is installed already."),
+        ("publishers_full", "Eight publishers are trusted already. Revoke one first."),
+        ("something_new", "That did not work. Try again."),
+    ] {
+        assert_eq!(text::install_failure(reason), word);
+    }
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.start = Some(Error::BUSY);
+        w.script = vec![status(Phase::Idle, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w);
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert!(!s.busy());
+    assert_eq!(s.notice(), "Another install is running. Wait for it.");
+}
+
+#[test]
+fn back_leaves_the_list_and_an_install_that_is_not_asking() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Writing, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w);
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert!(!inst(&mut s, &mut px, Some(Key::Back)), "from a running install Back returns to the list");
+    assert!(!s.busy());
+    assert!(inst(&mut s, &mut px, Some(Key::Back)), "from the list Back leaves");
+}
+
+#[test]
+fn revoke_is_asked_twice_and_says_what_it_does() {
+    let w = world(|w| w.trusted = vec![ID, [9; 8]]);
+    let mut px = buf();
+    let mut s = PublishersScreen::new(w.clone());
+    pubs(&mut s, &mut px, None);
+    assert_eq!(s.publishers().len(), 2);
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    // on the details: the button is the only widget
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    assert!(s.asking());
+    assert!(w.0.borrow().revoked.is_empty());
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    assert_eq!(w.0.borrow().revoked, [ID]);
+    assert_eq!(s.publishers(), [[9; 8]]);
+    assert_eq!(s.notice(), "Revoked. Its apps keep running.");
+    assert_eq!(
+        lichen_appmgr::publishers::EFFECT,
+        ["Its installed apps keep running.", "Its next update asks you again."]
+    );
+}
+
+#[test]
+fn any_other_key_drops_the_revoke_question_and_a_failure_keeps_the_publisher() {
+    let w = world(|w| {
+        w.trusted = vec![ID];
+        w.revoke_fail = Some(Error::IO);
+    });
+    let mut px = buf();
+    let mut s = PublishersScreen::new(w.clone());
+    pubs(&mut s, &mut px, None);
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    assert!(s.asking());
+    pubs(&mut s, &mut px, Some(Key::Down));
+    assert!(!s.asking());
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    pubs(&mut s, &mut px, Some(Key::Enter));
+    assert_eq!(s.publishers().len(), 1, "a revoke that was not saved leaves it trusted");
+    assert_eq!(s.notice(), "It could not be saved: still trusted.");
+}
+
+#[test]
+fn an_empty_publishers_page_explains_and_back_leaves() {
+    let mut px = buf();
+    let mut s = PublishersScreen::new(world(|_| {}));
+    pubs(&mut s, &mut px, None);
+    assert!(s.publishers().is_empty());
+    assert!(pubs(&mut s, &mut px, Some(Key::Back)));
+}
+
+#[test]
+fn the_top_page_opens_the_three_pages_and_back_returns() {
+    let w = world(|w| w.trusted = vec![ID]);
+    let mut px = buf();
+    let mut r = Root::new(w);
+    let mut step = |r: &mut Root<Fake>, k| draw(&mut px, |s| r.frame(s, k));
+    step(&mut r, None);
+    assert_eq!(r.page(), 0);
+    step(&mut r, Some(Key::Enter));
+    assert_eq!(r.page(), 1);
+    assert!(!step(&mut r, Some(Key::Back)));
+    assert_eq!(r.page(), 0);
+    step(&mut r, Some(Key::Down));
+    step(&mut r, Some(Key::Enter));
+    assert_eq!(r.page(), 2);
+    step(&mut r, Some(Key::Back));
+    step(&mut r, Some(Key::Down));
+    step(&mut r, Some(Key::Down));
+    step(&mut r, Some(Key::Enter));
+    assert_eq!(r.page(), 3);
+    step(&mut r, Some(Key::Back));
+    assert!(step(&mut r, Some(Key::Back)), "Back on the top page leaves the app");
+}

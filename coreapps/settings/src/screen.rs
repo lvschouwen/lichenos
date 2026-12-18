@@ -9,6 +9,8 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
+/// Where the trusted publishers are (Settings has no page for them: one place to revoke).
+pub const PUBLISHERS_NOTE: &str = "Trusted publishers: open Apps from Home.";
 pub const HINT: &str = "Up and Down: choose. Left and Right: change. Back: close.";
 
 /// A value in words, as the row shows it.
@@ -164,6 +166,8 @@ impl<S: Store> SettingsScreen<S> {
             });
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
+            // publishers are managed where apps are installed (#864)
+            ui.label(Rect::new(MARGIN, b.h - 34, b.w - 2 * MARGIN, 20), PUBLISHERS_NOTE, TextSize::Body, true);
         })
     }
 }
