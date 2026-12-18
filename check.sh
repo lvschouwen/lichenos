@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 # #770: the gate builds kernel-wifi-bench from its own dummy file; a bench network's credentials must never reach a gate image
 [ -z "${LICHEN_WIFI_FILE:-}" ] || { echo "check.sh: unset LICHEN_WIFI_FILE (the gate uses tools/tests/wifi-gate-dummy)" >&2; exit 1; }
 WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
+C6_DUMMY=$PWD/tools/tests/c6-gate-manifest # #909: a valid 64-byte C6 manifest (public dummy values) for the dev images
 export GIT_CONFIG_GLOBAL=$PWD/tools/gate/gitconfig # the commits of the suites are never signed (#865)
 # #887: one heavy build at a time on the host, after a disk and memory preflight; --dry-run only prints a plan
 . tools/heavy-lock.sh
@@ -93,13 +94,14 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
   for t in $IMAGES; do
     case $t in
       wifi-bench | sys-dev-net) ;; # below, with its file
+      # #909: the dev images build with a C6 manifest, as the bench installs paired images (it costs KCOLD; a link failure must show here)
+      sys-dev-prod) printf 'image-%s\tlinks\tLICHEN_C6_MANIFEST=%q ./build.sh esp32p4 %s --linked\n' "$t" "$C6_DUMMY" "$t" ;;
       *) printf 'image-%s\tlinks\t./build.sh esp32p4 %s --linked\n' "$t" "$t" ;;
     esac
     images+="image-$t,"
   done
-  for t in wifi-bench sys-dev-net; do
-    printf 'image-%s\tlinks\tLICHEN_WIFI_FILE=%q ./build.sh esp32p4 %s --linked\n' "$t" "$WIFI_DUMMY" "$t"
-  done
+  printf 'image-wifi-bench\tlinks\tLICHEN_WIFI_FILE=%q ./build.sh esp32p4 wifi-bench --linked\n' "$WIFI_DUMMY"
+  printf 'image-sys-dev-net\tlinks\tLICHEN_WIFI_FILE=%q LICHEN_C6_MANIFEST=%q ./build.sh esp32p4 sys-dev-net --linked\n' "$WIFI_DUMMY" "$C6_DUMMY"
   printf 'image-qemu\t-\t./build.sh qemu-virt\n'
   printf 'probe-perf\t-\t./probe-perf/check.sh\n'
   printf 'sdk\t-\t./sdk/check.sh\n'
