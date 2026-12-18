@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use crate::apppkg::TrustStore;
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
@@ -51,6 +52,7 @@ struct TestHost<'a> {
     wifi: Option<WifiModel>,
     up: Option<lichen_abi::svc::updater::Phase>,
     up_paths: Vec<String>,
+    job: crate::instjob::InstallJob,
 }
 
 /// A station that keeps what it is told, for the Wi-Fi ops.
@@ -114,6 +116,18 @@ impl<'a> Host for TestHost<'a> {
         self.up = Some(lichen_abi::svc::updater::Phase::Manifest);
         self.up_paths = vec![i.manifest.into(), i.image.into(), i.c6.into()];
         Ok(())
+    }
+    fn pkg_install(&mut self, id: &str) -> Result<(), isize> {
+        self.job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })
+    }
+    fn pkg_status<'v>(&self, val: &'v mut [u8; VALUE_MAX]) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
+        Some(self.job.status(val))
+    }
+    fn publishers(&self) -> Option<TrustStore> {
+        Some(*self.job.store())
+    }
+    fn set_publishers(&mut self, store: TrustStore) {
+        self.job.restore(store);
     }
     fn updater_abort(&mut self) -> Result<(), isize> {
         self.up.take().map(|_| ()).ok_or(err::ENOENT)
@@ -211,6 +225,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         wifi: None,
         up: None,
         up_paths: Vec::new(),
+        job: crate::instjob::InstallJob::new(),
     })
 }
 
@@ -334,6 +349,7 @@ fn store_errors_map_to_errnos() {
         wifi: None,
         up: None,
         up_paths: Vec::new(),
+        job: crate::instjob::InstallJob::new(),
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -679,4 +695,107 @@ fn the_sync_outcome_is_reported_by_a_time_set_holder_and_read_by_anyone_with_its
     // a later plain read by the reporter does not overwrite the report
     call(&mut s, owner, read, |r| assert!(matches!(r, Reply::TimeSync(i) if i.outcome == SyncOutcome::Failed)))
         .unwrap();
+}
+
+/// An open install question and a trusted publisher: every op from every kind of caller leaves both as they were,
+/// except a revoke (which needs SETTINGS_WRITE and only ever removes), so no call path trusts anyone (#864).
+#[test]
+fn no_system_op_confirms_or_adds_a_publisher() {
+    use crate::apppkg::{publisher_id, PkgManifest, MANIFEST_MAX};
+    use crate::sigdomain::{self, Domain, PublisherKey, MSG_MAX as SIG_MAX};
+    use lichen_abi::svc::pkginstall::Phase as P;
+    use sha2::{Digest, Sha256};
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([5; 32]));
+    let key = PublisherKey(*kp.pk);
+    let elf = include_bytes!("../elf/hello-place8.elf");
+    let m = PkgManifest {
+        publisher: publisher_id(&key),
+        key,
+        min_abi: 2,
+        elf_len: elf.len() as u32,
+        elf_sha256: Sha256::digest(elf).into(),
+        name: "hello",
+        version: "1.0.0",
+        title: "Hello",
+        icon: &[],
+    };
+    let mut b = [0u8; MANIFEST_MAX];
+    let n = m.encode(&mut b).unwrap();
+    let mut pkg = b[..n].to_vec();
+    let mut tb = [0u8; SIG_MAX];
+    pkg.extend(*kp.sk.sign(sigdomain::tagged(Domain::App, &b[..n], &mut tb).unwrap(), None));
+    pkg.extend(elf);
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let updater = effective_caps(cap::UPDATE, Origin::System);
+    call(&mut s, updater, Request::PkgInstall { id: "hello" }, |r| assert_eq!(r, Reply::PkgAccepted)).unwrap();
+    assert_eq!(s.host().job.arrived(Some(&pkg), None, 2, 0), crate::instjob::Step::Wait);
+    call(&mut s, SD, Request::PkgStatus, |r| match r {
+        Reply::PkgStatus(st) => assert_eq!((st.phase, st.title, st.version), (P::Asking, "Hello", "1.0.0")),
+        _ => panic!(),
+    })
+    .unwrap();
+    let requests = [
+        Request::PkgInstall { id: "hello" },
+        Request::PkgStatus,
+        Request::Publishers { index: 0 },
+        Request::PublisherRevoke { id: publisher_id(&key) },
+        Request::UpdaterAbort,
+        Request::SettingSet { key: "kernel.pub.0", value: &[1; 32] },
+        Request::SettingSet { key: "kernel.pub.1", value: &[1; 32] },
+    ];
+    for caps in [0, SD, CORE, updater, effective_caps(cap::ALL, Origin::System)] {
+        for r in requests {
+            let _ = call(&mut s, caps, r, |_| {});
+            assert_eq!(s.host().job.store().count(), 0, "{r:?} with {caps:#x}");
+            assert_eq!(s.host().job.phase(), crate::instjob::Phase::Asking, "{r:?} with {caps:#x}");
+        }
+    }
+    // the settings log's own key space has no publisher store reachable by name
+    assert_eq!(get(&mut s, CORE, "kernel.pub.0"), Err(err::ENOENT));
+    assert_eq!(set(&mut s, effective_caps(cap::ALL, Origin::System), "kernel.pub.0", &[7; 32]), Err(err::EROFS));
+}
+
+#[test]
+fn revoke_needs_settings_write_reports_a_failed_save_and_lists_ids_only() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let key = crate::sigdomain::PublisherKey([9; 32]);
+    let id = crate::apppkg::publisher_id(&key);
+    let mut st = TrustStore::new();
+    st.add(key).unwrap();
+    s.save_publishers(&st).unwrap();
+    s.host().job.restore(st);
+    call(&mut s, SD, Request::Publishers { index: 0 }, |r| {
+        assert_eq!(r, Reply::Publisher(lichen_abi::svc::pkginstall::Publisher { count: 1, id: Some(id) }))
+    })
+    .unwrap();
+    assert_eq!(call(&mut s, SD, Request::PublisherRevoke { id }, |_| {}), Err(err::EPERM));
+    s.host().nor.fail_in = Some(1);
+    assert_eq!(call(&mut s, CORE, Request::PublisherRevoke { id }, |_| {}), Err(err::EIO));
+    assert_eq!(s.host().job.store().count(), 1, "a failed save leaves the publisher trusted");
+    call(&mut s, CORE, Request::PublisherRevoke { id }, |r| assert_eq!(r, Reply::PublisherRevoked)).unwrap();
+    assert_eq!(call(&mut s, CORE, Request::PublisherRevoke { id }, |_| {}), Err(err::ENOENT));
+    assert_eq!(s.host().job.store().count(), 0);
+}
+
+#[test]
+fn saved_publishers_come_back_after_a_reboot_and_a_revoke_is_saved_too() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let keys = [crate::sigdomain::PublisherKey([1; 32]), crate::sigdomain::PublisherKey([2; 32])];
+    let mut st = TrustStore::new();
+    for k in keys {
+        st.add(k).unwrap();
+    }
+    {
+        let mut s = svc(&mut ram);
+        s.save_publishers(&st).unwrap();
+        s.host().job.restore(st);
+        let id = crate::apppkg::publisher_id(&keys[0]);
+        call(&mut s, CORE, Request::PublisherRevoke { id }, |r| assert_eq!(r, Reply::PublisherRevoked)).unwrap();
+    }
+    // a new boot over the same flash
+    let mut s = svc(&mut ram);
+    let back = s.load_publishers();
+    assert_eq!(back.keys().copied().collect::<Vec<_>>(), [keys[1]]);
 }

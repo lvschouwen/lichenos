@@ -117,13 +117,45 @@ pub trait Host {
     fn updater_abort(&mut self) -> Result<(), Errno> {
         Err(err::ENOTSUP)
     }
+    /// Start installing app `id`'s package from the card (PKG_INSTALL): EBUSY while one runs, ENOTSUP without the
+    /// card. There is no host method that confirms a publisher: the kernel takes that from its own key scan.
+    fn pkg_install(&mut self, _id: &str) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
+    /// The install's state, and the question while it asks (PKG_STATUS).
+    fn pkg_status<'v>(&self, _val: &'v mut [u8; VALUE_MAX]) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
+        None
+    }
+    /// The trusted publishers (the kernel's install job owns them); None without the install path.
+    fn publishers(&self) -> Option<crate::apppkg::TrustStore> {
+        None
+    }
+    /// Take `store` as the trusted publishers once `SystemSvc` has saved it (PUBLISHER_REVOKE).
+    fn set_publishers(&mut self, _store: crate::apppkg::TrustStore) {}
     /// `key` now holds `value` in the store (empty: deleted), so its consumer can apply it at once (#825).
     fn setting_changed(&mut self, _key: &str, _value: &[u8]) {}
 }
 
 /// The keys no caller may write.
 pub fn read_only(key: &str) -> bool {
-    key.starts_with("radio.")
+    key.starts_with("radio.") || kernel_key(key)
+}
+
+/// The kernel's own keys (the trusted publishers, #864): no caller reads or writes them through SETTING_GET/SET, whatever
+/// it holds. `SystemSvc::save_publishers` and `stored` are the only ways in.
+pub fn kernel_key(key: &str) -> bool {
+    key.starts_with("kernel.")
+}
+
+/// The settings key of publisher slot `i` (`i` < 8): one 32-byte key per entry (an entry holds at most `VALUE_MAX`).
+const fn publisher_key(i: usize) -> [u8; 12] {
+    let mut b = *b"kernel.pub.0";
+    b[11] = b'0' + (i % 10) as u8;
+    b
+}
+
+fn key_str(b: &[u8; 12]) -> &str {
+    core::str::from_utf8(b).unwrap_or("")
 }
 
 fn store_errno(e: settings::Error) -> Errno {
@@ -213,6 +245,40 @@ impl<H: Host> SystemSvc<H> {
         Ok(())
     }
 
+    /// Save the trusted publishers: slot `i` holds the `i`th key, the rest are deleted. Err when the log refused.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    pub fn save_publishers(&mut self, st: &crate::apppkg::TrustStore) -> Result<(), Errno> {
+        let mut keys = st.keys();
+        for i in 0..crate::apppkg::MAX_PUBLISHERS {
+            let k = keys.next();
+            let name = publisher_key(i);
+            self.store()?;
+            let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
+            let r = s.set(h.flash(), key_str(&name), k.map_or(&[][..], |k| &k.0[..]));
+            if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
+                self.store = None;
+            }
+            r.map_err(store_errno)?;
+        }
+        Ok(())
+    }
+
+    /// The saved trusted publishers at boot; an unreadable or invalid entry is no publisher.
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    pub fn load_publishers(&mut self) -> crate::apppkg::TrustStore {
+        let mut st = crate::apppkg::TrustStore::new();
+        for i in 0..crate::apppkg::MAX_PUBLISHERS {
+            let mut v = [0u8; VALUE_MAX];
+            let name = publisher_key(i);
+            if let Some(32) = self.stored(key_str(&name), &mut v) {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&v[..32]);
+                let _ = st.add(crate::sigdomain::PublisherKey(k));
+            }
+        }
+        st
+    }
+
     /// A stored value for the kernel's own use at boot (no caller, no caps): None when unset or unreadable.
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     pub fn stored(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Option<usize> {
@@ -248,6 +314,9 @@ impl<H: Host> SystemSvc<H> {
             Request::Health => Reply::Health(self.host.health()),
             Request::C6Status => Reply::C6(self.host.c6()),
             Request::SettingGet { key } => {
+                if kernel_key(key) {
+                    return Err(err::ENOENT);
+                }
                 let n = self.setting_get(key, val)?;
                 Reply::Setting { value: &val[..n] }
             }
@@ -332,6 +401,26 @@ impl<H: Host> SystemSvc<H> {
             Request::UpdaterAbort => {
                 self.host.updater_abort()?;
                 Reply::UpdaterAborted
+            }
+            Request::PkgInstall { id } => {
+                self.host.pkg_install(id)?;
+                Reply::PkgAccepted
+            }
+            Request::PkgStatus => Reply::PkgStatus(self.host.pkg_status(val).ok_or(err::ENOTSUP)?),
+            Request::Publishers { index } => {
+                let st = self.host.publishers().ok_or(err::ENOTSUP)?;
+                let id = st.keys().nth(usize::from(index)).map(crate::apppkg::publisher_id);
+                Reply::Publisher(lichen_abi::svc::pkginstall::Publisher { count: st.count() as u8, id })
+            }
+            Request::PublisherRevoke { id } => {
+                let mut st = self.host.publishers().ok_or(err::ENOTSUP)?;
+                if !st.remove(&id) {
+                    return Err(err::ENOENT);
+                }
+                // saved first: a failed save leaves the publisher trusted, as the next boot would find it
+                self.save_publishers(&st).map_err(|_| err::EIO)?;
+                self.host.set_publishers(st);
+                Reply::PublisherRevoked
             }
         })
     }
