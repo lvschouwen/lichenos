@@ -500,7 +500,9 @@ pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
 }
 
 /// A publisher id as 16 hex digits.
+// kreplyln! prints nothing in an image without the console's reply path, so it is not always built
 #[cfg(feature = "sys-dev")]
+#[allow(dead_code)]
 struct HexId([u8; 8]);
 
 #[cfg(feature = "sys-dev")]
