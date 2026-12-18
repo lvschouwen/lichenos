@@ -190,6 +190,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*12lichen_kcore6apppkg*",
             // #864: the install plan and the launch gate over the app record (abi `apprec`), cold code only
             ".text.*12lichen_kcore10appinstall*",
+            // #864: the install job and the trust gate around it, reached from the cold install glue only
+            ".text.*12lichen_kcore7instjob*",
+            ".text.*12lichen_kcore8pubtrust*",
             ".text.*10lichen_abi6apprec*",
             ".text.*15ed25519_compact[1-9]*",
             ".rodata.*15ed25519_compact[1-9]*",
