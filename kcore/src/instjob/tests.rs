@@ -216,3 +216,22 @@ fn a_question_never_outlives_the_app_that_asked_it() {
     assert_eq!(j.asker_ended(), Step::Wait);
     assert_eq!(j.phase(), Phase::Writing);
 }
+
+/// The writes start from what the package was judged to be: the two records and where the ELF is, decided once with the
+/// package, so the deep signature check is not on the stack again when the writes begin.
+#[test]
+fn the_judged_package_leaves_what_the_writes_need() {
+    use lichen_abi::apprec::Phase as RecPhase;
+    let kp = pair(8);
+    let p = pkg(&kp, "hello", 2);
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    let mut prep = Prepared::empty();
+    assert_eq!(j.arrived_with(Some(&p), None, 2, 0, &mut prep), Step::Wait);
+    let first = AppRecord::decode(&prep.first[..usize::from(prep.na)]).unwrap();
+    let second = AppRecord::decode(&prep.second[..usize::from(prep.nb)]).unwrap();
+    assert_eq!((first.phase, second.phase), (RecPhase::Installing, RecPhase::Installed));
+    assert_eq!(first.publisher, prep.publisher);
+    assert_eq!(prep.span.elf_offset + prep.span.elf_len, p.len());
+    assert_eq!(prep.sha, first.elf_sha256);
+}

@@ -19,7 +19,7 @@ use lichen_kcore::appinstall::{self, Flow, Next, Put};
 use lichen_kcore::apppkg::TrustStore;
 use lichen_kcore::fscmd;
 use lichen_kcore::input::{KeyEvent, Origin as Src};
-use lichen_kcore::instjob::{InstallJob, Phase, Step};
+use lichen_kcore::instjob::{InstallJob, Phase, Prepared, Step};
 use lichen_kcore::pubtrust::{Key, Origin};
 
 /// Where the install is between its jobs (the zero value is idle, so the statics stay in .bss).
@@ -72,8 +72,9 @@ static RUN: Global<Run> = Global::new(Run {
 #[cfg(feature = "sys-dev")]
 static DEV: Global<TrustStore> = Global::new(TrustStore::new());
 
-/// The install's two encoded records (`start_write`).
-static RECS: Global<[[u8; MAX_LEN]; 2]> = Global::new([[0; MAX_LEN]; 2]);
+/// What the install writes, decided with the package (`InstallJob::arrived_with`), in the bss: a stack copy would sit
+/// under the signature check, the deepest call in the kernel.
+static PREP: Global<Prepared> = Global::new(Prepared::empty());
 
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
@@ -228,7 +229,9 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);
     let Ok(old) = old_record(run) else { return fail(job, run, "pkg_rec_bad") };
     let pkg = held.and_then(|n| staging().get(..n));
-    let step = job.arrived(pkg, old.as_ref(), lichen_abi::ABI_VERSION, now_ms());
+    // SAFETY: core 0's serve pass only, as every user of these statics.
+    let prep = unsafe { PREP.get() };
+    let step = job.arrived_with(pkg, old.as_ref(), lichen_abi::ABI_VERSION, now_ms(), prep);
     after(job, run, step);
 }
 
@@ -268,26 +271,22 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     let n = job.id().len();
     own[..n].copy_from_slice(job.id().as_bytes());
     let id = core::str::from_utf8(&own[..n]).map_err(|_| "app_name")?;
-    // the two records live in a static: on the stack they were 1 KB of a path that ends in the signature check, the
-    // deepest call in the kernel (tools/stack_depth.py)
-    // SAFETY: core 0's serve pass only, as every user of these statics; this call alone holds the reference.
-    let [first, second] = unsafe { RECS.get() };
-    let (span, na, nb, publisher, sha, grants_secrets) = {
-        let staged = staging().get(..len).ok_or("staging_lost")?;
-        let old = old_record(run).map_err(|_| "pkg_rec_bad")?;
-        let plan =
-            appinstall::plan(staged, id, job.store(), lichen_abi::ABI_VERSION, old.as_ref()).map_err(|e| e.name())?;
-        let (na, nb) = plan.encode(first, second).ok_or("pkg_format")?;
-        let r = &plan.installing;
-        (plan.span, na, nb, r.publisher, r.elf_sha256, r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0)
-    };
-    (run.publisher, run.sha, run.secrets) = (publisher, sha, grants_secrets);
+    // SAFETY: core 0's serve pass only, as every user of these statics.
+    let prep = unsafe { PREP.get() };
+    // the bytes held are the bytes judged: a question's answer checked them (`InstallJob::input`), a trusted publisher's
+    // package came straight from `arrived_with`
+    if staging().get(..len).is_none() || prep.span.elf_offset + prep.span.elf_len > len {
+        return Err("staging_lost");
+    }
+    (run.publisher, run.sha, run.secrets) = (prep.publisher, prep.sha, prep.secrets);
+    let span = prep.span;
     let elf = &staging()[span.elf_offset..span.elf_offset + span.elf_len];
     if super::svc::load_card(elf, id).is_err() {
         return Err("image");
     }
     q.release();
-    let (flow, put) = Flow::begin(&span, &first[..na], &second[..nb], &mut staging()[..STAGE_LEN]).ok_or("pkg_size")?;
+    let (first, second) = (&prep.first[..usize::from(prep.na)], &prep.second[..usize::from(prep.nb)]);
+    let (flow, put) = Flow::begin(&span, first, second, &mut staging()[..STAGE_LEN]).ok_or("pkg_size")?;
     (run.flow, run.last, run.stage) = (flow, put.part, Stage::Writing);
     start_put(id, put)
 }

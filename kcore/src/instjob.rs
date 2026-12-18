@@ -10,7 +10,7 @@ use crate::appinstall::{self, PlanError};
 use crate::apppkg::{self, Signed, ID_LEN, TITLE_MAX};
 use crate::pubtrust::{Judge, Key, Origin, Outcome, TrustGate};
 use crate::sha::sha256_parts;
-use lichen_abi::apprec::AppRecord;
+use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
 use lichen_abi::svc::proc::NAME_MAX;
 
@@ -63,6 +63,36 @@ pub enum Step {
 pub enum Revoke {
     NotTrusted,
     SaveFailed,
+}
+
+/// What the install writes, decided once with the package (`arrived_with`): the ELF's place in it, the two records,
+/// the signer, the ELF's hash and whether it keeps secrets. The writes start from this and never judge the package again:
+/// the signature check is the deepest call in the kernel and sits on the stack of whatever calls it.
+#[derive(Clone, Copy)]
+pub struct Prepared {
+    pub span: apppkg::Install,
+    pub first: [u8; MAX_LEN],
+    pub na: u8,
+    pub second: [u8; MAX_LEN],
+    pub nb: u8,
+    pub publisher: [u8; ID_LEN],
+    pub sha: [u8; 32],
+    pub secrets: bool,
+}
+
+impl Prepared {
+    pub const fn empty() -> Self {
+        Prepared {
+            span: apppkg::Install { elf_offset: 0, elf_len: 0, publisher: [0; ID_LEN] },
+            first: [0; MAX_LEN],
+            na: 0,
+            second: [0; MAX_LEN],
+            nb: 0,
+            publisher: [0; ID_LEN],
+            sha: [0; 32],
+            secrets: false,
+        }
+    }
 }
 
 pub struct InstallJob {
@@ -202,7 +232,19 @@ impl InstallJob {
     }
 
     /// The card read ended: `staged` is the package (None: the read failed).
+    #[cfg(test)]
     pub fn arrived(&mut self, staged: Option<&[u8]>, old: Option<&AppRecord<'_>>, abi: u32, now_ms: u64) -> Step {
+        self.arrived_with(staged, old, abi, now_ms, &mut Prepared::empty())
+    }
+
+    pub fn arrived_with(
+        &mut self,
+        staged: Option<&[u8]>,
+        old: Option<&AppRecord<'_>>,
+        abi: u32,
+        now_ms: u64,
+        prep: &mut Prepared,
+    ) -> Step {
         if self.phase != Phase::Reading {
             return Step::Wait;
         }
@@ -218,6 +260,11 @@ impl InstallJob {
             Ok(p) => p,
             Err(e) => return self.fail(plan_reason(e)),
         };
+        let Some((na, nb)) = plan.encode(&mut prep.first, &mut prep.second) else { return self.fail("pkg_format") };
+        let r = &plan.installing;
+        prep.span = plan.span;
+        (prep.na, prep.nb, prep.publisher, prep.sha) = (na as u8, nb as u8, r.publisher, r.elf_sha256);
+        prep.secrets = r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
         let ask = ask_of(&signed, plan.installing.grants.caps);
         match self.gate.judge(&signed, now_ms) {
             Judge::Trusted => {
