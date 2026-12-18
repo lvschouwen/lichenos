@@ -160,7 +160,7 @@ impl Policy for SystemOnly {
 
 /// What a system process may do over the wire (#838): the role its manifest was granted (the kernel attests both the
 /// origin and the caps), never more than it needs.
-/// - The updater (`UPDATE`, the installed-apps page): reads `/apps`, and changes only what removing an app takes
+/// - An `UPDATE` holder that has the fs service (the Apps core app, the installed-apps page): reads `/apps`, and changes only what removing an app takes
 ///   (`removal_allows`): the record (tombstone) and its temporary file, and the image or package. It cannot create an
 ///   image or package, nor remove a record or a directory.
 /// - The launcher (`SHELL` or `SPAWN`: Home): reads `/apps`.

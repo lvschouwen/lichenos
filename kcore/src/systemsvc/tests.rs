@@ -120,7 +120,11 @@ impl<'a> Host for TestHost<'a> {
     fn pkg_install(&mut self, _pid: u32, id: &str) -> Result<(), isize> {
         self.job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })
     }
-    fn pkg_status<'v>(&self, val: &'v mut [u8; VALUE_MAX]) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
+    fn pkg_status<'v>(
+        &mut self,
+        _pid: u32,
+        val: &'v mut [u8; VALUE_MAX],
+    ) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
         Some(self.job.status(val))
     }
     fn publishers(&self) -> Option<TrustStore> {

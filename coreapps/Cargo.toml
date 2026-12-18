@@ -1,7 +1,7 @@
 # Lichen core apps (#635): SDK app crates, a workspace of their own like sdk/examples (Home first).
 [workspace]
 resolver = "2"
-members = ["home", "home-app", "status", "status-app", "settings", "settings-app", "updater", "updater-app", "appmgr"]
+members = ["home", "home-app", "status", "status-app", "settings", "settings-app", "updater", "updater-app", "appmgr", "apps-app"]
 
 [workspace.package]
 edition = "2021"
@@ -14,9 +14,9 @@ panic = "abort"
 lto = true
 codegen-units = 1
 
-# The Updater hosts the installed apps page (#863, #864) in a 64 KiB text place: its event loop, the page and the ABI
-# codecs are built for size (measured 2026-12-12: without this the image is 68076 B, with it 63404 B).
-[profile.release.package.lichen-updater-app]
+# The Apps app hosts the install, installed apps and publishers pages (#863, #864) in a 64 KiB text place: its event
+# loop, the pages and the ABI codecs are built for size.
+[profile.release.package.lichen-apps-app]
 opt-level = "z"
 [profile.release.package.lichen-appmgr]
 opt-level = "z"
@@ -25,3 +25,9 @@ opt-level = "z"
 
 [profile.dev]
 panic = "abort"
+# Size, not speed, for the drawing libraries: Apps (#864) shares the Updater's 64 KiB place and without this it does not fit
+# (measured 2026-12-18: 67.5 KB with opt-level s, 65.35 KB with z). Their frames are event-driven and small.
+[profile.release.package.lichen-ui]
+opt-level = "z"
+[profile.release.package.lichen-gfx]
+opt-level = "z"

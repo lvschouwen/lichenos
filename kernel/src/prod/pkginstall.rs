@@ -93,10 +93,13 @@ pub(super) fn set_publishers(store: TrustStore) {
 /// PKG_STATUS.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn status<'v>(
+    pid: u32,
     val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
 ) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
     // SAFETY: as `publishers`.
-    unsafe { JOB.get() }.status(val)
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    // only the process that asked reads the question for the owner; its read is what arms the key scan
+    job.status_for(pid == run.pid && run.stage == Stage::Asking, val)
 }
 
 fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
@@ -282,6 +285,23 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
         }
     }
     true
+}
+
+/// Process `index` ended (any end, core 0). An install its process asked for ends with it unless it is past the question
+/// already (writing): a question never outlives the app that showed it, so it can never be answered, shown or carried
+/// over to whatever runs at that place next (the Updater shares it with Apps, #864). A read in flight ends the install
+/// when it returns (`read_done`): the staging memory is held until then.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn process_ended(index: usize) {
+    // SAFETY: as `begin`.
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    let asker = usize::from(lichen_abi::kobj::pid_place(run.pid)).checked_sub(crate::sched::MAX_PROCS);
+    if asker != Some(index) {
+        return;
+    }
+    // the job decides (`InstallJob::asker_ended`, host-tested): a question ends here, a read in flight ends at its return
+    let step = job.asker_ended();
+    after(job, run, step);
 }
 
 /// The serve pass: silence ends a question.

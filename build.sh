@@ -176,7 +176,7 @@ CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
 # The system images more than one profile embeds: one definition each, for the profiles and for `links` alike, so what
 # `--linked` takes is always what the profile would have linked itself.
 SHARED_SYS="gfx-svc fs-svc rng-svc net-svc echo-svc rogue-svc
-  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app"
+  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app"
 shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
   local n
   for n in "$@"; do
@@ -192,6 +192,7 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       lichen-settings-app) PLACECMD=coreplace slink lichen-settings-app 1 settings ;; # #822: Settings (core app place 1, procman::CORE_APPS order)
       lichen-status-app) PLACECMD=coreplace slink lichen-status-app 2 status ;; # #822: Status (core app place 2)
       lichen-updater-app) PLACECMD=coreplace slink lichen-updater-app 3 updater ;; # #640: Updater (core app place 3)
+      lichen-apps-app) PLACECMD=coreplace slink lichen-apps-app 3 apps ;; # #864: Apps shares the Updater's core app place 3; the launcher runs one of them
       *) echo "no shared system image $n" >&2; exit 1 ;;
     esac
   done
@@ -313,7 +314,7 @@ else
   # the empty table. The health gate guards it (check.sh, #791). KCOLD (#793) may bring it back under the bound.
   prod_image() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager (also in sys-dev-prod and wifi-bench)
@@ -338,7 +339,7 @@ else
   # (key injection, setting, power, the #734 C6 install) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
   sys_dev_prod() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)

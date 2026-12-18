@@ -112,11 +112,13 @@ pub struct Launcher<'a> {
     /// The card app's id (its record's `name` is empty).
     sd_name: [u8; NAME_MAX],
     sd_len: u8,
+    /// The table slot started last: which of the apps that share a place the place's records mean when none is active.
+    last: u8,
 }
 
 impl<'a> Launcher<'a> {
     pub const fn empty() -> Self {
-        Launcher { recs: [None; SLOTS], sd_name: [0; NAME_MAX], sd_len: 0 }
+        Launcher { recs: [None; SLOTS], sd_name: [0; NAME_MAX], sd_len: 0, last: 0 }
     }
 
     /// The launch-only core apps of `table`: its n-th core app is process n (`svcsup`), the first `RESIDENT` are not here.
@@ -146,13 +148,19 @@ impl<'a> Launcher<'a> {
         l
     }
 
-    /// The slot of process `index`: a card app has the index of its place.
+    /// The slot of process `index`: a card app has the index of its place. Table apps that share a place (the Updater and
+    /// Apps, `procman::core_place`) are told apart by who is active there, else by who ran last: a process is never
+    /// named by its place alone.
     fn slot(&self, index: usize) -> Option<usize> {
         if self.recs[SD].is_some_and(|r| r.place as usize == index) {
             return Some(SD);
         }
-        let s = index.checked_sub(RESIDENT).filter(|&s| s < SD)?;
-        self.recs[s].is_some().then_some(s)
+        let at = |s: &usize| self.recs[*s].is_some_and(|r| r.place as usize == index);
+        let mut here = (0..SD).filter(at);
+        let first = here.next()?;
+        let active = |s: &usize| self.recs[*s].is_some_and(|r| matches!(r.st, St::Want | St::Sent | St::Running(_)));
+        let last = usize::from(self.last);
+        Some(core::iter::once(first).chain(here).find(active).unwrap_or(if at(&last) { last } else { first }))
     }
 
     pub(crate) fn at(&mut self, index: usize) -> Option<&mut Rec<'a>> {
@@ -161,11 +169,8 @@ impl<'a> Launcher<'a> {
     }
 
     fn index_of(slot: usize, r: &Rec<'a>) -> usize {
-        if slot == SD {
-            r.place as usize
-        } else {
-            RESIDENT + slot
-        }
+        let _ = slot;
+        r.place as usize
     }
 
     fn sd_name(&self) -> &str {
@@ -216,8 +221,17 @@ impl<'a> Launcher<'a> {
             orphan: false,
         };
         let idle = |r: &Rec| matches!(r.st, St::Idle | St::Gone(..));
-        if let Some(r) = self.recs[..SD].iter_mut().flatten().find(|r| r.name == name) {
-            if !idle(r) {
+        let shared = |r: &Rec| matches!(r.st, St::Want | St::Sent | St::Running(_));
+        if let Some(p) = self.recs[..SD].iter().position(|r| r.is_some_and(|r| r.name == name)) {
+            // one process holds a place at a time: the app that shares it must have ended (its place is then reaped
+            // before this one starts: `deferred`)
+            let place = self.recs[p].map_or(0, |r| r.place);
+            let other_busy = self.recs[..SD]
+                .iter()
+                .enumerate()
+                .any(|(i, r)| i != p && r.is_some_and(|r| r.place == place && shared(&r)));
+            let r = self.recs[p].as_mut().ok_or(err::ENOENT)?;
+            if !idle(r) || other_busy {
                 return Err(err::EBUSY);
             }
             *r = fresh(r.entry, r.place, r.name);
@@ -280,9 +294,10 @@ impl<'a> Launcher<'a> {
         let i = self.recs[..SD]
             .iter()
             .position(|r| r.is_some_and(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t))))?;
+        self.last = i as u8;
         let r = self.recs[i].as_mut()?;
         r.st = St::Sent;
-        Some(Launch { index: RESIDENT + i, entry: r.entry as usize, place: r.place as usize, name: r.name })
+        Some(Launch { index: r.place as usize, entry: r.entry as usize, place: r.place as usize, name: r.name })
     }
 
     /// The kernel could not start `index` yet at `now` (its place is not reaped, a heap block waits for the scrub): again

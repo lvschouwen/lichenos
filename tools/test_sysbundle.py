@@ -114,11 +114,11 @@ class Tables(unittest.TestCase):
         d = spec_dir([("a", elf(0, core=True), dict(window="app"))])  # a service in the app window
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
-        d = spec_dir([("a", elf(0, core=True), dict(role="coreapp", restart="never", window="app", place=sb.CORE_PLACES))])
+        d = spec_dir([("a", elf(0, core=True), dict(role="coreapp", restart="never", window="app", place=4))])  # past the places
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
 
-    def test_core_apps_take_their_ordinal_place_and_no_more_than_four(self):
+    def test_core_apps_take_their_table_place_and_no_more_than_five(self):
         # kcore SysTable::parse (#814): the n-th core app is linked for app place n
         def core(place):
             return ("c%d" % place, elf(place, core=True), dict(role="coreapp", restart="never", window="app", place=place))
@@ -136,7 +136,8 @@ class Tables(unittest.TestCase):
             load([core(1)])  # the first core app is not at place 1
         with self.assertRaises(sb.PackError):
             load([core(1), core(0)])  # table order is the ordinal
-        spec = [core(p) for p in range(sb.CORE_PLACES)] + [core(0)]
+        load([core(p) for p in sb.CORE_PLACE_LIST])  # the fifth core app (Apps) shares the Updater's place 3
+        spec = [core(p) for p in sb.CORE_PLACE_LIST] + [core(0)]
         with self.assertRaises(sb.PackError):
             load(spec)
 
@@ -213,11 +214,13 @@ class ProdBundle(unittest.TestCase):
                 # #770: sockets and DNS over the C6's Ethernet channel, system place 7 (128 KiB text) and a heap block
                 dict(elf="sys-net-svc.elf", role="service", service=11, window="system", place=7, restart="backoff"),
                 dict(elf="sys-lichen-home-app.elf", role="coreapp", window="app", place=0, restart="never"),
-                # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, status 2, updater 3)
+                # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, status 2, updater 3, apps 3)
                 dict(elf="sys-lichen-settings-app.elf", role="coreapp", window="app", place=1, restart="never"),
                 dict(elf="sys-lichen-status-app.elf", role="coreapp", window="app", place=2, restart="never"),
                 # #640: the Updater, launch-only like the others (core app place 3)
                 dict(elf="sys-lichen-updater-app.elf", role="coreapp", window="app", place=3, restart="never"),
+                # #864: Apps (install, installed apps, publishers) shares place 3; one of the two runs at a time
+                dict(elf="sys-lichen-apps-app.elf", role="coreapp", window="app", place=3, restart="never"),
             ],
         )
 
@@ -232,7 +235,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name), core=e["window"] == "app"))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
@@ -241,7 +244,7 @@ class ProdBundle(unittest.TestCase):
 
     def test_the_generator_accepts_the_prod_spec_and_the_table_has_the_service_then_the_core_app(self):
         t, _ = self.table()
-        self.assertEqual(sb.table_roles(t), [1, 1, 1, 1, 0, 0, 0, 0])
+        self.assertEqual(sb.table_roles(t), [1, 1, 1, 1, 0, 0, 0, 0, 0])
         self.assertEqual(t[12:16], b"gfx-")
         self.assertEqual(t[96:100], b"fs-s")
         self.assertEqual(t[180:184], b"rng-")
@@ -437,8 +440,8 @@ class Windows(unittest.TestCase):
         stride = self.rust("kcore/src/palloc.rs", r"pub const LINK_STRIDE: usize = (0x[0-9A-Fa-f_]+);")[0]
         region = self.rust("kcore/src/palloc.rs", r"pub const LINK_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
         self.assertEqual((stride, region), (sb.LINK_STRIDE, sb.LINK_REGION))
-        n = len(re.findall(r'\("[a-z]+", \d\)', re.search(r"CORE_APPS: \[[^=]*= (\[.*?\]);", (self.root / "kcore/src/procman.rs").read_text()).group(1)))
-        self.assertEqual(n, sb.CORE_PLACES)
+        rows = re.search(r"CORE_APPS: \[[^=]*=\s*(\[.*?\]);", (self.root / "kcore/src/procman.rs").read_text(), re.S).group(1)
+        self.assertEqual(tuple(int(p) for p in re.findall(r'\("[a-z]+", (\d)\)', rows)), sb.CORE_PLACE_LIST)
 
     def test_the_python_table_is_the_rust_table(self):
         import re

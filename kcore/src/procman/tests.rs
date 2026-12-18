@@ -8,7 +8,7 @@ use std::string::String;
 use std::vec::Vec;
 
 const N: usize = 16;
-const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
+const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps"];
 
 /// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-15 (0-3 core apps, 4-7 services).
 #[test]
@@ -122,7 +122,8 @@ fn sd_apps_may_fill_every_sd_place() {
     let mut p = Procs::<N>::new();
     let sd_places: Vec<usize> = (0..N).filter(|&i| sd_place(i)).collect();
     // system apps first, so that free places run out while SD places are still open
-    for (i, name) in BUILTIN.iter().enumerate() {
+    // (Apps shares the Updater's place 3: one process holds it at a time)
+    for (i, name) in BUILTIN.iter().take(4).enumerate() {
         p.begin(i, name, grant(Origin::System, 0), BUILTIN).unwrap();
     }
     for &i in &sd_places {
@@ -274,4 +275,20 @@ fn a_launcher_that_cannot_wait_makes_one_attempt() {
         || false,
     );
     assert_eq!((r, tries), (Err(Error::Dirty), 1));
+}
+
+/// #864: the Updater and Apps share place 3, so a process there is the app the launcher says, never "the one at 3": a
+/// secret vault, grant or name keyed by the place would hand one app the other's.
+#[test]
+fn a_core_app_is_known_by_its_launched_name_and_only_a_resident_one_by_its_place() {
+    assert_eq!(core_app_at(3, "Updater"), Some("updater"));
+    assert_eq!(core_app_at(3, "Apps"), Some("apps"));
+    assert_ne!(core_app_at(3, "Updater"), core_app_at(3, "Apps"));
+    assert_eq!(core_app_at(1, "Settings"), Some("settings"));
+    // Home is resident: the launcher has no name for it
+    assert_eq!(core_app_at(0, "?"), Some("home"));
+    // a launch-only place with no known name is nobody: not the first app that has the place
+    assert_eq!(core_app_at(3, "?"), None);
+    assert_eq!(core_app_at(3, "sd-app"), None);
+    assert_eq!(core_app_at(9, "?"), None);
 }

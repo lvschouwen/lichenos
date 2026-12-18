@@ -73,6 +73,11 @@ pub struct InstallJob {
     reason: &'static str,
     ask: Option<Ask>,
     judged: [u8; 32],
+    /// The asking process has read the question (`status_for`): a key before that answers nothing, so no press can
+    /// trust a publisher whose question was never put in front of the owner.
+    shown: bool,
+    /// The asking process ended while the package was being read: the read's end ends the job (`asker_ended`).
+    orphan: bool,
 }
 
 impl Default for InstallJob {
@@ -87,7 +92,17 @@ impl InstallJob {
         Self::with_gate(TrustGate::new())
     }
     pub const fn with_gate(gate: TrustGate) -> Self {
-        Self { gate, phase: Phase::Idle, id: [0; NAME_MAX], id_len: 0, reason: "", ask: None, judged: [0; 32] }
+        Self {
+            gate,
+            phase: Phase::Idle,
+            id: [0; NAME_MAX],
+            id_len: 0,
+            reason: "",
+            ask: None,
+            judged: [0; 32],
+            shown: false,
+            orphan: false,
+        }
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -130,6 +145,17 @@ impl InstallJob {
         let (title, version) = (core::str::from_utf8(t).unwrap_or(""), core::str::from_utf8(&v[..vl]).unwrap_or(""));
         PkgStatus { phase, reason: self.reason, publisher, title, version, caps }
     }
+    /// The status for the process that started the install (`asker`): reading the question is what makes it answerable.
+    pub fn status_for<'v>(
+        &mut self,
+        asker: bool,
+        val: &'v mut [u8; 160],
+    ) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
+        if asker && self.phase == Phase::Asking && self.ask.is_some() {
+            self.shown = true;
+        }
+        self.status(val)
+    }
     /// Settings' revoke: the caller saves the store and reports a failed save.
     pub fn revoke(&mut self, id: &[u8; ID_LEN]) -> bool {
         self.gate.revoke(id)
@@ -171,6 +197,7 @@ impl InstallJob {
         }
         self.id[..id.len()].copy_from_slice(id.as_bytes());
         (self.id_len, self.phase, self.reason, self.ask) = (id.len() as u8, Phase::Reading, "", None);
+        self.orphan = false;
         Ok(())
     }
 
@@ -178,6 +205,9 @@ impl InstallJob {
     pub fn arrived(&mut self, staged: Option<&[u8]>, old: Option<&AppRecord<'_>>, abi: u32, now_ms: u64) -> Step {
         if self.phase != Phase::Reading {
             return Step::Wait;
+        }
+        if self.orphan {
+            return self.fail("asker_ended");
         }
         let Some(pkg) = staged else { return self.fail("pkg_read") };
         let signed = match apppkg::signed(pkg, abi) {
@@ -195,7 +225,8 @@ impl InstallJob {
                 Step::Write
             }
             Judge::Asked => {
-                (self.phase, self.ask, self.judged) = (Phase::Asking, Some(ask), sha256_parts(&[pkg]));
+                (self.phase, self.ask, self.judged, self.shown) =
+                    (Phase::Asking, Some(ask), sha256_parts(&[pkg]), false);
                 Step::Wait
             }
             Judge::IdConflict => self.fail("publisher_conflict"),
@@ -212,7 +243,7 @@ impl InstallJob {
         staged: &[u8],
         save: impl FnOnce(&apppkg::TrustStore) -> bool,
     ) -> Step {
-        if self.phase != Phase::Asking {
+        if self.phase != Phase::Asking || !self.shown {
             return Step::Wait;
         }
         let before = *self.gate.store();
@@ -253,6 +284,23 @@ impl InstallJob {
                 self.phase = Phase::Writing;
                 Step::Write
             }
+        }
+    }
+
+    /// The process that started the job ended. A question it had asked ends with it, so it is never answered, never shown
+    /// to whatever runs at that place next (the Updater and Apps share one, #864) and never carries over; while the
+    /// package is still being read, the read's end ends the job. Once the writes began there is no question left.
+    pub fn asker_ended(&mut self) -> Step {
+        match self.phase {
+            Phase::Asking => {
+                self.gate.cancel();
+                self.fail("asker_ended")
+            }
+            Phase::Reading => {
+                self.orphan = true;
+                Step::Wait
+            }
+            _ => Step::Wait,
         }
     }
 

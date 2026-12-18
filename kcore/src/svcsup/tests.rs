@@ -502,3 +502,63 @@ fn launch_only_core_apps_are_not_supervised_and_not_in_the_health_window() {
     let l = crate::launch::Launcher::new(&t);
     assert!(!l.owns(0) && l.owns(1) && l.owns(2) && !l.owns(3));
 }
+
+fn shared_table() -> Vec<u8> {
+    table(&[
+        entry("gfx", 1, 4, 1, 1, 1),
+        entry("Home", 0, 0, 0, 0, 0),
+        entry("Settings", 0, 0, 0, 1, 0),
+        entry("Status", 0, 0, 0, 2, 0),
+        entry("Updater", 0, 0, 0, 3, 0),
+        entry("Apps", 0, 0, 0, 3, 0),
+    ])
+}
+
+fn held() -> crate::launch::Held {
+    let h = lichen_abi::msg::Header {
+        service: 0,
+        version: 1,
+        kind: lichen_abi::msg::Kind::Request,
+        op: 0,
+        len: 0,
+        txn: 1,
+        status: 0,
+    };
+    crate::launch::Held { p: 0, h }
+}
+
+/// #864: the Updater and Apps share core place 3. One runs at a time: a Spawn of the other while one is booked, starting
+/// or running is refused EBUSY, and a process at that place is the app that was started, by entry and by name.
+#[test]
+fn two_core_apps_share_place_3_one_at_a_time_and_each_is_itself() {
+    let b = shared_table();
+    let t = SysTable::parse(&b).unwrap();
+    let mut l = crate::launch::Launcher::new(&t);
+    l.book_spawn(7, "Apps", held()).unwrap();
+    assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "booked: the place is taken");
+    let go = l.next_start(0).unwrap();
+    assert_eq!((go.index, go.place, go.name, go.entry), (3, 3, "Apps", 5), "its own entry, so its own grant");
+    assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "starting");
+    assert_eq!(l.table_name(3), Some("Apps"));
+    l.started(3, 0x103);
+    assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "running");
+    assert_eq!(l.book_spawn(7, "Apps", held()), Err(lichen_abi::err::EBUSY), "and itself is not started twice");
+    // its end is Apps's, and Updater's record is untouched
+    l.ended(3, crate::sched::End::Exit(0));
+    assert!(matches!(l.at(3).map(|r| (r.name, r.st)), Some(("Apps", crate::launch::St::Gone(0x103, _)))));
+    assert_eq!(l.name(3), Some("Apps"), "after the end the place still names the one that ran");
+    // the other app starts once the first ended; its process is the Updater's, not Apps's
+    l.book_spawn(7, "Updater", held()).unwrap();
+    let go = l.next_start(1).unwrap();
+    assert_eq!((go.index, go.name, go.entry), (3, "Updater", 4));
+    l.started(3, 0x203);
+    assert_eq!(l.table_name(3), Some("Updater"));
+    assert!(matches!(l.at(3).map(|r| (r.name, r.st)), Some(("Updater", crate::launch::St::Running(0x203)))));
+    // a kill at the place goes to the running one
+    l.parent_ended(0);
+    assert_eq!(l.take_kill(), Some(3));
+    l.ended(3, crate::sched::End::Killed);
+    assert_eq!(l.name(3), Some("Updater"));
+    // the other places stay their own
+    assert!(l.owns(1) && l.owns(2) && l.owns(3) && !l.owns(0) && !l.owns(4));
+}

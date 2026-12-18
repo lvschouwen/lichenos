@@ -40,7 +40,13 @@ const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the 
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
 /// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
-pub const CORE_APPS: [(&str, usize); 4] = [("home", 0), ("settings", 1), ("status", 2), ("updater", 3)];
+pub const CORE_APPS: [(&str, usize); 5] = [("home", 0), ("settings", 1), ("status", 2), ("updater", 3), ("apps", 3)];
+/// The place (and process index) of core app `ordinal` in table order. Two launch-only core apps, the Updater and Apps,
+/// share place 3 (#864): 64 KiB text each, so both do not fit one app, and the places 8-15 are the SD apps' (O4). A
+/// place holds one process at a time; what a process is (its table entry, grant, pid, name) never comes from the place.
+pub const fn core_place(ordinal: usize) -> usize {
+    CORE_APPS[ordinal].1
+}
 /// Core apps from this ordinal on (table order) are launch-only (`launch`, #841); the ones before it start at boot.
 pub const RESIDENT: usize = 1;
 /// Whether core app `ordinal` is started by the supervisor at boot.
@@ -54,6 +60,18 @@ const _: () = {
         i += 1;
     }
 };
+
+/// Which core app a process at `place` is. `launched` is the name the launcher's book gives the process there (empty or
+/// "?" for a resident app such as Home, which the supervisor starts). A place is not an identity: the Updater and Apps
+/// share place 3 (#864), so a launched app is known by its name and only a resident one by its place. None for an SD
+/// app or a service.
+pub fn core_app_at(place: usize, launched: &str) -> Option<&'static str> {
+    if let Some(&(name, _)) = CORE_APPS.iter().find(|a| a.0.eq_ignore_ascii_case(launched)) {
+        return Some(name);
+    }
+    let resident = CORE_APPS.iter().take(RESIDENT).find(|a| a.1 == place);
+    resident.map(|a| a.0)
+}
 
 /// May an SD app run at place `i`: inside the process table, outside `SYSTEM_PLACES`.
 pub const fn sd_place(i: usize) -> bool {

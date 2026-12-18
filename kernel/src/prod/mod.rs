@@ -162,6 +162,7 @@ pub(crate) mod pkginstall;
 )))]
 pub(crate) mod pkginstall {
     pub(super) fn on_key(_: &lichen_kcore::input::KeyEvent, _: Option<u32>) {}
+    pub(super) fn process_ended(_: usize) {}
 }
 /// Apps from the card (#634); the images without the card have none.
 #[cfg(all(

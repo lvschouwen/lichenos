@@ -1,5 +1,6 @@
 //! Installing an app package from the card and the publishers the owner trusts (#863, #864), as the system service
-//! carries them. The Updater starts an install and shows where it is; Settings lists and revokes publishers. No op
+//! carries them. The Apps core app starts an install, shows where it is and lists and revokes publishers (it shares core place 3 with
+//! the Updater, which keeps to firmware updates). No op
 //! confirms or adds a publisher: the kernel takes that only from its own key scan (`kcore::pubtrust`).
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 

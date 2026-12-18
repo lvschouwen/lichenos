@@ -8,7 +8,7 @@
 //!   Any other key, Back, or `CONFIRM_MS` of silence cancels. There is no other function that adds a key to the
 //!   store: no console word, app or network path can reach one (the sys-dev `pkg add` is a dev-image word outside this
 //!   type).
-//! - `revoke` (Settings) removes a publisher: installed apps keep launching (the launch gate checks the record and the
+//! - `revoke` (the Apps core app) removes a publisher: installed apps keep launching (the launch gate checks the record and the
 //!   ELF hash), but the next package from it is unknown again and asks again.
 use crate::apppkg::{publisher_id, Signed, StoreError, TrustStore, ID_LEN, TITLE_MAX};
 use crate::sigdomain::PublisherKey;
@@ -172,7 +172,7 @@ impl TrustGate {
         self.pending.as_ref().is_some_and(|p| now_ms.saturating_sub(p.posted_ms) >= CONFIRM_MS)
     }
 
-    /// Settings: stop trusting publisher `id`; whether one was trusted. The caller saves the store.
+    /// The Apps core app: stop trusting publisher `id`; whether one was trusted. The caller saves the store.
     pub fn revoke(&mut self, id: &[u8; ID_LEN]) -> bool {
         self.store.remove(id)
     }

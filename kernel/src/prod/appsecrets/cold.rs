@@ -10,7 +10,6 @@ use lichen_abi::wire::WireError;
 use lichen_abi::{err, wipe};
 use lichen_kcore::ipc::{ConnInfo, Moved, SvcOut, MSG_MAX};
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
-use lichen_kcore::procman::CORE_APPS;
 use lichen_kcore::secrets::{AppId, Store, SYSTEM_PUBLISHER};
 use lichen_kcore::secretsvc::{handle, Caller};
 use lichen_kcore::secretvault::{Instances, Vault, WriteBudget};
@@ -107,7 +106,8 @@ fn revoke(app: &str) {
 fn caller(c: &ConnInfo) -> Option<(Caller, bool)> {
     let place = usize::from(lichen_abi::kobj::pid_place(c.pid));
     let i = place.checked_sub(crate::sched::MAX_PROCS)?;
-    if let Some(&(name, _)) = CORE_APPS.iter().find(|a| a.1 == i) {
+    // two core apps share place 3 (#864): the launcher's book says which runs there, the place never does
+    if let Some(name) = lichen_kcore::procman::core_app_at(i, crate::prod::plaunch::name(i)) {
         let id = AppId::new(name, SYSTEM_PUBLISHER)?;
         return Some((Caller { id, caps: c.caps, system: true }, true));
     }

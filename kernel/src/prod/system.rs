@@ -209,10 +209,11 @@ impl Host for Badge {
     #[cfg(feature = "blk")]
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn pkg_status<'v>(
-        &self,
+        &mut self,
+        pid: u32,
         val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
     ) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
-        Some(super::pkginstall::status(val))
+        Some(super::pkginstall::status(pid, val))
     }
     #[cfg(feature = "blk")]
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]

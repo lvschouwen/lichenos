@@ -4,6 +4,7 @@ use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::manifest::cap;
+use lichen_sdk::pkginstall::PkgStatus;
 use lichen_sdk::Error;
 
 /// The row's value: the version, or what is wrong.
@@ -78,5 +79,74 @@ pub fn failure(e: Error) -> &'static str {
         Error::INVAL => "Its record is damaged: clear it on the console.",
         Error::PERM | Error::ACCES => "Not allowed to do this.",
         _ => "That did not work. Try again.",
+    }
+}
+
+/// A publisher id as the pages show it: sixteen hex digits.
+pub fn publisher_id(id: &[u8; 8]) -> Line {
+    let mut l = Line::new();
+    for b in id {
+        let _ = write!(l, "{b:02x}");
+    }
+    l
+}
+
+/// The trust question, as lines (ui-standard 4: no codes; the title is the publisher's own word and is marked so). Only
+/// the key scan of the kernel can answer it, so the last two lines say which key does.
+pub fn question(st: &PkgStatus) -> [Line; 6] {
+    let mut o = [Line::new(); 6];
+    let _ = write!(o[0], "Publisher {}", publisher_id(&st.publisher).as_str());
+    let _ = write!(o[1], "Calls it \"{}\" {} (its own words)", st.title.as_str(), st.version.as_str());
+    o[2] = may_use(st.caps);
+    let _ = o[3].write_str("You have not trusted this publisher before.");
+    let _ = o[4].write_str("Enter: trust it and install.");
+    let _ = o[5].write_str("Any other key: do not install.");
+    o
+}
+
+/// Why an install ended, in words (R5): what happened and what to do. A table, not a match: one scan, no string
+/// compare per arm.
+const FAILURES: [(&str, &str); 12] = [
+    ("not_confirmed", "Not installed: the publisher was not trusted."),
+    ("asker_ended", "Not installed: the page was closed."),
+    ("pkg_format", "The package is damaged. Copy it to the card again."),
+    ("pkg_sig_bad", "The signature is not valid. The package was refused."),
+    ("pkg_too_new", "This package needs a newer Lichen OS."),
+    ("pkg_downgrade", "A newer version is installed already."),
+    ("pkg_same_version", "This version is installed already."),
+    ("pkg_publisher", "The installed app is from another publisher. Remove it first."),
+    ("publisher_conflict", "That publisher's key differs from one already trusted. Refused."),
+    ("publishers_full", "Eight publishers are trusted already. Revoke one first."),
+    ("save_failed", "The publisher could not be saved, so nothing was installed."),
+    ("write_failed", "Writing to the SD card failed. Install it again."),
+];
+
+pub fn install_failure(reason: &str) -> &'static str {
+    // the other ways a package is damaged, and a read that failed, share two sentences
+    let reason = match reason {
+        "pkg_elf" | "pkg_name" | "pkg_hash" => "pkg_format",
+        "pkg_read" | "pkg_rec_read" => return "The package could not be read from the card.",
+        r => r,
+    };
+    FAILURES.iter().find(|f| f.0 == reason).map_or("That did not work. Try again.", |f| f.1)
+}
+
+/// Why starting an install did not work.
+pub fn install_start(e: Error) -> &'static str {
+    match e {
+        Error::BUSY => "Another install is running. Wait for it.",
+        Error::NODEV => "The SD card is not available.",
+        Error::AGAIN => "The badge is busy. Try again in a moment.",
+        Error::PERM | Error::ACCES => "Not allowed to do this.",
+        _ => "That did not work. Try again.",
+    }
+}
+
+/// Why a revoke did not work (the publisher is still trusted).
+pub fn revoke_failure(e: Error) -> &'static str {
+    match e {
+        Error::IO => "It could not be saved: still trusted.",
+        Error::PERM | Error::ACCES => "Not allowed to do this.",
+        _ => "That did not work: still trusted.",
     }
 }

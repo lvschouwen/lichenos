@@ -41,7 +41,29 @@ fn asking(kp: &KeyPair) -> (InstallJob, Vec<u8>) {
     j.begin("hello").unwrap();
     assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Wait);
     assert_eq!(j.phase(), Phase::Asking);
+    // the asking process reads the question, as its page does the moment it is posted
+    j.status_for(true, &mut [0; 160]);
     (j, p)
+}
+
+/// A question nobody was shown cannot be answered, by a press or a cancelling key; only the asker's read arms it, and a
+/// read by another process does not.
+#[test]
+fn a_question_that_was_not_read_by_the_asker_answers_nothing() {
+    let kp = pair(4);
+    let p = pkg(&kp, "hello", 2);
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Wait);
+    assert_eq!(press(&mut j, 10, &p), Step::Wait);
+    assert_eq!(j.input(40, (Origin::Matrix, Key::Other, true), true, &p, |_| true), Step::Wait);
+    j.status_for(false, &mut [0; 160]);
+    assert_eq!(press(&mut j, 50, &p), Step::Wait, "another process's read shows the owner nothing");
+    assert_eq!(j.phase(), Phase::Asking);
+    assert_eq!(j.store().count(), 0);
+    j.status_for(true, &mut [0; 160]);
+    assert_eq!(press(&mut j, 100, &p), Step::Write);
+    assert_eq!(j.store().count(), 1);
 }
 
 fn press(j: &mut InstallJob, t: u64, staged: &[u8]) -> Step {
@@ -164,4 +186,33 @@ fn input_outside_a_question_changes_nothing() {
     let mut j = InstallJob::new();
     assert_eq!(press(&mut j, 0, &[]), Step::Wait);
     assert_eq!(j.store().count(), 0);
+}
+
+/// #864: the app that asked ended (the Updater may take its place next). Its question ends with it: the job fails, the
+/// key scan answers nothing any more, and nothing is trusted; a read in flight ends the job when it returns.
+#[test]
+fn a_question_never_outlives_the_app_that_asked_it() {
+    let kp = pair(6);
+    let (mut j, p) = asking(&kp);
+    assert_eq!(j.asker_ended(), Step::Ended);
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "asker_ended"));
+    assert!(j.ask().is_none() && j.store().count() == 0);
+    assert_eq!(press(&mut j, 10, &p), Step::Wait, "no press answers a question that is gone");
+    assert_eq!(j.store().count(), 0);
+    // a new install by the next app at that place starts clean: its question is its own, shown to it first
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 100), Step::Wait);
+    assert_eq!(press(&mut j, 120, &p), Step::Wait, "the new question was not read yet, so it cannot be answered");
+    // asker ended while the package was still being read
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    assert_eq!(j.asker_ended(), Step::Wait);
+    assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Ended);
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "asker_ended"));
+    // after the writes began nothing is asked, so nothing is cancelled
+    let (mut j, p) = asking(&pair(7));
+    j.status_for(true, &mut [0; 160]);
+    assert_eq!(press(&mut j, 10, &p), Step::Write);
+    assert_eq!(j.asker_ended(), Step::Wait);
+    assert_eq!(j.phase(), Phase::Writing);
 }
