@@ -1,6 +1,7 @@
 //! Host tests: the stack against a scripted router/DHCP/DNS peer over an in-memory wire.
 
 mod peer;
+mod unreach;
 mod wire;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};

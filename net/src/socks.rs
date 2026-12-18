@@ -480,6 +480,27 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
+    /// A router said a TCP attempt's destination is unreachable: that attempt ends now (the next address of a host job
+    /// follows at once). Only a socket in SYN-SENT whose four-tuple the message names is touched; an off-path forger
+    /// needs the random ephemeral port as well.
+    pub(crate) fn step_unreachable(&mut self) {
+        let msgs = core::mem::take(&mut self.dev.unreach);
+        for u in msgs.into_iter().flatten() {
+            for i in 0..self.class.tcp {
+                if self.tcp[i].owner.is_none() || self.tcp[i].phase != TcpPhase::Connecting {
+                    continue;
+                }
+                let s = self.tcp_sock(i);
+                let hit = s.state() == tcp::State::SynSent
+                    && s.local_endpoint().is_some_and(|e| e.port == u.sport)
+                    && s.remote_endpoint().is_some_and(|e| e.port == u.dport && IpAddr::from(e.addr) == u.dst);
+                if hit {
+                    self.attempt_failed(i, Error::NoRoute);
+                }
+            }
+        }
+    }
+
     fn step_listener(&mut self, i: usize, state: tcp::State) {
         if matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
             return;

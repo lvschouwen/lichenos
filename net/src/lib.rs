@@ -15,6 +15,7 @@ extern crate std;
 
 mod dev;
 mod dnsq;
+mod icmperr;
 mod kernellink;
 mod ra;
 mod server;

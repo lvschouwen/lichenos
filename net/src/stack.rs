@@ -345,6 +345,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.step_dhcp();
         self.dev.expire_rdnss(self.now_ms);
         self.refresh_dns_servers(false);
+        self.step_unreachable();
         self.step_tcp();
         self.step_dns();
         self.step_hosts();

@@ -6,12 +6,15 @@ use core::net::Ipv6Addr;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
+use crate::icmperr::{self, Unreach};
 use crate::ra;
 
 /// Largest Ethernet frame (no FCS) the adapter handles; the link's `mtu` must not exceed it.
 pub const FRAME_MAX: usize = 1536;
 /// IPv6 RDNSS servers kept at once.
 pub const RDNSS_MAX: usize = 2;
+/// Unreachable messages remembered between two polls (a flood drops the rest).
+pub const UNREACH_MAX: usize = 4;
 
 /// An Ethernet-frame transport: the P4 side of the P4 <-> C6 link carries these as the Ethernet channel.
 pub trait Link {
@@ -42,6 +45,8 @@ pub(crate) struct Dev<L> {
     pub dad_target: Option<Ipv6Addr>,
     pub dad_conflict: bool,
     pub tx_dropped: u32,
+    /// Destination-unreachable messages about TCP attempts, until the stack takes them.
+    pub unreach: [Option<Unreach>; UNREACH_MAX],
 }
 
 impl<L: Link> Dev<L> {
@@ -56,6 +61,7 @@ impl<L: Link> Dev<L> {
             dad_target: None,
             dad_conflict: false,
             tx_dropped: 0,
+            unreach: [None; UNREACH_MAX],
         }
     }
 
@@ -67,6 +73,11 @@ impl<L: Link> Dev<L> {
         if let Some(t) = self.dad_target {
             if ra::dad_conflict(frame, &t, self.mac) {
                 self.dad_conflict = true;
+            }
+        }
+        if let Some(u) = icmperr::tcp_unreachable(frame) {
+            if let Some(slot) = self.unreach.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(u);
             }
         }
         let mut seen: [Option<(Ipv6Addr, u32)>; 4] = [None; 4];
