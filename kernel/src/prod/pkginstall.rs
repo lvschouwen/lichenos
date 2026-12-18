@@ -151,6 +151,7 @@ fn log(kind: &str, why: &str, id: &str) {
     kprintln!("pkg install {kind} reason={why} id={id}");
 }
 
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
     job.cancel(reason);
     run.stage = Stage::Idle;
@@ -345,7 +346,8 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
 /// over to whatever runs at that place next (the Updater shares it with Apps, #864). A read in flight ends the install
 /// when it returns (`read_done`): the staging memory is held until then.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub(super) fn process_ended(index: usize) {
+#[inline(never)]
+fn process_ended_cold(index: usize) {
     // SAFETY: as `begin`.
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
     let asker = usize::from(lichen_abi::kobj::pid_place(run.pid)).checked_sub(crate::sched::MAX_PROCS);
@@ -355,6 +357,11 @@ pub(super) fn process_ended(index: usize) {
     // the job decides (`InstallJob::asker_ended`, host-tested): a question ends here, a read in flight ends at its return
     let step = job.asker_ended();
     after(job, run, step);
+}
+
+/// Process `index` ended (`procmgr::gone`, resident): through the call table like the key.
+pub(super) fn process_ended(index: usize) {
+    let _ = cold(ENDED, index, core::ptr::null_mut());
 }
 
 /// The serve pass: silence ends a question.
@@ -376,9 +383,23 @@ pub(super) fn on_key(edge: &KeyEvent, owner: Option<u32>) {
     // SAFETY: core 0's key scan; the serve loop runs the jobs on the same core, never inside this call.
     let run = unsafe { RUN.get() };
     if run.stage == Stage::Asking {
-        answer(edge, owner == Some(run.pid) || run.dev);
+        let focus = owner == Some(run.pid) || run.dev;
+        // through the call table: the resident key scan never names cold code (`check_image`)
+        let _ = cold(KEY, usize::from(focus), edge as *const KeyEvent as *mut ());
     }
 }
+
+const KEY: u32 = 0;
+const ENDED: u32 = 1;
+
+crate::kcold_fn!(18, __kcold_entry_18, cold(op: u32, a: usize, p: *mut ()) -> () {
+    match op {
+        // SAFETY: `on_key`'s own live `&KeyEvent`, valid for this call.
+        KEY => answer(unsafe { &*(p as *const KeyEvent) }, a != 0),
+        ENDED => process_ended_cold(a),
+        _ => {}
+    }
+});
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
