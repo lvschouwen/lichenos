@@ -18,7 +18,7 @@ use lichen_abi::{err, Errno};
 use lichen_kcore::appinstall::{self, Flow, Next, Put};
 use lichen_kcore::apppkg::TrustStore;
 use lichen_kcore::input::{KeyEvent, Origin as Src};
-use lichen_kcore::instjob::{InstallJob, Phase, Prepared, Step};
+use lichen_kcore::instjob::{InstallJob, Prepared, Step};
 use lichen_kcore::pubtrust::{Key, Origin};
 
 /// Where the install is between its jobs (the zero value is idle, so the statics stay in .bss).
@@ -241,7 +241,8 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
     match step {
-        Step::Wait if job.phase() == Phase::Asking => {
+        // the question is told once: every serve pass and key edge that finds it open comes here too (#911)
+        Step::Wait if job.announce_ask() => {
             run.stage = Stage::Asking;
             if run.dev {
                 // nobody draws the question on a console install: it is read the moment it is posted
