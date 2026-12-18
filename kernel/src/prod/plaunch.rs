@@ -46,6 +46,7 @@ const LOADED: u32 = 15;
 const LOAD_DEFERRED: u32 = 16;
 const LOAD_REFUSED: u32 = 17;
 const IDENTITY: u32 = 18;
+const NAME_OF: u32 = 19;
 
 /// An app id as the cold entry hands it out.
 pub(super) type Id = [u8; lichen_abi::svc::blk::APP_MAX];
@@ -122,6 +123,7 @@ crate::kcold_fn!(6, __kcold_entry_6, cold(op: u32, a: usize, b: usize, p: *mut (
             LOAD_DEFERRED => l.load_deferred(a as u32),
             LOAD_REFUSED => l.load_refused(a as isize),
             IDENTITY => return copy_id(l.identity(a), &mut *(p as *mut Id)),
+            NAME_OF => *(p as *mut &'static str) = l.table_name_of(a, b as u32).unwrap_or("?"),
             NEXT => *(p as *mut Option<Launch<'static>>) = l.next_start(a as u32),
             DEFERRED => l.deferred(a, b as u32),
             PARENT_ENDED => l.parent_ended(a),
@@ -155,6 +157,12 @@ pub(super) fn init(table: &SysTable<'static>) {
 }
 pub(super) fn owns(i: usize) -> bool {
     op(OWNS, i, 0, core::ptr::null_mut()) != 0
+}
+/// The launch-only core app that is process `pid` at index `i`, "?" for anyone else (see `Launcher::table_name_of`).
+pub(super) fn name_of(i: usize, pid: u32) -> &'static str {
+    let mut s = "?";
+    op(NAME_OF, i, pid as usize, &mut s as *mut _ as *mut ());
+    s
 }
 pub(super) fn name(i: usize) -> &'static str {
     // a card app's name is kept where its process's is (`sdapps`)

@@ -91,6 +91,88 @@ impl Publisher {
     }
 }
 
+/// The four requests an app that installs and revokes makes, as their own payload type. Wire-identical to the same
+/// variants of `system::Request` (a test pins it), but an app that sends only these links only their encoding: the whole
+/// system service's request and reply codecs are 3.6 KB of a 64 KiB core app (#864). A server never decodes this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PkgRequest<'a> {
+    Install { id: &'a str },
+    Status,
+    Publishers { index: u8 },
+    Revoke { id: [u8; ID_LEN] },
+}
+
+impl PkgRequest<'_> {
+    fn op_of(&self) -> u16 {
+        use super::system::op;
+        match self {
+            PkgRequest::Install { .. } => op::PKG_INSTALL,
+            PkgRequest::Status => op::PKG_STATUS,
+            PkgRequest::Publishers { .. } => op::PUBLISHERS,
+            PkgRequest::Revoke { .. } => op::PUBLISHER_REVOKE,
+        }
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        match *self {
+            PkgRequest::Install { id } => w.str(id, super::proc::NAME_MAX),
+            PkgRequest::Status => Ok(()),
+            PkgRequest::Publishers { index } => w.u8(index),
+            PkgRequest::Revoke { id } => w.raw(&id),
+        }
+    }
+    fn get_body(_: u16, _: &mut Reader<'_>) -> WireResult<Self> {
+        Err(WireError::UnknownOp)
+    }
+}
+super::payload!(
+    PkgRequest<'a>,
+    super::id::SYSTEM,
+    super::system::VERSION_MIN,
+    super::system::VERSION,
+    crate::msg::Kind::Request
+);
+
+/// The replies to `PkgRequest`, wire-identical to `system::Reply`'s four variants for those ops. A client never encodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PkgReply<'a> {
+    Accepted,
+    Status(PkgStatus<'a>),
+    Publisher(Publisher),
+    Revoked,
+}
+
+impl<'a> PkgReply<'a> {
+    fn op_of(&self) -> u16 {
+        use super::system::op;
+        match self {
+            PkgReply::Accepted => op::PKG_INSTALL,
+            PkgReply::Status(_) => op::PKG_STATUS,
+            PkgReply::Publisher(_) => op::PUBLISHERS,
+            PkgReply::Revoked => op::PUBLISHER_REVOKE,
+        }
+    }
+    fn put_body(&self, _: &mut Writer) -> WireResult<()> {
+        Err(WireError::UnknownOp)
+    }
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        use super::system::op as o;
+        Ok(match op {
+            o::PKG_INSTALL => PkgReply::Accepted,
+            o::PKG_STATUS => PkgReply::Status(PkgStatus::get(r)?),
+            o::PUBLISHERS => PkgReply::Publisher(Publisher::get(r)?),
+            o::PUBLISHER_REVOKE => PkgReply::Revoked,
+            _ => return Err(WireError::UnknownOp),
+        })
+    }
+}
+super::payload!(
+    PkgReply<'a>,
+    super::id::SYSTEM,
+    super::system::VERSION_MIN,
+    super::system::VERSION,
+    crate::msg::Kind::Reply
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +198,41 @@ mod tests {
         let n = w.len();
         assert_eq!(Publisher::get(&mut Reader::new(&b[..n])).unwrap(), p);
         assert!(Publisher { count: 9, id: None }.put(&mut Writer::new(&mut b)).is_err());
+    }
+
+    #[test]
+    fn the_narrow_payloads_are_wire_identical_to_the_system_services() {
+        use crate::msg::{decode, encode};
+        use crate::svc::system::{Reply, Request};
+        let mut a = [0u8; 256];
+        let mut b = [0u8; 256];
+        let pairs: [(PkgRequest, Request); 4] = [
+            (PkgRequest::Install { id: "tetris" }, Request::PkgInstall { id: "tetris" }),
+            (PkgRequest::Status, Request::PkgStatus),
+            (PkgRequest::Publishers { index: 3 }, Request::Publishers { index: 3 }),
+            (PkgRequest::Revoke { id: [7; 8] }, Request::PublisherRevoke { id: [7; 8] }),
+        ];
+        for (n, w) in pairs {
+            let (la, lb) = (encode(&n, 5, &mut a).unwrap(), encode(&w, 5, &mut b).unwrap());
+            assert_eq!(a[..la], b[..lb], "{n:?}");
+        }
+        let st = PkgStatus { phase: Phase::Asking, reason: "", publisher: [1; 8], title: "T", version: "1", caps: 4 };
+        let replies: [(Reply, PkgReply); 4] = [
+            (Reply::PkgAccepted, PkgReply::Accepted),
+            (Reply::PkgStatus(st), PkgReply::Status(st)),
+            (
+                Reply::Publisher(Publisher { count: 1, id: Some([2; 8]) }),
+                PkgReply::Publisher(Publisher { count: 1, id: Some([2; 8]) }),
+            ),
+            (Reply::PublisherRevoked, PkgReply::Revoked),
+        ];
+        for (w, n) in replies {
+            let lb = encode(&w, 9, &mut b).unwrap();
+            let (_, got) = decode::<PkgReply>(&b[..lb]).unwrap();
+            assert_eq!(got.unwrap(), n);
+        }
+        // any other op is not this type's
+        let lb = encode(&Reply::Logged, 9, &mut b).unwrap();
+        assert!(decode::<PkgReply>(&b[..lb]).map_or(true, |(_, r)| r.is_err()));
     }
 }

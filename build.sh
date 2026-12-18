@@ -215,8 +215,12 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     (cd "$SLINK_EXTDIR" && RUSTFLAGS="$(app_ld_flags "$ld")" CARGO_TARGET_DIR="$OLDPWD/target/app-sys-$n-$PLAT" cargo build --offline -q --release)
   elif [ -n "${3:-}" ]; then
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
+    # Apps (#864) shares the Updater's 64 KiB place with the install pages in it: its own target dir builds the drawing
+    # libraries for size, so Home, Status and Settings keep their speed-tuned ui and gfx
+    local small=(); [ "$1" = lichen-apps-app ] && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
+      --config 'profile.release.package.lichen-gfx.opt-level="z"')
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
-      --target-dir "target/app-sys-$n-$PLAT"
+      "${small[@]}" --target-dir "target/app-sys-$n-$PLAT"
   else
     # SLINK_SMALL=1: this bench-only image is built for size (opt-level z) so the bench code fits the place the prod service fills (#734)
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
@@ -342,8 +346,8 @@ else
     shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
+    # a bench image, never released: the display, hash and signature code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864)
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host) \
       kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr kernel-sys-dev-prod kcold # #734: the c6up install words
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"

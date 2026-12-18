@@ -182,6 +182,14 @@ impl<'a> Launcher<'a> {
         self.slot(index).filter(|&s| s != SD).and_then(|s| self.recs[s]).map(|r| r.name)
     }
 
+    /// The table app that is process `pid` at `index`: only the one this book started there as that very process (a pid
+    /// carries its generation), so a stale pid, or one of an app that has since ended and been replaced at a shared place
+    /// (the Updater and Apps share place 3), is nobody's. What a service trusts about a core app's identity.
+    pub fn table_name_of(&self, index: usize, pid: u32) -> Option<&'a str> {
+        let s = self.slot(index).filter(|&s| s != SD)?;
+        self.recs[s].filter(|r| r.st == St::Running(pid)).map(|r| r.name)
+    }
+
     /// The name of launched app `index`.
     pub fn name(&self, index: usize) -> Option<&str> {
         match self.slot(index)? {

@@ -562,3 +562,93 @@ fn two_core_apps_share_place_3_one_at_a_time_and_each_is_itself() {
     // the other places stay their own
     assert!(l.owns(1) && l.owns(2) && l.owns(3) && !l.owns(0) && !l.owns(4));
 }
+
+/// What the kernel does with a launch (`prod::svc::launch_step`): the place must be Free in the book, else "not yet".
+fn try_start(
+    book: &mut crate::life::Book<16>,
+    l: &mut crate::launch::Launcher<'static>,
+    now: u32,
+    pid: u32,
+) -> Option<crate::launch::Launch<'static>> {
+    let go = l.next_start(now)?;
+    if book.begin_start(go.index).is_err() {
+        l.deferred(go.index, now);
+        return None;
+    }
+    book.sent(go.index, 1).unwrap();
+    book.started(go.index, true, 1).unwrap();
+    l.started(go.index, pid);
+    Some(go)
+}
+
+/// #864: a launch at the shared place 3 stays "not yet" until the previous occupant is reaped, not merely until it has
+/// exited, and after the wait bound it answers EBUSY; once the place is reaped and scrubbed the other app starts.
+#[test]
+fn a_launch_at_the_shared_place_waits_for_the_reap_and_not_only_the_exit() {
+    use crate::life::{Book, Reap};
+    let table: &'static [u8] = std::boxed::Box::leak(shared_table().into_boxed_slice());
+    let t = SysTable::parse(table).unwrap();
+    let mut l = crate::launch::Launcher::new(&t);
+    let mut book = Book::<16>::new();
+    l.book_spawn(7, "Updater", held()).unwrap();
+    assert!(try_start(&mut book, &mut l, 0, 0x103).is_some());
+    // the Updater exits: the process is over, its place is Reaping
+    book.ended(3, crate::sched::End::Exit(0)).unwrap();
+    l.ended(3, crate::sched::End::Exit(0));
+    l.book_spawn(7, "Apps", held()).unwrap();
+    // core 1 still holds views of its memory: the reap waits, and so does Apps
+    for now in (0..4000).step_by(60) {
+        assert_eq!(book.reaped(3, Reap::Wait), Ok(false));
+        assert!(try_start(&mut book, &mut l, now, 0x203).is_none(), "not reaped at {now}");
+    }
+    assert!(l.at(3).is_some_and(|r| r.spawn_ans.is_none()), "still waiting inside the bound");
+    // the reap finishes (its pages zeroed): the next try starts Apps, as Apps
+    assert_eq!(book.reaped(3, Reap::Done { zeroed: true }), Ok(true));
+    let go = try_start(&mut book, &mut l, 4100, 0x203).expect("free now");
+    assert_eq!((go.name, go.entry), ("Apps", 5));
+    assert!(l.at(3).is_some_and(|r| r.spawn_ans == Some(Ok(0x203))));
+    // a place that is never reaped answers the Spawn EBUSY after the bound, not a start
+    let mut l = crate::launch::Launcher::new(&t);
+    let mut book = Book::<16>::new();
+    l.book_spawn(7, "Updater", held()).unwrap();
+    try_start(&mut book, &mut l, 0, 0x103).unwrap();
+    book.ended(3, crate::sched::End::Killed).unwrap();
+    l.ended(3, crate::sched::End::Killed);
+    l.book_spawn(7, "Apps", held()).unwrap();
+    for now in (0..6000).step_by(60) {
+        assert!(try_start(&mut book, &mut l, now, 0x203).is_none());
+    }
+    assert_eq!(l.at(3).and_then(|r| r.spawn_ans), Some(Err(lichen_abi::err::EBUSY)));
+    // a reap whose zeroing failed still frees the place but is counted: the pages stay dirty and the allocator zeroes
+    // them before any grant (palloc::scrub::a_start_on_dirty_pages_waits_for_the_scrub)
+    assert_eq!(book.reaped(3, Reap::Done { zeroed: false }), Ok(true));
+    assert_eq!(book.counters.dirty_reaps, 1);
+}
+
+/// #864: a secret vault, like any identity a service trusts, comes from the caller's own pid and the launcher's book of
+/// who it started, never from who holds place 3 now: a call from the old occupant's pid, or from a pid nobody started,
+/// is nobody's, and the same place names the Updater and Apps by turns.
+#[test]
+fn identity_at_the_shared_place_is_the_pid_the_launcher_started_not_the_place() {
+    use crate::life::{Book, Reap};
+    let table: &'static [u8] = std::boxed::Box::leak(shared_table().into_boxed_slice());
+    let t = SysTable::parse(table).unwrap();
+    let mut l = crate::launch::Launcher::new(&t);
+    let mut book = Book::<16>::new();
+    let (updater_pid, apps_pid) = (0x103, 0x203);
+    l.book_spawn(7, "Updater", held()).unwrap();
+    try_start(&mut book, &mut l, 0, updater_pid).unwrap();
+    assert_eq!(l.table_name_of(3, updater_pid), Some("Updater"));
+    assert_eq!(l.table_name_of(3, apps_pid), None, "a pid nobody started");
+    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, updater_pid).unwrap_or("?")), Some("updater"));
+    book.ended(3, crate::sched::End::Exit(0)).unwrap();
+    l.ended(3, crate::sched::End::Exit(0));
+    assert_eq!(l.table_name_of(3, updater_pid), None, "the ended occupant's pid names nobody");
+    book.reaped(3, Reap::Done { zeroed: true }).unwrap();
+    l.book_spawn(7, "Apps", held()).unwrap();
+    try_start(&mut book, &mut l, 100, apps_pid).unwrap();
+    assert_eq!(l.table_name_of(3, apps_pid), Some("Apps"));
+    assert_eq!(l.table_name_of(3, updater_pid), None, "the old pid, still in a late call, is not Apps");
+    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, updater_pid).unwrap_or("?")), None);
+    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, apps_pid).unwrap_or("?")), Some("apps"));
+}

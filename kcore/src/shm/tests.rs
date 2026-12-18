@@ -832,3 +832,29 @@ fn an_unmatched_block_answer_is_a_stray_and_a_matched_one_finishes() {
     assert!(w.o.shm.creating(1).is_some(), "the create in flight is untouched");
     assert_eq!(w.o.shm.create_finish(1, Ok((PS0, 0)), &mut w.h), Finish::Created(b.handle));
 }
+
+/// #864: the Updater and Apps share place 3. When the occupant ends, its handles and windows are revoked and its memory
+/// returns to the pool before the next occupant has any: the place carries nothing over, and the next one starts from an
+/// empty handle table.
+#[test]
+fn the_next_occupant_of_a_shared_place_inherits_no_handle_and_no_memory() {
+    let mut w = W::new();
+    let before = w.mem.pool.free_bytes();
+    let v = w.create(3, 4096, 1 << 20);
+    assert!(v >= 0);
+    w.map(3, v, prot::READ);
+    assert!(w.h.get(3, v as usize).is_some());
+    assert!(w.mem.pool.free_bytes() < before);
+    // the old occupant ends: everything it held is revoked, then the memory is reaped
+    w.o.release_proc(3, &mut w.h);
+    w.reap();
+    assert!(w.h.get(3, v as usize).is_none(), "the old occupant's handle is revoked");
+    assert_eq!(w.h.count(3), 0, "the place's handle table is empty for the next one");
+    assert_eq!(w.mem.pool.free_bytes(), before, "its memory is back in the pool, none of it still held for the place");
+    assert_eq!(w.o.shm.live(), 0);
+    // the next occupant (a new process, so the kernel grants its limit afresh) gets a handle of its own
+    w.h.set_limit(3, PER_APP);
+    let n = w.create(3, 4096, 1 << 20);
+    assert!(n >= 0);
+    assert_eq!(w.o.shm.refs(w.obj(3, n).object), 1);
+}

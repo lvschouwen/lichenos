@@ -3,7 +3,7 @@
 //! answer that question: there is no call that confirms or adds a publisher. `pkg_install` needs `UPDATE`,
 //! `publisher_revoke` needs `SETTINGS_WRITE`; the status and the list are open.
 use crate::abi::svc::pkginstall::ID_LEN;
-use crate::abi::svc::system::{Reply, Request};
+use crate::abi::svc::pkginstall::{PkgReply, PkgRequest};
 use crate::os::{Error, Os, Result};
 use crate::system::{Label, System};
 
@@ -26,16 +26,16 @@ impl<O: Os> System<O> {
     /// Start installing app `id`'s package from `/apps/<id>/app.pkg` on the card. `Ok` only means it started.
     pub fn pkg_install(&mut self, id: &str) -> Result<()> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
-        match self.call(&Request::PkgInstall { id }, &mut b)? {
-            Reply::PkgAccepted => Ok(()),
+        match self.call_pkg(&PkgRequest::Install { id }, &mut b)? {
+            PkgReply::Accepted => Ok(()),
             _ => Err(Error::PROTO),
         }
     }
 
     pub fn pkg_status(&mut self) -> Result<PkgStatus> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
-        match self.call(&Request::PkgStatus, &mut b)? {
-            Reply::PkgStatus(s) => Ok(PkgStatus {
+        match self.call_pkg(&PkgRequest::Status, &mut b)? {
+            PkgReply::Status(s) => Ok(PkgStatus {
                 phase: s.phase,
                 reason: Label::new(s.reason),
                 publisher: s.publisher,
@@ -50,8 +50,8 @@ impl<O: Os> System<O> {
     /// Trusted publisher `index`: its id and how many there are (None past the end).
     pub fn publisher(&mut self, index: u8) -> Result<(u8, Option<[u8; ID_LEN]>)> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
-        match self.call(&Request::Publishers { index }, &mut b)? {
-            Reply::Publisher(p) => Ok((p.count, p.id)),
+        match self.call_pkg(&PkgRequest::Publishers { index }, &mut b)? {
+            PkgReply::Publisher(p) => Ok((p.count, p.id)),
             _ => Err(Error::PROTO),
         }
     }
@@ -60,8 +60,8 @@ impl<O: Os> System<O> {
     /// change could not be saved (the publisher is still trusted).
     pub fn publisher_revoke(&mut self, id: [u8; ID_LEN]) -> Result<()> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
-        match self.call(&Request::PublisherRevoke { id }, &mut b)? {
-            Reply::PublisherRevoked => Ok(()),
+        match self.call_pkg(&PkgRequest::Revoke { id }, &mut b)? {
+            PkgReply::Revoked => Ok(()),
             _ => Err(Error::PROTO),
         }
     }
@@ -73,6 +73,7 @@ mod tests {
     use crate::abi::msg;
     use crate::abi::svc::id;
     use crate::abi::svc::pkginstall::{Phase as P, PkgStatus as Wire, Publisher};
+    use crate::abi::svc::system::{Reply, Request};
     use crate::client::testutil::{error, reply};
     use crate::mock::MockOs;
 

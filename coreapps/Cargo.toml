@@ -25,9 +25,3 @@ opt-level = "z"
 
 [profile.dev]
 panic = "abort"
-# Size, not speed, for the drawing libraries: Apps (#864) shares the Updater's 64 KiB place and without this it does not fit
-# (measured 2026-12-18: 67.5 KB with opt-level s, 65.35 KB with z). Their frames are event-driven and small.
-[profile.release.package.lichen-ui]
-opt-level = "z"
-[profile.release.package.lichen-gfx]
-opt-level = "z"

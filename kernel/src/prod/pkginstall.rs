@@ -49,6 +49,8 @@ struct Run {
     publisher: [u8; 8],
     sha: [u8; 32],
     secrets: bool,
+    /// Started by the dev console (`begin_dev`): no process asked, so no focus is required of one.
+    dev: bool,
 }
 
 static RUN: Global<Run> = Global::new(Run {
@@ -62,7 +64,13 @@ static RUN: Global<Run> = Global::new(Run {
     publisher: [0; 8],
     sha: [0; 32],
     secrets: false,
+    dev: false,
 });
+
+/// The keys the dev console trusts for this boot (`pkg add`): in the job's store while it runs, never saved. A `sys-dev`
+/// image only.
+#[cfg(feature = "sys-dev")]
+static DEV: Global<TrustStore> = Global::new(TrustStore::new());
 
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
@@ -81,13 +89,47 @@ pub(super) fn restore(store: TrustStore) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn publishers() -> TrustStore {
     // SAFETY: core 0 only (the system service's cold entry); the copy ends the borrow.
-    *unsafe { JOB.get() }.store()
+    persistent(unsafe { JOB.get() }.store())
+}
+
+/// `store` without the keys the dev console added this boot: what is shown, revoked and saved. A key the owner typed at
+/// the console is trusted until reboot, never kept (#864: only a key press at the badge makes trust that lasts).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn persistent(store: &TrustStore) -> TrustStore {
+    #[cfg(feature = "sys-dev")]
+    {
+        // SAFETY: core 0 only, as everything here.
+        let dev = unsafe { DEV.get() };
+        let mut out = TrustStore::new();
+        for k in store.keys().filter(|k| dev.find(&lichen_kcore::apppkg::publisher_id(k)).is_none()) {
+            let _ = out.add(*k);
+        }
+        out
+    }
+    #[cfg(not(feature = "sys-dev"))]
+    *store
 }
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn set_publishers(store: TrustStore) {
     // SAFETY: as `publishers`.
-    unsafe { JOB.get() }.restore(store);
+    unsafe { JOB.get() }.restore(with_dev(store));
+}
+
+/// `store` plus this boot's console-added keys.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn with_dev(store: TrustStore) -> TrustStore {
+    #[cfg(feature = "sys-dev")]
+    {
+        let mut out = store;
+        // SAFETY: core 0 only, as everything here.
+        for k in unsafe { DEV.get() }.keys() {
+            let _ = out.add(*k);
+        }
+        out
+    }
+    #[cfg(not(feature = "sys-dev"))]
+    store
 }
 
 /// PKG_STATUS.
@@ -102,11 +144,18 @@ pub(super) fn status<'v>(
     job.status_for(pid == run.pid && run.stage == Stage::Asking, val)
 }
 
+/// The install's one log line (`pkg install <kind> reason=<why> id=<id>`, the console words' wording): one print site,
+/// since cold code is KCOLD's scarcest resource.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn log(kind: &str, why: &str, id: &str) {
+    kprintln!("pkg install {kind} reason={why} id={id}");
+}
+
 fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
     job.cancel(reason);
     run.stage = Stage::Idle;
     queue().release();
-    kprintln!("pkg install: {} refused: {reason}", job.id());
+    log("err", reason, job.id());
 }
 
 /// PKG_INSTALL: start reading app `id`'s record, then its package.
@@ -126,7 +175,7 @@ pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
         job.cancel("busy");
         return Err(err::EBUSY);
     }
-    (run.stage, run.pid) = (Stage::Record, pid);
+    (run.stage, run.pid, run.dev) = (Stage::Record, pid, false);
     Ok(())
 }
 
@@ -185,13 +234,17 @@ fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
     match step {
         Step::Wait if job.phase() == Phase::Asking => {
             run.stage = Stage::Asking;
-            kprintln!("pkg install: {} asks to trust a new publisher", job.id());
+            if run.dev {
+                // nobody draws the question on a console install: it is read the moment it is posted
+                job.status_for(true, &mut [0; 160]);
+            }
+            log("ask", "trust_publisher", job.id());
         }
         Step::Wait => {}
         Step::Ended => {
             run.stage = Stage::Idle;
             queue().release();
-            kprintln!("pkg install: {} not installed: {}", job.id(), job.reason());
+            log("err", job.reason(), job.id());
         }
         Step::Write => {
             if let Err(why) = start_write(job, run) {
@@ -267,21 +320,21 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
             if let Err(why) = start_put(id, put) {
                 job.finished(false);
                 run.stage = Stage::Idle;
-                kprintln!("pkg install: {id}: {why}");
+                log("err", why, id);
             }
         }
         Next::Done => {
             run.stage = Stage::Idle;
             job.finished(true);
             if !super::appsecrets::installed(id, run.publisher, &run.sha, run.secrets) && run.secrets {
-                kprintln!("pkg install: {id}: secrets are kept for the session only");
+                log("warn", "secret_pin", id);
             }
-            kprintln!("pkg install: {id} installed");
+            log("ok", "", id);
         }
         Next::Failed(_) => {
             run.stage = Stage::Idle;
             job.finished(false);
-            kprintln!("pkg install: {id}: a write failed, the app is torn until it is installed again");
+            log("err", "write_failed_torn", id);
         }
     }
     true
@@ -323,7 +376,7 @@ pub(super) fn on_key(edge: &KeyEvent, owner: Option<u32>) {
     // SAFETY: core 0's key scan; the serve loop runs the jobs on the same core, never inside this call.
     let run = unsafe { RUN.get() };
     if run.stage == Stage::Asking {
-        answer(edge, owner == Some(run.pid));
+        answer(edge, owner == Some(run.pid) || run.dev);
     }
 }
 
@@ -345,10 +398,82 @@ fn answer(edge: &KeyEvent, focus: bool) {
     };
     let len = queue().held_record().unwrap_or(0) as usize;
     let staged = staging().get(..len).unwrap_or(&[]);
-    let save = |store: &TrustStore| super::system::save_publishers(store);
+    let save = |store: &TrustStore| super::system::save_publishers(&persistent(store));
     let step = job.input(now_ms(), (origin, key, edge.pressed), focus, staged, save);
     after(job, run, step);
 }
 
 /// The keymap's usage of Return.
 const RETURN_USAGE: u16 = 0x0028;
+
+/// An install the dev console started (`fs put` of an `app.pkg` finished): the same job, from the card. The question is
+/// answered by the same key scan, and a dev image's injected keys count as the matrix; there is no pid that holds the
+/// focus, so any focus will do, and the question is read at once (nobody draws it, the console says it).
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn begin_dev(id: &str) {
+    // SAFETY: as `begin`.
+    let run = unsafe { RUN.get() };
+    match begin(0, id) {
+        Ok(()) => run.dev = true,
+        Err(e) => crate::kreplyln!("pkg install err errno={e} id={id}"),
+    }
+}
+
+/// `pkg list|add|remove|clear` of the dev console: this boot's trust, on the job's own store.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
+    use crate::kreplyln;
+    use lichen_kcore::pkgcmd::PkgCmd;
+    // SAFETY: as `begin`.
+    let (job, dev) = unsafe { (JOB.get(), DEV.get()) };
+    let mut store = *job.store();
+    match cmd {
+        PkgCmd::List => {
+            kreplyln!("pkg publishers={}", store.count());
+            for k in store.keys() {
+                let id = lichen_kcore::apppkg::publisher_id(k);
+                kreplyln!(
+                    "pkg publisher={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    id[0],
+                    id[1],
+                    id[2],
+                    id[3],
+                    id[4],
+                    id[5],
+                    id[6],
+                    id[7]
+                );
+            }
+        }
+        PkgCmd::Add(key) => {
+            let key = lichen_kcore::sigdomain::PublisherKey(key);
+            match store.add(key) {
+                Ok(()) => {
+                    let _ = dev.add(key);
+                    job.restore(store);
+                    kreplyln!("pkg add ok publishers={}", store.count());
+                }
+                Err(lichen_kcore::apppkg::StoreError::Full) => kreplyln!("pkg add err reason=full"),
+                Err(lichen_kcore::apppkg::StoreError::Duplicate) => kreplyln!("pkg add err reason=duplicate"),
+                Err(_) => kreplyln!("pkg add err reason=bad_key"),
+            }
+        }
+        PkgCmd::Remove(id) => {
+            if store.remove(&id) {
+                dev.remove(&id);
+                job.restore(store);
+                kreplyln!("pkg remove ok publishers={}", store.count());
+            } else {
+                kreplyln!("pkg remove err reason=unknown");
+            }
+        }
+        PkgCmd::Clear => {
+            job.restore(persistent(&store));
+            *dev = TrustStore::new();
+            kreplyln!("pkg clear ok");
+        }
+        _ => {}
+    }
+}

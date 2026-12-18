@@ -167,6 +167,14 @@ impl<O: Os> System<O> {
     pub fn connect(os: O) -> Result<Self> {
         Ok(System { c: Client::connect(os, id::SYSTEM, None)? })
     }
+    /// The install calls (`pkginstall`) over their own payload types: an app that only installs links only those codecs.
+    pub(crate) fn call_pkg<'b>(
+        &mut self,
+        req: &crate::abi::svc::pkginstall::PkgRequest<'_>,
+        buf: &'b mut [u8; MSG_MAX],
+    ) -> Result<crate::abi::svc::pkginstall::PkgReply<'b>> {
+        self.c.call_plain::<_, crate::abi::svc::pkginstall::PkgReply>(req, buf)
+    }
     pub(crate) fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
         self.c.call_plain::<_, Reply>(req, buf)
     }

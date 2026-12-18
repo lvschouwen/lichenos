@@ -68,9 +68,6 @@ fn now() -> u32 {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
 fn step(l: &mut Link) {
-    // what the dev console started (an install's next put, a removal's next remove) goes on from here
-    #[cfg(feature = "sys-dev")]
-    super::jobcmd::advance();
     super::pkginstall::tick();
     let q = super::jobs::queue();
     if let Some((why, status)) = super::jobs::record_done() {

@@ -107,7 +107,7 @@ fn caller(c: &ConnInfo) -> Option<(Caller, bool)> {
     let place = usize::from(lichen_abi::kobj::pid_place(c.pid));
     let i = place.checked_sub(crate::sched::MAX_PROCS)?;
     // two core apps share place 3 (#864): the launcher's book says which runs there, the place never does
-    if let Some(name) = lichen_kcore::procman::core_app_at(i, crate::prod::plaunch::name(i)) {
+    if let Some(name) = lichen_kcore::procman::core_app_at(i, crate::prod::plaunch::name_of(i, c.pid)) {
         let id = AppId::new(name, SYSTEM_PUBLISHER)?;
         return Some((Caller { id, caps: c.caps, system: true }, true));
     }

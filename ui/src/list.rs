@@ -94,10 +94,13 @@ impl Ui<'_, '_> {
         self.widget(NONE, r, sig, |s, r, _| {
             s.fill_rect(r, DIM);
             // Thumb of at least 8 px, at most the track; a track shorter than that (or negative) just shows the track.
-            let h = r.h.max(0) as i64;
-            let thumb = (h * n as i64 / count.max(1) as i64).clamp(8.min(h), h);
-            let y = r.y as i64 + (h - thumb) * top as i64 / (count - n).max(1) as i64;
-            s.fill_rect(Rect::new(r.x, y as i32, r.w, thumb as i32), INK);
+            // i32 throughout: a screen is under 2^15 px and a list under 2^8 rows, so the products stay in range, and 64-bit
+            // division would link compiler-builtins' u64 divider (about 1 KB of a core app's 64 KiB text)
+            let h = r.h.max(0);
+            let (n, count, top) = (n as i32, count as i32, top as i32);
+            let thumb = (h * n / count.max(1)).clamp(8.min(h), h);
+            let y = r.y + (h - thumb) * top / (count - n).max(1);
+            s.fill_rect(Rect::new(r.x, y, r.w, thumb), INK);
         });
     }
 }
