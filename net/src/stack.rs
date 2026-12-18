@@ -113,6 +113,8 @@ pub struct NetStack<'a, L: Link> {
     dhcp_dns: Option<Ipv4Addr>,
     dhcp_ntp: AddrList,
     dns_applied: AddrList,
+    /// A global IPv6 address was held at the last poll (its loss takes the v6 connections down).
+    had_global6: bool,
     /// How often the link went down under live state (tests and diagnostics).
     pub link_losses: u32,
 }
@@ -181,6 +183,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             dhcp_dns: None,
             dhcp_ntp: AddrList::new(),
             dns_applied: AddrList::new(),
+            had_global6: false,
             link_losses: 0,
         })
     }
@@ -331,6 +334,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.dhcp_dns = None;
         self.dhcp_ntp = AddrList::new();
         self.dns_applied = AddrList::new();
+        self.had_global6 = false;
         self.sockets.get_mut::<dns::Socket>(self.dns_h).update_servers(&[]);
         self.abort_all_for_link_loss();
     }
@@ -345,6 +349,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             }
         }
         self.step_dhcp();
+        self.step_global6();
         self.dev.expire_rdnss(self.now_ms);
         self.refresh_dns_servers(false);
         self.step_unreachable();
@@ -357,6 +362,8 @@ impl<'a, L: Link> NetStack<'a, L> {
         let (Some(h), Some(iface)) = (self.dhcp_h, self.iface.as_mut()) else { return };
         match self.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
             Some(dhcpv4::Event::Configured(c)) => {
+                // a lease that moved the address strands the connections made from the old one
+                let moved = iface.ipv4_addr().is_some_and(|old| old != c.address.address());
                 iface.update_ip_addrs(|a| {
                     a.retain(|x| !matches!(x, IpCidr::Ipv4(_)));
                     let _ = a.push(IpCidr::Ipv4(c.address));
@@ -372,6 +379,9 @@ impl<'a, L: Link> NetStack<'a, L> {
                 self.gateway4 = c.router;
                 self.dhcp_dns = c.dns_servers.first().copied();
                 self.dhcp_ntp = c.packet.as_ref().map_or_else(AddrList::new, ntp_servers);
+                if moved {
+                    self.abort_family(true);
+                }
             }
             Some(dhcpv4::Event::Deconfigured) => {
                 iface.update_ip_addrs(|a| a.retain(|x| !matches!(x, IpCidr::Ipv4(_))));
@@ -379,9 +389,21 @@ impl<'a, L: Link> NetStack<'a, L> {
                 self.gateway4 = None;
                 self.dhcp_dns = None;
                 self.dhcp_ntp = AddrList::new();
+                // the lease is gone: connections over it can no longer work, and the client is already discovering again
+                self.abort_family(true);
             }
             None => {}
         }
+    }
+
+    /// The global IPv6 address went away (the prefix's valid lifetime ran out with no new advertisement): connections to
+    /// global peers go down; link-local ones and the sockets themselves stay, and an advertisement brings it back.
+    fn step_global6(&mut self) {
+        let now = self.have_global6();
+        if self.had_global6 && !now {
+            self.abort_family(false);
+        }
+        self.had_global6 = now;
     }
 
     /// DNS servers: the DHCP or static one, then the RDNSS ones, in that order.

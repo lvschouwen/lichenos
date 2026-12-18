@@ -40,6 +40,9 @@ pub(crate) struct TcpSlot {
     pub lport: u16,
     pub closing: bool,
     pub job: Option<HostJob>,
+    /// The peer once established: smoltcp clears the socket's remote endpoint when it resets the socket itself (an
+    /// address it held went away), and the family of the loss is read from here.
+    pub peer: Option<IpAddr>,
 }
 
 impl TcpSlot {
@@ -53,6 +56,7 @@ impl TcpSlot {
         lport: 0,
         closing: false,
         job: None,
+        peer: None,
     };
 }
 
@@ -460,6 +464,38 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
+    /// The addresses of one family went away (a lost or moved DHCP lease, an expired prefix): connecting sockets try the
+    /// next address of their job or fail, established ones fail, all with `NoRoute`; the owner releases them. Listeners,
+    /// idle sockets and, for IPv6, connections to link-local peers are not touched.
+    pub(crate) fn abort_family(&mut self, v4: bool) {
+        for i in 0..self.class.tcp {
+            let slot = self.tcp[i];
+            if slot.owner.is_none() || !matches!(slot.phase, TcpPhase::Connecting | TcpPhase::Established) {
+                continue;
+            }
+            let sock = self.tcp_sock(i);
+            let (open, live) =
+                (sock.state() != tcp::State::Closed, sock.remote_endpoint().map(|e| IpAddr::from(e.addr)));
+            // a socket smoltcp itself reset (its local address went away) is Closed with no remote left: use the slot's
+            let peer = live.or(if open { None } else { slot.peer });
+            let hit = match peer {
+                Some(IpAddr::V4(_)) => v4,
+                Some(IpAddr::V6(a)) => !v4 && a.segments().first().is_some_and(|s| s & 0xffc0 != 0xfe80),
+                None => false,
+            };
+            if !hit {
+                continue;
+            }
+            if slot.phase == TcpPhase::Connecting {
+                self.attempt_failed(i, Error::NoRoute);
+            } else {
+                self.tcp_sock(i).abort();
+                self.tcp[i].phase = TcpPhase::Failed;
+                self.tcp[i].err = Some(Error::NoRoute);
+            }
+        }
+    }
+
     /// Per-poll TCP bookkeeping: connect completion, failure, timeout, accepted listeners.
     pub(crate) fn step_tcp(&mut self) {
         let now = self.now_ms;
@@ -477,7 +513,10 @@ impl<'a, L: Link> NetStack<'a, L> {
                         self.attempt_failed(i, Error::TimedOut)
                     }
                     tcp::State::SynSent | tcp::State::SynReceived => {}
-                    _ => self.tcp[i].phase = TcpPhase::Established,
+                    _ => {
+                        self.tcp[i].peer = self.tcp_sock(i).remote_endpoint().map(|e| IpAddr::from(e.addr));
+                        self.tcp[i].phase = TcpPhase::Established;
+                    }
                 },
                 TcpPhase::Listening => self.step_listener(i, state),
                 TcpPhase::Established if state == tcp::State::Closed => self.tcp[i].phase = TcpPhase::Closed,
@@ -515,6 +554,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let sock = self.tcp_sock(i);
         let peer = sock.remote_endpoint().map(|e| IpAddr::from(e.addr));
         if state != tcp::State::Closed && peer.is_some_and(|p| slot.family.allows(&p)) {
+            self.tcp[i].peer = peer;
             self.tcp[i].phase = TcpPhase::Established;
         } else {
             // Wrong family for this socket, or the half-open connection died: listen again.

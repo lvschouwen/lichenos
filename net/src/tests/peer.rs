@@ -42,6 +42,9 @@ pub struct PeerCfg {
     pub ntp: Vec<u8>,
     /// An NTP server on UDP 123 (and a decoy on 124), and how it answers.
     pub ntp_server: Option<NtpScript>,
+    /// DHCP lease, router-advertised prefix valid time (seconds): short ones let a test see them run out.
+    pub lease_secs: u32,
+    pub ra_valid_secs: u32,
 }
 
 /// How the scripted NTP server answers a request (`timesync` tests).
@@ -86,6 +89,8 @@ impl Default for PeerCfg {
             dns: Vec::new(),
             ntp: Vec::new(),
             ntp_server: None,
+            lease_secs: 3600,
+            ra_valid_secs: 86400,
         }
     }
 }
@@ -280,6 +285,16 @@ impl Peer {
         b
     }
 
+    /// The DHCP server answers (or stops answering).
+    pub fn set_dhcp(&mut self, on: bool) {
+        self.cfg.dhcp = on;
+    }
+
+    /// An unsolicited router advertisement at the next step (what a real router sends every few minutes).
+    pub fn send_ra_soon(&mut self) {
+        self.ra_pending = true;
+    }
+
     fn send_ra(&self) {
         if !self.cfg.v6 {
             return;
@@ -295,8 +310,8 @@ impl Peer {
             prefix_info: Some(NdiscPrefixInformation {
                 prefix_len: 64,
                 flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
-                valid_lifetime: Duration::from_secs(86400),
-                preferred_lifetime: Duration::from_secs(14400),
+                valid_lifetime: Duration::from_secs(u64::from(self.cfg.ra_valid_secs)),
+                preferred_lifetime: Duration::from_secs(14400.min(u64::from(self.cfg.ra_valid_secs))),
                 prefix: PREFIX6,
             }),
         });
@@ -444,7 +459,7 @@ impl Peer {
                 parameter_request_list: None,
                 dns_servers: Some(heapless::Vec::from_slice(&[ROUTER4]).unwrap()),
                 max_size: None,
-                lease_duration: Some(3600),
+                lease_duration: Some(self.cfg.lease_secs),
                 renew_duration: None,
                 rebind_duration: None,
                 additional_options: if self.cfg.ntp.is_empty() { &[] } else { &opt },

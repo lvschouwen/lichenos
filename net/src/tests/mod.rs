@@ -2,6 +2,7 @@
 
 mod peer;
 mod pmtu;
+mod recovery;
 mod unreach;
 mod wire;
 
