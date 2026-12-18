@@ -237,6 +237,9 @@ impl InstallJob {
         self.arrived_with(staged, old, abi, now_ms, &mut Prepared::empty())
     }
 
+    // Out of line: the signature check below is the deepest call in the kernel, and inlined it would put its frame under
+    // every caller's later steps too (tools/stack_depth.py counts frames, not time).
+    #[inline(never)]
     pub fn arrived_with(
         &mut self,
         staged: Option<&[u8]>,
