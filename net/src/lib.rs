@@ -17,6 +17,8 @@ mod dev;
 mod dnsq;
 mod icmperr;
 mod kernellink;
+mod mss;
+mod pmtu;
 mod ra;
 mod server;
 pub mod sntp;

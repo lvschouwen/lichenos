@@ -1,6 +1,7 @@
 //! Host tests: the stack against a scripted router/DHCP/DNS peer over an in-memory wire.
 
 mod peer;
+mod pmtu;
 mod unreach;
 mod wire;
 

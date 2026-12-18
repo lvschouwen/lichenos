@@ -6,7 +6,8 @@ use core::net::Ipv6Addr;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
-use crate::icmperr::{self, Unreach};
+use crate::icmperr::{self, Msg, Unreach};
+use crate::pmtu::Pmtu;
 use crate::ra;
 
 /// Largest Ethernet frame (no FCS) the adapter handles; the link's `mtu` must not exceed it.
@@ -47,6 +48,8 @@ pub(crate) struct Dev<L> {
     pub tx_dropped: u32,
     /// Destination-unreachable messages about TCP attempts, until the stack takes them.
     pub unreach: [Option<Unreach>; UNREACH_MAX],
+    /// What routers said about path MTUs (`pmtu`).
+    pub pmtu: Pmtu,
 }
 
 impl<L: Link> Dev<L> {
@@ -62,6 +65,7 @@ impl<L: Link> Dev<L> {
             dad_conflict: false,
             tx_dropped: 0,
             unreach: [None; UNREACH_MAX],
+            pmtu: Pmtu::new(),
         }
     }
 
@@ -75,10 +79,17 @@ impl<L: Link> Dev<L> {
                 self.dad_conflict = true;
             }
         }
-        if let Some(u) = icmperr::tcp_unreachable(frame) {
-            if let Some(slot) = self.unreach.iter_mut().find(|s| s.is_none()) {
-                *slot = Some(u);
+        match icmperr::classify(frame) {
+            Some(Msg::Unreach(u)) => {
+                if let Some(slot) = self.unreach.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(u);
+                }
             }
+            Some(Msg::TooBig { dst, mtu }) => {
+                let link = u16::try_from(self.link.mtu().min(FRAME_MAX).saturating_sub(14)).unwrap_or(u16::MAX);
+                self.pmtu.learn(dst, mtu, link, now_ms);
+            }
+            None => {}
         }
         let mut seen: [Option<(Ipv6Addr, u32)>; 4] = [None; 4];
         let mut k = 0;
@@ -90,6 +101,11 @@ impl<L: Link> Dev<L> {
         });
         for (addr, life) in seen.into_iter().flatten() {
             self.learn_rdnss(addr, life, now_ms);
+        }
+        // a peer behind a smaller path announces an MSS that path cannot carry: lower it before smoltcp reads it
+        let pmtu = &self.pmtu;
+        if let Some(f) = self.rx.get_mut(..self.rx_len) {
+            crate::mss::clamp_syn(f, |a| pmtu.get(a, now_ms));
         }
         true
     }

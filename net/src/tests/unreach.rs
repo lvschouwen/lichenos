@@ -8,7 +8,7 @@ use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, Ipv4Packet};
 
 use super::*;
 
-type Seen = Rc<RefCell<Vec<Vec<u8>>>>;
+pub(super) type Seen = Rc<RefCell<Vec<Vec<u8>>>>;
 
 fn dual() -> Lab {
     let pc = PeerCfg { rdnss: Some(REMOTE6), dns: names(), ..PeerCfg::default() };
@@ -16,7 +16,7 @@ fn dual() -> Lab {
 }
 
 /// Drops the SYNs of one family on their way to the peer and keeps a copy of each.
-fn eat_syns(w: &W, v6: bool) -> Seen {
+pub(super) fn eat_syns(w: &W, v6: bool) -> Seen {
     let seen: Seen = Rc::default();
     let keep = seen.clone();
     w.borrow_mut().drop_to_peer = Some(Box::new(move |f: &[u8]| {
@@ -33,7 +33,7 @@ fn eat_syns(w: &W, v6: bool) -> Seen {
 
 /// The router's "unreachable" about `syn` (a frame the host sent), with the destination port changed to `dport` when
 /// given, so a message about another connection can be made.
-fn unreach_v6(syn: &[u8], dport: Option<u16>) -> Vec<u8> {
+pub(super) fn unreach_v6(syn: &[u8], dport: Option<u16>) -> Vec<u8> {
     let mut orig = syn.get(14..14 + 48).unwrap().to_vec();
     if let Some(p) = dport {
         orig[42..44].copy_from_slice(&p.to_be_bytes());
@@ -55,7 +55,7 @@ fn unreach_v6(syn: &[u8], dport: Option<u16>) -> Vec<u8> {
     f
 }
 
-fn unreach_v4(syn: &[u8], code: u8) -> Vec<u8> {
+pub(super) fn unreach_v4(syn: &[u8], code: u8) -> Vec<u8> {
     let orig = syn.get(14..14 + 28).unwrap();
     let mut icmp = std::vec![3u8, code, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(orig);
@@ -98,7 +98,9 @@ fn an_icmpv6_unreachable_moves_a_dual_stack_connect_to_v4_at_once() {
 }
 
 /// Milliseconds from the SYN to the v4 connection when `reply` (if any) answers the v6 SYN.
-fn fallback_after(reply: Option<fn(&[u8]) -> Vec<u8>>) -> u64 {
+type Reply = fn(&[u8]) -> Vec<u8>;
+
+fn fallback_after(reply: Option<Reply>) -> u64 {
     let mut l = dual();
     l.online();
     let seen = eat_syns(&l.wire, true);
@@ -150,4 +152,19 @@ fn fragmentation_needed_and_a_damaged_checksum_are_not_a_verdict() {
     l.wire.borrow_mut().to_host.push_back(bad);
     l.run(200);
     assert_eq!(l.net.tcp_status(APP, s).unwrap().phase, TcpPhase::Connecting);
+}
+
+/// ICMPv6 Packet Too Big about `orig_frame` (a frame the host sent to the destination), announcing `mtu`.
+pub(super) fn too_big_v6(orig_frame: &[u8], mtu: u32) -> Vec<u8> {
+    let mut f = unreach_v6(orig_frame, None);
+    // IPv6 header 40 + Ethernet 14: the ICMPv6 type, then the checksum, then the MTU word
+    f[54] = 2;
+    f[58..62].copy_from_slice(&mtu.to_be_bytes());
+    let src = peer_ll();
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&f[14 + 24..14 + 40]).unwrap());
+    let icmp = &mut f[54..];
+    icmp[2] = 0;
+    icmp[3] = 0;
+    Icmpv6Packet::new_unchecked(&mut icmp[..]).fill_checksum(&src, &dst);
+    f
 }

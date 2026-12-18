@@ -389,6 +389,12 @@ impl<'a, L: Link> NetStack<'a, L> {
         if !self.udp_sock(i).is_open() {
             self.udp_bind(owner, s, 0)?;
         }
+        // IP header + UDP header + payload must fit the path (a router's Packet Too Big, `pmtu`); Invalid is EINVAL, there
+        // is no EMSGSIZE in the ABI
+        let wire = (data.len() as u64) + 8 + u64::from(crate::pmtu::ip_header(&addr));
+        if self.dev.pmtu.get(&addr, self.now_ms).is_some_and(|m| wire > u64::from(m)) {
+            return Err(Error::Invalid);
+        }
         let ep = IpEndpoint::new(IpAddress::from(addr), port);
         self.udp_sock(i).send_slice(data, ep).map_err(|e| match e {
             udp::SendError::BufferFull => Error::WouldBlock,

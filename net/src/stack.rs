@@ -325,6 +325,8 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.dad = Dad::Off;
         self.dev.dad_target = None;
         self.dev.rdnss = Default::default();
+        // another network, other paths
+        self.dev.pmtu.clear();
         self.gateway4 = None;
         self.dhcp_dns = None;
         self.dhcp_ntp = AddrList::new();
