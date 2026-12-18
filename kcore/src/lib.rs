@@ -67,6 +67,7 @@ pub mod power;
 pub mod procdiag;
 pub mod procman;
 pub mod procsvc;
+pub mod pubtrust;
 pub mod restart;
 pub mod ring;
 pub mod sched;
