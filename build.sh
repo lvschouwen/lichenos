@@ -7,7 +7,7 @@
 #                                      rogue(PING) from PSRAM (#659 W2 A: each linked for its own place, `papp`)
 #                                      A slot-boot profile (#793): its cold kernel code is linked into KCOLD (PSRAM), not into
 #                                      the image, and dumped into the slot blob; the flashable slot image is kernel.slot.bin (the
-#                                      ESP image, 0xFF up to 0x1bf000, the blob). Booted by load-ram it has no blob: cold calls
+#                                      ESP image, 0xFF up to 0x40000, the blob). Booted by load-ram it has no blob: cold calls
 #                                      answer ENOTREADY.
 #                                check the bring-up rows in two images, each inside the load window (#659 phase 2),
 #                                      both built with `perf` and after the same preamble rows:
@@ -296,7 +296,7 @@ else
     "$ESPTOOL" --chip esp32p4 elf2image --min-rev-full 0 --max-rev-full 199 -o "$OUT/$3.bin" "$img" >/dev/null
     if [ "${4:-}" = kcold ]; then
       python3 -I tools/kcold_pack.py slot "$OUT/$3.bin" "$OUT/$3.kcold.blob" "$OUT/$3.slot.bin"
-      echo "slot image: $OUT/$3.slot.bin ($(stat -c %s "$OUT/$3.slot.bin") bytes, blob at 0x1bf000)"
+      echo "slot image: $OUT/$3.slot.bin ($(stat -c %s "$OUT/$3.slot.bin") bytes, blob at 0x40000)"
     fi
     echo "kernel $1 $LICHEN_BUILD_ID: $OUT/$3.bin ($(stat -c %s "$OUT/$3.bin") bytes)"
     lichen_archive_elf "$OUT/$3.elf" "$3" # shared with tools/managed.sh
