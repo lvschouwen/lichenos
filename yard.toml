@@ -241,7 +241,7 @@ uses = [{ resource = "badge", mode = "exclusive" }]
 strategy = "rebase"
 checks = ["gate"]
 land = "manual"       # a person lands; the pre-push hook (tools/gate/prepush.sh) still judges the push
-push = false          # stays off until stage 4 of the migration: today only main pushes HEAD:main by hand
+push = false          # main pushes HEAD:main by hand; the pre-push hook calls yard itself (switchyard docs/migration-lichenos.md)
 refuse_subjects = ["wip"]   # tools/gate/prepush.sh refuses subjects starting with wip, in any case
 
 # --- worktrees ---------------------------------------------------------------------------------------------------
@@ -274,7 +274,7 @@ paths = ["platform/esp32p4/**", "gfx/**", "rng/**"]   # DMA and cache coherence,
 role = "hardware-reviewer"
 
 [[review.rules]]
-paths = ["check.sh", "build.sh", "tools/gate/**", "tools/heavy-lock.sh", "tools/gate-stamp.sh", ".claude/agent-wt.conf", ".claude/hooks/**", "tools/onair_guard.sh", "tools/agent-bench.sh"]
+paths = ["check.sh", "build.sh", "tools/gate/**", "tools/heavy-lock.sh", "tools/gate-stamp.sh", ".claude/agent-wt.conf", ".claude/hooks/**", "tools/onair_guard.sh", "tools/agent-bench.sh", "tools/managed.sh", "tools/yard-lib.sh", "yard.toml"]
 role = "gate-reviewer"   # gates that must not fail open; the guards that keep agents off the badge and the air
 
 [[review.rules]]
