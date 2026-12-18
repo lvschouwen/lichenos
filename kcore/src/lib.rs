@@ -39,6 +39,7 @@ pub mod ingress;
 pub mod input;
 pub mod inputipc;
 pub mod inputsvc;
+pub mod instjob;
 pub mod ipc;
 pub mod ipi;
 pub mod irq;

@@ -1,0 +1,146 @@
+extern crate std;
+use super::*;
+use crate::apppkg::{publisher_id, PkgManifest, TrustStore, MANIFEST_MAX};
+use crate::pubtrust::CONFIRM_MS;
+use crate::sigdomain::{self, Domain, PublisherKey, MSG_MAX};
+use ed25519_compact::{KeyPair, Seed};
+use sha2::{Digest, Sha256};
+use std::vec::Vec;
+
+const HELLO: &[u8] = include_bytes!("../elf/hello-place8.elf");
+
+fn pair(n: u8) -> KeyPair {
+    KeyPair::from_seed(Seed::new([n; 32]))
+}
+
+fn pkg(kp: &KeyPair, name: &str, min_abi: u32) -> Vec<u8> {
+    let key = PublisherKey(*kp.pk);
+    let m = PkgManifest {
+        publisher: publisher_id(&key),
+        key,
+        min_abi,
+        elf_len: HELLO.len() as u32,
+        elf_sha256: Sha256::digest(HELLO).into(),
+        name,
+        version: "1.0.0",
+        title: "Hello",
+        icon: &[],
+    };
+    let mut b = [0u8; MANIFEST_MAX];
+    let n = m.encode(&mut b).unwrap();
+    let mut out = b[..n].to_vec();
+    let mut buf = [0u8; MSG_MAX];
+    out.extend(*kp.sk.sign(sigdomain::tagged(Domain::App, &b[..n], &mut buf).unwrap(), None));
+    out.extend(HELLO);
+    out
+}
+
+fn asking(kp: &KeyPair) -> (InstallJob, Vec<u8>) {
+    let p = pkg(kp, "hello", 2);
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Wait);
+    assert_eq!(j.phase(), Phase::Asking);
+    (j, p)
+}
+
+fn press(j: &mut InstallJob, t: u64, staged: &[u8]) -> Step {
+    j.input(t, Key::Enter, true, true, staged);
+    j.input(t + 20, Key::Enter, false, true, staged)
+}
+
+#[test]
+fn the_question_shows_publisher_title_version_and_caps() {
+    let (j, _) = asking(&pair(3));
+    let a = j.ask().unwrap();
+    assert_eq!((a.title(), a.version()), ("Hello", "1.0.0"));
+    assert_eq!(a.publisher, publisher_id(&PublisherKey(*pair(3).pk)));
+}
+
+#[test]
+fn confirm_writes_and_the_store_then_trusts() {
+    let (mut j, p) = asking(&pair(3));
+    assert_eq!(press(&mut j, 100, &p), Step::Write);
+    assert_eq!(j.phase(), Phase::Writing);
+    assert_eq!(j.store().count(), 1);
+    j.finished(true);
+    assert_eq!(j.phase(), Phase::Done);
+    // a known publisher goes straight to the writes
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 1_000), Step::Write);
+}
+
+#[test]
+fn refusing_and_silence_install_nothing() {
+    let (mut j, p) = asking(&pair(3));
+    assert_eq!(j.input(5, Key::Other, true, true, &p), Step::Ended);
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "not_confirmed"));
+    assert_eq!(j.store().count(), 0);
+    let (mut j, p) = asking(&pair(3));
+    assert_eq!(j.tick(CONFIRM_MS, &p), Step::Ended);
+    assert_eq!(j.store().count(), 0);
+}
+
+#[test]
+fn staging_swapped_during_the_question_is_not_installed() {
+    let (mut j, p) = asking(&pair(3));
+    let mut other = p.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert_eq!(press(&mut j, 100, &other), Step::Ended);
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "staging_changed"));
+    assert_eq!(j.store().count(), 0);
+}
+
+#[test]
+fn refusals_that_need_no_trust_come_before_the_question() {
+    let kp = pair(3);
+    let mut j = InstallJob::new();
+    j.begin("other").unwrap();
+    // the signed name differs from the id
+    assert_eq!(j.arrived(Some(&pkg(&kp, "hello", 2)), None, 2, 0), Step::Ended);
+    assert_eq!(j.reason(), "pkg_name");
+    assert!(j.ask().is_none());
+    // too new for this kernel
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&pkg(&kp, "hello", 9)), None, 2, 0), Step::Ended);
+    assert_eq!(j.reason(), "pkg_too_new");
+    // a flipped byte and an unreadable card
+    let mut bad = pkg(&kp, "hello", 2);
+    *bad.last_mut().unwrap() ^= 1;
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&bad), None, 2, 0), Step::Ended);
+    assert!(j.ask().is_none());
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(None, None, 2, 0), Step::Ended);
+    assert_eq!(j.reason(), "pkg_read");
+}
+
+#[test]
+fn a_busy_job_and_bad_names_are_refused() {
+    let (mut j, _) = asking(&pair(3));
+    assert_eq!(j.begin("hello"), Err("busy"));
+    let mut j = InstallJob::new();
+    assert_eq!(j.begin("../x"), Err("app_name"));
+    assert_eq!(j.begin(".hidden"), Err("app_name"));
+}
+
+#[test]
+fn revoked_publishers_ask_again_and_installed_state_is_untouched() {
+    let (mut j, p) = asking(&pair(3));
+    press(&mut j, 100, &p);
+    j.finished(true);
+    assert!(j.revoke(&publisher_id(&PublisherKey(*pair(3).pk))));
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 2_000), Step::Wait);
+    assert_eq!(j.phase(), Phase::Asking);
+    // a failed save is rolled back by restoring the saved store
+    j.restore(TrustStore::new());
+    assert_eq!(j.store().count(), 0);
+}
+
+#[test]
+fn input_outside_a_question_changes_nothing() {
+    let mut j = InstallJob::new();
+    assert_eq!(press(&mut j, 0, &[]), Step::Wait);
+    assert_eq!(j.store().count(), 0);
+}
