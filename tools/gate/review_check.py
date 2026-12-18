@@ -21,6 +21,7 @@ appends the commits it waived to $LICHEN_ORCH_DIR/gate-overrides.log; when that 
 refused. Run with `python3 -I`; the file name is looked up beside select.py.
 """
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -101,10 +102,12 @@ def load_all(orchrec, orch):
         try:
             rev = orchrec.parse_review(orchrec.read(os.path.join(d, n)))
         except Exception as e:  # unparsable record: fail closed
-            bad.setdefault(m.group(1), []).append(f"{n} is unreadable ({e})")
+            bad.setdefault(m.group(1), []).append((f"{n} is unreadable ({e})", True))
             continue
         if not orchrec.verdict_ok(rev):
-            bad.setdefault(m.group(1), []).append(f"{n}: verdict '{rev['verdict']}' is not ok")
+            # an explicit rejection is cleared only by review.py; yard may clear a stale record (pending, open findings)
+            hard = rev["verdict"].lower().startswith(("not-ok", "not ok", "changes"))
+            bad.setdefault(m.group(1), []).append((f"{n}: verdict '{rev['verdict']}' is not ok", hard))
     return bad
 
 
@@ -118,7 +121,15 @@ def yard_approved(repo, base, sha):
                            capture_output=True, text=True, timeout=YARD_TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    return r.returncode == 0
+    if r.returncode != 0:
+        return False
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        return False
+    # exit 0 with no review is a vacuous approval (no rule covers the range): it clears nothing
+    return isinstance(out, dict) and out.get("approved") is True and isinstance(out.get("reviews"), list) \
+        and len(out["reviews"]) > 0
 
 
 def log_override(orch, reason, waived, sha, ref):
@@ -176,12 +187,12 @@ def main(argv):
             problems.append((f"#{issue}", "orchestration/tools/orchrec.py is missing in this tree, reviews cannot be read",
                              titles))
         elif issue in bad:  # a review happened and its verdict does not let the issue through (yet)
-            if not approved:
+            if not any(h for _, h in bad[issue]) and not approved:
                 approved.append(yard_approved(repo, base, sha))
-            if approved[0]:
-                print(f"review gate: #{issue}: {bad[issue][0]}, but yard approved {base[:12]}..{sha[:12]}", file=sys.stderr)
+            if approved and approved[0] and not any(h for _, h in bad[issue]):
+                print(f"review gate: #{issue}: {bad[issue][0][0]}, but yard approved {base[:12]}..{sha[:12]}", file=sys.stderr)
                 continue
-            problems.append((f"#{issue}", bad[issue][0], titles))
+            problems.append((f"#{issue}", bad[issue][0][0], titles))
     if not problems:
         print("review gate: every code commit names an issue and no open review blocks it ("
               + ", ".join(f"#{i}" for i in needed if i) + ")")

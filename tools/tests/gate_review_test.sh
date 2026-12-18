@@ -45,7 +45,14 @@ rv() { (cd "$r" && env LICHEN_ORCH_DIR="$orch" python3 -I "$src/orchestration/to
 # check [env...]: review_check.py over base..HEAD; sets out and rc
 # a yard stub on PATH decides the approval (YARD_RC, default 1 = not approved): the real yard is never asked (#905)
 mkdir -p "$tmp/ybin" "$tmp/nobin"
-printf '#!/bin/sh\n[ "$1 $2" = "integrate approved" ] && [ "$5" = --project ] || exit 2\nexit "${YARD_RC:-1}"\n' > "$tmp/ybin/yard"; chmod +x "$tmp/ybin/yard"
+cat > "$tmp/ybin/yard" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "integrate approved" ] && [ "$5" = --project ] || exit 2
+default='{"approved":true,"reviews":[{"by":"x"}]}'
+[ "${YARD_RC:-1}" = 0 ] && echo "${YARD_OUT-$default}"
+exit "${YARD_RC:-1}"
+STUB
+chmod +x "$tmp/ybin/yard"
 for t in git python3; do ln -s "$(command -v $t)" "$tmp/nobin/$t"; done
 check() { out=$(cd "$r" && env PATH="$tmp/ybin:$PATH" LICHEN_ORCH_DIR="$orch" "$@" python3 -I tools/gate/review_check.py "$base" HEAD 2>&1); rc=$?; }
 expect() { if [ "$rc" = "$2" ]; then ok "$1"; else bad "$1: rc=$rc want $2: $out"; fi; }
@@ -343,12 +350,19 @@ newrepo rebasedtip; commit "fix: a (#5)" firmware/a.c; old=$(git -C "$r" rev-par
 rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..$old" >/dev/null; rv resolve 5 M1 verified "$old"
 git -C "$r" checkout -q -b moved "$base"; commit "docs: moved" docs/m.md; git_t -C "$r" cherry-pick "$old" >/dev/null
 rv extend 5 --to HEAD && ok "extend accepts the range end rebased" || bad "extend rebased tip"
-newrepo yardok; commit "fix: a (#5)" firmware/a.c; review 5 rv not-ok
+newrepo yardok; commit "fix: a (#5)" firmware/a.c; review 5 rv pending
 check; expect "a blocking record with yard exit 1 stays blocked" 1
 check YARD_RC=2; expect "yard exit 2 is a refusal" 1
 check PATH="$tmp/nobin"; expect "a missing yard binary is a refusal" 1
 check YARD_RC=0; expect "yard exit 0 lets the blocked issue pass" 0
 check YARD_RC=0 LICHEN_REVIEW_OVERRIDE=""; expect "yard approval needs no override" 0
+check YARD_RC=0 YARD_OUT='{"approved":true,"reviews":[]}'; expect "a vacuous approval (no review) is a refusal" 1
+check YARD_RC=0 YARD_OUT='not json'; expect "malformed yard JSON is a refusal" 1
+check YARD_RC=0 YARD_OUT='{"approved":false,"reviews":[{"by":"x"}]}'; expect "approved false with exit 0 is a refusal" 1
+review 5 rv pending; check YARD_RC=0; expect "yard clears a pending (stale) record" 0
+review 5 rv "ok-after: M1" open; check YARD_RC=0; expect "yard clears a record with open findings" 0
+review 5 rv not-ok; check YARD_RC=0; expect "a not-ok record is not cleared by yard exit 0" 1
+review 5 rv changes-requested; check YARD_RC=0; expect "a changes-requested record is not cleared by yard" 1
 
 # override: passes, is logged with the reason; a state dir that cannot be written refuses
 newrepo override; commit "fix: a" firmware/a.c

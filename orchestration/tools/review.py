@@ -108,6 +108,7 @@ def rebased_twin(head, secs, rl, sha):
         return None
     cands = [["%s..%s" % (left, end)] for end in sorted(ends)]
     # what came after the range end before the rebase lives on in refs and reflogs only
+    # an identical patch id means the same diff, so nothing unread passes (extend's left bound is the same case)
     cands.append(["--reflog", "--all", "--ancestry-path", "--not", right])
     for spec in cands:
         for c in subprocess.run(["git", "rev-list", "--no-merges", *spec], capture_output=True, text=True,
