@@ -7,10 +7,11 @@
 //! Pure: no clock reads (time comes in as a wrapping ms count), no credentials (the kernel holds them and sends the JOIN;
 //! this says only when), nothing printed that names a network.
 //!
-//! IDF reason codes the C6 reports (`wifi::Status::reason`, 0 none): 2 auth expired, 14 MIC failure, 15 and 204 4-way
+//! IDF reason codes the C6 reports (`wifi::Status::reason`, 0 none): 14 MIC failure, 15 and 204 4-way
 //! handshake timeout, 23 802.1X failed, 202 authentication failed, 210 no AP with compatible security are auth-class (the secret
 //! or the security mode is wrong); 201 no AP found; 200 beacon timeout, 4 inactivity, 8 left, 34 missed acks, 39 timeout are
-//! losses of a link that was up; 203 association failed and 205 connection failed are other failures.
+//! losses of a link that was up; 203 association failed, 205 connection failed and 2 authentication expired are other failures (2 is a weak
+//! uplink the C6's TX power ladder answers, never a reason to stop asking).
 
 /// The station's state as the C6 reports it (`lichen_link::wifi::StaState`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +51,9 @@ impl FailKind {
 pub const fn classify(reason: u8) -> FailKind {
     match reason {
         0 => FailKind::None,
-        2 | 14 | 15 | 23 | 202 | 204 | 210 => FailKind::Auth,
+        // 2 (authentication expired) is the air, not the secret: the C6's TX power ladder climbs on it (#770), and a
+        // wrong passphrase fails the 4-way handshake (15, 204), not the authentication timeout
+        14 | 15 | 23 | 202 | 204 | 210 => FailKind::Auth,
         201 => FailKind::NoAp,
         4 | 8 | 34 | 39 | 200 => FailKind::Lost,
         _ => FailKind::Other,

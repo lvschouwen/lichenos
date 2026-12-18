@@ -10,7 +10,7 @@ fn up_with_wish() -> Policy {
 
 #[test]
 fn reasons_are_classified_the_way_a_person_acts_on_them() {
-    for r in [2, 14, 15, 23, 202, 204, 210] {
+    for r in [14, 15, 23, 202, 204, 210] {
         assert_eq!(classify(r), FailKind::Auth, "{r}");
     }
     assert_eq!(classify(201), FailKind::NoAp);
@@ -18,8 +18,8 @@ fn reasons_are_classified_the_way_a_person_acts_on_them() {
         assert_eq!(classify(r), FailKind::Lost, "{r}");
     }
     assert_eq!(
-        (classify(0), classify(203), classify(205), classify(99)),
-        (FailKind::None, FailKind::Other, FailKind::Other, FailKind::Other)
+        (classify(0), classify(203), classify(205), classify(99), classify(2)),
+        (FailKind::None, FailKind::Other, FailKind::Other, FailKind::Other, FailKind::Other)
     );
     assert_eq!(FailKind::Auth.name(), "auth");
 }
@@ -141,4 +141,14 @@ fn nothing_is_sent_without_a_link() {
     p.status(Sta::Fault, 0, 0, 0);
     p.link_down();
     assert_eq!(p.tick(100_000), Act::Nothing);
+}
+
+#[test]
+fn authentication_timeouts_never_halt_the_wish_so_the_tx_power_ladder_can_climb() {
+    // the C6 climbs one rung per reason-2 failure, seven rungs from 8.5 to 20 dBm: far more than AUTH_FAILS_MAX of them
+    let mut p = up_with_wish();
+    for n in 1..=20u16 {
+        assert_eq!(p.status(Sta::Retry, 2, n, 0), Act::Nothing, "failure {n}");
+    }
+    assert_eq!(p.halted(), None);
 }
