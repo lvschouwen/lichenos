@@ -13,7 +13,9 @@
 //!
 //! A full failed round (a climbing failure at the cap) starts the next round at the start level again. Down, one rung:
 //! after [`CALM_MS`] with the signal at least [`SPARE_DB`] above [`USABLE_DBM`], never below the level a join needed.
-//! A [`Ladder::fixed`] ladder never moves (the bench build that runs the first join row at 20 dBm).
+//! The floor rises with every level a join needed or a drop earned and resets only at a leave, a new network or a full
+//! failed round, so a calm step down happens only above a floor nothing earned (rare by construction: it keeps the
+//! level from oscillating). A [`Ladder::fixed`] ladder never moves (the bench build that runs the first join row at 20 dBm).
 
 /// The driver's levels (0.25 dBm): 2, 5, 7, 8.5, 11, 13, 14, 15, 16.5, 18 and 20 dBm.
 pub const LEVELS: [i8; 11] = [8, 20, 28, 34, 44, 52, 56, 60, 66, 72, 80];
@@ -175,6 +177,8 @@ impl Ladder {
         if !self.fixed && self.idx < CAP {
             self.step_up(Why::LinkDrop);
         }
+        // the owner's rule: a level a drop earned is a floor for the rest of the association, like one a join needed
+        self.floor = self.floor.max(self.idx);
     }
 
     /// A signal reading while up: after [`CALM_MS`] of spare signal, one rung comes off (not below the floor).
@@ -267,30 +271,39 @@ mod tests {
         l.join_failed(2);
         assert_eq!(l.level(), 52);
         l.joined();
-        l.link_dropped();
-        assert_eq!(l.level(), 56);
-        let _ = l.take_changed();
         l.rssi(-50, 0);
-        l.rssi(-50, CALM_MS - 1);
-        assert_eq!(l.level(), 56, "not yet");
         l.rssi(-50, CALM_MS);
-        assert_eq!((l.level(), l.downs(), l.why()), (52, 1, Why::Calm));
-        l.rssi(-50, CALM_MS * 2);
-        assert_eq!(l.level(), 52, "52 is the level the join needed");
+        assert_eq!((l.level(), l.downs()), (52, 0), "52 is the level the join needed");
+    }
+
+    #[test]
+    fn a_level_a_drop_earned_is_the_floor_so_calm_does_not_take_it_back() {
+        let mut l = Ladder::new();
+        l.joined();
+        l.link_dropped();
+        assert_eq!(l.level(), 44);
+        l.joined();
+        l.rssi(-50, 0);
+        l.rssi(-50, CALM_MS);
+        l.rssi(-50, CALM_MS * 3);
+        assert_eq!((l.level(), l.downs()), (44, 0));
+        l.reset();
+        assert_eq!(l.level(), 34, "a leave or a new network forgets it");
     }
 
     #[test]
     fn a_weak_reading_restarts_the_calm_clock() {
         let mut l = Ladder::new();
         l.joined();
-        l.link_dropped();
+        l.floor = 0;
+        l.idx = 5;
         l.rssi(-50, 1);
         l.rssi(-72, CALM_MS - 1);
         l.rssi(-50, CALM_MS);
         l.rssi(-50, CALM_MS * 2 - 1);
-        assert_eq!(l.level(), 44, "the clock restarted at the weak reading");
+        assert_eq!(l.level(), 52, "the clock restarted at the weak reading");
         l.rssi(-50, CALM_MS * 2);
-        assert_eq!(l.level(), 34);
+        assert_eq!(l.level(), 44);
     }
 
     #[test]

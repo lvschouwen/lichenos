@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn calm_lowers_the_tx_power_through_the_station() {
+    fn calm_does_not_lower_a_level_a_drop_earned_through_the_station() {
         use crate::txpower::CALM_MS;
         let mut s = Station::new();
         s.request(Request::Join(net(b"a")), 0);
@@ -411,8 +411,8 @@ mod tests {
         let _ = s.take_tx_change();
         s.tx_tick(-50, 10);
         s.tx_tick(-50, 10 + CALM_MS);
-        assert_eq!(s.tx().level(), 34);
-        assert!(s.take_tx_change());
+        assert_eq!(s.tx().level(), 44, "the level a drop earned is the floor");
+        assert!(!s.take_tx_change());
     }
 
     #[test]
