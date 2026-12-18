@@ -34,6 +34,7 @@ pub mod manifest;
 pub mod mock;
 pub mod net;
 pub mod os;
+pub mod pkginstall;
 pub mod proc;
 pub mod random;
 pub mod rt;
