@@ -16,7 +16,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/.." && pwd)
-# never from the environment: the caller's PATH decides which yard, and an inherited YARD_BIN counts for nothing
+# yard is the one on the caller's PATH (the same exposure as a faked cargo); an inherited YARD_BIN counts for nothing
 YARD_BIN=$(command -v yard 2>/dev/null || true)
 # shellcheck source=tools/yard-lib.sh
 . "$here/yard-lib.sh"

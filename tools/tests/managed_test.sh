@@ -27,7 +27,7 @@ cp "$tools/managed.sh" "$tools/yard-lib.sh" "$tools/archive-elf.sh" "$r/tools/"
 # a cgroup file of the test's own instead. The shipped yard-lib.sh must keep the real one as its default.
 grep -qF '${1:-/proc/self/cgroup}' "$tools/yard-lib.sh" || bad "yard_in_job no longer defaults to /proc/self/cgroup"
 printf '0::/user.slice/session-1.scope\n' >"$tmp/cg.here.user"
-printf '0::/yard.slice/yard-lichen-12-1.service\n' >"$tmp/cg.here.job"
+printf '0::/user.slice/user-1000.slice/user@1000.service/yard.slice/yard-lichen.slice/yard-lichen-12-1.service\n' >"$tmp/cg.here.job"
 use_cgroup() { sed -i "s|\${1:-/proc/self/cgroup}|\${1:-$1}|" "$r/tools/yard-lib.sh"; }
 reset_lib() { cp "$tools/yard-lib.sh" "$r/tools/yard-lib.sh"; }
 tasks=$(python3 -I -c '
@@ -112,15 +112,15 @@ reset_lib; use_cgroup "$tmp/cg.here.user"
 # shellcheck source=tools/yard-lib.sh
 . "$tools/yard-lib.sh"
 cg() { printf '%s\n' "$2" >"$tmp/cg.$1"; }
-cg job '0::/yard.slice/yard-lichen-12-1.service'
-cg nested '0::/user.slice/yard-x.slice/yard-x-345-2.service/sub'
+cg job '0::/user.slice/user-1000.slice/user@1000.service/yard.slice/yard-lichen.slice/yard-lichen-12-1.service'
+cg nested '0::/user.slice/yard-x.slice/yard-x-345-2.service/sub'  # a child cgroup below the unit: not a job (shim.rs of_a_job)
 cg dashes '0::/yard-my-instance-9-1.service'
 cg user '0::/user.slice/user-1000.slice/session-3.scope'
 cg daemon '0::/user.slice/yard-lichen.service'
 cg slice '0::/yard-lichen-1-1.slice'
 cg v1 $'12:cpu:/x\n1:name=systemd:/yard.slice/yard-a-3-1.service'
 yard_in_job "$tmp/cg.job" || bad "a yard job's cgroup not recognised"
-yard_in_job "$tmp/cg.nested" || bad "a nested job cgroup not recognised"
+yard_in_job "$tmp/cg.nested" && bad "a cgroup below a job unit taken for the job itself"
 yard_in_job "$tmp/cg.dashes" || bad "an instance name with dashes not recognised"
 yard_in_job "$tmp/cg.v1" || bad "a v1 line not recognised"
 for k in user daemon slice; do yard_in_job "$tmp/cg.$k" && bad "cgroup '$k' taken for a job"; done

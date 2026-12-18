@@ -212,7 +212,7 @@ check 0 "status main" status; has "main holds"
 # --- the yard lease (#901): a claim also holds the lease `badge` as bench-<issue>; the file stays the truth ---------------
 repo=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir) && repo=${repo%/.git}
 d=$tmp/stub && mkdir -p "$d" "$tmp/stubbin" && cp "$here/fixtures/yard-stub.sh" "$tmp/stubbin/yard" && chmod +x "$tmp/stubbin/yard"
-export YARD_STUB_DIR=$d YARD_STUB_REPO=$repo
+export YARD_STUB_DIR=$d YARD_STUB_REPO=$repo YARD_STUB_LOCK=$lock
 BASEPATH=$PATH
 reset_stub() { rm -rf "$d"; mkdir -p "$d"; rm -f "$lock"; PATH=$tmp/stubbin:$BASEPATH; }
 calls() { cat "$d/calls" 2>/dev/null; }
@@ -227,8 +227,8 @@ check 0 "claim with yard" claim 726 30
 grep -qE '^agent 726 [0-9]+$' "$lock" || { echo "FAIL: claim file: $(cat "$lock")" >&2; fail=1; }
 check 0 "extend with yard" claim 726 90
 [ "$(ncalls '^lease renew 41 --for 90m --as bench-726')" = 1 ] && [ "$(ncalls '^lease acquire')" = 1 ] || { echo "FAIL: extend did not renew the one lease: $(calls)" >&2; fail=1; }
-check 3 "second claimer with yard" claim 627; has "#726 holds"
-[ "$(ncalls '^lease acquire')" = 1 ] || { echo "FAIL: a refused claim reached yard: $(calls)" >&2; fail=1; }
+check 3 "second claimer with yard" claim 627; has "held by someone else"
+[ "$(held bench-627)" = 0 ] && [ "$(held bench-726)" = 1 ] || { echo "FAIL: a refused claim changed the leases: $(cat "$d/leases")" >&2; fail=1; }
 check 3 "release of another's claim with yard" release 627
 [ "$(held bench-726)" = 1 ] || { echo "FAIL: a refused release gave the lease back" >&2; fail=1; }
 check 0 "release with yard" release 726
@@ -236,13 +236,25 @@ check 0 "release with yard" release 726
 
 # a lease held by somebody else refuses a new claim and leaves nothing behind
 reset_stub; echo "50 bench-999 held" >"$d/leases"
-check 3 "claim while another holds the lease" claim 726; has "not available"
+check 3 "claim while another holds the lease" claim 726; has "not available: badge is held by someone else"
 nofile "claim refused by yard"
 [ "$(held bench-726)" = 0 ] || { echo "FAIL: a lease was taken after the refusal" >&2; fail=1; }
 # the same for an extension: the file stays as it was, lease untouched
 reset_stub; printf 'agent 726 %s\n' "$(( $(date +%s) + 600 ))" >"$lock"; before=$(cat "$lock"); echo "50 bench-999 held" >"$d/leases"
 check 3 "extend while another holds the lease" claim 726 90
 [ "$(cat "$lock")" = "$before" ] || { echo "FAIL: a refused extension changed the file: $(cat "$lock")" >&2; fail=1; }
+# no yard call happens while bench.lock exists on a new claim (a hung or killed yard must not leave an empty file)
+reset_stub; check 0 "fresh claim" claim 726 30
+[ ! -s "$d/calls_with_file" ] || { echo "FAIL: yard was called with bench.lock present: $(cat "$d/calls_with_file")" >&2; fail=1; }
+# yard that never answers: killed mid-claim, the lock file is never created
+reset_stub; printf '#!/bin/sh\nsleep 30\n' >"$tmp/stubbin/yard"
+( timeout 1 bash "$W" claim 726 >/dev/null 2>&1 ); nofile "yard hung and killed"
+cp "$here/fixtures/yard-stub.sh" "$tmp/stubbin/yard"
+# an acquire that is granted but unreadable is refused and the lease given back
+reset_stub; : >"$d/acquire_garbage"
+check 3 "unreadable acquire" claim 726; has "unreadable"
+nofile "unreadable acquire"
+[ "$(held bench-726)" = 0 ] || { echo "FAIL: the lease of an unreadable acquire stayed" >&2; fail=1; }
 # the own lease cannot be renewed: the file is not touched
 reset_stub; check 0 "claim" claim 726 30; before=$(cat "$lock"); : >"$d/renew_fail"
 check 3 "renew fails" claim 726 90; has "renew"

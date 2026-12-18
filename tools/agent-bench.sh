@@ -85,6 +85,12 @@ yard_call() {
     YOUT=$("$YARD_BIN" "$@" 2>"$errf") || rc=$?
     YERR=$(head -c 400 "$errf")
     rm -f -- "$errf"
+    if [ "$rc" != 0 ]; then
+        # with --json yard reports a failure as {"error": ...} on stdout and leaves stderr empty
+        local je
+        je=$(printf '%s' "$YOUT" | python3 -I -c 'import json, sys; print(str(json.load(sys.stdin)["error"])[:400])' 2>/dev/null) || je=''
+        [ -z "$je" ] || YERR=$je
+    fi
     return "$rc"
 }
 # LEASE_ID = the id of the badge lease bench-<issue> holds, empty when it holds none; 1 when yard fails
@@ -116,9 +122,19 @@ lease_take() { # issue minutes
     fi
     yard_call lease acquire badge --as "bench-$1" --for "${2}m" --purpose "bench claim #$1" --json ||
         { LEASE_ERR="the yard lease on the badge is not available: $YERR"; return 1; }
-    LEASE_NEW=$(printf '%s' "$YOUT" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') ||
-        { LEASE_ERR="yard lease acquire: unreadable answer"; return 1; }
+    LEASE_NEW=$(printf '%s' "$YOUT" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') || {
+        # granted but unreadable: find it by owner and give it back, and say so if that fails too
+        LEASE_NEW=''
+        if lease_find "$1" && [ -n "$LEASE_ID" ] && yard_call lease release "$LEASE_ID" --as "bench-$1"; then
+            LEASE_ERR="yard lease acquire: unreadable answer (the lease it granted was given back)"
+        else
+            LEASE_ERR="yard lease acquire: unreadable answer; a lease of bench-$1 on the badge may be leaked: check 'yard lease list'"
+        fi
+        return 1
+    }
 }
+# a refusal during a claim: a lease this call acquired goes back first (CLAIM_ISSUE)
+refuse_undo() { lease_undo "$CLAIM_ISSUE"; refuse "$@"; }
 lease_undo() { # issue
     [ -z "$LEASE_NEW" ] || yard_call lease release "$LEASE_NEW" --as "bench-$1" || true
     LEASE_NEW=''
@@ -138,42 +154,39 @@ claim() {
     mkdir -p "$logs"
     local yard=''
     yard_on && yard=1
+    # the lease first, before anything is created: a hung or killed yard call then never leaves an empty bench.lock (it reads as
+    # main's). Every refusal below gives back a lease this call acquired.
+    if [ -n "$yard" ] && ! lease_take "$issue" "$mins"; then refuse "$LEASE_ERR"; fi
+    CLAIM_ISSUE=$issue
     # a new claim: O_EXCL through noclobber, so two agents never both create it
     if (set -C; exec 8>"$lock") 2>/dev/null; then
         exec 8>"$lock"
-        # the empty file reads as main's until the claim is written: undo it when yard refuses
-        if [ -n "$yard" ] && ! lease_take "$issue" "$mins"; then
-            rm -f -- "$lock"
-            refuse "$LEASE_ERR"
-        fi
-        write_claim "$issue" "$mins" || { lease_undo "$issue"; rm -f -- "$lock"; refuse "cannot write the claim"; }
+        write_claim "$issue" "$mins" || { rm -f -- "$lock"; refuse_undo "cannot write the claim"; }
         echo "agent-bench: #$issue holds the badge for $mins min"
         return
     fi
     # an existing file: decide under its flock, so a running lichen-bench or a second claimer is never raced
     # read-only: an open that could create would leave an empty file (main's form) after a concurrent release
-    exec 8<"$lock" || refuse "the bench lock changed while claiming: try again"
-    flock -n 8 || refuse "a bench run holds the badge right now ($(holder))"
+    exec 8<"$lock" || refuse_undo "the bench lock changed while claiming: try again"
+    flock -n 8 || refuse_undo "a bench run holds the badge right now ($(holder))"
     # a release may have unlinked the file between the open and the flock: then fd 8 is an orphan, try again
-    [ /proc/self/fd/8 -ef "$lock" ] || refuse "the bench lock changed while claiming: try again"
+    [ /proc/self/fd/8 -ef "$lock" ] || refuse_undo "the bench lock changed while claiming: try again"
     local who exp
     read -r who exp <<<"$(holder)"
     if [ -z "${who:-}" ]; then
-        refuse "the bench lock changed while claiming: try again"
+        refuse_undo "the bench lock changed while claiming: try again"
     elif [ "$who" = main ]; then
-        refuse "main holds the bench; wait for it"
+        refuse_undo "main holds the bench; wait for it"
     elif [ "$who" = run ]; then
         # its flock is ours, so the lichen-bench run that wrote it died without cleaning up (as lock.rs does)
         echo "agent-bench: taking over a stale lichen-bench lock" >&2
     elif [ "$who" != "$issue" ] && [ "$exp" -gt "$(now)" ]; then
-        refuse "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
+        refuse_undo "#$who holds the badge for $(( (exp - $(now) + 59) / 60 )) more min"
     fi
-    # the lease before the file: a refusal leaves the file as it was
-    if [ -n "$yard" ] && ! lease_take "$issue" "$mins"; then refuse "$LEASE_ERR"; fi
     [ "$who" = "$issue" ] || [ "$who" = run ] || echo "agent-bench: taking over the expired claim of #$who" >&2
     # write through the locked inode itself (/proc/self/fd/8 reaches it even if unlinked meanwhile), never by path
     exec 9>/proc/self/fd/8
-    write_claim "$issue" "$mins" 9 || { lease_undo "$issue"; refuse "cannot write the claim"; }
+    write_claim "$issue" "$mins" 9 || refuse_undo "cannot write the claim"
     echo "agent-bench: #$issue holds the badge for $mins min"
 }
 

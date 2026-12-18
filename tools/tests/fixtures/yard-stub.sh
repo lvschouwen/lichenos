@@ -5,11 +5,16 @@
 #   run_rc         exit code of `run` (default 0)
 #   lease_deny     (file) `lease acquire` refuses, as if somebody else held the badge
 #   renew_fail, release_fail, list_fail_lease   (files) the matching lease call fails
+#   acquire_garbage  (file) `lease acquire` grants the lease but prints an unreadable answer
 #   leases         one line per lease: "<id> <owner> <state>"
 # The repository it registers is $YARD_STUB_REPO. Nothing here reaches a real coordinator.
 set -u
 d=${YARD_STUB_DIR:?}
 printf '%s\n' "$*" >>"$d/calls"
+# a call made while bench.lock exists ($YARD_STUB_LOCK), for the test that no yard call sits in the create-to-write window
+[ -n "${YARD_STUB_LOCK:-}" ] && [ -e "$YARD_STUB_LOCK" ] && printf '%s\n' "$*" >>"$d/calls_with_file"
+# a failure as real yard prints it: with --json {"error": ...} on stdout and nothing on stderr, else a line on stderr; exit 2
+die() { case " $* " in *" --json "*) printf '{"error":"%s"}\n' "$MSG" ;; *) echo "yard: $MSG" >&2 ;; esac; exit 2; }
 leases="$d/leases"
 touch "$leases"
 
@@ -50,9 +55,10 @@ case "${1:-} ${2:-}" in
     if [ -e "$d/unregistered" ]; then echo '[]'; else printf '[{"name":"lichenos","repo":"%s"}]\n' "${YARD_STUB_REPO:?}"; fi ;;
   "lease acquire")
     me=$(as_of "$@")
-    if [ -e "$d/lease_deny" ] || held_by_other "$me"; then echo "not available: badge is held by someone else" >&2; exit 2; fi
+    if [ -e "$d/lease_deny" ] || held_by_other "$me"; then MSG="not available: badge is held by someone else" die "$@"; fi
     id=$(( $(wc -l <"$leases") + 41 ))
     echo "$id $me held" >>"$leases"
+    [ -e "$d/acquire_garbage" ] && { echo "granted, but not json"; exit 0; }
     printf '{"id":%s,"owner":"%s","state":"held"}\n' "$id" "$me" ;;
   "lease renew")
     [ -e "$d/renew_fail" ] && { echo "stub: renew failed" >&2; exit 2; }

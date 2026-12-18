@@ -7,14 +7,12 @@
 # from an environment variable: a variable can be left behind or set by hand, the cgroup cannot.
 yard_in_job() { # [cgroup file, for tests]
   local f=${1:-/proc/self/cgroup} line path part
-  local -a parts
   [ -r "$f" ] || return 1
   while IFS= read -r line; do
     path=${line#*:}; path=${path#*:}
-    IFS=/ read -ra parts <<<"$path"
-    for part in "${parts[@]}"; do
-      [[ $part =~ ^yard-.+-[0-9]+-[0-9]+\.service$ ]] && return 0
-    done
+    # yard's own rule (shim.rs of_a_job): the LAST component is the job's unit; a child cgroup below it is not a job's own
+    part=${path##*/}
+    [[ $part =~ ^yard-.+-[0-9]+-[0-9]+\.service$ ]] && return 0
   done <"$f"
   return 1
 }
