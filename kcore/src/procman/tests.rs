@@ -8,14 +8,14 @@ use std::string::String;
 use std::vec::Vec;
 
 const N: usize = 16;
-const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps"];
+const BUILTIN: &[&str] = &["home", "settings", "status", "updater"];
 
-/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-14 (0-3 and 15 core apps, 4-7 services).
+/// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-15 (0-3 core apps, 4-7 services).
 #[test]
 fn may_install_keeps_sd_apps_off_system_places() {
     for i in 0..N + 2 {
         assert_eq!(may_install(Origin::System, i), i < N, "system at {i}");
-        assert_eq!(may_install(Origin::Sd, i), (8..N - 1).contains(&i), "SD at {i}");
+        assert_eq!(may_install(Origin::Sd, i), (8..N).contains(&i), "SD at {i}");
     }
 }
 
@@ -122,13 +122,13 @@ fn sd_apps_may_fill_every_sd_place() {
     let mut p = Procs::<N>::new();
     let sd_places: Vec<usize> = (0..N).filter(|&i| sd_place(i)).collect();
     // system apps first, so that free places run out while SD places are still open
-    for (name, i) in CORE_APPS {
+    for (i, name) in BUILTIN.iter().enumerate() {
         p.begin(i, name, grant(Origin::System, 0), BUILTIN).unwrap();
     }
     for &i in &sd_places {
         assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
-    assert_eq!(sd_places.len(), 7, "8-14: Apps holds 15");
+    assert_eq!(sd_places.len(), 8);
     assert_eq!(p.free(), SERVICE_SLOTS, "only the services' indices are left");
 }
 

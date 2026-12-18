@@ -168,10 +168,7 @@ impl<'a> SysTable<'a> {
             services += matches!(e.role, Role::Service(_)) as usize;
             cores += matches!(e.role, Role::CoreApp) as usize;
             // the n-th core app runs as process n (svcsup), linked for app place n: a table never says otherwise
-            if matches!(e.role, Role::CoreApp)
-                && cores <= crate::procman::CORE_APPS.len()
-                && e.place as usize != crate::procman::core_place(cores - 1)
-            {
+            if matches!(e.role, Role::CoreApp) && e.place as usize != cores - 1 {
                 return Err(TableError::Place);
             }
             if services > crate::procman::SERVICE_SLOTS || cores > crate::procman::CORE_APPS.len() {
@@ -248,7 +245,7 @@ impl<'a> SysTable<'a> {
         // room for an app UI), a service in the system window (#814: the system window is services only, so
         // fs 128K, gfx and net fit it). The core apps' place is also checked against their ordinal in `parse`.
         let place_ok = match role {
-            Role::CoreApp => window == Window::App && crate::procman::CORE_APPS.iter().any(|c| c.1 == e[57] as usize),
+            Role::CoreApp => window == Window::App && (e[57] as usize) < crate::procman::CORE_APPS.len(),
             Role::Service(_) => window == Window::System && (e[57] as usize) < crate::palloc::SYS_PLACES,
         };
         if !place_ok {

@@ -27,7 +27,7 @@ pub const PROC_SLOTS: usize = 16;
 /// updater) at 0-3 and the services' indices (`SERVICE_BASE`). An SD app is never started there and never linked there
 /// (`elf::sd_place_of`; the SDK's default place is 8).
 /// The core apps' places (home, settings, status, updater) and, with the services' indices, everything an SD app never takes.
-pub const CORE_APP_PLACES: u32 = 0b1111 | 1 << APPS_PLACE;
+pub const CORE_APP_PLACES: u32 = 0b1111;
 pub const SYSTEM_PLACES: u32 = CORE_APP_PLACES | SERVICE_INDICES;
 /// The process indices of the system services (#782, ADR-001): `SERVICE_SLOTS` of them from `SERVICE_BASE`, between the
 /// core apps (0-3) and the SD apps and groups (8-15, a whole 8-place group stays free). A service's index is its ordinal
@@ -40,17 +40,7 @@ const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the 
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
 /// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
-pub const CORE_APPS: [(&str, usize); 5] =
-    [("home", 0), ("settings", 1), ("status", 2), ("updater", 3), ("apps", APPS_PLACE)];
-/// The Apps core app's place and process index (#864): 4-7 are the services' indices, so it takes the last of the table,
-/// at the end of the SD apps' group of eight. A process's index is its link place, so what the book keeps is the place
-/// (`core_place`), never the ordinal. An 8-place group is refused (`LifeError::Busy`) only while Apps runs, and Home runs
-/// one child at a time.
-pub const APPS_PLACE: usize = 15;
-/// The place (and process index) of core app `ordinal` in table order.
-pub const fn core_place(ordinal: usize) -> usize {
-    CORE_APPS[ordinal].1
-}
+pub const CORE_APPS: [(&str, usize); 4] = [("home", 0), ("settings", 1), ("status", 2), ("updater", 3)];
 /// Core apps from this ordinal on (table order) are launch-only (`launch`, #841); the ones before it start at boot.
 pub const RESIDENT: usize = 1;
 /// Whether core app `ordinal` is started by the supervisor at boot.

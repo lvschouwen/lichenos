@@ -117,7 +117,7 @@ impl Supervisor {
                     if !crate::procman::resident(cores - 1) {
                         continue;
                     }
-                    (core_key(crate::procman::core_place(cores - 1)), crate::procman::core_place(cores - 1))
+                    (core_key(cores - 1), cores - 1)
                 }
             };
             s.ents[n] = Some(Entry {

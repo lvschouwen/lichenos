@@ -211,7 +211,7 @@ fn more_services_than_service_indices_are_refused() {
     assert_eq!(SysTable::parse(&table(&svcs(SERVICE_SLOTS + 1))).map(|_| ()), Err(TableError::Services));
     // core apps do not count as services, and they sit in their own places
     let core = |n: usize| -> Vec<[u8; ENTRY_LEN]> {
-        (0..n).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, crate::procman::core_place(i) as u8)).collect()
+        (0..n).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, i as u8)).collect()
     };
     let mut mixed = svcs(SERVICE_SLOTS);
     mixed.extend(core(crate::procman::CORE_APPS.len()));
@@ -240,25 +240,17 @@ fn core_apps_and_services_have_their_own_windows() {
     let second = |p: u8| table(&[entry("home", 0, IMG, 0, 0, 0, 0), entry("settings", 0, IMG, 0, 0, 0, p)]);
     assert_eq!(SysTable::parse(&second(0)).map(|_| ()), Err(TableError::Place));
     assert!(SysTable::parse(&second(1)).is_ok());
-    // the first core app cannot take a later one's place, Apps' 15 included
-    for p in [1u8, 4, 15] {
-        assert_eq!(SysTable::parse(&table(&[entry("x", 0, IMG, 0, 0, 0, p)])).map(|_| ()), Err(TableError::Place));
-    }
-    // the fifth core app is Apps, and its place is 15, not its ordinal 4
-    let cores = |last: u8| -> Vec<[u8; ENTRY_LEN]> {
-        (0..5).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, if i == 4 { last } else { i as u8 })).collect()
-    };
-    assert!(SysTable::parse(&table(&cores(15))).is_ok());
-    assert_eq!(SysTable::parse(&table(&cores(4))).map(|_| ()), Err(TableError::Place), "process index 4 is gfx's");
+    let n = crate::procman::CORE_APPS.len() as u8;
+    assert_eq!(SysTable::parse(&table(&[entry("x", 0, IMG, 0, 0, 0, n)])).map(|_| ()), Err(TableError::Place));
     // a core app's place never collides with a service's: the same number in the other window parses
     let same = table(&[entry("home", 0, IMG, 0, 0, 0, 0), entry("gfx", 0, IMG, 1, 4, 1, 0)]);
     assert!(SysTable::parse(&same).is_ok());
 }
 
 #[test]
-fn a_core_app_past_the_table_is_refused() {
+fn a_fifth_core_app_has_no_place() {
     let five: Vec<_> = (0..crate::procman::CORE_APPS.len() + 1)
-        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, crate::procman::core_place(i.min(4)) as u8))
+        .map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, i as u8))
         .collect();
-    assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Services));
+    assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Place));
 }

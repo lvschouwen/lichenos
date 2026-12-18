@@ -176,7 +176,7 @@ CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
 # The system images more than one profile embeds: one definition each, for the profiles and for `links` alike, so what
 # `--linked` takes is always what the profile would have linked itself.
 SHARED_SYS="gfx-svc fs-svc rng-svc net-svc echo-svc rogue-svc
-  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app"
+  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app"
 shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
   local n
   for n in "$@"; do
@@ -192,7 +192,6 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       lichen-settings-app) PLACECMD=coreplace slink lichen-settings-app 1 settings ;; # #822: Settings (core app place 1, procman::CORE_APPS order)
       lichen-status-app) PLACECMD=coreplace slink lichen-status-app 2 status ;; # #822: Status (core app place 2)
       lichen-updater-app) PLACECMD=coreplace slink lichen-updater-app 3 updater ;; # #640: Updater (core app place 3)
-      lichen-apps-app) PLACECMD=coreplace slink lichen-apps-app 15 apps ;; # #864: Apps (core app place 15: process 4 is gfx's, so the fifth core app takes the end of the table)
       *) echo "no shared system image $n" >&2; exit 1 ;;
     esac
   done
@@ -202,13 +201,8 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
   # crate's (bin: a coreapps crate; SLINK_FEATURES: cargo features of an SDK-style crate, e.g. fs-svc's bench self-test, #630)
   # PLACECMD=coreplace links for the app window's core app place index instead (#814: core apps there, services in the system window)
   local n=${4:-$1}
-  local bound=$SIMAGES
-  if [ "${PLACECMD:-place}" = coreplace ]; then
-    # the core app places are 0-3 and 15 (sysbundle.py CORE_PLACE_LIST), so the tool says whether $2 is one
-    python3 -I tools/sysbundle.py coreplace "$2" >/dev/null || { echo "system image $1: no coreplace $2" >&2; exit 1; }
-  else
-    [ "$2" -lt $bound ] || { echo "system image $1: no place $2 (there are $bound)" >&2; exit 1; }
-  fi
+  local bound=$SIMAGES; [ "${PLACECMD:-place}" = coreplace ] && bound=$CORE_PLACES
+  [ "$2" -lt $bound ] || { echo "system image $1: no ${PLACECMD:-place} $2 (there are $bound)" >&2; exit 1; }
   local ld=$PWD/$OUT/sys-$n.ld text data tlen dlen
   read -r text data tlen dlen < <(python3 -I tools/sysbundle.py "${PLACECMD:-place}" "$2")
   sed -e "s/@TEXT@/$text/" -e "s/@DATA@/$data/" -e "s/@LEN@/$tlen/" -e "s/@DLEN@/$dlen/" -e "s/@STACK@/$STACK/" \
@@ -319,7 +313,7 @@ else
   # the empty table. The health gate guards it (check.sh, #791). KCOLD (#793) may bring it back under the bound.
   prod_image() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager (also in sys-dev-prod and wifi-bench)
@@ -344,7 +338,7 @@ else
   # (key injection, setting, power, the #734 C6 install) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
   sys_dev_prod() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the display and hash code is built for size, so the dev words still fit LOAD (#836)
