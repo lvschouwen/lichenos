@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
 use lichen_kcore::p4up::{Head, IoError, SlotIo, Step, Writer, SECTOR};
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-p4up")]
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::sigdomain::FirmwareKey;
@@ -74,7 +74,7 @@ enum Source {
         len: u8,
     },
     /// The dev words' upload (the updater app reads the card).
-    #[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+    #[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
     Usb,
 }
 
@@ -196,7 +196,7 @@ fn slot_name(s: u8) -> &'static str {
 }
 
 /// One `p4up ...` line of the dev console.
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-p4up")]
 #[inline(never)]
 pub(crate) fn word(line: &str) {
     if let Err(reason) = run(line) {
@@ -204,7 +204,7 @@ pub(crate) fn word(line: &str) {
     }
 }
 
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-p4up")]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = p4upcmd::parse(line)?;
     let u = alloc()?;
@@ -255,7 +255,7 @@ fn run(line: &str) -> Result<(), &'static str> {
     }
 }
 
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
 fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err("nofs");
@@ -771,7 +771,7 @@ fn trial(slot: u8, sha8: [u8; 8]) -> Result<u32, &'static str> {
     }
 }
 
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
 fn phase_name(p: Phase) -> &'static str {
     match p {
         Phase::Idle => "idle",

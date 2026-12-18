@@ -34,7 +34,7 @@ mod mgr;
 #[cfg(feature = "c6-mgr")]
 pub(crate) use mgr::cold::window_failed;
 // The full-image install's kernel-internal start and result, for the updater (#640): the same install the words start.
-#[cfg(all(feature = "c6-mgr", feature = "sys-dev"))]
+#[cfg(feature = "dev-c6up")]
 pub(crate) use mgr::cold::word as install_word;
 #[cfg(feature = "c6-mgr")]
 #[allow(unused_imports)] // the updater (#640) is the prod caller

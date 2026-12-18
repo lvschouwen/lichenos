@@ -143,7 +143,7 @@ pub fn send_allowed(w: &str) -> bool {
         // #836: the storage words of the sys-dev image, `fs format` included (owner 2026-12-11: the bench owner may
         // format the development badge's card). `fs upload` needs `run --upload`, which a scenario has not.
         ["fs", verb, ..] => *verb != "upload" && crate::remote::fs_word_ok(w),
-        // #734: the C6 install words of the sys-dev-prod image; `c6up upload` needs `run --upload` too
+        // #734: the C6 install words of the sys-dev-net image (#909); `c6up upload` needs `run --upload` too
         ["c6up", verb, ..] => *verb != "upload" && crate::remote::c6up_word_ok(w),
         // #861: the signed manifest (`--manifest`, expanded into `p4up put` chunks and `p4up verify`), the slot image and
         // the C6 bundle of the `--upload` file (expanded with `--p4-len`; a step that has `upload = true`), and the

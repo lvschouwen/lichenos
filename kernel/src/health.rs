@@ -366,7 +366,7 @@ static GOOD_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Whether this boot's GOOD is behind it (#640: the P4 update starts only then): the confirm ran and no GOOD write is
 /// due. False on load-ram and in the health bench (no real confirm).
-#[cfg_attr(not(all(feature = "c6-mgr", feature = "sys-dev")), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
 pub fn good_settled() -> bool {
     #[cfg(not(feature = "health-bench"))]
     {
@@ -378,7 +378,7 @@ pub fn good_settled() -> bool {
 
 /// No GOOD of the booted slot from now on (#640, before the update writes TRIAL for the other slot). The crash count
 /// is still cleared at stable.
-#[cfg_attr(not(all(feature = "c6-mgr", feature = "sys-dev")), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
 pub fn hold_good() {
     #[cfg(not(feature = "health-bench"))]
     GOOD_HELD.store(true, Ordering::Release);

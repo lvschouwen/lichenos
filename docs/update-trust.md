@@ -45,7 +45,7 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 ## Known limits (for the reviewer)
 - A validly signed manifest followed by wrong C6 image bytes still erases the inactive C6 slot before the stream hash can
   fail (the image is streamed, not staged); it never becomes the pair's TRIAL.
-- The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in sys-dev images.
+- The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in the sys-dev-net image (#909; the p4up update words are in sys-dev-prod).
 - App packages (#516) need an app-scoped key policy: a separate issue.
 
 ## App packages (#875): a separate authority

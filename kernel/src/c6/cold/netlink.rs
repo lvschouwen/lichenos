@@ -86,7 +86,7 @@ pub fn closed(c: &ConnInfo) {
 }
 
 /// Frames dropped for a full queue: `(from the C6, to the C6)`; `None` before net-svc first took the queues.
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-wifi")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub fn drops() -> Option<(u32, u32)> {
     if PTR.load(Relaxed) == 0 {

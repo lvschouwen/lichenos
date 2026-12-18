@@ -111,6 +111,11 @@ c6-link-bench = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
 # synthetic connection with the caps named. check.sh keeps its symbols and texts out of every other image. Not with
 # c6-dev (both read UART0).
 sys-dev = ["esp32p4", "lichen-link-host?/wifi-scan"]
+# #909: the console words that need the C6 manager, one feature each, so an image carries only the words its bench rows use
+# (the dev console's KCOLD share is what sys-dev-prod ran out of). sys-dev-prod: dev-p4up, dev-c6up. sys-dev-net: dev-wifi.
+dev-p4up = ["sys-dev", "c6-mgr"]
+dev-c6up = ["sys-dev", "c6-mgr"]
+dev-wifi = ["sys-dev", "c6-mgr"]
 # The #797 service-kill dev command (the system bench images, never prod): the `svckill <service id>` console line ends the
 # process behind that service id, for the restart and EPIPE bench rows. check.sh keeps its symbols and texts out of every
 # other image. Not with c6-dev or sys-dev (all read UART0).

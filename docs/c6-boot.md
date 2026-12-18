@@ -237,7 +237,7 @@ clears status and notifies it.
   levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.
   Wi-Fi (channel 4, #770; layout in `lichen_link::wifi`): host to device JOIN (SSID and passphrase), LEAVE, STATUS_REQ;
   device to host STATUS (state off/joining/up/retry/fault, last disconnect reason, channel, RSSI, station MAC, joins and
-  failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` one); a QUIESCE
+  failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` and `sys-dev-net` ones); a QUIESCE
   reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
   retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`). Power save NONE, country NL set and read back at every
   start. No SSID, passphrase, BSSID or MAC is printed on either side.

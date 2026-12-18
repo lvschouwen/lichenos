@@ -47,6 +47,14 @@
 #                                kernel-wifi-bench.{slot.bin,bin,elf,...} go there, never into target/ or the ELF archive
 #                                (only the gate's tools/tests/wifi-gate-dummy builds in place). The kernel's build.rs
 #                                refuses the file for any other image and this image without it
+#   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-net
+#                                (#909) the same credentials built into the sys-dev-prod bundle with the dev console: fs, pkg,
+#                                key, setting, power, time, c6up and wifi words (no p4up words, no `wifi join` argument: the
+#                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
+#                                Output and archive rules as wifi-bench: kernel-sys-dev-net.* in LICHEN_WIFI_OUT only
+#   ./build.sh esp32p4 sys-dev-prod
+#                                (#844, #909) the prod bundle with the dev console: fs, pkg, key, setting, power, time and the
+#                                p4up update words (update-usb/-sd rows). The c6up and wifi words are in sys-dev-net
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -340,7 +348,8 @@ else
     SYSTABLE=$empty
   }
   # The #841 launch row's image (#844): the prod slot bundle (gfx, fs, rng, Home, Settings, Status) with the sys-dev console words
-  # (key injection, setting, power, the #734 C6 install) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
+  # (key injection, setting, power, fs, pkg, the #640 p4up update words) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
+  # #909: the C6 words (c6up, wifi) moved to sys-dev-net, so this image keeps KCOLD headroom (the 256 KiB blob is never grown for dev code, #898).
   sys_dev_prod() {
     local empty=$SYSTABLE
     shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
@@ -348,9 +357,23 @@ else
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released, and not a timing reference: the display, hash, signature and kcore code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864)
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
-      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr kernel-sys-dev-prod kcold # #734: the c6up install words
+      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr,dev-p4up kernel-sys-dev-prod kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
+    SYSTABLE=$empty
+  }
+  # The #909 bench network image: sys-dev-prod's bundle with the wifi-bench credentials (build.rs: LICHEN_WIFI_FILE, refused for every
+  # other image) and the console words fs, pkg, key, setting, power, time, c6up and wifi. No `wifi join` argument exists: the
+  # credentials are the image's own. Built through the `wifi-bench | sys-dev-net` case below (LICHEN_WIFI_OUT).
+  sys_dev_net() {
+    local empty=$SYSTABLE
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app
+    SYSTABLE=$PWD/$OUT/sysimg-prod.bin
+    stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
+      kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi kernel-sys-dev-net kcold
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-net.bin" "$OUT/kernel-sys-dev-net.slot.bin" "$OUT/kernel-sys-dev-net.kcold.blob"
+    echo "slot image: $OUT/kernel-sys-dev-net.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-net.slot.bin") bytes)"
     SYSTABLE=$empty
   }
   case ${2:-both} in
@@ -365,25 +388,27 @@ else
     sd-init) prod_variant sd-init sd-fault-init ;;
     sd-read) prod_variant sd-read sd-fault-read ;;
     rng-dump) prod_variant rng-dump rng-dump ;;
-    wifi-bench)
+    wifi-bench | sys-dev-net)
       # #770: a real network's credentials never stay in the slot's target/: with any file but the gate's dummy, the
       # kernel's target dir (its build script writes the credentials there) and the images go to LICHEN_WIFI_OUT, a
       # scratchpad the bench names. Only the gate's dummy builds in place (check.sh's guard reads it there).
+      build="prod_variant wifi-bench wifi-bench"
+      [ "$2" = sys-dev-net ] && build=sys_dev_net
       if [ "$(realpath -m -- "${LICHEN_WIFI_FILE:-/}")" != "$(realpath tools/tests/wifi-gate-dummy)" ]; then
-        [ -n "${LICHEN_WIFI_OUT:-}" ] || { echo "wifi-bench: set LICHEN_WIFI_OUT to a scratchpad dir (credentials stay out of target/)" >&2; exit 2; }
+        [ -n "${LICHEN_WIFI_OUT:-}" ] || { echo "$2: set LICHEN_WIFI_OUT to a scratchpad dir (credentials stay out of target/)" >&2; exit 2; }
         mkdir -p "$LICHEN_WIFI_OUT"
         # the images pass through $OUT: whatever step fails (cargo, kcold_pack, esptool, sysbundle) or an interrupt, the
-        # subshell's trap removes every kernel-wifi-bench file left there (review-770 L1)
+        # subshell's trap removes every kernel-$2 file left there (review-770 L1)
         (
-          trap 'rm -f -- "$OUT"/kernel-wifi-bench.*' EXIT
+          trap 'rm -f -- "$OUT"/kernel-$2.*' EXIT
           trap 'exit 130' INT TERM HUP
-          rm -f -- "$OUT"/kernel-wifi-bench.*
-          KERNEL_TARGET_DIR=$LICHEN_WIFI_OUT/target prod_variant wifi-bench wifi-bench
-          mv -f "$OUT"/kernel-wifi-bench.* "$LICHEN_WIFI_OUT"/
+          rm -f -- "$OUT"/kernel-$2.*
+          KERNEL_TARGET_DIR=$LICHEN_WIFI_OUT/target $build
+          mv -f "$OUT"/kernel-$2.* "$LICHEN_WIFI_OUT"/
         )
-        echo "wifi-bench: images moved to $LICHEN_WIFI_OUT"
+        echo "$2: images moved to $LICHEN_WIFI_OUT"
       else
-        prod_variant wifi-bench wifi-bench
+        $build
       fi ;;
     check) checks ;;
     probe-622) kernel probe-622 esp32p4,check-a,perf,probe-622 kernel-probe-622 ;;
@@ -465,6 +490,6 @@ else
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump or wifi-bench)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump, wifi-bench or sys-dev-net)" >&2; exit 2 ;;
   esac
 fi

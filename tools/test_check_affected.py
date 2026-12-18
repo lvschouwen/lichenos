@@ -153,7 +153,7 @@ class SharedWithTheGate(unittest.TestCase):
         self.assertLessEqual({p for p, _ in ca.service_profiles()}, known)
         wifi = f"LICHEN_WIFI_FILE={ca.ROOT}/tools/tests/wifi-gate-dummy "
         for p in known - {"links", "both", "check"}:
-            want[f"image-{p}"] = (wifi if p == "wifi-bench" else "") + f"./build.sh esp32p4 {p} --linked"
+            want[f"image-{p}"] = (wifi if p in ("wifi-bench", "sys-dev-net") else "") + f"./build.sh esp32p4 {p} --linked"
         # a test file nobody runs is no test
         for f in os.listdir(os.path.join(ca.ROOT, "tools", "tests")):
             name, ext = os.path.splitext(f)

@@ -29,7 +29,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
 use lichen_kcore::c6rom::Part;
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-c6up")]
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
 use lichen_kcore::updsig::{Image, StreamCheck};
@@ -42,7 +42,7 @@ const SD_IDLE_US: u64 = 60_000_000;
 const WINDOW_TRIES: u8 = 3;
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 enum Source {
     Sd { path: [u8; JOB_PATH_MAX], len: u8 },
     Usb { total: u32 },
@@ -124,7 +124,7 @@ fn work() -> Option<&'static mut Work> {
 }
 
 /// One `c6up ...` line of the dev console.
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-c6up")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
 pub(crate) fn word(line: &str) {
@@ -133,7 +133,7 @@ pub(crate) fn word(line: &str) {
     }
 }
 
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-c6up")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = c6upcmd::parse(line)?;
@@ -202,7 +202,7 @@ pub(crate) fn result() -> Option<Result<(u32, u8), &'static str>> {
     work()?.s.inst.result.take()
 }
 
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
@@ -217,7 +217,7 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
 
 /// Begin an install: the manager at rest with a pair of its own, the staging memory ready. The updater (#640) will
 /// start one here too.
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     if w.s.inst.src.is_some() || queue().window_open() {
@@ -492,7 +492,7 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
     }
 }
 
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-c6up")]
 fn step_name(s: Step) -> &'static str {
     match s {
         Step::Idle => "idle",

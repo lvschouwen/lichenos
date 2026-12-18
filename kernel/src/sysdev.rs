@@ -108,7 +108,9 @@ fn is_word(l: &str) -> bool {
         // #640 publishers' trust store, dispatched in `command` under the same feature (#906)
         || (cfg!(feature = "blk") && lichen_kcore::pkgcmd::is_pkg(l))
         // resident: a prefix test, the parser itself is cold (#734)
-        || (cfg!(feature = "c6-mgr") && (l.starts_with("c6up ") || l.starts_with("p4up ") || l.starts_with("wifi ")))
+        || (cfg!(feature = "dev-c6up") && l.starts_with("c6up "))
+        || (cfg!(feature = "dev-p4up") && l.starts_with("p4up "))
+        || (cfg!(feature = "dev-wifi") && l.starts_with("wifi "))
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -141,18 +143,18 @@ fn command(line: &str) {
     if setcmd::is_time(line) {
         return time(line);
     }
-    // #734: the C6 full-image install's words, in an image with the C6 manager
-    #[cfg(feature = "c6-mgr")]
+    // #734: the C6 full-image install's words, in an image with `dev-c6up` (#909)
+    #[cfg(feature = "dev-c6up")]
     if lichen_kcore::c6upcmd::is_c6up(line) {
         return crate::c6::install_word(line);
     }
-    // #871: the Wi-Fi bench words
-    #[cfg(feature = "c6-mgr")]
+    // #871: the Wi-Fi bench words (`dev-wifi`, #909)
+    #[cfg(feature = "dev-wifi")]
     if lichen_kcore::wificmd::is_wifi(line) {
         return crate::c6::cold::wifi::word(line);
     }
-    // #640: the P4 slot update's words
-    #[cfg(feature = "c6-mgr")]
+    // #640: the P4 slot update's words (`dev-p4up`, #909)
+    #[cfg(feature = "dev-p4up")]
     if lichen_kcore::p4upcmd::is_p4up(line) {
         return crate::p4up::word(line);
     }

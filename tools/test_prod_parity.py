@@ -13,7 +13,9 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Features only the bench image enables (the closure of `sys-dev` minus prod's own): the console words and nothing a user
 # needs. `lichen-link-host?/wifi-scan` is already in prod through `c6-link`, so it is not a difference.
-ALLOWED_DEV = {"sys-dev"}
+ALLOWED_DEV = {"sys-dev", "dev-p4up"}
+# #909: the bench network image adds the credentials feature and the C6 and Wi-Fi console words instead of the update words
+ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi"}
 
 
 def function_body(text, name):
@@ -56,15 +58,18 @@ class ProdParity(unittest.TestCase):
         text = (ROOT / "build.sh").read_text()
         cls.prod = function_body(text, "prod_image")
         cls.dev = function_body(text, "sys_dev_prod")
+        cls.net = function_body(text, "sys_dev_net")
         cls.table = tomllib.loads((ROOT / "kernel/Cargo.toml").read_text())["features"]
 
     def test_the_two_images_link_the_same_services_and_core_apps_in_the_same_places(self):
         self.assertTrue(slinks(self.prod), "the scan found no shared line in prod_image")
         self.assertEqual(slinks(self.prod), slinks(self.dev))
+        self.assertEqual(slinks(self.prod), slinks(self.net))
 
     def test_the_two_images_pack_the_same_service_table(self):
         self.assertEqual(table_args(self.prod), [("table", "apps/sys-prod.json"), ("pack", "apps/sys-prod.json")])
         self.assertEqual(table_args(self.prod), table_args(self.dev))
+        self.assertEqual(table_args(self.prod), table_args(self.net))
 
     def test_the_bench_kernel_adds_only_the_dev_console_to_prods_features(self):
         _, prod, _ = kernel_call(self.prod)
@@ -72,14 +77,19 @@ class ProdParity(unittest.TestCase):
         have, want = closure(prod, self.table), closure(dev, self.table)
         self.assertEqual(have - want, set(), "prod has features the bench image lacks")
         self.assertEqual(want - have, ALLOWED_DEV)
+        _, net, _ = kernel_call(self.net)
+        have, want = closure(prod, self.table), closure(net, self.table)
+        self.assertEqual(have - want, set(), "prod has features the network image lacks")
+        self.assertEqual(want - have, ALLOWED_NET)
 
     def test_prod_has_no_dev_console_feature(self):
         _, prod, _ = kernel_call(self.prod)
-        self.assertFalse(closure(prod, self.table) & ALLOWED_DEV)
+        self.assertFalse(closure(prod, self.table) & (ALLOWED_DEV | ALLOWED_NET))
 
     def test_the_scan_sees_what_it_is_about(self):
         self.assertEqual(kernel_call(self.prod)[0], "prod")
         self.assertEqual(kernel_call(self.dev)[0], "sys-dev-prod")
+        self.assertEqual(kernel_call(self.net)[0], "sys-dev-net")
         self.assertIn("lichen-home-app", " ".join(slinks(self.prod)))
 
 

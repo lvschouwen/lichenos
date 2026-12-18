@@ -240,7 +240,7 @@ pub fn fs_word_ok(w: &str) -> bool {
     }
 }
 
-/// A C6 install word (#734, the sys-dev-prod image; capture.py C6UP_WORD: keep both equal): `c6up status`, `c6up
+/// A C6 install word (#734, the sys-dev-net image (#909); capture.py C6UP_WORD: keep both equal): `c6up status`, `c6up
 /// abort`, `c6up sd <path>` (a bundle on the card) and `c6up upload` (the helper's own: the `--upload` bundle, sent as
 /// `c6up usb <len>` and the windows the badge asks for).
 pub fn c6up_word_ok(w: &str) -> bool {

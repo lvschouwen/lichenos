@@ -17,7 +17,7 @@ mod cold;
 pub static VERSION_RECORD: [u8; lichen_kcore::updsig::VERSION_RECORD_LEN] =
     lichen_kcore::updsig::version_record(lichen_kcore::updsig::IMAGE_VERSION);
 
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-p4up")]
 pub(crate) use cold::word;
 pub(crate) use cold::{abort_install, manifest_arrived, start_sd, status};
 

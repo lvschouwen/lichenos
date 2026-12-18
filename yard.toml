@@ -193,7 +193,7 @@ toolchain = ["rustc -Vv", "cargo -V", "git rev-parse --short=8 HEAD"]
 # "toolchain" command is the only way this format can say it (see the gaps list in docs/migration-lichenos.md).
 extra_inputs = ["~/.cargo/config.toml"]
 # LICHEN_PIN_BUILD_ID pins the id for byte-identity proofs (CLAUDE.md); it changes the image, so it is part of the key.
-# NOT passed: LICHEN_WIFI_FILE and LICHEN_WIFI_OUT (the wifi-bench image is not a task here: a bench network's
+# NOT passed: LICHEN_WIFI_FILE and LICHEN_WIFI_OUT (the wifi-bench and sys-dev-net images are not tasks here: a bench network's
 # credentials stay out of every cached or shared path), LICHEN_ELF_ARCHIVE and LICHEN_ELF_KEEP (side effect only).
 pass_env = ["LICHEN_PIN_BUILD_ID"]
 env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
