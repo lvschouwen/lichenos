@@ -561,6 +561,12 @@ mod tests {
             let sc = scenario::builtin(n).unwrap();
             assert!(sc.steps.iter().all(|s| s.kind != scenario::Kind::Flash), "{n}: no flash of its own");
         }
+        // #908: the first p4up waits for the boot's GOOD confirm, and a missed confirm is a failure, not a skipped send
+        let usb = scenario::builtin("update-usb").unwrap();
+        let first = &usb.steps[0].send;
+        assert_eq!(first.first().map(String::as_str), Some("until healthy for 10 s: confirm"), "{first:?}");
+        assert!(first.iter().position(|w| w.starts_with("p4up")) > Some(0), "{first:?}");
+        assert!(scenario::send_allowed("until healthy for 10 s: confirm"));
         // a step that sends the upload words must say so
         let t = "name = \"x\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsend = \"p4up upload\"\n";
         assert!(scenario::parse(t).unwrap_err().contains("upload = true"));

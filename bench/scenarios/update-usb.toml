@@ -12,7 +12,9 @@ kind = "reset"
 secs = 700
 boot-secs = 20
 upload = true
-send = "p4up manifest;p4up upload;p4up c6 upload"
+# #908: the first p4up waits for the boot to be confirmed GOOD (health: "healthy for 10 s: confirm", kcore CONFIRM_MS),
+# else the words are refused with not_confirmed. A missed line is a failure (the pacing gate), not a skipped send.
+send = "until healthy for 10 s: confirm;p4up manifest;p4up upload;p4up c6 upload"
 reply-secs = 60
 expect.01 = "p4up verified key=1 "
 expect.02 = "p4up written slot=b "
