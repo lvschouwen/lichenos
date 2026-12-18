@@ -58,6 +58,7 @@ pub(super) fn poll() {
     }
     // Every pass, running or not: the service's clock and focus owner are never older than one pass when a request
     // arrives, also right after the keyboard (re)started.
+    let focus = focus_owner();
     let drain = || {
         let mut key = if input::running() { input::pop() } else { None };
         // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
@@ -70,6 +71,9 @@ pub(super) fn poll() {
         if let Some(Raw::Key(edge)) = key {
             if !super::light::activity(now_ms, &edge) {
                 key = None;
+            } else {
+                // the install's trust question (#864): only this scan can answer it
+                super::pkginstall::on_key(&edge, focus);
             }
         }
         key

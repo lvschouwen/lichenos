@@ -1,0 +1,334 @@
+//! The production install of an app package from the card (#863, #864): the glue between the system service's ops
+//! (`PKG_INSTALL`, `PKG_STATUS`, `PUBLISHERS`, `PUBLISHER_REVOKE`), the storage jobs (`jobs`), the kernel's own key
+//! scan (`input`) and the pure job in `lichen_kcore::instjob`.
+//!
+//! Trust (option A): the only code that can add a publisher is `on_key`, fed by the key scan with the key's origin.
+//! No op, console word or app reaches it; a dev image's injected keys count as the matrix (`cfg(sys-dev)`), a
+//! production image's do not.
+//!
+//! One install at a time. While the question is open the package stays held in the staging memory (and the job slot
+//! with it, so an SD app's load waits at most `CONFIRM_MS`); the question's bytes are the bytes installed (`instjob`).
+//!
+//! Cold code (KCOLD, kernel/build.rs) except the key hook's few lines. Core 0 only.
+use super::jobs::{queue, staging, Why, STAGE_LEN};
+use crate::global::Global;
+use crate::kprintln;
+use lichen_abi::apprec::{self, AppRecord, Part, MAX_LEN};
+use lichen_abi::{err, Errno};
+use lichen_kcore::appinstall::{self, Flow, Next, Put};
+use lichen_kcore::apppkg::TrustStore;
+use lichen_kcore::fscmd;
+use lichen_kcore::input::{KeyEvent, Origin as Src};
+use lichen_kcore::instjob::{InstallJob, Phase, Step};
+use lichen_kcore::pubtrust::{Key, Origin};
+
+/// Where the install is between its jobs (the zero value is idle, so the statics stay in .bss).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    /// The app's record is being read (the version floor and the publisher rule judge against it).
+    Record,
+    /// The package is being read; held in staging once it arrived.
+    Package,
+    /// The package is held and the owner is asked.
+    Asking,
+    /// The three writes of `appinstall::Flow`.
+    Writing,
+}
+
+struct Run {
+    stage: Stage,
+    /// The process that asked: only it holding the focus can have its question answered.
+    pid: u32,
+    old: [u8; MAX_LEN],
+    old_len: u8,
+    has_old: bool,
+    flow: Flow,
+    /// The part the put in flight writes.
+    last: Part,
+    publisher: [u8; 8],
+    sha: [u8; 32],
+    secrets: bool,
+}
+
+static RUN: Global<Run> = Global::new(Run {
+    stage: Stage::Idle,
+    pid: 0,
+    old: [0; MAX_LEN],
+    old_len: 0,
+    has_old: false,
+    flow: Flow::IDLE,
+    last: Part::Rec,
+    publisher: [0; 8],
+    sha: [0; 32],
+    secrets: false,
+});
+
+/// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
+static JOB: Global<InstallJob> = Global::new(InstallJob::new());
+
+fn now_ms() -> u64 {
+    crate::timebase::now_us() / 1000
+}
+
+/// The saved publishers, once at boot (the system service reads them).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn restore(store: TrustStore) {
+    // SAFETY: core 0 only, at boot, before any install.
+    unsafe { JOB.get() }.restore(store);
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn publishers() -> TrustStore {
+    // SAFETY: core 0 only (the system service's cold entry); the copy ends the borrow.
+    *unsafe { JOB.get() }.store()
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn set_publishers(store: TrustStore) {
+    // SAFETY: as `publishers`.
+    unsafe { JOB.get() }.restore(store);
+}
+
+/// PKG_STATUS.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn status<'v>(
+    val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
+) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
+    // SAFETY: as `publishers`.
+    unsafe { JOB.get() }.status(val)
+}
+
+fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
+    job.cancel(reason);
+    run.stage = Stage::Idle;
+    queue().release();
+    kprintln!("pkg install: {} refused: {reason}", job.id());
+}
+
+/// PKG_INSTALL: start reading app `id`'s record, then its package.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
+    // SAFETY: core 0 only (the system service's cold entry and the serve pass).
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    if super::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return Err(err::ENODEV);
+    }
+    if !super::jobs::stage_ready() {
+        return Err(err::EAGAIN);
+    }
+    job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })?;
+    if super::jobs::read_record(id, Why::PkgRecord).is_err() {
+        // another job holds the slot: nothing was started, try again
+        job.cancel("busy");
+        return Err(err::EBUSY);
+    }
+    (run.stage, run.pid) = (Stage::Record, pid);
+    Ok(())
+}
+
+/// A record or package read this install asked for ended (`status` fs's).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn read_done(why: Why, status: i32) {
+    // SAFETY: as `begin`.
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    match (why, run.stage) {
+        (Why::PkgRecord, Stage::Record) => record_read(job, run, status),
+        (Why::Pkg, Stage::Package) => package_read(job, run, status),
+        _ => {}
+    }
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
+    let missing = status as isize == err::ENOENT;
+    if status != 0 && !missing {
+        return fail(job, run, "pkg_rec_read");
+    }
+    run.has_old = status == 0 && super::jobs::record().is_some();
+    if let Some(b) = super::jobs::record().filter(|_| run.has_old) {
+        run.old[..b.len()].copy_from_slice(b);
+        run.old_len = b.len() as u8;
+    }
+    let mut p = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
+    let path = fscmd::pkg_path(job.id(), &mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
+    match path.map(|path| super::jobs::read_file(path, Why::Pkg)) {
+        Some(Ok(())) => run.stage = Stage::Package,
+        _ => fail(job, run, "busy"),
+    }
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
+    if !run.has_old {
+        return Ok(None);
+    }
+    AppRecord::decode(&run.old[..usize::from(run.old_len)]).map(Some).map_err(|_| ())
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
+    let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);
+    let Ok(old) = old_record(run) else { return fail(job, run, "pkg_rec_bad") };
+    let pkg = held.and_then(|n| staging().get(..n));
+    let step = job.arrived(pkg, old.as_ref(), lichen_abi::ABI_VERSION, now_ms());
+    after(job, run, step);
+}
+
+/// What the job asked for next.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
+    match step {
+        Step::Wait if job.phase() == Phase::Asking => {
+            run.stage = Stage::Asking;
+            kprintln!("pkg install: {} asks to trust a new publisher", job.id());
+        }
+        Step::Wait => {}
+        Step::Ended => {
+            run.stage = Stage::Idle;
+            queue().release();
+            kprintln!("pkg install: {} not installed: {}", job.id(), job.reason());
+        }
+        Step::Write => {
+            if let Err(why) = start_write(job, run) {
+                fail(job, run, why);
+            }
+        }
+    }
+}
+
+/// The publisher is trusted: plan again over the very bytes held, admit the ELF as a launch will, and start the writes.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> {
+    let q = queue();
+    let len = q.held_record().ok_or("staging_lost")? as usize;
+    let mut own = [0u8; lichen_abi::svc::blk::APP_MAX];
+    let n = job.id().len();
+    own[..n].copy_from_slice(job.id().as_bytes());
+    let id = core::str::from_utf8(&own[..n]).map_err(|_| "app_name")?;
+    let (mut first, mut second) = ([0u8; MAX_LEN], [0u8; MAX_LEN]);
+    let (span, na, nb, publisher, sha, grants_secrets) = {
+        let staged = staging().get(..len).ok_or("staging_lost")?;
+        let old = old_record(run).map_err(|_| "pkg_rec_bad")?;
+        let plan =
+            appinstall::plan(staged, id, job.store(), lichen_abi::ABI_VERSION, old.as_ref()).map_err(|e| e.name())?;
+        let (na, nb) = plan.encode(&mut first, &mut second).ok_or("pkg_format")?;
+        let r = &plan.installing;
+        (plan.span, na, nb, r.publisher, r.elf_sha256, r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0)
+    };
+    (run.publisher, run.sha, run.secrets) = (publisher, sha, grants_secrets);
+    let elf = &staging()[span.elf_offset..span.elf_offset + span.elf_len];
+    if super::svc::load_card(elf, id).is_err() {
+        return Err("image");
+    }
+    q.release();
+    let (flow, put) = Flow::begin(&span, &first[..na], &second[..nb], &mut staging()[..STAGE_LEN]).ok_or("pkg_size")?;
+    (run.flow, run.last, run.stage) = (flow, put.part, Stage::Writing);
+    start_put(id, put)
+}
+
+/// Begin the install's next write of `put` from the staging memory.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn start_put(id: &str, put: Put) -> Result<(), &'static str> {
+    let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
+    let n = match put.part {
+        Part::Elf => fscmd::elf_path(id, &mut dest),
+        Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
+    };
+    let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).ok_or("pkg_path")?;
+    let q = queue();
+    q.begin_staged(put.len, STAGE_LEN, path).map_err(|e| e.name())?;
+    q.commit(staging(), &put.digest, |d| lichen_kcore::sha::sha256_parts(&[d])).map_err(|e| e.name())?;
+    Ok(())
+}
+
+/// A put finished: if it is this install's step, take it and say so. False for anyone else's job.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> bool {
+    // SAFETY: as `begin`.
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    if job_kind != lichen_abi::svc::blk::Job::Put || run.stage != Stage::Writing {
+        return false;
+    }
+    if !appinstall::is_step(queue().path(), job.id(), run.last) {
+        return false;
+    }
+    let mut own = [0u8; lichen_abi::svc::blk::APP_MAX];
+    own[..job.id().len()].copy_from_slice(job.id().as_bytes());
+    let id = core::str::from_utf8(&own[..job.id().len()]).unwrap_or("");
+    match run.flow.next(status == 0, staging()) {
+        Next::Put(put) => {
+            run.last = put.part;
+            if let Err(why) = start_put(id, put) {
+                job.finished(false);
+                run.stage = Stage::Idle;
+                kprintln!("pkg install: {id}: {why}");
+            }
+        }
+        Next::Done => {
+            run.stage = Stage::Idle;
+            job.finished(true);
+            if !super::appsecrets::installed(id, run.publisher, &run.sha, run.secrets) && run.secrets {
+                kprintln!("pkg install: {id}: secrets are kept for the session only");
+            }
+            kprintln!("pkg install: {id} installed");
+        }
+        Next::Failed(_) => {
+            run.stage = Stage::Idle;
+            job.finished(false);
+            kprintln!("pkg install: {id}: a write failed, the app is torn until it is installed again");
+        }
+    }
+    true
+}
+
+/// The serve pass: silence ends a question.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub(super) fn tick() {
+    // SAFETY: as `begin`.
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    if run.stage != Stage::Asking {
+        return;
+    }
+    let len = queue().held_record().unwrap_or(0) as usize;
+    let step = job.tick(now_ms(), staging().get(..len).unwrap_or(&[]));
+    after(job, run, step);
+}
+
+/// A key edge of the scan, with whether `owner` (the compositor's focus owner) is the process that asked. The only
+/// path that can trust a publisher, and a cheap exit unless a question is open.
+pub(super) fn on_key(edge: &KeyEvent, owner: Option<u32>) {
+    // SAFETY: core 0's key scan; the serve loop runs the jobs on the same core, never inside this call.
+    let run = unsafe { RUN.get() };
+    if run.stage == Stage::Asking {
+        answer(edge, owner == Some(run.pid));
+    }
+}
+
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn answer(edge: &KeyEvent, focus: bool) {
+    // SAFETY: as `on_key`.
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    use lichen_kcore::inputsvc::Keymap;
+    let enter = lichen_kcore::keymap::Badge.map(edge.code).code == RETURN_USAGE;
+    let key = if enter { Key::Enter } else { Key::Other };
+    // the matrix is the owner at the badge; a dev image's injected keys stand in for the finger (the bench)
+    let origin = match edge.origin {
+        Src::Hand => Origin::Matrix,
+        #[cfg(feature = "sys-dev")]
+        Src::Injected => Origin::Matrix,
+        #[cfg(not(feature = "sys-dev"))]
+        Src::Injected => Origin::Other,
+    };
+    let len = queue().held_record().unwrap_or(0) as usize;
+    let staged = staging().get(..len).unwrap_or(&[]);
+    let save = |store: &TrustStore| super::system::save_publishers(store);
+    let step = job.input(now_ms(), (origin, key, edge.pressed), focus, staged, save);
+    after(job, run, step);
+}
+
+/// The keymap's usage of Return.
+const RETURN_USAGE: u16 = 0x0028;

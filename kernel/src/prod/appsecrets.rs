@@ -24,8 +24,7 @@ pub(crate) enum Cmd<'a> {
         app: &'a str,
         image: Option<&'a [u8]>,
     },
-    /// Only the dev console installs and removes apps.
-    #[cfg(feature = "sys-dev")]
+    /// An install's end: the package install job's (prod) and the dev console's.
     Installed {
         app: &'a str,
         publisher: [u8; 8],
@@ -59,8 +58,6 @@ pub(super) fn launched(place: usize, app: &str, image: Option<&[u8]>) {
 
 /// A signed package's ELF is installed: vouch for it (`wanted`: its grants hold `APP_SECRETS`), or stop vouching.
 /// False when that did not work: the app keeps secrets for the session only until it is installed again.
-#[cfg(feature = "sys-dev")]
-#[allow(dead_code)]
 pub(super) fn installed(app: &str, publisher: [u8; 8], sha: &[u8; 32], wanted: bool) -> bool {
     let mut ok = false;
     run(Cmd::Installed { app, publisher, sha, wanted, ok: &mut ok }) && ok

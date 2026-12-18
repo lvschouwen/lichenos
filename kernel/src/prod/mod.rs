@@ -149,6 +149,20 @@ pub(crate) mod jobcmd;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod jobs;
+/// The production install of an app package from the card (#863, #864), with the publisher trust question.
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+pub(crate) mod pkginstall;
+/// Without the card there is no install: the key scan's hook is empty.
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+pub(crate) mod pkginstall {
+    pub(super) fn on_key(_: &lichen_kcore::input::KeyEvent, _: Option<u32>) {}
+}
 /// Apps from the card (#634); the images without the card have none.
 #[cfg(all(
     feature = "blk",

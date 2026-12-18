@@ -200,6 +200,30 @@ impl Host for Badge {
     fn updater_abort(&mut self) -> Result<(), Errno> {
         crate::p4up::abort_install()
     }
+    // The app package install and its trusted publishers (#863, #864): only an image with the card has them.
+    #[cfg(feature = "blk")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn pkg_install(&mut self, pid: u32, id: &str) -> Result<(), Errno> {
+        super::pkginstall::begin(pid, id)
+    }
+    #[cfg(feature = "blk")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn pkg_status<'v>(
+        &self,
+        val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
+    ) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
+        Some(super::pkginstall::status(val))
+    }
+    #[cfg(feature = "blk")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn publishers(&self) -> Option<lichen_kcore::apppkg::TrustStore> {
+        Some(super::pkginstall::publishers())
+    }
+    #[cfg(feature = "blk")]
+    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    fn set_publishers(&mut self, store: lichen_kcore::apppkg::TrustStore) {
+        super::pkginstall::set_publishers(store);
+    }
     // Cold with the rest of the service (#842): only the cold entry reaches it.
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
     fn power(&mut self, op: PowerOp) -> Result<(), Errno> {
@@ -249,6 +273,14 @@ fn load_backlight(s: &mut SystemSvc<Badge>) {
             super::light::changed(key, &v[..n]);
         }
     }
+    // the publishers the owner confirmed on this badge, if any (#864)
+    super::pkginstall::restore(s.load_publishers());
+}
+
+/// Save the trusted publishers in the settings log (the key scan's confirm, #864). False when the log refused.
+#[cfg(feature = "blk")]
+pub(super) fn save_publishers(store: &lichen_kcore::apppkg::TrustStore) -> bool {
+    with(|s| s.save_publishers(store).is_ok())
 }
 
 /// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.

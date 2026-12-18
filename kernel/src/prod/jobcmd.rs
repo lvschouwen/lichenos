@@ -15,7 +15,7 @@ use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::apprec::{self, Action, AppRecord, Part, MAX_LEN};
 use lichen_abi::svc::blk::Job;
 use lichen_abi::svc::fs::Volume;
-use lichen_kcore::appinstall::{self, Flow, Next, Put, Tombstone};
+use lichen_kcore::appinstall::{self, Flow, Next, Tombstone};
 use lichen_kcore::apppkg::{self, TrustStore};
 use lichen_kcore::fscmd::{self, FsCmd};
 use lichen_kcore::ingress::{Ingress, Refusal};
@@ -514,20 +514,7 @@ fn check_install(len: u32) {
     }
 }
 
-/// Begin the install's next write of `put` from the staging memory.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-fn start_put(id: &str, put: Put) -> Result<(), &'static str> {
-    let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
-    let n = match put.part {
-        Part::Elf => fscmd::elf_path(id, &mut dest),
-        Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
-    };
-    let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).ok_or("pkg_path")?;
-    let q = queue();
-    q.begin_staged(put.len, STAGE_LEN, path).map_err(Refusal::name)?;
-    q.commit(staging(), &put.digest, |d| lichen_kcore::sha::sha256_parts(&[d])).map_err(Refusal::name)?;
-    Ok(())
-}
+use super::pkginstall::start_put;
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn remove_part(id: &str, part: Part) {
