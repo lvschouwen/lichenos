@@ -72,6 +72,9 @@ static RUN: Global<Run> = Global::new(Run {
 #[cfg(feature = "sys-dev")]
 static DEV: Global<TrustStore> = Global::new(TrustStore::new());
 
+/// The install's two encoded records (`start_write`).
+static RECS: Global<[[u8; MAX_LEN]; 2]> = Global::new([[0; MAX_LEN]; 2]);
+
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
 
@@ -265,13 +268,16 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     let n = job.id().len();
     own[..n].copy_from_slice(job.id().as_bytes());
     let id = core::str::from_utf8(&own[..n]).map_err(|_| "app_name")?;
-    let (mut first, mut second) = ([0u8; MAX_LEN], [0u8; MAX_LEN]);
+    // the two records live in a static: on the stack they were 1 KB of a path that ends in the signature check, the
+    // deepest call in the kernel (tools/stack_depth.py)
+    // SAFETY: core 0's serve pass only, as every user of these statics; this call alone holds the reference.
+    let [first, second] = unsafe { RECS.get() };
     let (span, na, nb, publisher, sha, grants_secrets) = {
         let staged = staging().get(..len).ok_or("staging_lost")?;
         let old = old_record(run).map_err(|_| "pkg_rec_bad")?;
         let plan =
             appinstall::plan(staged, id, job.store(), lichen_abi::ABI_VERSION, old.as_ref()).map_err(|e| e.name())?;
-        let (na, nb) = plan.encode(&mut first, &mut second).ok_or("pkg_format")?;
+        let (na, nb) = plan.encode(first, second).ok_or("pkg_format")?;
         let r = &plan.installing;
         (plan.span, na, nb, r.publisher, r.elf_sha256, r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0)
     };
