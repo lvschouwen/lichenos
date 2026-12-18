@@ -105,6 +105,8 @@ pub fn console_poll() {
 /// A line this console answers itself.
 fn is_word(l: &str) -> bool {
     setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
+        // #640 publishers' trust store, dispatched in `command` under the same feature (#906)
+        || (cfg!(feature = "blk") && lichen_kcore::pkgcmd::is_pkg(l))
         // resident: a prefix test, the parser itself is cold (#734)
         || (cfg!(feature = "c6-mgr") && (l.starts_with("c6up ") || l.starts_with("p4up ") || l.starts_with("wifi ")))
 }
