@@ -59,6 +59,12 @@ pub enum Step {
     Ended,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoke {
+    NotTrusted,
+    SaveFailed,
+}
+
 pub struct InstallJob {
     gate: TrustGate,
     phase: Phase,
@@ -99,9 +105,51 @@ impl InstallJob {
     pub fn store(&self) -> &apppkg::TrustStore {
         self.gate.store()
     }
+    /// The status as the system service reports it; the question's title and version are copied into `val` (the
+    /// reply's own buffer), so the reply borrows nothing of the job.
+    pub fn status<'v>(&self, val: &'v mut [u8; 160]) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
+        use lichen_abi::svc::pkginstall::{Phase as P, PkgStatus};
+        let phase = match self.phase {
+            Phase::Idle => P::Idle,
+            Phase::Reading => P::Reading,
+            Phase::Asking => P::Asking,
+            Phase::Writing => P::Writing,
+            Phase::Done => P::Done,
+            Phase::Failed => P::Failed,
+        };
+        let (mut publisher, mut caps, mut tl, mut vl) = ([0; ID_LEN], 0, 0, 0);
+        if let Some(a) = self.ask() {
+            (publisher, caps) = (a.publisher, a.caps);
+            let (t, v) = (a.title().as_bytes(), a.version().as_bytes());
+            (tl, vl) = (t.len(), v.len());
+            val[..tl].copy_from_slice(t);
+            val[tl..tl + vl].copy_from_slice(v);
+        }
+        let (t, v) = val.split_at(tl);
+        // both are the whole strings just copied from `str`s
+        let (title, version) = (core::str::from_utf8(t).unwrap_or(""), core::str::from_utf8(&v[..vl]).unwrap_or(""));
+        PkgStatus { phase, reason: self.reason, publisher, title, version, caps }
+    }
     /// Settings' revoke: the caller saves the store and reports a failed save.
     pub fn revoke(&mut self, id: &[u8; ID_LEN]) -> bool {
         self.gate.revoke(id)
+    }
+    /// Settings' revoke with its save: `save` writes the changed store; when it reports failure the publisher is trusted
+    /// again, so what is shown, what is kept and what the next boot reads never disagree.
+    pub fn revoke_saved(
+        &mut self,
+        id: &[u8; ID_LEN],
+        save: impl FnOnce(&apppkg::TrustStore) -> bool,
+    ) -> Result<(), Revoke> {
+        let before = *self.gate.store();
+        if !self.gate.revoke(id) {
+            return Err(Revoke::NotTrusted);
+        }
+        if save(self.gate.store()) {
+            return Ok(());
+        }
+        self.restore(before);
+        Err(Revoke::SaveFailed)
     }
     /// Replace the store with what was saved (a failed revoke's rollback).
     pub fn restore(&mut self, store: apppkg::TrustStore) {
@@ -156,12 +204,20 @@ impl InstallJob {
     }
 
     /// A key event of the kernel's own matrix scan. `staged` is the staging block now, for the binding check.
-    pub fn input(&mut self, now_ms: u64, key: Key, down: bool, focus: bool, staged: &[u8]) -> Step {
+    pub fn input(
+        &mut self,
+        now_ms: u64,
+        (key, down): (Key, bool),
+        focus: bool,
+        staged: &[u8],
+        save: impl FnOnce(&apppkg::TrustStore) -> bool,
+    ) -> Step {
         if self.phase != Phase::Asking {
             return Step::Wait;
         }
+        let before = *self.gate.store();
         let out = self.gate.input(now_ms, Origin::Matrix, key, down, focus);
-        self.answered(out, staged)
+        self.answered(out, staged, before, save)
     }
 
     /// Silence ends the question.
@@ -170,19 +226,29 @@ impl InstallJob {
             return Step::Wait;
         }
         let out = self.gate.tick(now_ms);
-        self.answered(out, staged)
+        self.answered(out, staged, *self.gate.store(), |_| true)
     }
 
-    fn answered(&mut self, out: Option<Outcome>, staged: &[u8]) -> Step {
+    fn answered(
+        &mut self,
+        out: Option<Outcome>,
+        staged: &[u8],
+        before: apppkg::TrustStore,
+        save: impl FnOnce(&apppkg::TrustStore) -> bool,
+    ) -> Step {
         match out {
             None => Step::Wait,
             Some(Outcome::Cancelled) => self.fail("not_confirmed"),
             Some(Outcome::StoreFull) => self.fail("publishers_full"),
-            Some(Outcome::Confirmed(key)) => {
+            Some(Outcome::Confirmed(_)) => {
+                // the owner confirmed what they were shown: not this, or not savable, takes the key back out
                 if sha256_parts(&[staged]) != self.judged {
-                    // the owner confirmed what they were shown, not this: take the key back out
-                    self.gate.revoke(&apppkg::publisher_id(&key));
+                    self.restore(before);
                     return self.fail("staging_changed");
+                }
+                if !save(self.gate.store()) {
+                    self.restore(before);
+                    return self.fail("save_failed");
                 }
                 self.phase = Phase::Writing;
                 Step::Write

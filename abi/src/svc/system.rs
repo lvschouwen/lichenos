@@ -4,7 +4,7 @@
 //! Status carries state and numbers only: no address, MAC, SSID or key. The Wi-Fi ops (#863) are the one exception, and
 //! they are for system apps (`SETTINGS_WRITE`, outside the SD ceiling): a scan entry names a neighbour's SSID, and JOIN
 //! carries a passphrase from the app to the kernel, which keeps it in RAM for the session and never logs it.
-use super::{id, payload, updater};
+use super::{id, payload, pkginstall, updater};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
@@ -101,6 +101,15 @@ pub mod op {
     pub const UPDATER_INSTALL: u16 = 24;
     /// End the install that is running (the other slot is left unbootable if anything was erased): needs `cap::UPDATE`.
     pub const UPDATER_ABORT: u16 = 25;
+    /// Install app `<id>`'s package from `/apps/<id>/app.pkg` on the card (#864): needs `cap::UPDATE`. An unknown
+    /// publisher is asked about at the badge; there is no op that answers.
+    pub const PKG_INSTALL: u16 = 26;
+    /// The install's state and, while it asks, the question (`svc::pkginstall::PkgStatus`): any caller.
+    pub const PKG_STATUS: u16 = 27;
+    /// The trusted publishers' ids, one per call (`svc::pkginstall::Publisher`): any caller.
+    pub const PUBLISHERS: u16 = 28;
+    /// Stop trusting a publisher: needs `cap::SETTINGS_WRITE`. Its installed apps keep launching.
+    pub const PUBLISHER_REVOKE: u16 = 29;
 }
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
@@ -453,6 +462,16 @@ pub enum Request<'a> {
     UpdaterStatus,
     UpdaterInstall(updater::Install<'a>),
     UpdaterAbort,
+    PkgInstall {
+        id: &'a str,
+    },
+    PkgStatus,
+    Publishers {
+        index: u8,
+    },
+    PublisherRevoke {
+        id: [u8; pkginstall::ID_LEN],
+    },
 }
 
 impl<'a> Request<'a> {
@@ -461,6 +480,10 @@ impl<'a> Request<'a> {
             Request::UpdaterStatus => op::UPDATER_STATUS,
             Request::UpdaterInstall(_) => op::UPDATER_INSTALL,
             Request::UpdaterAbort => op::UPDATER_ABORT,
+            Request::PkgInstall { .. } => op::PKG_INSTALL,
+            Request::PkgStatus => op::PKG_STATUS,
+            Request::Publishers { .. } => op::PUBLISHERS,
+            Request::PublisherRevoke { .. } => op::PUBLISHER_REVOKE,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -487,7 +510,10 @@ impl<'a> Request<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::UpdaterStatus | Request::UpdaterAbort => Ok(()),
+            Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus => Ok(()),
+            Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
+            Request::Publishers { index } => w.u8(index),
+            Request::PublisherRevoke { id } => w.raw(&id),
             Request::UpdaterInstall(i) => i.put(w),
             Request::Log { level, text } => {
                 level.put(w)?;
@@ -522,6 +548,14 @@ impl<'a> Request<'a> {
             op::UPDATER_STATUS => Request::UpdaterStatus,
             op::UPDATER_INSTALL => Request::UpdaterInstall(updater::Install::get(r)?),
             op::UPDATER_ABORT => Request::UpdaterAbort,
+            op::PKG_INSTALL => Request::PkgInstall { id: r.str(crate::svc::proc::NAME_MAX)? },
+            op::PKG_STATUS => Request::PkgStatus,
+            op::PUBLISHERS => Request::Publishers { index: r.u8()? },
+            op::PUBLISHER_REVOKE => {
+                let mut id = [0u8; pkginstall::ID_LEN];
+                id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
+                Request::PublisherRevoke { id }
+            }
             op::LOG => Request::Log { level: Level::get(r)?, text: r.str(LOG_MAX)? },
             op::SYSINFO => Request::SysInfo,
             op::HEALTH => Request::Health,
@@ -590,6 +624,10 @@ pub enum Reply<'a> {
     /// INSTALL was accepted: the progress is in STATUS.
     UpdaterAccepted,
     UpdaterAborted,
+    PkgAccepted,
+    PkgStatus(pkginstall::PkgStatus<'a>),
+    Publisher(pkginstall::Publisher),
+    PublisherRevoked,
 }
 
 impl<'a> Reply<'a> {
@@ -598,6 +636,10 @@ impl<'a> Reply<'a> {
             Reply::UpdaterStatus(_) => op::UPDATER_STATUS,
             Reply::UpdaterAccepted => op::UPDATER_INSTALL,
             Reply::UpdaterAborted => op::UPDATER_ABORT,
+            Reply::PkgAccepted => op::PKG_INSTALL,
+            Reply::PkgStatus(_) => op::PKG_STATUS,
+            Reply::Publisher(_) => op::PUBLISHERS,
+            Reply::PublisherRevoked => op::PUBLISHER_REVOKE,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -625,6 +667,9 @@ impl<'a> Reply<'a> {
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::UpdaterAccepted | Reply::UpdaterAborted => Ok(()),
+            Reply::PkgAccepted | Reply::PublisherRevoked => Ok(()),
+            Reply::PkgStatus(s) => s.put(w),
+            Reply::Publisher(p) => p.put(w),
             Reply::UpdaterStatus(s) => s.put(w),
             Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
             Reply::WifiScanAsked | Reply::WifiJoined | Reply::WifiLeft => Ok(()),
@@ -708,6 +753,10 @@ impl<'a> Reply<'a> {
             op::UPDATER_STATUS => Reply::UpdaterStatus(updater::Status::get(r)?),
             op::UPDATER_INSTALL => Reply::UpdaterAccepted,
             op::UPDATER_ABORT => Reply::UpdaterAborted,
+            op::PKG_INSTALL => Reply::PkgAccepted,
+            op::PKG_STATUS => Reply::PkgStatus(pkginstall::PkgStatus::get(r)?),
+            op::PUBLISHERS => Reply::Publisher(pkginstall::Publisher::get(r)?),
+            op::PUBLISHER_REVOKE => Reply::PublisherRevoked,
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
                 build: r.str(LABEL_MAX)?,
@@ -847,6 +896,44 @@ mod tests {
         assert_eq!(op_needs(id::SYSTEM, op::UPDATER_ABORT), cap::UPDATE);
         assert_eq!(cap::SD_CEILING & cap::UPDATE, 0, "an SD app can never hold it");
         assert_eq!(op::UPDATER_STATUS, op::WIFI_JOIN_SAVED + 2, "op 22 stays free");
+    }
+
+    #[test]
+    fn the_package_ops_round_trip_and_nothing_confirms() {
+        let ops = check_payload!(
+            Request,
+            &[
+                Request::PkgInstall { id: "tetris" },
+                Request::PkgStatus,
+                Request::Publishers { index: 1 },
+                Request::PublisherRevoke { id: [7; 8] }
+            ]
+        );
+        assert!((op::PKG_INSTALL..=op::PUBLISHER_REVOKE).all(|o| ops[o as usize]));
+        let st = pkginstall::PkgStatus {
+            phase: pkginstall::Phase::Asking,
+            reason: "",
+            publisher: [1; 8],
+            title: "T",
+            version: "1",
+            caps: 4,
+        };
+        let ops = check_payload!(
+            Reply,
+            &[
+                Reply::PkgAccepted,
+                Reply::PkgStatus(st),
+                Reply::Publisher(pkginstall::Publisher { count: 1, id: Some([1; 8]) }),
+                Reply::PublisherRevoked
+            ]
+        );
+        assert!((op::PKG_INSTALL..=op::PUBLISHER_REVOKE).all(|o| ops[o as usize]));
+        use crate::manifest::{cap, op_needs};
+        assert_eq!(op_needs(id::SYSTEM, op::PKG_INSTALL), cap::UPDATE);
+        assert_eq!(op_needs(id::SYSTEM, op::PUBLISHER_REVOKE), cap::SETTINGS_WRITE);
+        assert_eq!((op_needs(id::SYSTEM, op::PKG_STATUS), op_needs(id::SYSTEM, op::PUBLISHERS)), (0, 0));
+        // the last op is the revoke: no op after it adds or confirms a publisher
+        assert_eq!(op::PUBLISHER_REVOKE, op::PKG_INSTALL + 3);
     }
 
     #[test]

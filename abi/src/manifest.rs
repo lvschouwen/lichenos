@@ -113,7 +113,8 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::POWER) => cap::POWER,
         (id::SYSTEM, svc::system::op::UPDATE) => cap::UPDATE,
         (id::SYSTEM, svc::system::op::UPDATER_INSTALL | svc::system::op::UPDATER_ABORT) => cap::UPDATE,
-        (id::SYSTEM, svc::system::op::SETTING_SET) => cap::SETTINGS_WRITE,
+        (id::SYSTEM, svc::system::op::PKG_INSTALL) => cap::UPDATE,
+        (id::SYSTEM, svc::system::op::SETTING_SET | svc::system::op::PUBLISHER_REVOKE) => cap::SETTINGS_WRITE,
         (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (

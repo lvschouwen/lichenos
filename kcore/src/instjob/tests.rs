@@ -45,8 +45,8 @@ fn asking(kp: &KeyPair) -> (InstallJob, Vec<u8>) {
 }
 
 fn press(j: &mut InstallJob, t: u64, staged: &[u8]) -> Step {
-    j.input(t, Key::Enter, true, true, staged);
-    j.input(t + 20, Key::Enter, false, true, staged)
+    j.input(t, (Key::Enter, true), true, staged, |_| true);
+    j.input(t + 20, (Key::Enter, false), true, staged, |_| true)
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn confirm_writes_and_the_store_then_trusts() {
 #[test]
 fn refusing_and_silence_install_nothing() {
     let (mut j, p) = asking(&pair(3));
-    assert_eq!(j.input(5, Key::Other, true, true, &p), Step::Ended);
+    assert_eq!(j.input(5, (Key::Other, true), true, &p, |_| true), Step::Ended);
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "not_confirmed"));
     assert_eq!(j.store().count(), 0);
     let (mut j, p) = asking(&pair(3));
@@ -135,6 +135,15 @@ fn revoked_publishers_ask_again_and_installed_state_is_untouched() {
     assert_eq!(j.phase(), Phase::Asking);
     // a failed save is rolled back by restoring the saved store
     j.restore(TrustStore::new());
+    assert_eq!(j.store().count(), 0);
+}
+
+#[test]
+fn a_failed_save_of_the_confirmed_store_installs_nothing_and_trusts_nobody() {
+    let (mut j, p) = asking(&pair(3));
+    j.input(100, (Key::Enter, true), true, &p, |_| true);
+    assert_eq!(j.input(120, (Key::Enter, false), true, &p, |_| false), Step::Ended);
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "save_failed"));
     assert_eq!(j.store().count(), 0);
 }
 
