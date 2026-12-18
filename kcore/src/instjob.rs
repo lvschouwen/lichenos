@@ -73,6 +73,9 @@ pub struct InstallJob {
     reason: &'static str,
     ask: Option<Ask>,
     judged: [u8; 32],
+    /// The asking process has read the question (`status_for`): a key before that answers nothing, so no press can
+    /// trust a publisher whose question was never put in front of the owner.
+    shown: bool,
 }
 
 impl Default for InstallJob {
@@ -87,7 +90,16 @@ impl InstallJob {
         Self::with_gate(TrustGate::new())
     }
     pub const fn with_gate(gate: TrustGate) -> Self {
-        Self { gate, phase: Phase::Idle, id: [0; NAME_MAX], id_len: 0, reason: "", ask: None, judged: [0; 32] }
+        Self {
+            gate,
+            phase: Phase::Idle,
+            id: [0; NAME_MAX],
+            id_len: 0,
+            reason: "",
+            ask: None,
+            judged: [0; 32],
+            shown: false,
+        }
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -129,6 +141,17 @@ impl InstallJob {
         // both are the whole strings just copied from `str`s
         let (title, version) = (core::str::from_utf8(t).unwrap_or(""), core::str::from_utf8(&v[..vl]).unwrap_or(""));
         PkgStatus { phase, reason: self.reason, publisher, title, version, caps }
+    }
+    /// The status for the process that started the install (`asker`): reading the question is what makes it answerable.
+    pub fn status_for<'v>(
+        &mut self,
+        asker: bool,
+        val: &'v mut [u8; 160],
+    ) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
+        if asker && self.phase == Phase::Asking && self.ask.is_some() {
+            self.shown = true;
+        }
+        self.status(val)
     }
     /// Settings' revoke: the caller saves the store and reports a failed save.
     pub fn revoke(&mut self, id: &[u8; ID_LEN]) -> bool {
@@ -195,7 +218,8 @@ impl InstallJob {
                 Step::Write
             }
             Judge::Asked => {
-                (self.phase, self.ask, self.judged) = (Phase::Asking, Some(ask), sha256_parts(&[pkg]));
+                (self.phase, self.ask, self.judged, self.shown) =
+                    (Phase::Asking, Some(ask), sha256_parts(&[pkg]), false);
                 Step::Wait
             }
             Judge::IdConflict => self.fail("publisher_conflict"),
@@ -212,7 +236,7 @@ impl InstallJob {
         staged: &[u8],
         save: impl FnOnce(&apppkg::TrustStore) -> bool,
     ) -> Step {
-        if self.phase != Phase::Asking {
+        if self.phase != Phase::Asking || !self.shown {
             return Step::Wait;
         }
         let before = *self.gate.store();

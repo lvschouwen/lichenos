@@ -41,6 +41,8 @@ struct World {
     /// What status answers, one per call, the last one repeating.
     script: Vec<PkgStatus>,
     calls: usize,
+    /// An install runs (started by `install`, or already when the page opens).
+    live: bool,
     started: Vec<String>,
     trusted: Vec<PublisherId>,
     revoked: Vec<PublisherId>,
@@ -61,10 +63,14 @@ impl Installer for Fake {
         }
         w.started.push(id.into());
         w.calls = 0;
+        w.live = true;
         Ok(())
     }
     fn status(&mut self) -> Result<PkgStatus, Error> {
         let mut w = self.0.borrow_mut();
+        if !w.live || w.script.is_empty() {
+            return Ok(status(Phase::Idle, ""));
+        }
         let i = w.calls.min(w.script.len() - 1);
         w.calls += 1;
         Ok(w.script[i])
@@ -220,18 +226,50 @@ fn a_refusal_is_in_words() {
 }
 
 #[test]
-fn back_leaves_the_list_and_an_install_that_is_not_asking() {
+fn back_cannot_hide_an_install_that_may_still_ask() {
     let w = world(|w| {
         w.packages = vec!["tetris"];
-        w.script = vec![status(Phase::Writing, "")];
+        w.script = vec![status(Phase::Reading, ""), status(Phase::Asking, ""), status(Phase::Writing, "")];
     });
     let mut px = buf();
-    let mut s = InstallScreen::new(w);
+    let mut s = InstallScreen::new(w.clone());
     inst(&mut s, &mut px, None);
     inst(&mut s, &mut px, Some(Key::Enter));
-    assert!(!inst(&mut s, &mut px, Some(Key::Back)), "from a running install Back returns to the list");
-    assert!(!s.busy());
+    // Back while reading: the page stays, so the question that follows is seen
+    assert!(!inst(&mut s, &mut px, Some(Key::Back)));
+    assert!(s.busy());
+    assert!(s.question().is_some(), "the key's refresh already shows what the kernel asks");
+    // a key at the question is the kernel's: here it is Writing by then, and Back leaves the page
+    w.0.borrow_mut().script = vec![status(Phase::Writing, "")];
+    assert!(!inst(&mut s, &mut px, Some(Key::Back)));
+    assert!(!s.busy(), "from a writing install Back returns to the list");
     assert!(inst(&mut s, &mut px, Some(Key::Back)), "from the list Back leaves");
+}
+
+#[test]
+fn a_page_opened_over_a_running_install_follows_it() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Asking, "")];
+        w.live = true;
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w.clone());
+    inst(&mut s, &mut px, None);
+    assert!(s.question().is_some(), "opened while the kernel asks: shown at once");
+    assert!(s.busy());
+    // a start that meets EBUSY adopts the install that runs
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Reading, "")];
+        w.start = Some(Error::BUSY);
+    });
+    let mut s = InstallScreen::new(w.clone());
+    assert!(!s.busy());
+    w.0.borrow_mut().live = true; // another start (the dev console's, or a second page) is under way
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert!(s.busy());
 }
 
 #[test]

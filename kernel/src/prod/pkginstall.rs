@@ -93,10 +93,13 @@ pub(super) fn set_publishers(store: TrustStore) {
 /// PKG_STATUS.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(super) fn status<'v>(
+    pid: u32,
     val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
 ) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
     // SAFETY: as `publishers`.
-    unsafe { JOB.get() }.status(val)
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
+    // only the process that asked reads the question for the owner; its read is what arms the key scan
+    job.status_for(pid == run.pid && run.stage == Stage::Asking, val)
 }
 
 fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {

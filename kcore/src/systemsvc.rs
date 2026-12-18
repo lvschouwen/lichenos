@@ -123,7 +123,11 @@ pub trait Host {
         Err(err::ENOTSUP)
     }
     /// The install's state, and the question while it asks (PKG_STATUS).
-    fn pkg_status<'v>(&self, _val: &'v mut [u8; VALUE_MAX]) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
+    fn pkg_status<'v>(
+        &mut self,
+        _pid: u32,
+        _val: &'v mut [u8; VALUE_MAX],
+    ) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
         None
     }
     /// The trusted publishers (the kernel's install job owns them); None without the install path.
@@ -406,7 +410,7 @@ impl<H: Host> SystemSvc<H> {
                 self.host.pkg_install(pid, id)?;
                 Reply::PkgAccepted
             }
-            Request::PkgStatus => Reply::PkgStatus(self.host.pkg_status(val).ok_or(err::ENOTSUP)?),
+            Request::PkgStatus => Reply::PkgStatus(self.host.pkg_status(pid, val).ok_or(err::ENOTSUP)?),
             Request::Publishers { index } => {
                 let st = self.host.publishers().ok_or(err::ENOTSUP)?;
                 let id = st.keys().nth(usize::from(index)).map(crate::apppkg::publisher_id);

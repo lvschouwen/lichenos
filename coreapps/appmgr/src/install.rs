@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::pkginstall::{Phase, PkgStatus};
+use lichen_sdk::Error;
 use lichen_ui::{Key, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
@@ -42,7 +43,18 @@ impl<I: Installer> InstallScreen<I> {
             notice: Line::new(),
         };
         s.reload();
+        s.adopt();
         s
+    }
+
+    /// An install already running for this app (the page was left and opened again, or Start met EBUSY): follow it, so
+    /// the question it may be asking is shown here and never goes unseen.
+    fn adopt(&mut self) {
+        if let Ok(st) = self.inst.status() {
+            if matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing) {
+                self.run = Some(Running { id: Line::new(), status: Some(st) });
+            }
+        }
     }
 
     pub fn invalidate(&mut self) {
@@ -90,7 +102,12 @@ impl<I: Installer> InstallScreen<I> {
                 self.notice = Line::new();
                 self.refresh();
             }
-            Err(e) => self.say(text::install_start(e)),
+            Err(e) => {
+                self.say(text::install_start(e));
+                if e == Error::BUSY {
+                    self.adopt();
+                }
+            }
         }
     }
 
@@ -104,7 +121,11 @@ impl<I: Installer> InstallScreen<I> {
         match st.phase {
             Phase::Done => {
                 let mut l = Line::new();
-                let _ = write!(l, "Installed {}.", run.id.as_str());
+                let _ = if run.id.as_str().is_empty() {
+                    write!(l, "Installed.")
+                } else {
+                    write!(l, "Installed {}.", run.id.as_str())
+                };
                 self.finish(l.as_str());
                 self.reload();
             }
@@ -135,9 +156,10 @@ impl<I: Installer> InstallScreen<I> {
             }
         }
         if self.run.is_some() {
-            // Back leaves the page; the kernel goes on (or ends) the install by itself. Not during the question: that key
-            // is the kernel's decline, and the page shows what came of it.
-            if key == Some(Key::Back) && self.question().is_none() {
+            // Back leaves the page only once the install is past the question (writing): before that the kernel may still
+            // ask, and a question that nobody was shown must never be answerable (the page follows it to its end).
+            let writing = self.run.and_then(|r| r.status).is_some_and(|st| st.phase == Phase::Writing);
+            if key == Some(Key::Back) && writing {
                 self.run = None;
                 self.say("The install goes on in the background.");
                 self.ui = State::new();
@@ -189,7 +211,13 @@ impl<I: Installer> InstallScreen<I> {
         let lines = asking.map(|q| text::question(&q));
         let phase = run.status.map_or(Phase::Reading, |st| st.phase);
         let out = Ui::frame(s, &mut self.ui, None, |ui| {
-            let subject = if asking.is_some() { "Trust this publisher?" } else { run.id.as_str() };
+            let subject = if asking.is_some() {
+                "Trust this publisher?"
+            } else if run.id.as_str().is_empty() {
+                "Install"
+            } else {
+                run.id.as_str()
+            };
             ui.heading(Rect::new(MARGIN, MARGIN, w, 60), "Apps", subject);
             match &lines {
                 Some(l) => {
