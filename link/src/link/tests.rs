@@ -1408,6 +1408,27 @@ fn compat_hello_reaches_a_device_that_predates_minor_three() {
 }
 
 #[test]
+fn an_ack_to_a_compat_hello_may_not_grant_what_the_compat_hello_did_not_offer() {
+    let (mut h, mut d) = pair_with(cfg(ALL), cfg(ALL));
+    let mut b = [0u8; 2048];
+    let mut r = [0u8; 2048];
+    h.set_compat(true);
+    // the same device answers a full HELLO first, to get a full-contract ACK on the wire
+    let mut full = Link::new(Role::Host, cfg(ALL));
+    d.set_nonce(2);
+    let n = full.start(3, &mut b).unwrap();
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    let full_ack = r[..rx.reply].to_vec();
+    assert!(full.caps() == 0 && !full_ack.is_empty());
+    // the compat host (nonce 3 too) is handed that full ACK: it grants Net, Lora, Wifi and Hci it never offered
+    let n = h.start(3, &mut b).unwrap();
+    assert!(n > 0);
+    let rx = h.on_frame(&full_ack, &mut b).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: true, .. }), "{:?}", rx.event);
+    assert_eq!(h.state(), State::Down);
+}
+
+#[test]
 fn compat_is_a_host_setting_only() {
     let mut d = Link::new(Role::Device, cfg(ALL));
     d.set_compat(true);
@@ -1444,11 +1465,17 @@ fn compat_hello_keeps_the_frozen_minor_two_layout_and_the_old_ack_brings_the_lin
     assert_eq!((a.get(1..3), a.get(7..9)), (o.get(1..3), o.get(7..9)), "major, minor, max_frame");
     assert_eq!(a.get(a.len() - 8..), o.get(o.len() - 8..), "nonce and build id");
     assert_eq!(b.get(..2), old.get(..2), "header major and minor");
+    // the old ACK grants channels 0..=5, which only the old full HELLO offered: to a compat host (offer 0..=2) it is a
+    // mismatch and is refused (a real device answers a compat HELLO with the intersection)
     let ack = unhex(LEGACY_ACK);
     let rx = h.on_frame(&ack, &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: true, .. }), "{:?}", rx.event);
+    // to the host that sent that HELLO (the same nonce) it brings the link up
+    let mut full = Link::new(Role::Host, c);
+    full.start(0x1122_3344, &mut b).unwrap();
+    let rx = full.on_frame(&ack, &mut r).unwrap();
     assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 2 && e.peer_build == 0xAABB_CCDD), "{:?}", rx.event);
-    assert_eq!(h.state(), State::Up);
-    assert!(h.compat(), "no bounce: the device spoke minor 2");
+    assert_eq!(full.state(), State::Up);
 }
 
 #[test]

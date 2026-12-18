@@ -461,6 +461,15 @@ impl Link {
         }
     }
 
+    /// What this end may be granted: for a host what its HELLO offered (a compat HELLO offers only the minor-2 channels,
+    /// so an ACK granting more than that is refused), for a device its own configuration.
+    fn offered_caps(&self) -> u32 {
+        match self.s.role {
+            Role::Host => self.cfg.caps & self.announced_caps(),
+            Role::Device => self.cfg.caps & KNOWN_CAPS,
+        }
+    }
+
     /// Host: builds HELLO into `out` and waits for the answer. `nonce` must be fresh for every attempt.
     pub fn start(&mut self, nonce: u32, out: &mut [u8]) -> Result<usize, SendError> {
         if self.s.role != Role::Host || !self.cfg.usable() {
@@ -639,7 +648,7 @@ impl Link {
         }
         let reason = if a.major != VERSION_MAJOR {
             Some(RefuseReason::MajorMismatch)
-        } else if a.caps & !(self.cfg.caps & KNOWN_CAPS) != 0
+        } else if a.caps & !self.offered_caps() != 0
             || a.caps & Channel::Control.cap() == 0
             || a.caps & self.cfg.required != self.cfg.required
         {
