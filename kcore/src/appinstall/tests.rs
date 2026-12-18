@@ -134,9 +134,9 @@ fn a_failed_put_stops_the_install_where_it_is() {
     assert!(matches!(flow.next(true, &mut staging), Next::Put(_)));
     assert_eq!(flow.next(false, &mut staging), Next::Failed(Part::Elf));
     assert_eq!(flow.next(true, &mut staging), Next::Done, "nothing continues after a stop");
-    // an ELF that does not fit the staging memory beside the record gap is refused before anything is laid out
-    let mut tiny = std::vec![0u8; p.len()];
-    tiny.copy_from_slice(&p);
+    // a package the staging memory cannot hold is refused before anything is laid out
+    let mut tiny = std::vec![0u8; p.len() - 1];
+    tiny.copy_from_slice(&p[..p.len() - 1]);
     assert!(Flow::begin(&pl.span, &a[..na], &b[..nb], &mut tiny).is_none());
 }
 
@@ -193,4 +193,53 @@ fn remove_keeps_the_floor_in_a_tombstone_and_a_reinstall_obeys_it() {
     assert_eq!(tombstone(Some(&t[..n]), &mut t.clone()), Tombstone::ElfOnly);
     assert_eq!(tombstone(None, &mut t), Tombstone::ElfOnly);
     assert_eq!(tombstone(Some(&b[..nb - 1]), &mut t), Tombstone::BadRecord);
+}
+
+/// #907: a package without an icon has a short header. The install must lay out any header size the format allows: the
+/// ELF stays put when the first record fits before it, moves up only as far as the record needs, and a package that fits
+/// the staging memory is refused only when the record leaves no room.
+#[test]
+fn any_header_size_installs_not_only_one_of_256_bytes_or_more() {
+    let elf: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+    let record = |n: usize| -> Vec<u8> { (0..n).map(|i| 0xA0 ^ i as u8).collect() };
+    let second = [9u8; 40];
+    // header (= the ELF's offset) from nothing to far past the record, with the record 180 B: below it, at it, past it
+    for (header, rec) in [
+        (0usize, 180usize),
+        (60, 180),
+        (179, 180),
+        (180, 180),
+        (181, 180),
+        (255, 180),
+        (256, 180),
+        (300, 180),
+        (100, 250),
+    ] {
+        let span = Install { elf_offset: header, elf_len: elf.len(), publisher: [0; 8] };
+        let first = record(rec);
+        let mut staging = std::vec![0xEEu8; header + elf.len() + rec];
+        staging[header..header + elf.len()].copy_from_slice(&elf);
+        let (mut flow, put) =
+            Flow::begin(&span, &first, &second, &mut staging).unwrap_or_else(|| panic!("header {header}"));
+        assert_eq!(&staging[..rec], &first[..], "header {header}: the first record from the start");
+        assert_eq!((put.part, put.len as usize), (Part::Rec, rec));
+        let Next::Put(put) = flow.next(true, &mut staging) else { panic!("header {header}") };
+        assert_eq!((put.part, put.len as usize), (Part::Elf, elf.len()));
+        assert_eq!(&staging[..elf.len()], &elf[..], "header {header}: the whole ELF, untouched by the record");
+        assert_eq!(put.digest, sha256_parts(&[&elf]));
+        let Next::Put(put) = flow.next(true, &mut staging) else { panic!() };
+        assert_eq!((put.part, &staging[..put.len as usize]), (Part::Rec, &second[..]));
+        assert_eq!(flow.next(true, &mut staging), Next::Done);
+    }
+    // the edge: a package that fills the staging memory exactly installs when its header holds the record
+    let span = Install { elf_offset: 180, elf_len: elf.len(), publisher: [0; 8] };
+    let mut full = std::vec![0u8; 180 + elf.len()];
+    full[180..].copy_from_slice(&elf);
+    assert!(Flow::begin(&span, &record(180), &second, &mut full).is_some());
+    // and one byte short is refused, as is a record that needs more room than the package leaves
+    let mut short = std::vec![0u8; 180 + elf.len() - 1];
+    assert!(Flow::begin(&span, &record(180), &second, &mut short).is_none());
+    let span = Install { elf_offset: 100, elf_len: elf.len(), publisher: [0; 8] };
+    let mut full = std::vec![0u8; 100 + elf.len()];
+    assert!(Flow::begin(&span, &record(180), &second, &mut full).is_none(), "the record pushes the ELF past the end");
 }

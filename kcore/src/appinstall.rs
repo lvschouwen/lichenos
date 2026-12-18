@@ -159,9 +159,6 @@ pub fn tombstone(old: Option<&[u8]>, out: &mut [u8; MAX_LEN]) -> Tombstone {
     apprec::removed(&rec).encode(out).map_or(Tombstone::BadRecord, Tombstone::Write)
 }
 
-/// Where the ELF waits in the staging memory while the first record is written from its start.
-pub const ELF_AT: usize = 256;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     /// First, so that an idle flow is all zeros (a static in .bss, not .data).
@@ -193,27 +190,38 @@ pub enum Next {
 pub struct Flow {
     step: Step,
     elf_len: u32,
+    /// Where the ELF waits in the staging memory while the first record is written from its start.
+    elf_at: u32,
     second: [u8; MAX_LEN],
     second_len: u8,
 }
 
 impl Flow {
     /// A flow that does nothing: every `next` is `Done`.
-    pub const IDLE: Flow = Flow { step: Step::Done, elf_len: 0, second: [0; MAX_LEN], second_len: 0 };
+    pub const IDLE: Flow = Flow { step: Step::Done, elf_len: 0, elf_at: 0, second: [0; MAX_LEN], second_len: 0 };
 
     /// `staging` holds the package whose ELF is at `span`; `first` and `second` are the encoded records. Lays out the
     /// first put and returns it. None when something does not fit (the caller refuses the install).
     pub fn begin(span: &Install, first: &[u8], second: &[u8], staging: &mut [u8]) -> Option<(Flow, Put)> {
-        let (end, at) = (span.elf_offset.checked_add(span.elf_len)?, ELF_AT);
-        if first.len() > at || span.elf_len == 0 || at.checked_add(span.elf_len)? > staging.len() || end > staging.len()
-        {
+        let end = span.elf_offset.checked_add(span.elf_len)?;
+        // The ELF stays where the package has it when the record fits before it (a package without an icon has a short
+        // header, and a large ELF then needs no room for a move); else it moves up just far enough, so a package that fits
+        // the staging memory is refused only when the record really leaves no room for it.
+        let at = span.elf_offset.max(first.len());
+        if span.elf_len == 0 || at.checked_add(span.elf_len)? > staging.len() || end > staging.len() {
             return None;
         }
         let mut sec = [0u8; MAX_LEN];
         sec.get_mut(..second.len())?.copy_from_slice(second);
         staging.copy_within(span.elf_offset..end, at);
         staging[..first.len()].copy_from_slice(first);
-        let flow = Flow { step: Step::Rec1, elf_len: span.elf_len as u32, second: sec, second_len: second.len() as u8 };
+        let flow = Flow {
+            step: Step::Rec1,
+            elf_len: span.elf_len as u32,
+            elf_at: at as u32,
+            second: sec,
+            second_len: second.len() as u8,
+        };
         let put = Put { part: Part::Rec, len: first.len() as u32, digest: sha256_parts(&[first]) };
         Some((flow, put))
     }
@@ -227,8 +235,8 @@ impl Flow {
         }
         match was {
             Step::Rec1 => {
-                let n = self.elf_len as usize;
-                staging.copy_within(ELF_AT..ELF_AT + n, 0);
+                let (n, at) = (self.elf_len as usize, self.elf_at as usize);
+                staging.copy_within(at..at + n, 0);
                 self.step = Step::Elf;
                 Next::Put(Put { part: Part::Elf, len: self.elf_len, digest: sha256_parts(&[&staging[..n]]) })
             }
