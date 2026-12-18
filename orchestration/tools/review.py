@@ -81,6 +81,46 @@ def also_of(head):
     return {m for l in head if l.startswith("also:") for m in re.findall(r"#(\d+)", l)}
 
 
+def patch_id(sha):
+    """`git patch-id --stable` of one commit, or None (a merge, an empty commit or a git failure never match)."""
+    show = subprocess.run(["git", "show", "--no-ext-diff", "--no-textconv", "--format=", sha], capture_output=True,
+                          check=False)
+    if show.returncode != 0:
+        return None
+    pid = subprocess.run(["git", "patch-id", "--stable"], input=show.stdout, capture_output=True, check=False)
+    words = pid.stdout.split()
+    return words[0].decode() if pid.returncode == 0 and words else None
+
+
+def rebased_twin(head, secs, rl, sha):
+    """The commit of the record that `sha` is a rebased copy of (same stable patch id), or None (#905). Candidates are
+    the commits of the recorded range, of the earlier verified SHAs, and those after the range end that a ref or reflog still holds; a
+    differing patch id never matches, so changed code still needs a delta review with a fresh --range."""
+    _, left, _, right, _ = rl
+    ends = {right}
+    for l in o.section(secs, "findings"):
+        f = o.parse_finding(l)
+        m = re.fullmatch(r"verified:([0-9a-f]{40})", f["status"]) if f else None
+        if m:
+            ends.add(m.group(1))
+    want = patch_id(sha)
+    if not want:
+        return None
+    cands = [["%s..%s" % (left, end)] for end in sorted(ends)]
+    # what came after the range end before the rebase lives on in refs and reflogs only
+    cands.append(["--reflog", "--all", "--ancestry-path", "--not", right])
+    for spec in cands:
+        for c in subprocess.run(["git", "rev-list", "--no-merges", *spec], capture_output=True, text=True,
+                                check=False).stdout.split():
+            if patch_id(c) == want:
+                return c
+    return None
+
+
+def note_rebased(head, new, old):
+    head.append("rebased: %s <- %s" % (new, old))
+
+
 def cmd_extend(a):
     path = target(a)
     head, secs = load(path)
@@ -95,7 +135,13 @@ def cmd_extend(a):
            for f in (o.parse_finding(l) for l in o.section(secs, "findings")) if f):
         o.die("a finding is not verified, deferred or wontfix (a wontfix or deferred critical or high counts as open): extend the range "
               "only after the reviewer verified every finding (fixed is a claim)")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", right, new], check=False).returncode != 0:
+    if new == right:
+        pass
+    elif subprocess.run(["git", "merge-base", "--is-ancestor", right, new], check=False).returncode == 0:
+        pass
+    elif patch_id(new) and patch_id(new) == patch_id(right):  # the range end itself, rebased (#905)
+        note_rebased(head, new, right)
+    else:
         o.die("%s is not a descendant of the current range end; a rebase that changed code gets a delta review with "
               "a fresh --range" % a.to)
     own = {str(a.issue)} | also_of(head)
@@ -238,7 +284,7 @@ def open_issue(num):
     return r.returncode == 0 and r.stdout.strip() == "OPEN"
 
 
-def verified_refusal(rl, sha):
+def verified_refusal(rl, sha, twin=None):
     """Why a verified SHA cannot count, or None: it must be one non-merge commit inside the range or after its end
     (a fix elsewhere gets a delta review with a fresh --range; a merge brings in commits nobody read)."""
     _, left, _, right, _ = rl
@@ -249,7 +295,7 @@ def verified_refusal(rl, sha):
     inside = subprocess.run(["git", "rev-list", "%s..%s" % (left, right)], capture_output=True, text=True,
                             check=False).stdout.split()
     after = subprocess.run(["git", "merge-base", "--is-ancestor", right, sha], check=False).returncode == 0
-    if sha not in inside and not after:
+    if sha not in inside and not after and not twin:
         return "%s lies neither in the record's range nor after its end" % sha[:12]
     return None
 
@@ -268,9 +314,12 @@ def cmd_resolve(a):
         a.detail = full or a.detail
     if a.status == "verified":
         rl = range_line(head)
-        why = verified_refusal(rl, a.detail) if rl else "the record's range does not resolve to <sha>..<sha> here"
+        twin = rebased_twin(head, secs, rl, a.detail) if rl else None
+        why = verified_refusal(rl, a.detail, twin) if rl else "the record's range does not resolve to <sha>..<sha> here"
         if why:
             o.die("verified: " + why)
+        if twin and twin != a.detail:
+            note_rebased(head, a.detail, twin)
     if a.status == "deferred":
         if not (a.detail and re.fullmatch(r"#\d+", a.detail)):
             o.die("deferred needs the follow-up issue as #N")

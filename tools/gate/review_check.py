@@ -12,6 +12,10 @@ automatic re-merge, git show --remerge-diff; an octopus merge is refused):
   (orchrec.verdict_ok, the rule recover.py uses for "ready to merge"). A pending or not-ok record blocks the issue
   until review.py records it ok. Fail closed: no orchrec.py in the pushed tree or an unparsable record refuses.
 
+A blocked issue also passes when yard has approved the pushed range itself (#905): `yard integrate approved BASE SHA
+--project lichenos --json` exits 0 (yard's reviews are bound to the change by patch id, so they survive a rebase). Exit 1
+(not approved), exit 2 (error), a missing yard binary, a timeout or any other failure counts as a refusal: fail closed.
+
 The owner override is LICHEN_REVIEW_OVERRIDE=<reason> in the environment of the push: it lets the push through and
 appends the commits it waived to $LICHEN_ORCH_DIR/gate-overrides.log; when that line cannot be written the push is
 refused. Run with `python3 -I`; the file name is looked up beside select.py.
@@ -104,6 +108,19 @@ def load_all(orchrec, orch):
     return bad
 
 
+YARD_TIMEOUT_S = 30
+
+
+def yard_approved(repo, base, sha):
+    """True only when `yard integrate approved` exits 0 for the pushed range; every other outcome is a refusal."""
+    try:
+        r = subprocess.run(["yard", "integrate", "approved", base, sha, "--project", "lichenos", "--json"], cwd=repo,
+                           capture_output=True, text=True, timeout=YARD_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
 def log_override(orch, reason, waived, sha, ref):
     os.makedirs(orch, exist_ok=True)
     who = getpass.getuser()
@@ -150,6 +167,7 @@ def main(argv):
         orchrec = _load("orchrec", orchrec_path)
         orch = orchrec.state_dir()
     bad = load_all(orchrec, orch) if orchrec is not None else {}
+    approved = []  # yard's verdict for the pushed range, asked at most once and only when a record blocks
     for issue, cs in sorted(needed.items(), key=lambda kv: (kv[0] is None, int(kv[0] or 0))):
         titles = [t for _, t, _ in cs]
         if issue is None:
@@ -158,6 +176,11 @@ def main(argv):
             problems.append((f"#{issue}", "orchestration/tools/orchrec.py is missing in this tree, reviews cannot be read",
                              titles))
         elif issue in bad:  # a review happened and its verdict does not let the issue through (yet)
+            if not approved:
+                approved.append(yard_approved(repo, base, sha))
+            if approved[0]:
+                print(f"review gate: #{issue}: {bad[issue][0]}, but yard approved {base[:12]}..{sha[:12]}", file=sys.stderr)
+                continue
             problems.append((f"#{issue}", bad[issue][0], titles))
     if not problems:
         print("review gate: every code commit names an issue and no open review blocks it ("

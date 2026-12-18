@@ -213,7 +213,10 @@ cache = "artifacts"
 outputs = ["target/lichen/esp32p4"]
 toolchain = ["rustc -Vv", "cargo -V", "python3 --version", "git rev-parse --short=8 HEAD"]
 extra_inputs = ["~/.cargo/config.toml"]
-pass_env = ["LICHEN_PIN_BUILD_ID"]
+# LICHEN_C6_MANIFEST (#734) names the C6 manifest file build.sh embeds: input_vars puts that file's content in the cache key
+# (each input_vars entry must also be in pass_env).
+pass_env = ["LICHEN_PIN_BUILD_ID", "LICHEN_C6_MANIFEST"]
+input_vars = ["LICHEN_C6_MANIFEST"]
 env = { LICHEN_LOCK_DIR = "${job_dir}/heavy", CARGO_BUILD_JOBS = "${cpus}" }
 uses = [{ resource = "heavy-lock", mode = "shared" }]
 

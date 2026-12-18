@@ -43,7 +43,11 @@ review() { # review <issue> <name> <verdict> [finding-status]
 }
 rv() { (cd "$r" && env LICHEN_ORCH_DIR="$orch" python3 -I "$src/orchestration/tools/review.py" "$@"); }  # the real review.py
 # check [env...]: review_check.py over base..HEAD; sets out and rc
-check() { out=$(cd "$r" && env LICHEN_ORCH_DIR="$orch" "$@" python3 -I tools/gate/review_check.py "$base" HEAD 2>&1); rc=$?; }
+# a yard stub on PATH decides the approval (YARD_RC, default 1 = not approved): the real yard is never asked (#905)
+mkdir -p "$tmp/ybin" "$tmp/nobin"
+printf '#!/bin/sh\n[ "$1 $2" = "integrate approved" ] && [ "$5" = --project ] || exit 2\nexit "${YARD_RC:-1}"\n' > "$tmp/ybin/yard"; chmod +x "$tmp/ybin/yard"
+for t in git python3; do ln -s "$(command -v $t)" "$tmp/nobin/$t"; done
+check() { out=$(cd "$r" && env PATH="$tmp/ybin:$PATH" LICHEN_ORCH_DIR="$orch" "$@" python3 -I tools/gate/review_check.py "$base" HEAD 2>&1); rc=$?; }
 expect() { if [ "$rc" = "$2" ]; then ok "$1"; else bad "$1: rc=$rc want $2: $out"; fi; }
 
 newrepo docsonly; commit "docs: notes (#5)" docs/a.md; echo more >> "$r/NOTES.md"; git -C "$r" add -A; git_t -C "$r" commit -qm "docs: more"
@@ -323,6 +327,28 @@ check; expect "a tree without orchrec.py fails closed" 1
 newrepo invalidbase; commit "fix: a" firmware/a.c
 out=$(cd "$r" && env LICHEN_ORCH_DIR="$orch" python3 -I tools/gate/review_check.py 0000000000000000000000000000000000000000 HEAD 2>&1); rc=$?
 expect "no valid base: every commit no remote has is checked" 1
+
+# #905: a rebased, verified record passes; changed code still blocks; yard approval lets a blocked issue through
+newrepo rebased; commit "fix: a (#5)" firmware/a.c; old_a=$(git -C "$r" rev-parse HEAD)
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..HEAD" >/dev/null; rv verdict 5 "ok-after: M1"
+commit "fix: review fix (#5)" firmware/b.c; old_fix=$(git -C "$r" rev-parse HEAD)
+git -C "$r" checkout -q -b moved "$base"; commit "docs: moved" docs/m.md
+git_t -C "$r" cherry-pick "$old_a" "$old_fix" >/dev/null; new_fix=$(git -C "$r" rev-parse HEAD)
+rv resolve 5 M1 verified "$new_fix" && ok "verified accepts a rebased commit with the same patch id" || bad "rebased verified"
+grep -q "verified:$new_fix" "$orch/reviews/5-rv.md" && grep -q "^rebased: $new_fix <- $old_fix" "$orch/reviews/5-rv.md" && ok "both SHAs are recorded" || bad "rebased record: $(cat "$orch/reviews/5-rv.md")"
+check; expect "a rebased, verified record passes the gate" 0
+git -C "$r" checkout -q -b changed "$base"; commit "docs: moved too" docs/m2.md; git_t -C "$r" cherry-pick "$old_a" >/dev/null; commit "fix: other code (#5)" firmware/c.c
+rv resolve 5 M1 verified "$(git -C "$r" rev-parse HEAD)" 2>/dev/null && bad "differing patch id must be refused" || ok "a rebased commit whose patch id differs is refused"
+newrepo rebasedtip; commit "fix: a (#5)" firmware/a.c; old=$(git -C "$r" rev-parse HEAD)
+rv add 5 rv --sev medium --file a:1 --summary s --fix f --range "$base..$old" >/dev/null; rv resolve 5 M1 verified "$old"
+git -C "$r" checkout -q -b moved "$base"; commit "docs: moved" docs/m.md; git_t -C "$r" cherry-pick "$old" >/dev/null
+rv extend 5 --to HEAD && ok "extend accepts the range end rebased" || bad "extend rebased tip"
+newrepo yardok; commit "fix: a (#5)" firmware/a.c; review 5 rv not-ok
+check; expect "a blocking record with yard exit 1 stays blocked" 1
+check YARD_RC=2; expect "yard exit 2 is a refusal" 1
+check PATH="$tmp/nobin"; expect "a missing yard binary is a refusal" 1
+check YARD_RC=0; expect "yard exit 0 lets the blocked issue pass" 0
+check YARD_RC=0 LICHEN_REVIEW_OVERRIDE=""; expect "yard approval needs no override" 0
 
 # override: passes, is logged with the reason; a state dir that cannot be written refuses
 newrepo override; commit "fix: a" firmware/a.c

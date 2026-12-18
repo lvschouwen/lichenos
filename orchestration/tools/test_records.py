@@ -178,6 +178,27 @@ class Hardening(Base):
         self.assertIn("range: %s...%s" % (base, tip), rec)
         self.assertNotIn("unknown", rec)
 
+    def test_verified_accepts_a_rebased_twin_and_refuses_changed_code(self):
+        base = self.git("rev-parse", "HEAD")
+        first = self.commit("fix: a (#9)", "x.txt")
+        self.review("add", "9", "rev-9", "--sev", "high", "--file", "x.c:1", "--summary", "s", "--fix", "f",
+                    "--range", base + ".." + first)
+        fix = self.commit("fix: review fix (#9)", "y.txt")
+        self.git("checkout", "-q", "-b", "moved", base)
+        self.commit("moved", "m.txt")
+        self.git("cherry-pick", first, fix)
+        twin = self.git("rev-parse", "HEAD")
+        self.review("resolve", "9", "H1", "verified", twin)
+        rec = o.read(o.review_path(9, "rev-9", self.orch))
+        self.assertIn("verified:" + twin, rec)
+        self.assertIn("rebased: %s <- %s" % (twin, self.git("rev-parse", fix)), rec)
+        self.git("checkout", "-q", "-b", "changed", base)
+        self.commit("moved too", "m2.txt")  # else the cherry-pick recreates `first` itself
+        self.git("cherry-pick", first)
+        other = self.commit("fix: other (#9)", "z.txt")
+        with self.assertRaises(AssertionError):
+            self.review("resolve", "9", "H1", "verified", self.git("rev-parse", other))
+
     def test_resolve_reason_with_backslash(self):
         self.review("add", "9", "rev-9", *self.ARGS)
         self.review("resolve", "9", "L1", "wontfix", "keep \\1 as is")
