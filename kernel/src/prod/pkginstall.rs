@@ -437,7 +437,7 @@ pub(super) fn begin_dev(id: &str) {
     let run = unsafe { RUN.get() };
     match begin(0, id) {
         Ok(()) => run.dev = true,
-        Err(e) => crate::kreplyln!("pkg install err errno={e} id={id}"),
+        Err(_) => log("err", "start", id),
     }
 }
 
@@ -496,5 +496,16 @@ pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
             kreplyln!("pkg clear ok");
         }
         _ => {}
+    }
+}
+
+/// A publisher id as 16 hex digits.
+#[cfg(feature = "sys-dev")]
+struct HexId([u8; 8]);
+
+#[cfg(feature = "sys-dev")]
+impl core::fmt::Display for HexId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
 }
