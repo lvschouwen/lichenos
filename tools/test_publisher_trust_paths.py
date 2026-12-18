@@ -16,8 +16,7 @@ ALLOWED = {
     "kcore/src/appinstall.rs": "plan() reads a store",
     "kcore/src/systemsvc.rs": "load/save the saved store; revoke removes",
     "kcore/src/pkgcmd.rs": "the sys-dev console words (jobcmd, dev images only, guarded in check.sh)",
-    "kernel/src/prod/jobcmd.rs": "the sys-dev console's own in-memory store",
-    "kernel/src/prod/pkginstall.rs": "the production install glue",
+    "kernel/src/prod/pkginstall.rs": "the production install glue; its only add is the sys-dev console word `pkg add` (test below)",
     "kernel/src/prod/system.rs": "the host's pass-through to pkginstall",
 }
 PATTERN = re.compile(r"\b(TrustStore|PublisherKey)\b")
@@ -46,8 +45,14 @@ class TrustPaths(unittest.TestCase):
                 adders.add(rel)
         self.assertEqual(
             sorted(adders),
-            ["kcore/src/pubtrust.rs", "kcore/src/systemsvc.rs", "kernel/src/prod/jobcmd.rs"],
+            ["kcore/src/pubtrust.rs", "kcore/src/systemsvc.rs", "kernel/src/prod/pkginstall.rs"],
         )
+        # the kernel glue adds a key only in `dev_word`, which exists on a sys-dev image alone
+        glue = (ROOT / "kernel/src/prod/pkginstall.rs").read_text().split("#[cfg(test)]")[0]
+        adds = [m.start() for m in re.finditer(r"(store|st)\.add\(", glue)]
+        start = glue.index("pub(super) fn dev_word(")
+        self.assertTrue(adds and all(a > start for a in adds), "an add outside the console word")
+        self.assertIn('#[cfg(feature = "sys-dev")]', glue[glue.rindex("\n\n", 0, start) : start])
 
     def test_the_press_is_the_only_caller_of_the_gate_input_in_the_kernel(self):
         callers = [
