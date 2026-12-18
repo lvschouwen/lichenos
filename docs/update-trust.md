@@ -93,7 +93,7 @@ package's own claim, not from the card. No publisher key is built into any image
   service's test pin it). A key press from a dev image's injected keys (`sys-dev`) stands in for the finger on the bench;
   a production image ignores injected keys here.
 - **Same bytes**: the package's SHA-256 is taken at the question; the install begins only if the held bytes still match
-  (`staging_changed` otherwise, and the just-added key is taken back out). The kernel plans the install again over those
+  (`staging_changed` otherwise, and the just-added key is taken back out; `staging_lost` when the hold is gone, `staging_unstable` when two reads of the held bytes differ). The kernel plans the install again over those
   bytes after the confirm.
 - **Persistence**: the store is saved in the settings log under the kernel-only keys `kernel.pub.0`..`kernel.pub.7` (one
   key each). `SETTING_GET` answers ENOENT for them and `SETTING_SET` EROFS, whatever the caller holds. A save that fails
