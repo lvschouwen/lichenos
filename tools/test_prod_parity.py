@@ -23,8 +23,9 @@ def function_body(text, name):
 
 
 def slinks(body):
-    """The image links of an image function, in order: `[PLACECMD=..] slink <crate> <place> [..]`."""
-    return [" ".join(m.split()) for m in re.findall(r"^\s*((?:PLACECMD=\w+ )?slink .*?)(?:\s+#.*)?$", body, re.M)]
+    """The shared services and core apps an image function links, in order: its `shared <crate> ..` line (the places
+    are `shared`'s own, one table for both images)."""
+    return [" ".join(m.split()) for m in re.findall(r"^\s*(shared .*?)(?:\s+#.*)?$", body, re.M)]
 
 
 def kernel_call(body):
@@ -58,7 +59,7 @@ class ProdParity(unittest.TestCase):
         cls.table = tomllib.loads((ROOT / "kernel/Cargo.toml").read_text())["features"]
 
     def test_the_two_images_link_the_same_services_and_core_apps_in_the_same_places(self):
-        self.assertTrue(slinks(self.prod), "the scan found no slink line in prod_image")
+        self.assertTrue(slinks(self.prod), "the scan found no shared line in prod_image")
         self.assertEqual(slinks(self.prod), slinks(self.dev))
 
     def test_the_two_images_pack_the_same_service_table(self):
@@ -79,7 +80,7 @@ class ProdParity(unittest.TestCase):
     def test_the_scan_sees_what_it_is_about(self):
         self.assertEqual(kernel_call(self.prod)[0], "prod")
         self.assertEqual(kernel_call(self.dev)[0], "sys-dev-prod")
-        self.assertIn("slink lichen-home-app 0 home", " ".join(slinks(self.prod)))
+        self.assertIn("lichen-home-app", " ".join(slinks(self.prod)))
 
 
 if __name__ == "__main__":
