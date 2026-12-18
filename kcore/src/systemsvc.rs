@@ -249,12 +249,18 @@ impl<H: Host> SystemSvc<H> {
         Ok(())
     }
 
-    /// Save the trusted publishers: slot `i` holds the `i`th key, the rest are deleted. Err when the log refused.
+    /// Save the trusted publishers `new` over `old`, the set the entries hold now: entry `i` holds the key in slot `i` of the
+    /// store (an empty slot is a deleted entry), and only the entries whose slot changed are written. An add or a remove
+    /// changes one slot, so a flash that gives out part way leaves the saved set either as it was or as it will be, never
+    /// a mixture of the two. Err when the log refused.
     #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-    pub fn save_publishers(&mut self, st: &crate::apppkg::TrustStore) -> Result<(), Errno> {
-        let mut keys = st.keys();
-        for i in 0..crate::apppkg::MAX_PUBLISHERS {
-            let k = keys.next();
+    pub fn save_publishers(
+        &mut self,
+        old: &crate::apppkg::TrustStore,
+        new: &crate::apppkg::TrustStore,
+    ) -> Result<(), Errno> {
+        for i in (0..crate::apppkg::MAX_PUBLISHERS).filter(|&i| old.slot(i) != new.slot(i)) {
+            let k = new.slot(i);
             let name = publisher_key(i);
             self.store()?;
             let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
@@ -277,7 +283,7 @@ impl<H: Host> SystemSvc<H> {
             if let Some(32) = self.stored(key_str(&name), &mut v) {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&v[..32]);
-                let _ = st.add(crate::sigdomain::PublisherKey(k));
+                let _ = st.set_slot(i, crate::sigdomain::PublisherKey(k));
             }
         }
         st
@@ -417,12 +423,13 @@ impl<H: Host> SystemSvc<H> {
                 Reply::Publisher(lichen_abi::svc::pkginstall::Publisher { count: st.count() as u8, id })
             }
             Request::PublisherRevoke { id } => {
-                let mut st = self.host.publishers().ok_or(err::ENOTSUP)?;
+                let old = self.host.publishers().ok_or(err::ENOTSUP)?;
+                let mut st = old;
                 if !st.remove(&id) {
                     return Err(err::ENOENT);
                 }
                 // saved first: a failed save leaves the publisher trusted, as the next boot would find it
-                self.save_publishers(&st).map_err(|_| err::EIO)?;
+                self.save_publishers(&old, &st).map_err(|_| err::EIO)?;
                 self.host.set_publishers(st);
                 Reply::PublisherRevoked
             }

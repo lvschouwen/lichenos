@@ -60,26 +60,6 @@ pub fn app_package(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
-/// `/apps/<id>/app.pkg` into `out`; its length, None when it does not fit a job path (the install job reads it).
-pub fn pkg_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
-    let mut n = 0;
-    for part in ["/apps/", id, "/app.pkg"] {
-        out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
-        n += part.len();
-    }
-    Some(n)
-}
-
-/// `/apps/<id>/app.elf` into `out`; its length, None when it does not fit a job path.
-pub fn elf_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
-    let mut n = 0;
-    for part in ["/apps/", id, "/app.elf"] {
-        out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
-        n += part.len();
-    }
-    Some(n)
-}
-
 /// Whether `line` is a storage dev command (well formed or not).
 pub fn is_fs(line: &str) -> bool {
     matches!(line.split(' ').next(), Some("fs"))
@@ -234,16 +214,16 @@ mod tests {
     #[test]
     fn only_an_installed_image_path_names_an_app() {
         let mut out = [0u8; JOB_PATH_MAX];
-        let n = elf_path("hello", &mut out).unwrap();
+        let n = crate::appinstall::elf_path("hello", &mut out).unwrap();
         assert_eq!(&out[..n], b"/apps/hello/app.elf");
         assert_eq!(app_image(core::str::from_utf8(&out[..n]).unwrap()), Some("hello"));
-        assert_eq!(elf_path(&"x".repeat(JOB_PATH_MAX), &mut out), None);
+        assert_eq!(crate::appinstall::elf_path(&"x".repeat(JOB_PATH_MAX), &mut out), None);
         assert_eq!(app_package("/apps/hello/app.pkg"), Some("hello"));
         for other in ["/apps/app.pkg", "/apps//app.pkg", "/apps/a/b/app.pkg", "/apps/a/app.elf", "/data/a/app.pkg"] {
             assert_eq!(app_package(other), None, "{other}");
         }
         let mut b = [0u8; JOB_PATH_MAX];
-        let n = pkg_path("hello", &mut b).unwrap();
+        let n = crate::appinstall::pkg_path("hello", &mut b).unwrap();
         assert_eq!(app_package(core::str::from_utf8(&b[..n]).unwrap()), Some("hello"));
         assert_eq!(app_image("/apps/hello/app.elf"), Some("hello"));
         for other in ["/apps/app.elf", "/apps//app.elf", "/apps/a/b/app.elf", "/apps/a/app.elf.new", "/data/a/app.elf"]

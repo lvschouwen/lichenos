@@ -36,23 +36,32 @@ class TrustPaths(unittest.TestCase):
         self.assertEqual(sorted(ALLOWED.keys() - found), [], "a listed file no longer handles trust: shrink the list")
 
     def test_the_gate_is_the_only_adder_in_production_code(self):
-        # `.add(` on a store appears in the gate (after the press), the loader (saved keys) and the dev console only
+        # every `.add(` in the listed files, whatever the binding is called (review-864 L7): the gate adds after the press,
+        # the loader puts saved keys back, and the kernel glue adds only in the sys-dev console's functions
         adders = set()
         for rel in ALLOWED:
-            text = (ROOT / rel).read_text()
-            body = text.split("#[cfg(test)]")[0]
-            if re.search(r"(store|st)\.add\(", body):
+            body = (ROOT / rel).read_text().split("#[cfg(test)]")[0]
+            if re.search(r"\.(add|set_slot)\(", body):
                 adders.add(rel)
         self.assertEqual(
             sorted(adders),
-            ["kcore/src/pubtrust.rs", "kcore/src/systemsvc.rs", "kernel/src/prod/pkginstall.rs"],
+            [
+                "kcore/src/apppkg.rs",
+                "kcore/src/pubtrust.rs",
+                "kcore/src/systemsvc.rs",
+                "kernel/src/prod/pkginstall.rs",
+            ],
         )
-        # the kernel glue adds a key only in `dev_word`, which exists on a sys-dev image alone
         glue = (ROOT / "kernel/src/prod/pkginstall.rs").read_text().split("#[cfg(test)]")[0]
-        adds = [m.start() for m in re.finditer(r"(store|st)\.add\(", glue)]
-        start = glue.index("pub(super) fn dev_word(")
-        self.assertTrue(adds and all(a > start for a in adds), "an add outside the console word")
-        self.assertIn('#[cfg(feature = "sys-dev")]', glue[glue.rindex("\n\n", 0, start) : start])
+        dev_only = {"dev_word", "with_dev", "persistent", "answer"}
+        for m in re.finditer(r"\.(add|set_slot)\(", glue):
+            fn = glue.rindex("fn ", 0, m.start())
+            name = re.match(r"fn (\w+)", glue[fn:]).group(1) if re.match(r"fn \w+", glue[fn:]) else "save"
+            self.assertIn(name, dev_only, "a trust add outside the sys-dev console's functions")
+            # the add sits in a sys-dev-only item: its attribute, or a cfg block / statement above it inside the function
+            head = glue[glue.rindex("\n\n", 0, fn) : m.start()]
+            self.assertIn('#[cfg(feature = "sys-dev")]', head, f"{name} is not sys-dev only")
+
 
     def test_the_press_is_the_only_caller_of_the_gate_input_in_the_kernel(self):
         callers = [

@@ -768,7 +768,7 @@ fn revoke_needs_settings_write_reports_a_failed_save_and_lists_ids_only() {
     let id = crate::apppkg::publisher_id(&key);
     let mut st = TrustStore::new();
     st.add(key).unwrap();
-    s.save_publishers(&st).unwrap();
+    s.save_publishers(&TrustStore::new(), &st).unwrap();
     s.host().job.restore(st);
     call(&mut s, SD, Request::Publishers { index: 0 }, |r| {
         assert_eq!(r, Reply::Publisher(lichen_abi::svc::pkginstall::Publisher { count: 1, id: Some(id) }))
@@ -793,7 +793,7 @@ fn saved_publishers_come_back_after_a_reboot_and_a_revoke_is_saved_too() {
     }
     {
         let mut s = svc(&mut ram);
-        s.save_publishers(&st).unwrap();
+        s.save_publishers(&TrustStore::new(), &st).unwrap();
         s.host().job.restore(st);
         let id = crate::apppkg::publisher_id(&keys[0]);
         call(&mut s, CORE, Request::PublisherRevoke { id }, |r| assert_eq!(r, Reply::PublisherRevoked)).unwrap();
@@ -802,4 +802,37 @@ fn saved_publishers_come_back_after_a_reboot_and_a_revoke_is_saved_too() {
     let mut s = svc(&mut ram);
     let back = s.load_publishers();
     assert_eq!(back.keys().copied().collect::<Vec<_>>(), [keys[1]]);
+}
+
+/// L4 (review-864): a save writes only the slots that changed, and a store keeps its slots, so a flash that gives out part
+/// way leaves the saved set as it was or as it will be.
+#[test]
+fn a_save_that_is_cut_leaves_the_old_or_the_new_set_never_a_mixture() {
+    let (a, k, b) = (
+        crate::sigdomain::PublisherKey([1; 32]),
+        crate::sigdomain::PublisherKey([2; 32]),
+        crate::sigdomain::PublisherKey([3; 32]),
+    );
+    let mut old = TrustStore::new();
+    old.set_slot(0, a).unwrap();
+    old.set_slot(2, b).unwrap();
+    let mut new = old;
+    new.set_slot(1, k).unwrap();
+    for fail_at in 1..12 {
+        let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+        {
+            let mut s = svc(&mut ram);
+            s.save_publishers(&TrustStore::new(), &old).unwrap();
+            s.host().nor.fail_in = Some(fail_at);
+            let _ = s.save_publishers(&old, &new);
+        }
+        let mut s = svc(&mut ram);
+        let back = s.load_publishers();
+        assert!(back == old || back == new, "cut at flash op {fail_at}: {:?}", back.keys().collect::<Vec<_>>());
+    }
+    // the slots keep their places across a reboot, so the next save is one slot again
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    s.save_publishers(&TrustStore::new(), &old).unwrap();
+    assert!(s.load_publishers() == old);
 }

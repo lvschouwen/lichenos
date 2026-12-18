@@ -15,7 +15,7 @@ use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::apprec::{self, AppRecord, Part, MAX_LEN};
 use lichen_abi::svc::blk::Job;
 use lichen_abi::svc::fs::Volume;
-use lichen_kcore::appinstall::Tombstone;
+use lichen_kcore::appinstall::{self, Tombstone};
 use lichen_kcore::fscmd::{self, FsCmd};
 use lichen_kcore::ingress::{Ingress, Refusal};
 use lichen_kcore::pkgcmd::{self, PkgCmd};
@@ -229,7 +229,7 @@ fn info_reply(status: i32, missing: bool) {
     }
     // the ELF's own length and CRC (`fs sum ok len=.. crc=..`, or `err` when it is gone: a dangling record)
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
-    if let Some(n) = fscmd::elf_path(id, &mut dest) {
+    if let Some(n) = appinstall::elf_path(id, &mut dest) {
         let _ = queue().request(Job::Sum, 0, core::str::from_utf8(&dest[..n]).unwrap_or(""));
     }
 }
@@ -318,7 +318,7 @@ fn put_tombstone(id: &str, bytes: &[u8]) -> Result<(), &'static str> {
 fn remove_part(id: &str, part: Part) {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = match part {
-        Part::Elf => fscmd::elf_path(id, &mut dest),
+        Part::Elf => appinstall::elf_path(id, &mut dest),
         Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
     };
     let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).unwrap_or("");

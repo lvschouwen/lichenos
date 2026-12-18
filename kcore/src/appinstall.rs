@@ -9,6 +9,7 @@ use crate::elf;
 use crate::sha::sha256_parts;
 use lichen_abi::apprec::{self, Action, AppRecord, Grants, Part, Phase, Refusal, MAX_LEN};
 use lichen_abi::manifest::Manifest;
+use lichen_abi::svc::blk::JOB_PATH_MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
@@ -157,6 +158,27 @@ pub fn tombstone(old: Option<&[u8]>, out: &mut [u8; MAX_LEN]) -> Tombstone {
         return Tombstone::ElfOnly;
     }
     apprec::removed(&rec).encode(out).map_or(Tombstone::BadRecord, Tombstone::Write)
+}
+
+/// `/apps/<id>/<file>` into `out` (the install's paths; `fscmd` stays the dev console's): its length, None when it does not
+/// fit a job path.
+fn app_file(id: &str, file: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+    let mut n = 0;
+    for part in ["/apps/", id, file] {
+        out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
+        n += part.len();
+    }
+    Some(n)
+}
+
+/// `/apps/<id>/app.pkg`: where the install job reads the package.
+pub fn pkg_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+    app_file(id, "/app.pkg", out)
+}
+
+/// `/apps/<id>/app.elf`.
+pub fn elf_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+    app_file(id, "/app.elf", out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

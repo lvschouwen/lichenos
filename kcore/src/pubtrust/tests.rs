@@ -73,7 +73,7 @@ fn a_press_confirms_and_the_plan_then_proceeds() {
     let s = apppkg::signed(&p, 2).unwrap();
     let mut g = TrustGate::new();
     g.judge(&s, 0);
-    assert_eq!(press(&mut g, 100), Some(Outcome::Confirmed(PublisherKey(*kp.pk))));
+    assert_eq!(press(&mut g, 100), Some(Outcome::Confirmed(PublisherKey(*kp.pk), false)));
     assert_eq!(g.judge(&s, 200), Judge::Trusted);
     assert!(appinstall::plan(&p, "hello", g.store(), 2, None).is_ok());
     // persisted: the store's bytes restore the same trust

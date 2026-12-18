@@ -43,11 +43,14 @@ pub enum Judge {
     IdConflict,
 }
 
-/// Where a key event came from; only the matrix keys can confirm.
+/// Where a key event came from; only the matrix keys (and, on a dev image, the console's injected keys) can confirm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
     Matrix,
-    /// Injected or remote input (console, app, network).
+    /// The dev console's injected key (a `sys-dev` image only): it answers like the matrix, but what it confirms is trusted
+    /// for this boot and never saved (`Outcome::Confirmed`'s flag).
+    Injected,
+    /// Remote input (app, network): answers nothing.
     Other,
 }
 
@@ -59,8 +62,9 @@ pub enum Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The key is now trusted (and the store changed: save it).
-    Confirmed(PublisherKey),
+    /// The key is now trusted (and the store changed: save it). The flag: an injected press took part, so the trust is not
+    /// to be kept past this boot.
+    Confirmed(PublisherKey, bool),
     Cancelled,
     /// Confirmed, but the store is full: nothing was trusted.
     StoreFull,
@@ -72,6 +76,8 @@ struct Pending {
     posted_ms: u64,
     /// Enter went down after the question was posted.
     armed: bool,
+    /// An injected Enter edge took part in the answer.
+    injected: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +100,11 @@ impl TrustGate {
     /// The saved store (the settings log's bytes, decoded by the caller).
     pub const fn with_store(store: TrustStore) -> Self {
         Self { store, pending: None }
+    }
+    /// Replace the trusted keys and keep the question that is open: it is still asked, still times out, and what it
+    /// confirms is added to the new set (a revoke of another publisher must not strand it).
+    pub fn set_store(&mut self, store: TrustStore) {
+        self.store = store;
     }
     pub fn store(&self) -> &TrustStore {
         &self.store
@@ -118,7 +129,7 @@ impl TrustGate {
         let t = m.title.as_bytes();
         title[..t.len()].copy_from_slice(t);
         let q = Question { id: m.publisher, key: m.key, title, title_len: t.len() as u8 };
-        self.pending = Some(Pending { q, posted_ms: now_ms, armed: false });
+        self.pending = Some(Pending { q, posted_ms: now_ms, armed: false, injected: false });
         Judge::Asked
     }
 
@@ -129,19 +140,19 @@ impl TrustGate {
         }
         let p = self.pending.as_mut()?;
         // injected input and a process without the focus can neither confirm nor cancel
-        if origin != Origin::Matrix || !focus {
+        if origin == Origin::Other || !focus {
             return None;
         }
         match (key, down) {
             (Key::Enter, true) => {
-                p.armed = true;
+                (p.armed, p.injected) = (true, p.injected || origin == Origin::Injected);
                 None
             }
             (Key::Enter, false) if p.armed => {
-                let key = p.q.key;
+                let (key, injected) = (p.q.key, p.injected || origin == Origin::Injected);
                 self.pending = None;
                 Some(match self.store.add(key) {
-                    Ok(()) | Err(StoreError::Duplicate) => Outcome::Confirmed(key),
+                    Ok(()) | Err(StoreError::Duplicate) => Outcome::Confirmed(key, injected),
                     Err(_) => Outcome::StoreFull,
                 })
             }

@@ -42,7 +42,7 @@ fn asking(kp: &KeyPair) -> (InstallJob, Vec<u8>) {
     assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Wait);
     assert_eq!(j.phase(), Phase::Asking);
     // the asking process reads the question, as its page does the moment it is posted
-    j.status_for(true, &mut [0; 160]);
+    j.status_for(true, 0, &mut [0; 160]);
     (j, p)
 }
 
@@ -56,19 +56,21 @@ fn a_question_that_was_not_read_by_the_asker_answers_nothing() {
     j.begin("hello").unwrap();
     assert_eq!(j.arrived(Some(&p), None, 2, 0), Step::Wait);
     assert_eq!(press(&mut j, 10, &p), Step::Wait);
-    assert_eq!(j.input(40, (Origin::Matrix, Key::Other, true), true, &p, |_| true), Step::Wait);
-    j.status_for(false, &mut [0; 160]);
+    assert_eq!(j.input(40, (Origin::Matrix, Key::Other, true), true, &p, |_, _, _| true), Step::Wait);
+    j.status_for(false, 0, &mut [0; 160]);
     assert_eq!(press(&mut j, 50, &p), Step::Wait, "another process's read shows the owner nothing");
     assert_eq!(j.phase(), Phase::Asking);
     assert_eq!(j.store().count(), 0);
-    j.status_for(true, &mut [0; 160]);
+    j.status_for(true, 0, &mut [0; 160]);
     assert_eq!(press(&mut j, 100, &p), Step::Write);
     assert_eq!(j.store().count(), 1);
 }
 
 fn press(j: &mut InstallJob, t: u64, staged: &[u8]) -> Step {
-    j.input(t, (Origin::Matrix, Key::Enter, true), true, staged, |_| true);
-    j.input(t + 20, (Origin::Matrix, Key::Enter, false), true, staged, |_| true)
+    // the question was read at 0: a press counts from `DWELL_MS` on
+    let t = t + DWELL_MS;
+    j.input(t, (Origin::Matrix, Key::Enter, true), true, staged, |_, _, _| true);
+    j.input(t + 20, (Origin::Matrix, Key::Enter, false), true, staged, |_, _, _| true)
 }
 
 #[test]
@@ -95,7 +97,7 @@ fn confirm_writes_and_the_store_then_trusts() {
 #[test]
 fn refusing_and_silence_install_nothing() {
     let (mut j, p) = asking(&pair(3));
-    assert_eq!(j.input(5, (Origin::Matrix, Key::Other, true), true, &p, |_| true), Step::Ended);
+    assert_eq!(j.input(5, (Origin::Matrix, Key::Other, true), true, &p, |_, _, _| true), Step::Ended);
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "not_confirmed"));
     assert_eq!(j.store().count(), 0);
     let (mut j, p) = asking(&pair(3));
@@ -140,8 +142,8 @@ fn refusals_that_need_no_trust_come_before_the_question() {
 #[test]
 fn injected_input_cannot_answer_and_a_cancelled_job_drops_its_question() {
     let (mut j, p) = asking(&pair(3));
-    j.input(1, (Origin::Other, Key::Enter, true), true, &p, |_| true);
-    assert_eq!(j.input(2, (Origin::Other, Key::Enter, false), true, &p, |_| true), Step::Wait);
+    j.input(1, (Origin::Other, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(2, (Origin::Other, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
     assert_eq!(j.store().count(), 0);
     j.cancel("pkg_read");
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "pkg_read"));
@@ -175,8 +177,8 @@ fn revoked_publishers_ask_again_and_installed_state_is_untouched() {
 #[test]
 fn a_failed_save_of_the_confirmed_store_installs_nothing_and_trusts_nobody() {
     let (mut j, p) = asking(&pair(3));
-    j.input(100, (Origin::Matrix, Key::Enter, true), true, &p, |_| true);
-    assert_eq!(j.input(120, (Origin::Matrix, Key::Enter, false), true, &p, |_| false), Step::Ended);
+    j.input(500, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(520, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| false), Step::Ended);
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "save_failed"));
     assert_eq!(j.store().count(), 0);
 }
@@ -211,7 +213,7 @@ fn a_question_never_outlives_the_app_that_asked_it() {
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "asker_ended"));
     // after the writes began nothing is asked, so nothing is cancelled
     let (mut j, p) = asking(&pair(7));
-    j.status_for(true, &mut [0; 160]);
+    j.status_for(true, 0, &mut [0; 160]);
     assert_eq!(press(&mut j, 10, &p), Step::Write);
     assert_eq!(j.asker_ended(), Step::Wait);
     assert_eq!(j.phase(), Phase::Writing);
@@ -234,4 +236,78 @@ fn the_judged_package_leaves_what_the_writes_need() {
     assert_eq!(first.publisher, prep.publisher);
     assert_eq!(prep.span.elf_offset + prep.span.elf_len, p.len());
     assert_eq!(prep.sha, first.elf_sha256);
+}
+
+/// M3 (review-864): a store swap (a revoke of another publisher, a console `pkg add`) must not strand the open question:
+/// it still times out, still answers, and what it confirms is added to the new set.
+#[test]
+fn a_store_swap_keeps_the_open_question_and_it_still_times_out_and_answers() {
+    let (mut j, p) = asking(&pair(10));
+    let mut other = TrustStore::new();
+    other.add(PublisherKey([7; 32])).unwrap();
+    j.restore(other);
+    assert_eq!(j.phase(), Phase::Asking);
+    assert_eq!(j.tick(CONFIRM_MS, &p), Step::Ended, "the 30 s bound still holds after the swap");
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "not_confirmed"));
+    // and it still answers
+    let (mut j, p) = asking(&pair(11));
+    let mut other = TrustStore::new();
+    other.add(PublisherKey([7; 32])).unwrap();
+    j.restore(other);
+    assert_eq!(press(&mut j, 10, &p), Step::Write);
+    assert_eq!(j.store().count(), 2, "the old keys stay and the confirmed one joins them");
+}
+
+/// L3: an Enter that goes down within DWELL_MS of the asker's read does not arm the question; one later does.
+#[test]
+fn an_enter_right_after_the_question_was_read_does_not_count() {
+    let (mut j, p) = asking(&pair(12));
+    j.input(10, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(30, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
+    assert_eq!(j.phase(), Phase::Asking);
+    j.input(DWELL_MS - 1, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(DWELL_MS + 10, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
+    j.input(600, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(620, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Write);
+    // a key that cancels is not delayed
+    let (mut j, p) = asking(&pair(13));
+    assert_eq!(j.input(5, (Origin::Matrix, Key::Other, true), true, &p, |_, _, _| true), Step::Ended);
+}
+
+/// L5: a confirmation an injected press took part in is told to the saver, which keeps the key out of the persistent set;
+/// a hand press is not.
+#[test]
+fn an_injected_confirmation_is_never_for_the_persistent_store() {
+    let kp = pair(14);
+    let (mut j, p) = asking(&kp);
+    let mut told = None;
+    j.input(600, (Origin::Injected, Key::Enter, true), true, &p, |_, _, _| true);
+    let st = j.input(620, (Origin::Injected, Key::Enter, false), true, &p, |_, _, k| {
+        told = Some(k);
+        true
+    });
+    assert_eq!(st, Step::Write);
+    assert_eq!(told, Some(Some(PublisherKey(*kp.pk))), "the saver is told the key came by an injected press");
+    // hand down, injected up (or the reverse): still not persistent
+    let (mut j, p) = asking(&pair(15));
+    j.input(600, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    let mut told = None;
+    j.input(620, (Origin::Injected, Key::Enter, false), true, &p, |_, _, k| {
+        told = Some(k);
+        true
+    });
+    assert!(matches!(told, Some(Some(_))));
+    // a hand press: nothing to say
+    let (mut j, p) = asking(&pair(16));
+    j.input(600, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
+    let mut told = None;
+    j.input(620, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, k| {
+        told = Some(k);
+        true
+    });
+    assert_eq!(told, Some(None));
+    // a remote origin still answers nothing
+    let (mut j, p) = asking(&pair(17));
+    j.input(600, (Origin::Other, Key::Enter, true), true, &p, |_, _, _| true);
+    assert_eq!(j.input(620, (Origin::Other, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
 }

@@ -10,6 +10,7 @@ use crate::appinstall::{self, PlanError};
 use crate::apppkg::{self, Signed, ID_LEN, TITLE_MAX};
 use crate::pubtrust::{Judge, Key, Origin, Outcome, TrustGate};
 use crate::sha::sha256_parts;
+use crate::sigdomain::PublisherKey;
 use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
 use lichen_abi::svc::proc::NAME_MAX;
@@ -95,6 +96,10 @@ impl Prepared {
     }
 }
 
+/// An Enter that goes down sooner than this after the asker read the question does not count (it may have been aimed at
+/// the screen before it).
+pub const DWELL_MS: u64 = 400;
+
 pub struct InstallJob {
     gate: TrustGate,
     phase: Phase,
@@ -106,6 +111,9 @@ pub struct InstallJob {
     /// The asking process has read the question (`status_for`): a key before that answers nothing, so no press can
     /// trust a publisher whose question was never put in front of the owner.
     shown: bool,
+    /// When it read it: an Enter down within `DWELL_MS` of that is not counted (the question may not be on the glass yet,
+    /// and a bouncing or repeated tap must not arm it).
+    shown_ms: u64,
     /// The asking process ended while the package was being read: the read's end ends the job (`asker_ended`).
     orphan: bool,
 }
@@ -131,6 +139,7 @@ impl InstallJob {
             ask: None,
             judged: [0; 32],
             shown: false,
+            shown_ms: 0,
             orphan: false,
         }
     }
@@ -179,10 +188,11 @@ impl InstallJob {
     pub fn status_for<'v>(
         &mut self,
         asker: bool,
+        now_ms: u64,
         val: &'v mut [u8; 160],
     ) -> lichen_abi::svc::pkginstall::PkgStatus<'v> {
-        if asker && self.phase == Phase::Asking && self.ask.is_some() {
-            self.shown = true;
+        if asker && self.phase == Phase::Asking && self.ask.is_some() && !self.shown {
+            (self.shown, self.shown_ms) = (true, now_ms);
         }
         self.status(val)
     }
@@ -209,7 +219,7 @@ impl InstallJob {
     }
     /// Replace the store with what was saved (a failed revoke's rollback).
     pub fn restore(&mut self, store: apppkg::TrustStore) {
-        self.gate = TrustGate::with_store(store);
+        self.gate.set_store(store);
     }
 
     fn fail(&mut self, reason: &'static str) -> Step {
@@ -291,9 +301,13 @@ impl InstallJob {
         (origin, key, down): (Origin, Key, bool),
         focus: bool,
         staged: &[u8],
-        save: impl FnOnce(&apppkg::TrustStore) -> bool,
+        save: impl FnOnce(&apppkg::TrustStore, &apppkg::TrustStore, Option<PublisherKey>) -> bool,
     ) -> Step {
         if self.phase != Phase::Asking || !self.shown {
+            return Step::Wait;
+        }
+        // an Enter that goes down right after the question was read may have been aimed at the screen before it
+        if key == Key::Enter && down && now_ms < self.shown_ms.saturating_add(DWELL_MS) {
             return Step::Wait;
         }
         let before = *self.gate.store();
@@ -307,7 +321,7 @@ impl InstallJob {
             return Step::Wait;
         }
         let out = self.gate.tick(now_ms);
-        self.answered(out, staged, *self.gate.store(), |_| true)
+        self.answered(out, staged, *self.gate.store(), |_, _, _| true)
     }
 
     fn answered(
@@ -315,19 +329,19 @@ impl InstallJob {
         out: Option<Outcome>,
         staged: &[u8],
         before: apppkg::TrustStore,
-        save: impl FnOnce(&apppkg::TrustStore) -> bool,
+        save: impl FnOnce(&apppkg::TrustStore, &apppkg::TrustStore, Option<PublisherKey>) -> bool,
     ) -> Step {
         match out {
             None => Step::Wait,
             Some(Outcome::Cancelled) => self.fail("not_confirmed"),
             Some(Outcome::StoreFull) => self.fail("publishers_full"),
-            Some(Outcome::Confirmed(_)) => {
+            Some(Outcome::Confirmed(key, injected)) => {
                 // the owner confirmed what they were shown: not this, or not savable, takes the key back out
                 if sha256_parts(&[staged]) != self.judged {
                     self.restore(before);
                     return self.fail("staging_changed");
                 }
-                if !save(self.gate.store()) {
+                if !save(&before, self.gate.store(), injected.then_some(key)) {
                     self.restore(before);
                     return self.fail("save_failed");
                 }

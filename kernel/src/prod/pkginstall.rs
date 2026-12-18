@@ -105,8 +105,11 @@ pub(super) fn persistent(store: &TrustStore) -> TrustStore {
         // SAFETY: core 0 only, as everything here.
         let dev = unsafe { DEV.get() };
         let mut out = TrustStore::new();
-        for k in store.keys().filter(|k| dev.find(&lichen_kcore::apppkg::publisher_id(k)).is_none()) {
-            let _ = out.add(*k);
+        // slots stay where they are: what is saved is compared slot by slot (`save_publishers`)
+        for i in 0..lichen_kcore::apppkg::MAX_PUBLISHERS {
+            if let Some(k) = store.slot(i).filter(|k| dev.find(&lichen_kcore::apppkg::publisher_id(k)).is_none()) {
+                let _ = out.set_slot(i, *k);
+            }
         }
         out
     }
@@ -145,7 +148,7 @@ pub(super) fn status<'v>(
     // SAFETY: as `publishers`.
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
     // only the process that asked reads the question for the owner; its read is what arms the key scan
-    job.status_for(pid == run.pid && run.stage == Stage::Asking, val)
+    job.status_for(pid == run.pid && run.stage == Stage::Asking, now_ms(), val)
 }
 
 /// The install's one log line (`pkg install <kind> reason=<why> id=<id>`, the console words' wording): one print site,
@@ -208,7 +211,7 @@ fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
         run.old_len = b.len() as u8;
     }
     let mut p = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
-    let path = fscmd::pkg_path(job.id(), &mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
+    let path = appinstall::pkg_path(job.id(), &mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
     match path.map(|path| super::jobs::read_file(path, Why::Pkg)) {
         Some(Ok(())) => run.stage = Stage::Package,
         _ => fail(job, run, "busy"),
@@ -243,7 +246,7 @@ fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
             run.stage = Stage::Asking;
             if run.dev {
                 // nobody draws the question on a console install: it is read the moment it is posted
-                job.status_for(true, &mut [0; 160]);
+                job.status_for(true, now_ms(), &mut [0; 160]);
             }
             log("ask", "trust_publisher", job.id());
         }
@@ -296,7 +299,7 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
 pub(super) fn start_put(id: &str, put: Put) -> Result<(), &'static str> {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = match put.part {
-        Part::Elf => fscmd::elf_path(id, &mut dest),
+        Part::Elf => appinstall::elf_path(id, &mut dest),
         Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
     };
     let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).ok_or("pkg_path")?;
@@ -418,13 +421,23 @@ fn answer(edge: &KeyEvent, focus: bool) {
     let origin = match edge.origin {
         Src::Hand => Origin::Matrix,
         #[cfg(feature = "sys-dev")]
-        Src::Injected => Origin::Matrix,
+        Src::Injected => Origin::Injected,
         #[cfg(not(feature = "sys-dev"))]
         Src::Injected => Origin::Other,
     };
     let len = queue().held_record().unwrap_or(0) as usize;
     let staged = staging().get(..len).unwrap_or(&[]);
-    let save = |store: &TrustStore| super::system::save_publishers(&persistent(store));
+    // a press the console injected trusts for this boot only: its key joins the dev set, which `persistent` leaves out
+    let save = |before: &TrustStore, store: &TrustStore, injected: Option<lichen_kcore::sigdomain::PublisherKey>| {
+        #[cfg(feature = "sys-dev")]
+        if let Some(k) = injected {
+            // SAFETY: core 0 only, as everything here.
+            let _ = unsafe { DEV.get() }.add(k);
+        }
+        #[cfg(not(feature = "sys-dev"))]
+        let _ = injected;
+        super::system::save_publishers(&persistent(before), &persistent(store))
+    };
     let step = job.input(now_ms(), (origin, key, edge.pressed), focus, staged, save);
     after(job, run, step);
 }

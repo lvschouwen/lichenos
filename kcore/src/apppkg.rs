@@ -291,6 +291,21 @@ impl TrustStore {
     pub fn keys(&self) -> impl Iterator<Item = &PublisherKey> {
         self.keys.iter().flatten()
     }
+    /// The key in slot `i` (a removed key leaves its slot empty: a saved store changes one slot per add or remove).
+    pub fn slot(&self, i: usize) -> Option<&PublisherKey> {
+        self.keys.get(i)?.as_ref()
+    }
+    /// Put `key` into slot `i` as it was saved: not a zero key, not a key held twice.
+    pub fn set_slot(&mut self, i: usize, key: PublisherKey) -> Result<(), StoreError> {
+        if key.0 == [0u8; 32] {
+            return Err(StoreError::BadKey);
+        }
+        if self.keys().any(|k| *k == key) {
+            return Err(StoreError::Duplicate);
+        }
+        *self.keys.get_mut(i).ok_or(StoreError::Full)? = Some(key);
+        Ok(())
+    }
     pub fn find(&self, id: &[u8; ID_LEN]) -> Option<&PublisherKey> {
         self.keys().find(|k| publisher_id(k) == *id)
     }

@@ -561,7 +561,7 @@ for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 ke
   fi
 done
 # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-# prod's is exactly seven entries (84 bytes each after the 12-byte header: 600 bytes, count 7): the gfx service, the fs
+# prod's is exactly nine entries (84 bytes each after the 12-byte header: 768 bytes, count 9): the gfx service, the fs
 # service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822), Updater (#640), Apps (#864, the Updater's place 3); roles service (1) or core app (0), no stand-in.
 if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
   echo "the empty system image table is not empty" >&2

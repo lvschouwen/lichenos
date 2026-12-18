@@ -280,8 +280,11 @@ fn load_backlight(s: &mut SystemSvc<Badge>) {
 
 /// Save the trusted publishers in the settings log (the key scan's confirm, #864). False when the log refused.
 #[cfg(feature = "blk")]
-pub(super) fn save_publishers(store: &lichen_kcore::apppkg::TrustStore) -> bool {
-    with(|s| s.save_publishers(store).is_ok())
+pub(super) fn save_publishers(
+    old: &lichen_kcore::apppkg::TrustStore,
+    store: &lichen_kcore::apppkg::TrustStore,
+) -> bool {
+    with(|s| s.save_publishers(old, store).is_ok())
 }
 
 /// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.
