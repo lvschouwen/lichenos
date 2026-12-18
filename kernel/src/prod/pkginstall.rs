@@ -460,17 +460,7 @@ pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
             kreplyln!("pkg publishers={}", store.count());
             for k in store.keys() {
                 let id = lichen_kcore::apppkg::publisher_id(k);
-                kreplyln!(
-                    "pkg publisher={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                    id[0],
-                    id[1],
-                    id[2],
-                    id[3],
-                    id[4],
-                    id[5],
-                    id[6],
-                    id[7]
-                );
+                kreplyln!("pkg publisher={}", HexId(id));
             }
         }
         PkgCmd::Add(key) => {
@@ -481,19 +471,23 @@ pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
                     job.restore(store);
                     kreplyln!("pkg add ok publishers={}", store.count());
                 }
-                Err(lichen_kcore::apppkg::StoreError::Full) => kreplyln!("pkg add err reason=full"),
-                Err(lichen_kcore::apppkg::StoreError::Duplicate) => kreplyln!("pkg add err reason=duplicate"),
-                Err(_) => kreplyln!("pkg add err reason=bad_key"),
+                Err(e) => {
+                    let why = match e {
+                        lichen_kcore::apppkg::StoreError::Full => "full",
+                        lichen_kcore::apppkg::StoreError::Duplicate => "duplicate",
+                        _ => "bad_key",
+                    };
+                    kreplyln!("pkg add err reason={why}");
+                }
             }
         }
         PkgCmd::Remove(id) => {
-            if store.remove(&id) {
+            let known = store.remove(&id);
+            if known {
                 dev.remove(&id);
                 job.restore(store);
-                kreplyln!("pkg remove ok publishers={}", store.count());
-            } else {
-                kreplyln!("pkg remove err reason=unknown");
             }
+            kreplyln!("pkg remove {} publishers={}", if known { "ok" } else { "err reason=unknown" }, store.count());
         }
         PkgCmd::Clear => {
             job.restore(persistent(&store));
