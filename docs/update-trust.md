@@ -57,8 +57,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 - Signature domain `lichen/app-pkg/v1`; firmware is `lichen/fw-update/v1`. Key types differ too (`PublisherKey`,
   `FirmwareKey`), and no function takes both. Tests: a publisher key's signature is no firmware manifest, a firmware-domain
   signature is no package, a firmware-only key publishes nothing.
-- Publishers are the user's: `TrustStore` (up to 8 keys, add and remove, `LTRS` file for the system place or the card).
-  The kernel's firmware keys are constants and the user cannot add one.
+- Publishers are the owner's, confirmed at the badge (option A, #864, below): `TrustStore` (up to 8 keys). The kernel's
+  firmware keys are constants and nobody can add one.
 - A package grants nothing: capabilities come from the ELF's own manifest (format 1) cut to the SD ceiling, and the
   signed package name must equal the ELF manifest's (`Verified::check_elf_name`).
 - The package manifest is a separate format from the ELF's (the kernel's manifest decoder and its users are
@@ -70,19 +70,48 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 - `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes.
 - `apppkg::verify` also loads the ELF as the installer would (`elf::load_installed`) and compares its manifest name with
   the signed one; `verify_signature` is the signature-and-hash part alone (the packer's self-check).
-- A trust store on the card lets whoever holds the card choose the publishers the badge trusts. That is the intent
-  (the user manages publishers) and it is why a package grants no capability: an SD app stays under the SD ceiling
-  whoever signed it. The store never decides firmware trust.
+- (Superseded 2026-12-18.) The store used to live on the card, so the card holder chose the publishers. It does not:
+  the store is in the kernel's own settings keys (below) and nothing read from the card can add to it. A package still
+  grants no capability: an SD app stays under the SD ceiling whoever signed it. The store never decides firmware trust.
 - Keys in the P4 stage's read-only flash instead of a kernel constant stay deferred until slot 0 is filled; so does revisiting
   the erase-before-hash behaviour of the C6 image before network ingress.
 
-## Installing a signed app package (#640, #875): the dev console
+## Publisher trust, option A (#864, owner decisions 2026-12-17 and 2026-12-18)
+A publisher is trusted only by an explicit confirmation on the badge. Never automatically: not at install, not by a
+package's own claim, not from the card. No publisher key is built into any image, the owner's included.
+- **Package format 3** carries the publisher's 32-byte key (its SHA-256 prefix is the id; a package whose id is not its
+  key's hash does not decode). The signature is checked under that key first, so an invalid package is refused with a
+  reason and never offered for confirmation. Format 2 is refused.
+- **Order** (`kcore::instjob`): signature, then every refusal that needs no trust (name, ABI, ELF admission, version
+  floor, publisher rule), then the question, then the writes. The owner is never asked about an install that would be
+  refused anyway. The question names the publisher id, the title (the publisher's own claim, not verified), the version
+  and the capabilities the app is granted.
+- **The answer** is a fresh Enter press (down and up, both after the question was posted) from the keyboard matrix,
+  while the process that started the install holds the input focus, within 30 s. Any other key or silence cancels
+  (`not_confirmed`). Only the kernel's own key scan (`prod::pkginstall::on_key`) can answer; no system op, console word,
+  app or network path exists that confirms or adds a publisher (`tools/test_publisher_trust_paths.py` and the system
+  service's test pin it). A key press from a dev image's injected keys (`sys-dev`) stands in for the finger on the bench;
+  a production image ignores injected keys here.
+- **Same bytes**: the package's SHA-256 is taken at the question; the install begins only if the held bytes still match
+  (`staging_changed` otherwise, and the just-added key is taken back out). The kernel plans the install again over those
+  bytes after the confirm.
+- **Persistence**: the store is saved in the settings log under the kernel-only keys `kernel.pub.0`..`kernel.pub.7` (one
+  key each). `SETTING_GET` answers ENOENT for them and `SETTING_SET` EROFS, whatever the caller holds. A save that fails
+  at the confirm means no install and no trust (`save_failed`).
+- **Revoke** (Settings or the apps page, `PUBLISHER_REVOKE`, needs `cap::SETTINGS_WRITE`): removes the key and saves; a
+  failed save leaves the publisher trusted and says so (EIO). Installed apps keep launching (the launch gate checks the
+  record and the ELF's hash, as before). Updates of an app from that publisher are refused until the publisher is
+  confirmed again: the next package from it is unknown, so the question is asked again.
+- **The dev console** (`sys-dev` images only; check.sh keeps its symbols and texts out of every other image): `pkg add
+  <64 hex>` trusts a key without a press, in memory, until reboot. It is an explicit console command on a development
+  badge and is not the production path; production has no such word.
+
+## Installing a signed app package from the dev console (#640, #875)
 On a `sys-dev` image the publisher trust store is the console's: `pkg list`, `pkg add <64 hex>` (an Ed25519 public key),
 `pkg remove <16 hex>` (the publisher id `lichen-pack publisher-id` prints) and `pkg clear`. The store is in memory (until
 reboot). `fs put /apps/<id>/app.pkg` (an upload of `lichen-pack package`'s output) is then checked at `fs commit`: the signature
 of a trusted publisher, the ELF hash, the ABI, and the signed name equal to `<id>` (`apppkg::install_span`); a refusal is named
 (`pkg_unknown_publisher`, `pkg_sig_bad`, `pkg_name`, `pkg_hash`, `pkg_too_new`, `pkg_format`) and nothing reaches the card. What
 is written is the ELF, as `/apps/<id>/app.elf`, after the launch's own admission (place, window, manifest, name). An unsigned
-`fs put /apps/<id>/app.elf` still works on a sys-dev image (the development badge); the released OS has no `fs` words, and its
-updater installs through `apppkg::verify` only. Not done: the store on the card or in a system place (the user's choice), and a
-UI to manage it.
+`fs put /apps/<id>/app.elf` still works on a sys-dev image (the development badge); the released OS has no `fs` words, and installs
+through the production job above.
