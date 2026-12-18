@@ -71,6 +71,7 @@ fn step(l: &mut Link) {
     // what the dev console started (an install's next put, a removal's next remove) goes on from here
     #[cfg(feature = "sys-dev")]
     super::jobcmd::advance();
+    super::pkginstall::tick();
     let q = super::jobs::queue();
     if let Some((why, status)) = super::jobs::record_done() {
         return recorded(why, status);
@@ -120,6 +121,7 @@ fn recorded(why: Why, status: i32) {
         }
         // an unreadable record is no reason to run the image unchecked
         Why::Launch => super::plaunch::load_refused(err::EIO),
+        Why::PkgRecord | Why::Pkg => super::pkginstall::read_done(why, status),
         #[cfg(feature = "c6-mgr")]
         Why::Updater => crate::p4up::manifest_arrived(status),
         #[cfg(feature = "sys-dev")]

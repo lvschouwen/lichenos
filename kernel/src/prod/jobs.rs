@@ -72,6 +72,10 @@ pub(crate) enum Why {
     /// `pkg app forget`.
     #[cfg(feature = "sys-dev")]
     Forget,
+    /// An install's old record (#864): read before the package.
+    PkgRecord,
+    /// An install's package (#864): read whole into the staging memory, which the install holds until it is judged.
+    Pkg,
     /// The updater's signed manifest (#640): read whole into the staging memory, which the update keeps until it has
     /// verified it (`p4up::manifest_arrived`).
     #[cfg(feature = "c6-mgr")]
@@ -134,6 +138,9 @@ pub(crate) fn record_done() -> Option<(Why, i32)> {
     let st = unsafe { STASH.get() };
     let Read::Done(why, status) = st.read else { return None };
     st.read = Read::Idle;
+    if why == Why::Pkg {
+        return Some((why, status));
+    }
     #[cfg(feature = "c6-mgr")]
     if why == Why::Updater {
         // the file stays held in the staging memory until its reader has used it
@@ -173,6 +180,8 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
         Job::Window if status != 0 => crate::c6::window_failed(status),
         #[cfg(feature = "c6-mgr")]
         Job::Window => {}
+        // an install's own put (#864)
+        _ if super::pkginstall::step_done(job, status) => {}
         // every other job is the dev console's; an image without it files none
         _ => {
             #[cfg(feature = "sys-dev")]
@@ -186,6 +195,7 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
 pub(super) fn lost(job: Job) {
     if job == Job::Load && queue().is_record() {
         record_report(lichen_abi::err::EIO as i32);
+    } else if job == Job::Put && super::pkginstall::step_done(job, lichen_abi::err::EIO as i32) {
     } else if job == Job::Load {
         super::plaunch::load_refused(lichen_abi::err::EIO);
     } else if cfg!(feature = "c6-mgr") && job == Job::Window {

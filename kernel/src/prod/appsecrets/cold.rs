@@ -35,7 +35,6 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
             // SAFETY: core 0's serve pass only, as every user of these statics.
             unsafe { WHO.get() }.set(*place, who);
         }
-        #[cfg(feature = "sys-dev")]
         Cmd::Installed { app, publisher, sha, wanted, ok } => {
             let done = with_vault(|v| if *wanted { v.pin(app, *publisher, sha) } else { v.unpin(app) });
             **ok = done.is_ok();
