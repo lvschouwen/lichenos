@@ -371,6 +371,8 @@ pub struct Session {
     seen_gen: Option<u32>,
     /// A compat link was already restarted as a full one in this boot (a device cannot flip-flop the session).
     bounced: bool,
+    /// The session on the compat HELLO is with a device that speaks the full contract: when it ends, start full again.
+    compat_current: bool,
     nonce: u32,
     /// The frame in `tx` (`out_len` bytes) is committed in the link and waits for a slave buffer.
     tx: [u8; MAX_FRAME],
@@ -500,6 +502,7 @@ impl Session {
         f!((*dst).hello_misses).write(0);
         f!((*dst).seen_gen).write(None);
         f!((*dst).bounced).write(false);
+        f!((*dst).compat_current).write(false);
         f!((*dst).nonce).write(0);
         f!((*dst).tx).write_bytes(0, 1);
         f!((*dst).out_len).write(0);
@@ -540,6 +543,7 @@ impl Session {
             hello_misses: 0,
             seen_gen: None,
             bounced: false,
+            compat_current: false,
             nonce: 0,
             tx: [0; MAX_FRAME],
             out_len: 0,
@@ -738,6 +742,12 @@ impl Session {
             self.stats.down = self.stats.down.saturating_add(1);
             self.event(HostEvent::Down(why));
         }
+        // a compat session with a device that speaks the full contract ends: the next HELLO is the full one again, so
+        // the minor-2 channels do not outlive the session that needed them (review-770 M2)
+        if self.compat_current {
+            self.compat_current = false;
+            self.link.set_compat(false);
+        }
         self.link.link_lost();
         // a frame the service already reported refused (link down) must not go out after a re-link
         #[cfg(feature = "lora")]
@@ -786,6 +796,7 @@ impl Session {
             self.seen_gen = Some(boot_gen);
             self.hello_misses = 0;
             self.bounced = false;
+            self.compat_current = false;
             self.link.set_compat(false);
         }
         w.send_slave_intr(INTR_RESYNC)?;
@@ -857,8 +868,8 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn tracking_for_test(&self) -> (u8, Option<u32>, bool) {
-        (self.hello_misses, self.seen_gen, self.bounced)
+    pub(crate) fn tracking_for_test(&self) -> (u8, Option<u32>, bool, bool) {
+        (self.hello_misses, self.seen_gen, self.bounced, self.compat_current)
     }
 
     #[cfg(test)]
@@ -1005,6 +1016,7 @@ impl Session {
                 self.fail(now, DownWhy::Refused, None);
             }
             Event::Up(e) => {
+                self.compat_current = self.link.compat() && e.peer_minor >= lichen_link::MINOR_NET;
                 if !self.link.compat() {
                     // a full-contract link is up: a later silent episode may bounce a compat answer once more
                     self.bounced = false;

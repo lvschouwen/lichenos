@@ -204,8 +204,16 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         return;
     }
     // after set_config: it may have restarted the driver, which forgets the limit
-    let tx = apply_tx_power(st.tx().level());
-    say(format_args!("c6 wifi: tx limit {} (0.25 dBm), driver holds {tx}", st.tx().level()));
+    let want = st.tx().level();
+    let tx = apply_tx_power(want);
+    say(format_args!("c6 wifi: tx limit {want} (0.25 dBm), driver holds {tx}"));
+    if tx != want {
+        // fail closed: never transmit with a limit nobody set or read back (review-770 M4)
+        say(format_args!("c6 wifi: tx limit not applied, join abandoned"));
+        leave(ctl);
+        st.failed(0, ms());
+        return;
+    }
     match block_on(w.connect_async()) {
         Ok(info) => {
             let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
@@ -245,6 +253,10 @@ fn start(level: i8) -> Option<(WifiController<'static>, [u8; 6])> {
     };
     let country = set_country_nl();
     let (ps, tx) = set_ps_none(level);
+    if tx != level.min(lichen_c6_sdio::txpower::MAX_LEVEL) {
+        say(format_args!("c6 wifi: tx limit {level} not applied (driver holds {tx}), not started"));
+        return None;
+    }
     say(format_args!(
         "c6 wifi: started in {} ms, ps {ps}, max tx {tx} (0.25 dBm), country {country}",
         (now_us() - t0) / 1000

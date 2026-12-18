@@ -63,6 +63,11 @@ cargo build --locked -q --release -p lichen-c6-kernel --features lora-dry --targ
 ../boot/pack-c6.sh target/lora-dry/$TARGET/release/lichen-c6-kernel target/kernel-c6-lora-dry.bin
 grep -aq 'LICHEN-C6-LORA-DRY-BUILD' target/kernel-c6-lora-dry.bin || { echo "the lora-dry bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-LORA-DRY-BUILD' "$OUT" || { echo "the production C6 image is a lora-dry build" >&2; exit 1; }
+# the fixed-20 dBm bench build (#770: the TX power never changes; the first join row)
+cargo build --locked -q --release -p lichen-c6-kernel --features tx-fixed-20 --target $TARGET --target-dir target/tx-fixed-20
+../boot/pack-c6.sh target/tx-fixed-20/$TARGET/release/lichen-c6-kernel target/kernel-c6-tx-fixed-20.bin
+grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' target/kernel-c6-tx-fixed-20.bin || { echo "the tx-fixed-20 bench image lacks its marker" >&2; exit 1; }
+! grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' "$OUT" || { echo "the production C6 image is a tx-fixed-20 build" >&2; exit 1; }
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir target/rec
 ../boot/pack-c6.sh target/rec/$TARGET/release/lichen-c6-kernel target/kernel-c6-rec.bin

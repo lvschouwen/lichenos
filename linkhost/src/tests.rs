@@ -686,3 +686,19 @@ fn a_second_silent_episode_in_one_boot_does_not_leave_a_current_device_on_compat
     r.s.legacy = false;
     r.until("full link again", 30_000, |r| r.h.is_up() && !r.h.compat());
 }
+
+#[test]
+fn a_compat_session_with_a_current_device_ends_on_the_full_contract() {
+    let mut r = Rig::new();
+    // a device that drops the full HELLO yet answers a compat one with minor 4: it bounces once, goes silent twice,
+    // and is then accepted on compat (it already bounced)
+    r.s.legacy = true;
+    r.h.force_compat_for_test();
+    r.until("up on compat after the bounce", 30_000, |r| r.h.is_up() && r.h.compat());
+    // the session is lost and the device is a current one again: the next HELLO must be the full one
+    r.s.frozen = true;
+    r.until("peer lost", 8_000, |r| r.count(|e| *e == HostEvent::Down(DownWhy::PeerLost)) >= 1);
+    r.s.legacy = false;
+    r.s.frozen = false;
+    r.until("full contract", 30_000, |r| r.h.is_up() && !r.h.compat());
+}

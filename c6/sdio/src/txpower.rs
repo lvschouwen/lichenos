@@ -59,11 +59,12 @@ impl Why {
     }
 }
 
-/// A join failure that asks for more power: authentication expired (2), a timeout (39), an association expired or failed
-/// (6, 203). Everything else (no AP found 201, 4-way handshake 15 or 204, a refused authentication 202, a MIC failure) says
-/// the air is not the problem.
+/// A join failure that asks for more power: authentication expired (2) and association timeout (4, ESP-IDF reports an
+/// association that timed out as "disassociated due to inactivity"). The AP's refusals (39, 203, 202), an absent network
+/// (201), a failed 4-way handshake (15, 204) and a MIC failure (14) say the air is not the problem. The kernel's
+/// `reason_code` maps the driver's `AuthenticationExpired` to 2 and `DisassociatedDueToInactivity` to 4.
 pub const fn climbs_on(reason: u16) -> bool {
-    matches!(reason, 2 | 6 | 39 | 203)
+    matches!(reason, 2 | 4)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,17 +230,27 @@ mod tests {
 
     #[test]
     fn only_a_timeout_from_an_audible_ap_climbs() {
-        for r in [201, 15, 204, 202, 14, 0, 1, 200] {
+        for r in [201, 15, 204, 202, 14, 0, 1, 200, 6, 39, 203, 210] {
             let mut l = Ladder::new();
             l.join_failed(r);
             assert_eq!(l.level(), 34, "reason {r}");
         }
-        for r in [2, 6, 39, 203] {
+        for r in [2, 4] {
             let mut l = Ladder::new();
             l.join_failed(r);
             assert_eq!(l.level(), 44, "reason {r}");
             assert_eq!(l.why(), Why::JoinTimeout);
         }
+    }
+
+    #[test]
+    fn exactly_two_reason_codes_climb() {
+        let all: std::vec::Vec<u16> = (0..=300u16).filter(|r| climbs_on(*r)).collect();
+        assert_eq!(
+            all,
+            [2, 4],
+            "the kernel's reason_code gives 2 for AuthenticationExpired, 4 for an association timeout"
+        );
     }
 
     #[test]

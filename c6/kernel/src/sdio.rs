@@ -547,6 +547,12 @@ pub fn lora_dry_step() {
     });
 }
 
+/// Bench build `tx-fixed-20` (#770): the Wi-Fi TX power is held at 20 dBm and never changes. `c6/check.sh` tells the images
+/// apart by this text, present in kernel-c6-tx-fixed-20.bin, absent from kernel-c6.bin.
+#[cfg(feature = "tx-fixed-20")]
+#[used]
+static TX_FIXED_MARKER: &str = "LICHEN-C6-TX-FIXED-20-BUILD";
+
 /// The SDIO path's diag fields (`Engine::diag_fields`), for the diag line's tail.
 pub fn diag_tail() -> ([(&'static str, u32); lichen_c6_diag::TAIL_MAX], usize) {
     threads::irq_off(|| {
