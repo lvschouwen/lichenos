@@ -187,6 +187,9 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
     let Some(w) = ctl.as_mut() else { return };
     if let Err(e) = w.set_config(&cfg) {
         say(format_args!("c6 wifi: config FAIL {e:?}"));
+        // a failed set_config leaves the driver stopped: the next join must restart through start(), which sets the TX
+        // power limit, country and power save and reads them back
+        leave(ctl);
         st.failed(0, ms());
         return;
     }

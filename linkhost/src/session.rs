@@ -497,6 +497,9 @@ impl Session {
         f!((*dst).phase).write(Phase::WaitReady);
         f!((*dst).ctr).write(Counters::new());
         f!((*dst).stats).write(Stats::new());
+        f!((*dst).hello_misses).write(0);
+        f!((*dst).seen_gen).write(None);
+        f!((*dst).bounced).write(false);
         f!((*dst).nonce).write(0);
         f!((*dst).tx).write_bytes(0, 1);
         f!((*dst).out_len).write(0);
@@ -854,6 +857,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn tracking_for_test(&self) -> (u8, Option<u32>, bool) {
+        (self.hello_misses, self.seen_gen, self.bounced)
+    }
+
+    #[cfg(test)]
     pub(crate) fn force_compat_for_test(&mut self) {
         self.link.set_compat(true);
     }
@@ -997,6 +1005,10 @@ impl Session {
                 self.fail(now, DownWhy::Refused, None);
             }
             Event::Up(e) => {
+                if !self.link.compat() {
+                    // a full-contract link is up: a later silent episode may bounce a compat answer once more
+                    self.bounced = false;
+                }
                 self.stats.up = self.stats.up.saturating_add(1);
                 self.hello_misses = 0;
                 self.phase = Phase::Up;

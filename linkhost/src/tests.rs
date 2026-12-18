@@ -632,6 +632,7 @@ fn init_in_place_matches_new() {
     assert_eq!(placed.echo(), built.echo());
     assert_eq!(placed.stats(), built.stats());
     assert_eq!(placed.counters(), built.counters());
+    assert_eq!(placed.tracking_for_test(), built.tracking_for_test());
     #[cfg(feature = "wifi-scan")]
     assert!(placed.scan().is_empty());
 }
@@ -669,4 +670,19 @@ fn a_current_device_that_missed_the_first_hellos_does_not_stay_on_compat() {
     r.h.force_compat_for_test();
     r.until("up", 5_000, |r| r.h.is_up());
     assert!(!r.h.compat(), "the device answered minor 4: the full HELLO follows");
+}
+
+#[test]
+fn a_second_silent_episode_in_one_boot_does_not_leave_a_current_device_on_compat() {
+    let mut r = Rig::new();
+    r.h.force_compat_for_test();
+    r.until("full link after the first bounce", 5_000, |r| r.h.is_up() && !r.h.compat());
+    // the device goes silent without a reboot: the host loses it and falls back to the compat HELLO
+    r.s.frozen = true;
+    r.until("peer lost", 8_000, |r| r.count(|e| *e == HostEvent::Down(DownWhy::PeerLost)) == 1);
+    r.s.legacy = true;
+    r.s.frozen = false;
+    r.until("compat form again", 30_000, |r| r.h.compat());
+    r.s.legacy = false;
+    r.until("full link again", 30_000, |r| r.h.is_up() && !r.h.compat());
 }
