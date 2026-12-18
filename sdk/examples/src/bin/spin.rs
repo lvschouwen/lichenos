@@ -27,7 +27,7 @@ fn main(_: Args) {
     loop {
         core::hint::spin_loop();
         rounds = rounds.wrapping_add(1);
-        if rounds % 4096 == 0 {
+        if rounds.is_multiple_of(4096) {
             Sys.yield_now();
         }
     }
