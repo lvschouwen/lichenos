@@ -151,8 +151,8 @@ impl<'a> Launcher<'a> {
         if self.recs[SD].is_some_and(|r| r.place as usize == index) {
             return Some(SD);
         }
-        let s = index.checked_sub(RESIDENT).filter(|&s| s < SD)?;
-        self.recs[s].is_some().then_some(s)
+        // a table app's process index is its link place (`procman::core_place`), which is not its ordinal for Apps
+        self.recs[..SD].iter().position(|r| r.is_some_and(|r| r.place as usize == index))
     }
 
     pub(crate) fn at(&mut self, index: usize) -> Option<&mut Rec<'a>> {
@@ -164,7 +164,7 @@ impl<'a> Launcher<'a> {
         if slot == SD {
             r.place as usize
         } else {
-            RESIDENT + slot
+            r.place as usize
         }
     }
 
@@ -282,7 +282,7 @@ impl<'a> Launcher<'a> {
             .position(|r| r.is_some_and(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t))))?;
         let r = self.recs[i].as_mut()?;
         r.st = St::Sent;
-        Some(Launch { index: RESIDENT + i, entry: r.entry as usize, place: r.place as usize, name: r.name })
+        Some(Launch { index: r.place as usize, entry: r.entry as usize, place: r.place as usize, name: r.name })
     }
 
     /// The kernel could not start `index` yet at `now` (its place is not reaped, a heap block waits for the scrub): again

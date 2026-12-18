@@ -63,9 +63,12 @@ SYS_PLACES = len(SYS_TABLE)
 # The kernel's staging block holds one ELF file of at most this many bytes (kernel/src/prod/svc.rs FILE_MAX, pinned by
 # tools/test_sysbundle.py): a larger image would be refused at every boot, so the packer refuses it first (#840).
 FILE_MAX = 384 * 1024
-# The core apps' link places (#814, kcore procman::CORE_APPS: home, settings, status, updater): app-window places 0-3,
-# 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. The system window is services only.
-CORE_PLACES = 4
+# The core apps' link places (#814, kcore procman::CORE_APPS: home, settings, status, updater, apps): app-window places
+# 0-3 and 15, 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. A process's index is its
+# link place and 4-7 are the services', so the fifth core app (Apps, #864) is at 15 (kcore procman::APPS_PLACE). The
+# system window is services only.
+CORE_PLACE_LIST = (0, 1, 2, 3, 15)
+CORE_PLACES = len(CORE_PLACE_LIST)
 EXEC_LINK = 0x300000
 DATA_LINK = 0x600000
 LINK_STRIDE = 0x20000
@@ -136,8 +139,8 @@ def check_elf_window(elf: bytes, window: str, place: int) -> None:
     """The image's segments lie in its place of the window, as the kernel's reader will require: loaded bytes inside the
     text region (their load address too), every segment inside the text region (code, rodata) or the data region."""
     if window == "app":
-        if not 0 <= place < CORE_PLACES:
-            raise PackError(f"core app place {place} (there are {CORE_PLACES})")
+        if place not in CORE_PLACE_LIST:
+            raise PackError(f"core app place {place} (they are {CORE_PLACE_LIST})")
         t_off, t_len, d_off, d_len = core_place(place)
     elif not 0 <= place < SYS_PLACES:
         raise PackError(f"system place {place} (there are {SYS_PLACES})")
@@ -181,13 +184,15 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
             raise PackError(f"{e['elf']}: truncated or malformed ELF ({err})")
     if len(out) > MAX_ENTRIES:
         raise PackError(f"{len(out)} images, at most {MAX_ENTRIES}")
-    # kcore SysTable::parse: the n-th core app runs as process n, linked for app place n (at most CORE_PLACES of them)
+    # kcore SysTable::parse: the n-th core app is linked for app place CORE_PLACE_LIST[n] and runs as the process of that
+    # index (at most CORE_PLACES of them)
     cores = [im for im in out if im["role"] == 0]
     if len(cores) > CORE_PLACES:
         raise PackError(f"{len(cores)} core apps, at most {CORE_PLACES}")
     for n, im in enumerate(cores):
-        if im["place"] != n:
-            raise PackError(f"{im['m']['name']}: core app {n} must be linked for app place {n}, not {im['place']}")
+        if im["place"] != CORE_PLACE_LIST[n]:
+            raise PackError(f"{im['m']['name']}: core app {n} must be linked for app place {CORE_PLACE_LIST[n]}, "
+                            f"not {im['place']}")
     return out
 
 
@@ -204,7 +209,7 @@ def load_one(e: dict, elf: bytes) -> dict:
         raise PackError(f"{m['name']}: a service role needs an id below 32, a core app none")
     window = {"app": 0, "system": 1}[e["window"]]
     if (e["window"] == "app") != (role == 0):
-        raise PackError(f"{m['name']}: a core app runs in the app window's places 0-{CORE_PLACES - 1}, a service in the "
+        raise PackError(f"{m['name']}: a core app runs in the app window's places {CORE_PLACE_LIST}, a service in the "
                         "system window (#814)")
     check_elf_window(elf, e["window"], e["place"])
     return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
@@ -316,8 +321,8 @@ def main(argv: list) -> int:
             print(CORE_PLACES)
             return 0
         if argv[1:2] == ["coreplace"] and len(argv) == 3:
-            if not 0 <= int(argv[2]) < CORE_PLACES:
-                raise PackError(f"core app place {argv[2]} (there are {CORE_PLACES})")
+            if int(argv[2]) not in CORE_PLACE_LIST:
+                raise PackError(f"core app place {argv[2]} (they are {CORE_PLACE_LIST})")
             t_off, t_len, d_off, d_len = core_place(int(argv[2]))
             print(f"{CACHED_BASE + t_off:#x} {CACHED_BASE + d_off:#x} {t_len:#x} {d_len:#x}")
             return 0

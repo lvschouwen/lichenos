@@ -502,3 +502,27 @@ fn launch_only_core_apps_are_not_supervised_and_not_in_the_health_window() {
     let l = crate::launch::Launcher::new(&t);
     assert!(!l.owns(0) && l.owns(1) && l.owns(2) && !l.owns(3));
 }
+
+/// #864: Apps is the fifth core app and runs as process 15 at app place 15: its ordinal 4 is gfx's process index. The
+/// launcher knows it by that index, starts it there, and the supervisor never does.
+#[test]
+fn the_apps_core_app_is_launched_at_its_own_place_not_its_ordinal() {
+    let b = table(&[
+        entry("gfx", 1, 4, 1, 1, 1),
+        entry("Home", 0, 0, 0, 0, 0),
+        entry("Settings", 0, 0, 0, 1, 0),
+        entry("Status", 0, 0, 0, 2, 0),
+        entry("Updater", 0, 0, 0, 3, 0),
+        entry("Apps", 0, 0, 0, 15, 0),
+    ]);
+    let t = SysTable::parse(&b).unwrap();
+    let mut s = Supervisor::new(&t);
+    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 1, service: 4 }));
+    assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 0, service: core_key(0) }));
+    assert_eq!(s.next(0), None);
+    let l = crate::launch::Launcher::new(&t);
+    assert!(l.owns(15) && l.owns(3) && !l.owns(4), "process 4 is the gfx service, not a launched app");
+    assert_eq!(l.table_name(15), Some("Apps"));
+    assert_eq!(l.table_name(4), None);
+    assert_eq!(l.table_name(3), Some("Updater"));
+}
