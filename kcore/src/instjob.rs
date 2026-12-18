@@ -108,6 +108,11 @@ pub struct InstallJob {
     reason: &'static str,
     ask: Option<Ask>,
     judged: [u8; 32],
+    /// The length of the bytes judged: a confirm that finds another length says the hold is gone (`staging_lost`), not
+    /// that bytes changed under it (`staging_changed`), so a bench log tells the two apart.
+    judged_len: usize,
+    /// The kernel has told the question once (`announce_ask`): a pass that finds it still open says nothing more.
+    announced: bool,
     /// The asking process has read the question (`status_for`): a key before that answers nothing, so no press can
     /// trust a publisher whose question was never put in front of the owner.
     shown: bool,
@@ -138,6 +143,8 @@ impl InstallJob {
             reason: "",
             ask: None,
             judged: [0; 32],
+            judged_len: 0,
+            announced: false,
             shown: false,
             shown_ms: 0,
             orphan: false,
@@ -152,6 +159,11 @@ impl InstallJob {
     /// Why the job failed (empty otherwise).
     pub fn reason(&self) -> &'static str {
         self.reason
+    }
+    /// True once per question, the first time the kernel asks (it logs the ask and, on a console install, reads the
+    /// question). Every later serve pass and key edge that finds the question open gets false (#911).
+    pub fn announce_ask(&mut self) -> bool {
+        self.phase == Phase::Asking && !core::mem::replace(&mut self.announced, true)
     }
     pub fn ask(&self) -> Option<&Ask> {
         self.ask.as_ref().filter(|_| self.phase == Phase::Asking)
@@ -238,6 +250,7 @@ impl InstallJob {
         self.id[..id.len()].copy_from_slice(id.as_bytes());
         (self.id_len, self.phase, self.reason, self.ask) = (id.len() as u8, Phase::Reading, "", None);
         self.orphan = false;
+        self.announced = false;
         Ok(())
     }
 
@@ -287,6 +300,7 @@ impl InstallJob {
             Judge::Asked => {
                 (self.phase, self.ask, self.judged, self.shown) =
                     (Phase::Asking, Some(ask), sha256_parts(&[pkg]), false);
+                (self.judged_len, self.announced) = (pkg.len(), false);
                 Step::Wait
             }
             Judge::IdConflict => self.fail("publisher_conflict"),
@@ -337,9 +351,10 @@ impl InstallJob {
             Some(Outcome::StoreFull) => self.fail("publishers_full"),
             Some(Outcome::Confirmed(key, injected)) => {
                 // the owner confirmed what they were shown: not this, or not savable, takes the key back out
-                if sha256_parts(&[staged]) != self.judged {
+                let now = sha256_parts(&[staged]);
+                if now != self.judged {
                     self.restore(before);
-                    return self.fail("staging_changed");
+                    return self.fail(self.mismatch(staged, &now));
                 }
                 if !save(&before, self.gate.store(), injected.then_some(key)) {
                     self.restore(before);
@@ -348,6 +363,18 @@ impl InstallJob {
                 self.phase = Phase::Writing;
                 Step::Write
             }
+        }
+    }
+
+    /// Why a confirm's bytes are not the judged ones, for the log: the hold is gone (another length), the same read twice
+    /// gives two hashes (the memory is not stable), or the bytes differ and stay so.
+    fn mismatch(&self, staged: &[u8], first: &[u8; 32]) -> &'static str {
+        if staged.len() != self.judged_len {
+            "staging_lost"
+        } else if sha256_parts(&[staged]) != *first {
+            "staging_unstable"
+        } else {
+            "staging_changed"
         }
     }
 

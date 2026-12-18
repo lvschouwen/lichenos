@@ -311,3 +311,131 @@ fn an_injected_confirmation_is_never_for_the_persistent_store() {
     j.input(600, (Origin::Other, Key::Enter, true), true, &p, |_, _, _| true);
     assert_eq!(j.input(620, (Origin::Other, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
 }
+
+/// What `Run` and the serve pass do around the job, over a real `Ingress` and a staging block: the package is read
+/// whole as a record, held while the question is open, and the confirm checks the held bytes (#911).
+struct Glue {
+    q: crate::ingress::Ingress,
+    staging: Vec<u8>,
+    job: InstallJob,
+    prep: Prepared,
+    announced: usize,
+}
+
+impl Glue {
+    /// The package arrives held, as `fs` brings a file read for the kernel, and is judged.
+    fn asking(pkg: &[u8]) -> Glue {
+        let mut g = Glue {
+            q: crate::ingress::Ingress::new(),
+            staging: std::vec![0; 64 * 1024],
+            job: InstallJob::new(),
+            prep: Prepared::empty(),
+            announced: 0,
+        };
+        g.job.begin("hello").unwrap();
+        g.q.request_record("/apps/hello/app.pkg").unwrap();
+        assert_eq!(g.q.take().0, lichen_abi::svc::blk::Job::Load);
+        let mut at = 0;
+        for chunk in pkg.chunks(512) {
+            g.q.write(&mut g.staging, at, chunk).unwrap();
+            at += chunk.len() as u32;
+        }
+        g.q.done(true).unwrap();
+        let n = g.q.held_record().unwrap() as usize;
+        let step = g.job.arrived_with(Some(&g.staging[..n]), None, 2, 0, &mut g.prep);
+        g.after(step);
+        g
+    }
+    /// The kernel's `after`: a question is told once.
+    fn after(&mut self, step: Step) {
+        if step == Step::Wait && self.job.announce_ask() {
+            self.announced += 1;
+        }
+    }
+    fn staged(&self) -> &[u8] {
+        &self.staging[..self.q.held_record().unwrap_or(0) as usize]
+    }
+    /// The serve pass's tick and the asker's status reads, `n` times over `ms`.
+    fn wait(&mut self, n: u64, ms: u64) {
+        for i in 0..n {
+            let now = i * ms / n;
+            self.job.status_for(true, now, &mut [0; 160]);
+            let staged = self.staged().to_vec();
+            let step = self.job.tick(now, &staged);
+            self.after(step);
+        }
+    }
+    fn press(&mut self, origin: Origin, at: u64) -> (Step, Option<Option<PublisherKey>>) {
+        let mut told = None;
+        let (staged, job) = (self.staging[..self.q.held_record().unwrap_or(0) as usize].to_vec(), &mut self.job);
+        job.input(at, (origin, Key::Enter, true), true, &staged, |_, _, _| true);
+        let step = job.input(at + 20, (origin, Key::Enter, false), true, &staged, |_, _, k| {
+            told = Some(k);
+            true
+        });
+        self.after(step);
+        (step, told)
+    }
+    /// The three writes after the confirm, as `start_write` and `step_done` run them: the records and the ELF.
+    fn writes(&mut self) -> Vec<(Part, Vec<u8>)> {
+        use crate::appinstall::{Flow, Next};
+        let (first, second) =
+            (&self.prep.first[..usize::from(self.prep.na)], &self.prep.second[..usize::from(self.prep.nb)]);
+        let (mut flow, put) = Flow::begin(&self.prep.span, first, second, &mut self.staging).unwrap();
+        let mut out = std::vec![(put.part, self.staging[..put.len as usize].to_vec())];
+        while let Next::Put(put) = flow.next(true, &mut self.staging) {
+            out.push((put.part, self.staging[..put.len as usize].to_vec()));
+        }
+        out
+    }
+}
+
+use lichen_abi::apprec::Part;
+
+/// #911: ask, many serve passes and status reads, then a confirm after the dwell ends in the written package, for the
+/// matrix (saved) and an injected press (this boot only); the question is told once.
+#[test]
+fn a_question_read_many_times_is_told_once_and_a_confirm_after_the_dwell_installs() {
+    for (origin, told) in [(Origin::Matrix, None), (Origin::Injected, Some(PublisherKey(*pair(21).pk)))] {
+        let p = pkg(&pair(21), "hello", 2);
+        let mut g = Glue::asking(&p);
+        g.wait(55, 3_400);
+        assert_eq!(g.announced, 1, "one ask line per question, not one per pass");
+        assert_eq!(g.job.phase(), Phase::Asking);
+        let (step, saver) = g.press(origin, 3_400);
+        assert_eq!((step, saver), (Step::Write, Some(told)), "{origin:?}");
+        assert_eq!(g.job.store().count(), 1);
+        let writes = g.writes();
+        let parts: Vec<Part> = writes.iter().map(|w| w.0).collect();
+        assert_eq!(parts, [Part::Rec, Part::Elf, Part::Rec]);
+        assert_eq!(writes[1].1, HELLO, "the ELF bytes are the package's");
+        let first = AppRecord::decode(&writes[0].1).unwrap();
+        let last = AppRecord::decode(&writes[2].1).unwrap();
+        assert_eq!(first.phase, lichen_abi::apprec::Phase::Installing);
+        assert_eq!(last.phase, lichen_abi::apprec::Phase::Installed);
+    }
+}
+
+/// #911: the binding stays: bytes that really change while the question is open (or a hold that is gone) still refuse
+/// the install, with a reason that tells the two apart, and trust nobody.
+#[test]
+fn a_confirm_over_changed_or_lost_bytes_is_refused_and_says_which() {
+    let p = pkg(&pair(22), "hello", 2);
+    let mut g = Glue::asking(&p);
+    g.wait(10, 1_000);
+    let last = g.job_len() - 1;
+    g.staging[last] ^= 1;
+    assert_eq!(g.press(Origin::Matrix, 2_000).0, Step::Ended);
+    assert_eq!((g.job.reason(), g.job.store().count()), ("staging_changed", 0));
+    let mut g = Glue::asking(&p);
+    g.wait(10, 1_000);
+    g.q.release();
+    assert_eq!(g.press(Origin::Matrix, 2_000).0, Step::Ended);
+    assert_eq!((g.job.reason(), g.job.store().count()), ("staging_lost", 0));
+}
+
+impl Glue {
+    fn job_len(&self) -> usize {
+        self.q.held_record().unwrap() as usize
+    }
+}
