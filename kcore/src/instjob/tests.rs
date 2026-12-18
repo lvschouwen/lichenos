@@ -1,7 +1,7 @@
 extern crate std;
 use super::*;
 use crate::apppkg::{publisher_id, PkgManifest, TrustStore, MANIFEST_MAX};
-use crate::pubtrust::CONFIRM_MS;
+use crate::pubtrust::{Origin, CONFIRM_MS};
 use crate::sigdomain::{self, Domain, PublisherKey, MSG_MAX};
 use ed25519_compact::{KeyPair, Seed};
 use sha2::{Digest, Sha256};
@@ -45,8 +45,8 @@ fn asking(kp: &KeyPair) -> (InstallJob, Vec<u8>) {
 }
 
 fn press(j: &mut InstallJob, t: u64, staged: &[u8]) -> Step {
-    j.input(t, (Key::Enter, true), true, staged, |_| true);
-    j.input(t + 20, (Key::Enter, false), true, staged, |_| true)
+    j.input(t, (Origin::Matrix, Key::Enter, true), true, staged, |_| true);
+    j.input(t + 20, (Origin::Matrix, Key::Enter, false), true, staged, |_| true)
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn confirm_writes_and_the_store_then_trusts() {
 #[test]
 fn refusing_and_silence_install_nothing() {
     let (mut j, p) = asking(&pair(3));
-    assert_eq!(j.input(5, (Key::Other, true), true, &p, |_| true), Step::Ended);
+    assert_eq!(j.input(5, (Origin::Matrix, Key::Other, true), true, &p, |_| true), Step::Ended);
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "not_confirmed"));
     assert_eq!(j.store().count(), 0);
     let (mut j, p) = asking(&pair(3));
@@ -116,6 +116,18 @@ fn refusals_that_need_no_trust_come_before_the_question() {
 }
 
 #[test]
+fn injected_input_cannot_answer_and_a_cancelled_job_drops_its_question() {
+    let (mut j, p) = asking(&pair(3));
+    j.input(1, (Origin::Other, Key::Enter, true), true, &p, |_| true);
+    assert_eq!(j.input(2, (Origin::Other, Key::Enter, false), true, &p, |_| true), Step::Wait);
+    assert_eq!(j.store().count(), 0);
+    j.cancel("pkg_read");
+    assert_eq!((j.phase(), j.reason()), (Phase::Failed, "pkg_read"));
+    j.begin("hello").unwrap();
+    assert_eq!(j.arrived(Some(&p), None, 2, 5), Step::Wait, "a new question can be posted");
+}
+
+#[test]
 fn a_busy_job_and_bad_names_are_refused() {
     let (mut j, _) = asking(&pair(3));
     assert_eq!(j.begin("hello"), Err("busy"));
@@ -141,8 +153,8 @@ fn revoked_publishers_ask_again_and_installed_state_is_untouched() {
 #[test]
 fn a_failed_save_of_the_confirmed_store_installs_nothing_and_trusts_nobody() {
     let (mut j, p) = asking(&pair(3));
-    j.input(100, (Key::Enter, true), true, &p, |_| true);
-    assert_eq!(j.input(120, (Key::Enter, false), true, &p, |_| false), Step::Ended);
+    j.input(100, (Origin::Matrix, Key::Enter, true), true, &p, |_| true);
+    assert_eq!(j.input(120, (Origin::Matrix, Key::Enter, false), true, &p, |_| false), Step::Ended);
     assert_eq!((j.phase(), j.reason()), (Phase::Failed, "save_failed"));
     assert_eq!(j.store().count(), 0);
 }

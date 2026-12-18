@@ -117,7 +117,7 @@ impl<'a> Host for TestHost<'a> {
         self.up_paths = vec![i.manifest.into(), i.image.into(), i.c6.into()];
         Ok(())
     }
-    fn pkg_install(&mut self, id: &str) -> Result<(), isize> {
+    fn pkg_install(&mut self, _pid: u32, id: &str) -> Result<(), isize> {
         self.job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })
     }
     fn pkg_status<'v>(&self, val: &'v mut [u8; VALUE_MAX]) -> Option<lichen_abi::svc::pkginstall::PkgStatus<'v>> {
