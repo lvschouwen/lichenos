@@ -10,7 +10,6 @@
 //!
 //! A path is absolute, `[a-z0-9._-]` components: what an app id, the layout's directories and a test file need.
 use crate::jobpath::path_ok;
-use lichen_abi::svc::blk::JOB_PATH_MAX;
 use lichen_abi::svc::fs::Volume;
 
 /// The most bytes one `fs data` line carries (its 88 base64 characters keep the line inside the console's 96).
@@ -173,6 +172,7 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
 mod tests {
     extern crate std;
     use super::*;
+    use lichen_abi::svc::blk::JOB_PATH_MAX;
     use std::string::String;
 
     #[test]

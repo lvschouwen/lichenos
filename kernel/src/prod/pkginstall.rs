@@ -17,7 +17,6 @@ use lichen_abi::apprec::{self, AppRecord, Part, MAX_LEN};
 use lichen_abi::{err, Errno};
 use lichen_kcore::appinstall::{self, Flow, Next, Put};
 use lichen_kcore::apppkg::TrustStore;
-use lichen_kcore::fscmd;
 use lichen_kcore::input::{KeyEvent, Origin as Src};
 use lichen_kcore::instjob::{InstallJob, Phase, Prepared, Step};
 use lichen_kcore::pubtrust::{Key, Origin};
