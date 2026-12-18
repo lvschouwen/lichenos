@@ -867,7 +867,7 @@ mod clients {
         for n in ["Hand", "a b", "", "ok-1.x_y", &"x".repeat(33), &"x".repeat(32)] {
             assert_eq!(lichen_home::platform::launchable_name(n), lichen_kcore::procman::sd_name_ok(n), "{n:?}");
         }
-        assert!(lichen_abi::svc::blk::APP_MAX >= lichen_abi::svc::proc::NAME_MAX);
+        const { assert!(lichen_abi::svc::blk::APP_MAX >= lichen_abi::svc::proc::NAME_MAX) };
     }
 }
 
