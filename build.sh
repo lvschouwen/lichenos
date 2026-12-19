@@ -48,6 +48,7 @@
 #                                (only the gate's tools/tests/wifi-gate-dummy builds in place). The kernel's build.rs
 #                                refuses the file for any other image and this image without it
 #   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-net
+#   (add LICHEN_NET_V6_ONLY=1 for an IPv6-only image: the net service takes no DHCPv4 and holds no v4 address; this image only)
 #                                (#909) the same credentials built into the sys-dev-prod bundle with the dev console: fs, pkg,
 #                                key, setting, power, time, c6up and wifi words (no p4up words, no `wifi join` argument: the
 #                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
@@ -58,6 +59,9 @@
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
+# #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
+[ -z "${LICHEN_NET_V6_ONLY:-}" ] || [ "${2:-}" = sys-dev-net ] ||
+  { echo "LICHEN_NET_V6_ONLY is only for the sys-dev-net image" >&2; exit 2; }
 # #887: one heavy build at a time on the host, after a disk and memory preflight; a build under check.sh passes
 . tools/heavy-lock.sh
 heavy_guard "build.sh $*"

@@ -262,7 +262,9 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         aux.write(Aux::new());
         let arena = core::slice::from_raw_parts_mut(arena_at as *mut u8, class.arena_bytes());
         let mut cfg = Config::new(mac, seed);
-        cfg.ipv4 = V4Mode::Dhcp;
+        // dev only (#770): `LICHEN_NET_V6_ONLY=1 ./build.sh esp32p4 sys-dev-net` leaves IPv4 off (no DHCPv4, no address), so a
+        // bench can prove an IPv6-only network (DNS from RDNSS); build.sh refuses the variable for any other profile
+        cfg.ipv4 = if option_env!("LICHEN_NET_V6_ONLY") == Some("1") { V4Mode::Off } else { V4Mode::Dhcp };
         let stack = match NetStack::new(link, cfg, class, arena, &mut *aux, &mut (&mut *slots)[..]) {
             Ok(s) => s,
             Err(_) => {
