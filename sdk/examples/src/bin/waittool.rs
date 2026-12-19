@@ -35,6 +35,8 @@ manifest!(SPEC);
 
 const TARGET: &str = "/sd/data/target";
 const RUN_US: u64 = 10_000_000;
+/// After the run an echo still on its way gets this long (the last datagram is sent at the very end of the run).
+const GRACE_US: u64 = 2_000_000;
 const PACE_US: u32 = 20_000;
 
 fn target(buf: &mut [u8; 160]) -> Result<(&str, u16)> {
@@ -70,14 +72,19 @@ fn run() -> Result<bool> {
 
     let (mut wakes, mut a, mut b, mut paces, mut sent, mut echoed, mut idle) =
         (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
-    while clock.now()?.as_micros() < start + RUN_US {
+    loop {
+        let now = clock.now()?.as_micros();
+        let over = now >= start + RUN_US;
+        if now >= start + RUN_US + GRACE_US || (over && echoed >= sent) {
+            break;
+        }
         // a deadline of a second: a bit is always expected well before it
         let bits = hub.wait(1_000_000)?;
         wakes += 1;
         if bits == 0 {
             idle += 1;
         }
-        if fired(bits, bit_a) {
+        if fired(bits, bit_a) && !over {
             a += 1;
             net.send_to(sock, server, port, b"lichen waittool")?;
             sent += 1;
@@ -110,7 +117,7 @@ fn run() -> Result<bool> {
     let _ = net.release(sock);
     println!("waittool: wakes={wakes} a={a} b={b} pace={paces} sent={sent} echoed={echoed} idle_wakes={idle}");
     // 500 pace wakes in 10 s at 20 ms, plus the two timers; the bound has 10% on top
-    let bound = 10_000_000 / PACE_US + 20 + 10_000_000 / PACE_US / 10;
+    let bound = (RUN_US + GRACE_US) as u32 / PACE_US + 20 + RUN_US as u32 / PACE_US / 10;
     Ok((8..=12).contains(&a) && (4..=6).contains(&b) && sent == echoed && idle == 0 && wakes <= bound)
 }
 
