@@ -426,23 +426,41 @@ pub fn load_installed<'a>(f: &'a [u8], id: &[u8], out: &mut [u8]) -> Result<(usi
         let Some(buf) = out.get_mut(..slot.len) else {
             // the file did not fit the groups the buffer holds and a larger one exists: say it is too big, not why a
             // smaller size refused it
-            first = Some(AppError::Image(LoadError::TooBig));
+            // a larger group exists than the buffer holds: "too big" unless something more telling was found
+            if first.as_ref().is_none_or(|f| rank(f) > 0) {
+                first = Some(AppError::Image(LoadError::TooBig));
+            }
             break;
         };
         match load(f, &slot, Origin::Sd, buf) {
             // an image older than the place-len word (ABI 1) fits a larger group but launches as one place
             // (`life::group_for`): admitted only at the size its header names
             Ok(app) if !header_names_group(&buf[..app.image_len], k) => {
-                first.get_or_insert(AppError::Image(LoadError::PlaceLen));
+                note(&mut first, AppError::Image(LoadError::PlaceLen))
             }
             Ok(app) if app.manifest.name.as_bytes() == id => return Ok((place, app)),
             Ok(_) => return Err(CardError::Name),
-            Err(e) => {
-                first.get_or_insert(e);
-            }
+            Err(e) => note(&mut first, e),
         }
     }
     Err(CardError::App(first.unwrap_or(AppError::Elf(ElfError::Dest))))
+}
+
+/// How telling a refusal is across the group sizes tried: 0 says what is wrong with the file, 1 that its header names
+/// another group, 2 only that it does not fit this size (the window, the destination, the size).
+fn rank(e: &AppError) -> u8 {
+    match e {
+        AppError::Image(LoadError::PlaceLen) => 1,
+        AppError::Elf(ElfError::Window | ElfError::Dest) | AppError::Image(LoadError::TooBig) => 2,
+        _ => 0,
+    }
+}
+
+/// Keep the most telling refusal over the sizes tried; the first among equals.
+fn note(first: &mut Option<AppError>, e: AppError) {
+    if first.as_ref().is_none_or(|f| rank(&e) < rank(f)) {
+        *first = Some(e);
+    }
 }
 
 /// Whether the flat image's header asks for the group of `2^k` places (an ABI 1 header names one place: `k` = 0).

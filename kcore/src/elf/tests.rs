@@ -110,15 +110,8 @@ fn manifest(abi: u32, caps: u32) -> Vec<u8> {
     b[..n].to_vec()
 }
 
-fn header_words(s: &Slot, image_len: usize, heap: usize) -> Vec<u8> {
-    let w = [
-        IMAGE_MAGIC,
-        ABI_VERSION,
-        (s.text + HEADER_LEN) as u32,
-        heap as u32,
-        (s.text + image_len) as u32,
-        s.len as u32,
-    ];
+fn header_words(s: &Slot, image_len: usize, heap: usize, abi: u32) -> Vec<u8> {
+    let w = [IMAGE_MAGIC, abi, (s.text + HEADER_LEN) as u32, heap as u32, (s.text + image_len) as u32, s.len as u32];
     let mut v: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
     v.resize(HEADER_LEN, 0);
     v
@@ -126,9 +119,15 @@ fn header_words(s: &Slot, image_len: usize, heap: usize) -> Vec<u8> {
 
 /// What the SDK makes: header (R), code (RX), rodata (R), .data (RW, loaded after rodata), .bss (RW, no bytes).
 fn good(s: &Slot) -> File {
+    good_sized(s, 64, ABI_VERSION)
+}
+
+/// `good` with `code_len` bytes of code, as an image of ABI `abi` (1: no place-len word in its header).
+fn good_sized(s: &Slot, code_len: usize, abi: u32) -> File {
     let (t, d) = (s.text as u32, s.data as u32);
     let h = HEADER_LEN as u32;
-    let code: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7) | 1).collect();
+    let cl = code_len as u32;
+    let code: Vec<u8> = (0..code_len).map(|i| (i as u8).wrapping_mul(7) | 1).collect();
     let ro = std::vec![0x52u8; 32];
     let data = std::vec![0xDAu8; 16];
     let image_len = HEADER_LEN + code.len() + ro.len() + data.len();
@@ -139,14 +138,14 @@ fn good(s: &Slot) -> File {
         flags: EF_RISCV_RVC,
         entry: t + h,
         phs: std::vec![
-            ph(PT_LOAD, PF_R, t, t, header_words(s, image_len, s.data + 0x200), h),
-            ph(PT_LOAD, PF_R | PF_X, t + h, t + h, code, 64),
-            ph(PT_LOAD, PF_R, t + h + 64, t + h + 64, ro, 32),
-            ph(PT_LOAD, PF_R | PF_W, d, t + h + 96, data, 16),
+            ph(PT_LOAD, PF_R, t, t, header_words(s, image_len, s.data + 0x200, abi), h),
+            ph(PT_LOAD, PF_R | PF_X, t + h, t + h, code, cl),
+            ph(PT_LOAD, PF_R, t + h + cl, t + h + cl, ro, 32),
+            ph(PT_LOAD, PF_R | PF_W, d, t + h + cl + 32, data, 16),
             ph(PT_LOAD, PF_R | PF_W, d + 16, d + 16, Vec::new(), 256),
             ph(PT_GNU_STACK, PF_R | PF_W, 0, 0, Vec::new(), 0),
         ],
-        manifest: Some((MANIFEST_SECTION, manifest(ABI_VERSION, cap::SPAWN | cap::POWER), 0)),
+        manifest: Some((MANIFEST_SECTION, manifest(abi, cap::SPAWN | cap::POWER), 0)),
     }
 }
 
@@ -518,9 +517,9 @@ fn every_system_place_enforces_its_own_text_and_data_lengths() {
         // a heap start within STACK_RESERVE of the data region's top is refused by `validate`, the last good one is not
         let d = s.data;
         let mut h = good(&s);
-        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE);
+        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE, ABI_VERSION);
         assert!(load(&h.bytes(), &s, Origin::System, &mut out).is_ok(), "{i}: heap start at the reserve");
-        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE + 1);
+        h.phs[0].bytes = header_words(&s, HEADER_LEN + 112, d + dl - STACK_RESERVE + 1, ABI_VERSION);
         assert!(load(&h.bytes(), &s, Origin::System, &mut out).is_err(), "{i}: heap start inside the reserve");
         let [(_, t, tl2), (_, dd, dl2)] = system_blocks(i).unwrap();
         assert_eq!((t, tl2, dd, dl2), (row.text.0, tl, row.data.0, dl), "{i}");
@@ -626,4 +625,33 @@ fn a_group_linked_at_an_unaligned_place_or_below_place_8_is_refused_for_its_own_
         load_installed(&f, b"x", &mut half).map(|_| ()),
         Err(CardError::App(AppError::Image(LoadError::TooBig)))
     );
+}
+
+#[test]
+fn an_abi_1_elf_over_one_place_is_refused_not_admitted_at_a_group_it_would_never_launch_in() {
+    let mut out = std::vec![0u8; 512 * 1024];
+    let k1 = crate::life::link_group(8, 1).unwrap();
+    // 100 KiB of code, linked for two places, with the ABI 1 header (no place-len word): it fits k=1 but launches as one
+    let f = good_sized(&k1, 100 * 1024, 1).bytes();
+    let name = load(&f, &k1, Origin::Sd, &mut std::vec![0u8; k1.len]).unwrap().manifest.name.as_bytes().to_vec();
+    assert_eq!(
+        load_installed(&f, &name, &mut out).map(|_| ()),
+        Err(CardError::App(AppError::Image(LoadError::PlaceLen)))
+    );
+    // the same image small enough for one place is a plain single-place install
+    let k0 = crate::life::link_group(8, 0).unwrap();
+    let f = good_sized(&k0, 1024, 1).bytes();
+    assert_eq!(load_installed(&f, &name, &mut out).map(|(p, _)| p), Ok(8));
+}
+
+#[test]
+fn a_file_that_is_bad_is_reported_for_what_is_wrong_not_as_too_big() {
+    let s = slot8();
+    let mut file = good(&s);
+    file.manifest = None;
+    let f = file.bytes();
+    // the buffer holds groups up to 256 KiB, as the kernel's does, so the 512 KiB size is never tried
+    let mut out = std::vec![0u8; 256 * 1024];
+    let e = load_installed(&f, b"x", &mut out).map(|_| ()).unwrap_err();
+    assert_ne!(e, CardError::App(AppError::Image(LoadError::TooBig)), "{e:?}");
 }
