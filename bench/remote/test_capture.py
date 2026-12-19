@@ -1168,6 +1168,26 @@ class P4UpTests(unittest.TestCase):
         self.assertIn("--- reply p4up upload 100 err", out)
         self.assertEqual(dev.written, b"p4up usb\r\n", "no data line after the refusal")
 
+    def test_the_wifi_words_are_argument_free_and_their_replies_end_at_ok_or_err(self):
+        for ok in ("wifi scan", "wifi list", "wifi status", "wifi join", "wifi leave"):
+            self.assertTrue(capture.word_ok(ok), ok)
+            self.assertIn("wifi", capture.NO_RETRY)
+        for bad in ("wifi", "wifi scan extra", "wifi join lab secret", "wifi net", "wifi  scan", "wifi SCAN"):
+            self.assertFalse(capture.word_ok(bad), bad)
+        r = capture.Reply("wifi status")
+        self.assertIsNone(r.feed("wifi status state=2 rssi=-50 kind=none halted=false"))
+        self.assertEqual(r.feed("ok"), "ok")
+        # a list: several records before the terminator, log noise between them is ignored
+        r = capture.Reply("wifi list")
+        for line in ("wifi list n=2", "c6 net: tx=1 rx=2", "wifi ap i=0 ssid=a bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
+                     "wifi ap i=1 ssid=b bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open"):
+            self.assertIsNone(r.feed(line), line)
+        self.assertEqual(r.feed("ok"), "ok")
+        self.assertEqual(len(r.lines), 4)
+        # a refused scan ends at once, as an err; an ok with no record before it is not a reply
+        self.assertEqual(capture.Reply("wifi scan").feed("err reason=busy"), "err")
+        self.assertIsNone(capture.Reply("wifi scan").feed("ok"))
+
     def test_the_pkg_words_have_their_own_grammar(self):
         key = "ab" * 32
         for ok in ("pkg list", "pkg clear", f"pkg add {key}", "pkg remove " + "0f" * 8):

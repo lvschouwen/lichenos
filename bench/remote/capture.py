@@ -93,6 +93,9 @@ C6UP_WANT = re.compile(r"c6up want off=([0-9]{1,8}) len=([0-9]{1,7})")
 # the first is sent as `p4up usb` and the windows the badge asks for (`p4up want`), the second as `p4up c6 usb <len>`.
 P4UP_WORD = re.compile(r"p4up (put (?:[0-9a-f]{2}){1,40}|verify|clear|abort|status|sd [^ ]+|c6 sd [^ ]+"
                        r"|upload [1-9][0-9]{0,6}|c6 upload [1-9][0-9]{0,6})")
+# The sys-dev-net Wi-Fi words (#871, scenario.rs send_allowed: keep both equal): argument-free, `join` uses the image's own
+# network. A reply is `wifi <tag> ...` records (a scan list has several) closed by `ok`, or `err reason=<x>`.
+WIFI_WORD = re.compile(r"wifi (scan|list|status|join|leave)")
 # The app publisher words (#640, remote.rs pkg_word_ok: keep both equal)
 PKG_WORD = re.compile(r"pkg (list|clear|add [0-9a-f]{64}|remove [0-9a-f]{16})")
 P4UP_WANT = re.compile(r"p4up want off=([0-9]{1,8}) len=([0-9]{1,7})")
@@ -116,6 +119,8 @@ def word_ok(w):
         return SETTING_WORD.fullmatch(w) is not None
     if first == "time" and "=" in w:
         return TIME_CAPS_WORD.fullmatch(w) is not None
+    if first == "wifi":
+        return WIFI_WORD.fullmatch(w) is not None
     if first == "pkg":
         return PKG_WORD.fullmatch(w) is not None
     if first == "p4up":
@@ -252,7 +257,7 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "wifi"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
@@ -326,6 +331,7 @@ class Reply:
         self.schema = SCHEMA.get(word.split(" ", 1)[0], {})
         self.head = next(iter(self.schema), None)
         self.c6 = is_c6(word)
+        self.wifi = word.startswith("wifi ")
         self.lines = []
         parts = word.split(" ")
         if parts[0] == "fs":
@@ -348,6 +354,8 @@ class Reply:
         """The terminator status ('ok' or 'err') when `line` ends the reply, else None."""
         if self.c6:
             return self.feed_c6(line)
+        if self.wifi:
+            return self.feed_wifi(line)
         if self.line_prefixes:
             if line.startswith(self.line_prefixes):
                 self.lines.append(line)
@@ -357,6 +365,19 @@ class Reply:
             is_head = line.split(" ", 1)[0] == self.head
             if is_head != bool(self.lines):  # the head first, and only once
                 self.lines.append(line)
+        elif line == "ok" and self.lines:
+            self.lines.append(line)
+            return "ok"
+        elif not self.lines and ERR.fullmatch(line):
+            self.lines.append(line)
+            return "err"
+        return None
+
+    def feed_wifi(self, line):
+        """A wifi reply (#871): `wifi ...` record lines (a scan list has several), then `ok`; or `err reason=<x>` at once.
+        Any other line (log output, another word's reply) is ignored."""
+        if line.startswith("wifi "):
+            self.lines.append(line)
         elif line == "ok" and self.lines:
             self.lines.append(line)
             return "ok"
