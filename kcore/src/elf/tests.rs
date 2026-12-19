@@ -555,11 +555,10 @@ fn an_installed_image_is_admitted_only_as_its_own_id_at_an_sd_place() {
     }
     let system = good(&system_slot(0).unwrap()).bytes();
     assert_eq!(load_installed(&system, b"x", &mut out).map(|_| ()), Err(CardError::Place));
-    let group = good(&crate::life::link_group(8, 1).unwrap()).bytes();
-    assert_eq!(
-        load_installed(&group, b"x", &mut out).map(|_| ()),
-        Err(CardError::App(AppError::Image(LoadError::PlaceLen)))
-    );
+    // a group below place 8 or at an unaligned place has no slot, so it is refused whatever its header says
+    let unaligned = good(&crate::life::link_group(9, 0).unwrap()).bytes();
+    let mut wide = std::vec![0u8; 512 * 1024];
+    assert!(load_installed(&unaligned, b"x", &mut wide).is_err());
     assert_eq!(load_installed(b"not an elf", b"x", &mut out).map(|_| ()), Err(CardError::Place));
 }
 
@@ -571,4 +570,22 @@ fn an_installed_image_never_gets_more_than_the_sd_ceiling() {
     let name = load(&f, &s, Origin::Sd, &mut out).unwrap().manifest.name.as_bytes().to_vec();
     let (_, app) = load_installed(&f, &name, &mut out).unwrap();
     assert_eq!(app.grant.caps, cap::SPAWN, "POWER was asked for and is above the ceiling");
+}
+
+#[test]
+fn an_installed_image_linked_for_a_group_is_admitted_as_that_group() {
+    for (place, k) in [(8, 1), (8, 2), (8, 3), (12, 2)] {
+        let s = crate::life::link_group(place, k).unwrap();
+        let f = good(&s).bytes();
+        let name = load(&f, &s, Origin::Sd, &mut std::vec![0u8; s.len]).unwrap().manifest.name.as_bytes().to_vec();
+        let mut out = std::vec![0u8; 512 * 1024];
+        let (p, app) = load_installed(&f, &name, &mut out).unwrap_or_else(|e| panic!("{place}/{k}: {e:?}"));
+        assert_eq!(p, place);
+        assert_eq!(crate::image::header_place_len(&out[..app.image_len], 0), Some(s.len));
+        // another id than the manifest's is still refused
+        assert_eq!(load_installed(&f, b"other", &mut out).map(|_| ()), Err(CardError::Name));
+        // a buffer smaller than the group refuses it rather than overrunning
+        let mut small = std::vec![0u8; s.len - 1];
+        assert!(load_installed(&f, &name, &mut small).is_err());
+    }
 }

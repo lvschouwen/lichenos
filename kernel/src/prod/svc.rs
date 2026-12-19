@@ -28,11 +28,12 @@ use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::svcsup::{is_core_key, retry_of, Ended, LoadFail, Retry, Start, Supervisor, CORE_KEY};
 use lichen_kcore::sysimg::{self, SysImage, SysTable};
 
-/// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window, the biggest place: S0's 128 KiB, which
-/// the fs engine needs, #630). The fs-svc ELF is about 300 KB with its symbol table now that it holds both engines (the
-/// loaded image is about 107 KB, #840); 384 KiB of file and 128 KiB of image still make one 512 KiB block.
+/// The staging block: the ELF file (`FILE_MAX`) then the flat image (one text window: S0's 128 KiB, which
+/// the fs engine needs, #630, or a card app's group). The fs-svc ELF is about 300 KB with its symbol table now that it holds both engines (the
+/// loaded image is about 107 KB, #840). A card app may be a group of up to four places (256 KiB, #639), so the image part is
+/// 256 KiB: 384 KiB of file and 256 KiB of image make one 1 MiB block of PSRAM.
 const FILE_MAX: usize = 384 * 1024;
-const FLAT_MAX: usize = 128 * 1024;
+const FLAT_MAX: usize = 256 * 1024;
 const STAGE_LEN: usize = (FILE_MAX + FLAT_MAX).next_power_of_two();
 /// Retry a start that was "not yet" after this many ms.
 const DEFER_MS: u64 = 50;

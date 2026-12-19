@@ -174,7 +174,7 @@ fn start(l: &mut Link, file: &[u8]) {
     let secrets = card.grant.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
     super::appsecrets::launched(card.place, id, secrets.then_some(file));
     // the app-window path a launched core app takes, under this image's own grant (SD origin: SD places, SD heap band)
-    match reaper::start_coreapp(l, card.place, card.place, name, card.image, card.grant) {
+    match reaper::start_card(l, card.place, name, card.image, card.grant) {
         Ok(()) => {}
         Err(e) if later(&e) => super::plaunch::deferred(card.place, now()),
         Err(e) => {

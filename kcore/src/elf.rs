@@ -410,20 +410,29 @@ pub enum CardError {
 }
 
 /// Admits the image installed as `id` (#634): the one check a launch and an install both make. The ELF says which
-/// place it is linked for, which must be an SD place of one 64 KiB block each of text and data; it is loaded at SD
+/// place it is linked for, which must be an SD place, as one 64 KiB block each of text and data or, from place 8, an aligned group of 2^k of them as its header's place len says (#749); it is loaded at SD
 /// origin whatever it says of itself; and its manifest must name `id`, which is the identity the kernel then vouches for
 /// (#838). The flat image goes into `out`; returns the place and the app.
 // inline(always): the kernel's one caller is cold code, and out of line this would be in the loaded image
 #[inline(always)]
 pub fn load_installed<'a>(f: &'a [u8], id: &[u8], out: &mut [u8]) -> Result<(usize, App<'a>), CardError> {
     let place = text_base(f).ok().and_then(sd_place_of).ok_or(CardError::Place)?;
-    let slot = crate::life::link_slot(place).ok_or(CardError::Place)?;
-    let out = out.get_mut(..slot.len).ok_or(CardError::App(AppError::Elf(ElfError::Dest)))?;
-    let app = load(f, &slot, Origin::Sd, out).map_err(CardError::App)?;
-    if app.manifest.name.as_bytes() != id {
-        return Err(CardError::Name);
+    // The group is the one whose length the image's own header names (#749): `load` validates the header against the
+    // slot, so only the matching size can pass and trying them smallest first is unambiguous. The first refusal is
+    // the one reported (a file that is bad is bad at every size).
+    let mut first = None;
+    for k in 0..=crate::life::GROUP_MAX_LOG2 {
+        let Ok(slot) = crate::life::link_group(place, k) else { continue };
+        let Some(buf) = out.get_mut(..slot.len) else { break };
+        match load(f, &slot, Origin::Sd, buf) {
+            Ok(app) if app.manifest.name.as_bytes() == id => return Ok((place, app)),
+            Ok(_) => return Err(CardError::Name),
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
     }
-    Ok((place, app))
+    Err(CardError::App(first.unwrap_or(AppError::Elf(ElfError::Dest))))
 }
 
 #[cfg(test)]
