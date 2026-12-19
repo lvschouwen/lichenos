@@ -10,7 +10,9 @@
 //! with it, so an SD app's load waits at most `CONFIRM_MS`); the question's bytes are the bytes installed (`instjob`).
 //!
 //! Cold code (KCOLD, kernel/build.rs) except the key hook's few lines. Core 0 only.
-use super::jobs::{queue, staging, Why, STAGE_LEN};
+#[cfg(feature = "sys-dev")]
+use super::jobs::STAGE_LEN;
+use super::jobs::{queue, staging, Why};
 use crate::global::Global;
 use crate::kprintln;
 use lichen_abi::apprec::{self, AppRecord, Part, MAX_LEN};
