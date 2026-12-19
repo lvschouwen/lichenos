@@ -193,7 +193,9 @@ impl Egress {
         }
     }
 
+    /// A newly configured address: the forgotten ones of an overflow were the old network's, so the block ends with it.
     pub fn allow(&mut self, a: IpAddr) {
+        self.deny_overflow = false;
         for s in self.deny.iter_mut().filter(|s| **s == Some(a)) {
             *s = None;
         }
@@ -205,7 +207,13 @@ impl Egress {
     }
 
     fn denied(&self, frame: &[u8]) -> bool {
-        self.deny_overflow || crate::mss::source_of(frame).is_some_and(|a| self.deny.contains(&Some(a)))
+        let Some(src) = crate::mss::source_of(frame) else { return false }; // ARP and the like carry no IP source
+        let setup = match src {
+            // DHCP and DAD speak from the unspecified address, neighbour and router discovery from a link-local one
+            IpAddr::V4(a) => a.is_unspecified(),
+            IpAddr::V6(a) => a.is_unspecified() || a.segments().first().is_some_and(|s| s & 0xffc0 == 0xfe80),
+        };
+        (self.deny_overflow && !setup) || self.deny.contains(&Some(src))
     }
 }
 
@@ -292,5 +300,18 @@ mod egress_tests {
         assert!(e.denied(&frame_from([10, 0, 1, 1])), "fail closed until the list is cleared");
         e.allow_all();
         assert!(!e.denied(&frame_from([10, 0, 0, 99])));
+    }
+
+    #[test]
+    fn the_overflow_block_lets_setup_traffic_out_and_ends_with_a_new_address() {
+        let mut e = Egress::new();
+        for i in 0..=DENY_MAX as u8 {
+            e.deny(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)));
+        }
+        assert!(!e.denied(&frame_from([0, 0, 0, 0])), "DHCP discover goes out");
+        assert!(!e.denied(&[0u8; 14]), "a frame with no IP source (ARP) goes out");
+        assert!(e.denied(&frame_from([10, 0, 1, 1])));
+        e.allow(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)));
+        assert!(!e.denied(&frame_from([10, 0, 1, 1])), "a new lease ends the block");
     }
 }
