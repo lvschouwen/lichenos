@@ -554,7 +554,14 @@ fn snap_diff(staged: &[u8], tag: &str) -> usize {
     }
     kprintln!("pkg install {tag} bytes={total} len={} after_ms={}", staged.len(), now_ms() - s.1);
     for (i, (new, old)) in diffs.by_ref().take(4) {
-        kprintln!("pkg install {tag} off={i:#x} old={old:#04x} new={new:#04x}");
+        // the chip's word past every cache against the word the CPU reads: a store still in a cache or one on the chip
+        let w = i & !3;
+        let base = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
+        let chip = crate::psram::read_uncached(base + w);
+        let cpu = u32::from_le_bytes([staged[w], staged[w + 1], staged[w + 2], staged[w + 3]]);
+        kprintln!(
+            "pkg install {tag} off={i:#x} old={old:#04x} new={new:#04x} chip_word={chip:#010x} cpu_word={cpu:#010x}"
+        );
     }
     blocks_diag();
     total
