@@ -567,7 +567,10 @@ fn snap_diff(staged: &[u8], tag: &str) -> usize {
 #[inline(never)]
 fn blocks_diag() {
     let at = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
-    kprintln!("pkg install diag0 staging off={at:#x} len={STAGE_LEN:#x}");
+    // does a loaded user view of either hart reach the staging block now, through either alias? (a stale grant would)
+    let (c, u) = (lichen_kcore::palloc::CACHED_BASE + at, lichen_kcore::palloc::UNCACHED_BASE + at);
+    let (gc, gu) = (crate::pmp::any_shadow_grants(c, c + STAGE_LEN), crate::pmp::any_shadow_grants(u, u + STAGE_LEN));
+    kprintln!("pkg install diag0 staging off={at:#x} len={STAGE_LEN:#x} user_view cached={gc} uncached={gu}");
     for b in crate::psram::blocks_near(at, 4 << 20).iter().flatten() {
         kprintln!(
             "pkg install diag0 blk off={:#x} len={:#x} owner={} purpose={}",
