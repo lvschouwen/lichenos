@@ -10,11 +10,11 @@
 #![no_main]
 
 use core::time::Duration;
+use lichen_sdk::abi::svc::id;
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::system::{ClockState, SyncOutcome, System};
 use lichen_sdk::time::Clock;
-use lichen_sdk::abi::svc::id;
 use lichen_sdk::{entry, manifest, println, Result, Sys};
 
 const SPEC: Spec = Spec {

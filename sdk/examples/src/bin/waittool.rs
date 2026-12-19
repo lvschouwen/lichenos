@@ -51,9 +51,12 @@ fn run() -> Result<bool> {
     let (host, port) = target(&mut buf)?;
     let clock = Clock(Sys);
     let mut net = Net::connect(Sys)?;
-    let server = net.lookup(host, Family::V4, 500, || {
-        let _ = clock.sleep(Duration::from_millis(20));
-    })?.first().ok_or(Error::NOENT)?;
+    let server = net
+        .lookup(host, Family::V4, 500, || {
+            let _ = clock.sleep(Duration::from_millis(20));
+        })?
+        .first()
+        .ok_or(Error::NOENT)?;
     let sock = net.udp(Family::V4)?;
 
     let mut hub = Hub::new(Sys)?;
@@ -65,7 +68,8 @@ fn run() -> Result<bool> {
     tb.set(start + 2_000_000, 2_000_000)?;
     pace.start(start)?;
 
-    let (mut wakes, mut a, mut b, mut paces, mut sent, mut echoed, mut idle) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut wakes, mut a, mut b, mut paces, mut sent, mut echoed, mut idle) =
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     while clock.now()?.as_micros() < start + RUN_US {
         // a deadline of a second: a bit is always expected well before it
         let bits = hub.wait(1_000_000)?;
