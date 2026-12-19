@@ -423,8 +423,18 @@ pub fn load_installed<'a>(f: &'a [u8], id: &[u8], out: &mut [u8]) -> Result<(usi
     let mut first = None;
     for k in 0..=crate::life::GROUP_MAX_LOG2 {
         let Ok(slot) = crate::life::link_group(place, k) else { continue };
-        let Some(buf) = out.get_mut(..slot.len) else { break };
+        let Some(buf) = out.get_mut(..slot.len) else {
+            // the file did not fit the groups the buffer holds and a larger one exists: say it is too big, not why a
+            // smaller size refused it
+            first = Some(AppError::Image(LoadError::TooBig));
+            break;
+        };
         match load(f, &slot, Origin::Sd, buf) {
+            // an image older than the place-len word (ABI 1) fits a larger group but launches as one place
+            // (`life::group_for`): admitted only at the size its header names
+            Ok(app) if !header_names_group(&buf[..app.image_len], k) => {
+                first.get_or_insert(AppError::Image(LoadError::PlaceLen));
+            }
             Ok(app) if app.manifest.name.as_bytes() == id => return Ok((place, app)),
             Ok(_) => return Err(CardError::Name),
             Err(e) => {
@@ -433,6 +443,14 @@ pub fn load_installed<'a>(f: &'a [u8], id: &[u8], out: &mut [u8]) -> Result<(usi
         }
     }
     Err(CardError::App(first.unwrap_or(AppError::Elf(ElfError::Dest))))
+}
+
+/// Whether the flat image's header asks for the group of `2^k` places (an ABI 1 header names one place: `k` = 0).
+#[inline(always)]
+pub(crate) fn header_names_group(img: &[u8], k: u32) -> bool {
+    use crate::life::group_log2;
+    use crate::palloc::LINK_REGION;
+    crate::image::header_place_len(img, LINK_REGION).and_then(group_log2) == Some(k)
 }
 
 #[cfg(test)]

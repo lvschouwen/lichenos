@@ -555,10 +555,6 @@ fn an_installed_image_is_admitted_only_as_its_own_id_at_an_sd_place() {
     }
     let system = good(&system_slot(0).unwrap()).bytes();
     assert_eq!(load_installed(&system, b"x", &mut out).map(|_| ()), Err(CardError::Place));
-    // a group below place 8 or at an unaligned place has no slot, so it is refused whatever its header says
-    let unaligned = good(&crate::life::link_group(9, 0).unwrap()).bytes();
-    let mut wide = std::vec![0u8; 512 * 1024];
-    assert!(load_installed(&unaligned, b"x", &mut wide).is_err());
     assert_eq!(load_installed(b"not an elf", b"x", &mut out).map(|_| ()), Err(CardError::Place));
 }
 
@@ -588,4 +584,46 @@ fn an_installed_image_linked_for_a_group_is_admitted_as_that_group() {
         let mut small = std::vec![0u8; s.len - 1];
         assert!(load_installed(&f, &name, &mut small).is_err());
     }
+}
+
+#[test]
+fn an_image_is_admitted_only_at_the_group_its_header_names() {
+    use lichen_abi::{IMAGE_MAGIC, PLACE_LEN_ABI};
+    let word = |abi: u32, len: Option<u32>| {
+        let mut w = std::vec![IMAGE_MAGIC, abi, 0, 0, 0];
+        w.extend(len);
+        w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
+    };
+    // ABI 1 has no place-len word: it is one place, whatever size it was admitted at
+    assert!(header_names_group(&word(1, None), 0) && !header_names_group(&word(1, None), 1));
+    for k in 0..=crate::life::GROUP_MAX_LOG2 {
+        let img = word(PLACE_LEN_ABI, Some((crate::palloc::LINK_REGION << k) as u32));
+        assert!(header_names_group(&img, k), "{k}");
+        assert!(!header_names_group(&img, (k + 1) % 4), "{k}");
+    }
+}
+
+#[test]
+fn a_group_linked_at_an_unaligned_place_or_below_place_8_is_refused_for_its_own_reason() {
+    let mut out = std::vec![0u8; 512 * 1024];
+    // linked for place 9 with a two-place header: no slot exists for k=1 there, so the single place's refusal stands
+    let s9 = crate::life::link_group(9, 0).unwrap();
+    let wide = Slot::new(s9.text, s9.data, s9.len << 1);
+    let f = good(&wide).bytes();
+    let name = load(&f, &wide, Origin::Sd, &mut std::vec![0u8; wide.len]).unwrap().manifest.name.as_bytes().to_vec();
+    let expect = load(&f, &s9, Origin::Sd, &mut std::vec![0u8; s9.len]).map(|_| ()).unwrap_err();
+    assert_eq!(load_installed(&f, &name, &mut out).map(|_| ()), Err(CardError::App(expect)));
+    // the same for a group below place 8
+    let s4 = crate::life::link_group(4, 0).unwrap();
+    let wide = Slot::new(s4.text, s4.data, s4.len << 1);
+    let f = good(&wide).bytes();
+    assert_eq!(load_installed(&f, b"x", &mut out).map(|_| ()), Err(CardError::Place));
+    // a file that needs the 512 KiB group, with a buffer of 256 KiB: too big, said so
+    let s8 = crate::life::link_group(8, 3).unwrap();
+    let f = good(&s8).bytes();
+    let mut half = std::vec![0u8; 256 * 1024];
+    assert_eq!(
+        load_installed(&f, b"x", &mut half).map(|_| ()),
+        Err(CardError::App(AppError::Image(LoadError::TooBig)))
+    );
 }

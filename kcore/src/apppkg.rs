@@ -174,7 +174,7 @@ impl<'a> Verified<'a> {
 }
 
 /// The install's check (#640): the signature and hash (`verify_signature`), then the loader's own admission of the ELF
-/// (`elf::load_installed`, the flat image goes into `out`, which must be a place's text length) under the signed name:
+/// (`elf::load_installed`, the flat image goes into `out`, which must be as large as the group the image asks for, up to 256 KiB) under the signed name:
 /// a signed package cannot carry another app's identity, and a file the loader would refuse is refused here.
 pub fn verify<'a>(pkg: &'a [u8], store: &TrustStore, abi: u32, out: &mut [u8]) -> Result<Verified<'a>, Error> {
     let v = verify_signature(pkg, store, abi)?;
