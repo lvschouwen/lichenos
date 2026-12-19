@@ -411,6 +411,33 @@ impl InstallJob {
     }
 }
 
+/// The size of the blocks `block_sums` covers: a bench diagnosis finds which part of a held package changed (#911).
+pub const SUM_BLOCK: usize = 4096;
+
+/// A checksum of each `SUM_BLOCK` of `data` into `out` (a package past `out`'s reach is summed as far as it goes); the
+/// number of blocks summed.
+pub fn block_sums(data: &[u8], out: &mut [u32]) -> usize {
+    let mut n = 0;
+    for (chunk, slot) in data.chunks(SUM_BLOCK).zip(out.iter_mut()) {
+        *slot = chunk.iter().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
+        n += 1;
+    }
+    n
+}
+
+/// The first block of `data` whose checksum is not the one in `before`, and how many differ (None: all the same).
+pub fn changed_blocks(data: &[u8], before: &[u32]) -> Option<(usize, usize)> {
+    let mut now = [0u32; 1];
+    let (mut first, mut count) = (0, 0);
+    for (i, chunk) in data.chunks(SUM_BLOCK).enumerate().take(before.len()) {
+        block_sums(chunk, &mut now);
+        if now[0] != before[i] {
+            (first, count) = (if count == 0 { i } else { first }, count + 1);
+        }
+    }
+    (count > 0).then_some((first, count))
+}
+
 fn plan_reason(e: PlanError) -> &'static str {
     e.name()
 }

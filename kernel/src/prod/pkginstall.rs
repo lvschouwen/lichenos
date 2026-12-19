@@ -75,6 +75,12 @@ static DEV: Global<TrustStore> = Global::new(TrustStore::new());
 /// under the signature check, the deepest call in the kernel.
 static PREP: Global<Prepared> = Global::new(Prepared::empty());
 
+/// Checksums of the held package's blocks at the question, for a bench diagnosis of a refused confirm (#911). A `sys-dev`
+/// image only.
+#[cfg(feature = "sys-dev")]
+static SUMS: Global<[u32; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]> =
+    Global::new([0; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]);
+
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
 
@@ -234,6 +240,11 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     // SAFETY: core 0's serve pass only, as every user of these statics.
     let prep = unsafe { PREP.get() };
     let step = job.arrived_with(pkg, old.as_ref(), lichen_abi::ABI_VERSION, now_ms(), prep);
+    #[cfg(feature = "sys-dev")]
+    if let Some(p) = pkg.filter(|_| step == Step::Wait) {
+        // SAFETY: core 0 only, as everything here.
+        lichen_kcore::instjob::block_sums(p, unsafe { SUMS.get() });
+    }
     after(job, run, step);
 }
 
@@ -439,7 +450,35 @@ fn answer(edge: &KeyEvent, focus: bool) {
         super::system::save_publishers(&persistent(before), &persistent(store))
     };
     let step = job.input(now_ms(), (origin, key, edge.pressed), focus, staged, save);
+    #[cfg(feature = "sys-dev")]
+    if step == Step::Ended && job.reason().starts_with("staging_") {
+        refused_diag(staged);
+    }
     after(job, run, step);
+}
+
+/// What a refused confirm found, one line: the held length, the first changed block and how many, and the held bytes at
+/// the start of the package and of that block (package bytes only).
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn refused_diag(staged: &[u8]) {
+    // SAFETY: core 0 only, as everything here.
+    let sums = unsafe { SUMS.get() };
+    let blocks = staged.len().div_ceil(lichen_kcore::instjob::SUM_BLOCK).min(sums.len());
+    let (blk, n) = lichen_kcore::instjob::changed_blocks(staged, &sums[..blocks]).unwrap_or((0, 0));
+    let at = blk * lichen_kcore::instjob::SUM_BLOCK;
+    let hex = |b: &[u8]| {
+        let mut h = [b'.'; 32];
+        for (i, x) in b.iter().take(16).enumerate() {
+            h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
+            h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
+        }
+        h
+    };
+    let (a, b) = (hex(staged), hex(staged.get(at..).unwrap_or(&[])));
+    let (a, b) = (core::str::from_utf8(&a).unwrap_or(""), core::str::from_utf8(&b).unwrap_or(""));
+    kprintln!("pkg install diag len={} changed_blocks={n} first_block={blk} head={a} at_block={b}", staged.len());
 }
 
 /// The keymap's usage of Return.
