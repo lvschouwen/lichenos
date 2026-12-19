@@ -85,13 +85,12 @@ static PREP: Global<Prepared> = Global::new(Prepared::empty());
 /// Checksums of the held package's blocks at the question, for a bench diagnosis of a refused confirm (#911). A `sys-dev`
 /// image only.
 #[cfg(feature = "sys-dev")]
-static SUMS: Global<[u32; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]> =
-    Global::new([0; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]);
+static SUMS: Global<[u32; 1024]> = Global::new([0; 1024]);
 
-/// The first 4 KiB of the held package at the question, and the time of the question and whether a change was told (#911):
-/// a sys-dev image says when block 0 first differs and how.
+/// When the question was asked, when the held package was last compared with its sums, and whether a change was told
+/// (#911): a sys-dev image says when and how the package changes under the question.
 #[cfg(feature = "sys-dev")]
-static SNAP: Global<([u8; 4096], u64, bool)> = Global::new(([0; 4096], 0, false));
+static WATCH: Global<(u64, u64, bool)> = Global::new((0, 0, false));
 
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
@@ -272,10 +271,7 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
         // SAFETY: core 0 only, as everything here.
         lichen_kcore::instjob::block_sums(p, unsafe { SUMS.get() });
         // SAFETY: as above.
-        let snap = unsafe { SNAP.get() };
-        let n = p.len().min(snap.0.len());
-        snap.0[..n].copy_from_slice(&p[..n]);
-        (snap.1, snap.2) = (now_ms(), false);
+        *unsafe { WATCH.get() } = (now_ms(), 0, false);
     }
     after(job, run, step);
 }
@@ -498,24 +494,39 @@ fn answer(edge: &KeyEvent, focus: bool) {
     after(job, run, step);
 }
 
-/// Tell once when the held package's first 4 KiB stop being what they were at the question: when (ms after it), the first
-/// differing byte, how many differ, and 16 bytes there, then and now.
+/// Tell once when the held package stops being what it was at the question (compared every 4 ms): when (ms after it),
+/// how many 64-byte lines differ, the first few, and 16 bytes at the first.
 #[cfg(feature = "sys-dev")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn watch_block0(staged: &[u8]) {
     // SAFETY: core 0 only, as everything here.
-    let snap = unsafe { SNAP.get() };
-    let n = staged.len().min(snap.0.len());
-    if snap.2 || staged[..n] == snap.0[..n] {
+    let (w, sums) = unsafe { (WATCH.get(), SUMS.get()) };
+    let now = now_ms();
+    if w.2 || now - w.1 < 4 {
         return;
     }
-    snap.2 = true;
-    let at = staged[..n].iter().zip(&snap.0[..n]).position(|(a, b)| a != b).unwrap_or(0);
-    let diff = staged[..n].iter().zip(&snap.0[..n]).filter(|(a, b)| a != b).count();
-    let (old, new) = (hex16(&snap.0[at..n]), hex16(&staged[at..n]));
-    let (old, new) = (core::str::from_utf8(&old).unwrap_or(""), core::str::from_utf8(&new).unwrap_or(""));
-    kprintln!("pkg install diag0 after_ms={} at={at} bytes={diff} old={old} new={new}", now_ms() - snap.1);
+    w.1 = now;
+    let mut idx = [0u16; 8];
+    let n = lichen_kcore::instjob::changed_list(staged, sums, &mut idx);
+    if n == 0 {
+        return;
+    }
+    w.2 = true;
+    let first = usize::from(idx[0]) * lichen_kcore::instjob::SUM_BLOCK;
+    let now_bytes = hex16(staged.get(first..).unwrap_or(&[]));
+    let now_bytes = core::str::from_utf8(&now_bytes).unwrap_or("");
+    kprintln!("pkg install diag0 after_ms={} lines={n} first={:?} now={now_bytes}", now - w.0, &idx[..n.min(8)]);
     blocks_diag();
+}
+
+#[cfg(feature = "sys-dev")]
+fn hex16(b: &[u8]) -> [u8; 32] {
+    let mut h = [b'.'; 32];
+    for (i, x) in b.iter().take(16).enumerate() {
+        h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
+        h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
+    }
+    h
 }
 
 /// The staging block and the live blocks within 4 MiB of it, one line each: psram offset, length, owner (a process id; the
@@ -535,16 +546,6 @@ fn blocks_diag() {
             b.purpose as u8
         );
     }
-}
-
-#[cfg(feature = "sys-dev")]
-fn hex16(b: &[u8]) -> [u8; 32] {
-    let mut h = [b'.'; 32];
-    for (i, x) in b.iter().take(16).enumerate() {
-        h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
-        h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
-    }
-    h
 }
 
 /// What a refused confirm found, one line: the held length, the first changed block and how many, and the held bytes at
