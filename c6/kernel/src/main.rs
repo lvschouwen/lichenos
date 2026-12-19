@@ -602,7 +602,7 @@ fn heartbeat() -> ! {
             threads::print(l.bytes());
         }
         if let Some(c) = netlog.due(now_ms, sdio::net_counters()) {
-            let mut l = lichen_c6_diag::Line::<96>::default();
+            let mut l = lichen_c6_diag::Line::<112>::default();
             l.puts("c6 net: tx=");
             l.dec(c.tx);
             l.puts(" rx=");
@@ -611,6 +611,8 @@ fn heartbeat() -> ! {
             l.dec(c.drop_down);
             l.puts(" drop_full=");
             l.dec(c.drop_full);
+            l.puts(" drop_grp=");
+            l.dec(c.drop_grp);
             l.puts(" notup=");
             l.dec(c.notup);
             l.put(b'\n');

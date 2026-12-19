@@ -808,8 +808,10 @@ fn frames_from_the_radio_reach_the_host_whole_and_in_order() {
         assert!(s.eng.put_net(&f));
         want.push(Got::Data(Channel::Net, f));
     }
-    assert!(!s.eng.put_net(&eth(60, 9)), "the queue is full: tail drop");
-    assert_eq!(s.eng.stats.net().drop_full, 1);
+    assert!(!s.eng.put_net(&eth(60, 8)), "the queue is full: tail drop");
+    assert_eq!((s.eng.stats.net().drop_full, s.eng.stats.net().drop_grp), (1, 0), "unicast is the real loss");
+    assert!(!s.eng.put_net(&eth(60, 9)), "a group-addressed frame (I/G bit) is dropped too, counted apart");
+    assert_eq!((s.eng.stats.net().drop_full, s.eng.stats.net().drop_grp), (1, 1));
     assert!(!s.eng.put_net(&[0u8; 13]) && !s.eng.put_net(&[0u8; 1515]));
     assert_eq!(s.eng.stats.net_bad, 2, "a bad length from the radio is counted, not silent");
     s.pump();

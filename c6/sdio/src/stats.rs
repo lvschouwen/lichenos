@@ -41,6 +41,8 @@ pub struct Stats {
     pub net_notup: u32,
     pub net_drop_down: u32,
     pub net_drop_full: u32,
+    /// Tail drops of group-addressed frames (broadcast, multicast) from the air: LAN chatter nobody asked for, not a loss.
+    pub net_drop_grp: u32,
     pub peer_lost: u32,
     pub up: u32,
     pub resyncs: u32,
@@ -86,6 +88,7 @@ pub struct NetCounters {
     pub rx: u32,
     pub drop_down: u32,
     pub drop_full: u32,
+    pub drop_grp: u32,
     pub notup: u32,
 }
 
@@ -96,6 +99,7 @@ impl Stats {
             rx: self.net_tx,
             drop_down: self.net_drop_down,
             drop_full: self.net_drop_full,
+            drop_grp: self.net_drop_grp,
             notup: self.net_notup,
         }
     }
@@ -114,7 +118,11 @@ impl NetLog {
     pub const PERIOD_MS: u32 = 10_000;
 
     pub const fn new() -> Self {
-        NetLog { last: NetCounters { tx: 0, rx: 0, drop_down: 0, drop_full: 0, notup: 0 }, next_ms: 0, started: false }
+        NetLog {
+            last: NetCounters { tx: 0, rx: 0, drop_down: 0, drop_full: 0, drop_grp: 0, notup: 0 },
+            next_ms: 0,
+            started: false,
+        }
     }
 
     /// The counters to print now, or `None`. `now_ms` wraps.
@@ -154,6 +162,6 @@ mod tests {
     #[test]
     fn the_counters_are_the_airs_view_of_the_links() {
         let s = Stats { net_rx: 7, net_tx: 9, net_notup: 2, net_drop_down: 3, net_drop_full: 4, ..Stats::default() };
-        assert_eq!(s.net(), NetCounters { tx: 7, rx: 9, drop_down: 3, drop_full: 4, notup: 2 });
+        assert_eq!(s.net(), NetCounters { tx: 7, rx: 9, drop_down: 3, drop_full: 4, drop_grp: 0, notup: 2 });
     }
 }

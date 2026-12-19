@@ -688,7 +688,13 @@ impl<B: Backlight> Engine<B> {
             }
         });
         if !ok {
-            Stats::bump(&mut self.stats.net_drop_full);
+            // a group-addressed frame (I/G bit of the destination) is LAN chatter the P4 mostly ignores: counted apart, so
+            // `drop_full` stays the unicast loss a bench can demand to be 0
+            if frame.first().is_some_and(|b| b & 1 != 0) {
+                Stats::bump(&mut self.stats.net_drop_grp);
+            } else {
+                Stats::bump(&mut self.stats.net_drop_full);
+            }
         }
         ok
     }
