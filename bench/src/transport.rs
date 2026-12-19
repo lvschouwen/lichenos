@@ -214,11 +214,11 @@ impl Ssh {
     }
 
     /// Read stdout to the end, echoing whole lines (MACs masked) when `live`.
-    fn read_stdout(child: &mut std::process::Child, live: bool) -> std::io::Result<Vec<u8>> {
+    fn read_stdout(child: &mut std::process::Child, live: bool, fold: bool) -> std::io::Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let mut shown = 0; // bytes of `out` up to the last whole line already echoed
-        let mut quiet = UploadQuiet::default();
+        let mut quiet = UploadQuiet { fold, ..UploadQuiet::default() };
         let plain = verbose();
         if let Some(mut so) = child.stdout.take() {
             loop {
@@ -243,20 +243,40 @@ impl Ssh {
         if live && !plain {
             let mut tail = Vec::new();
             quiet.flush_into(&mut tail);
+            quiet.announce_into(&mut tail);
             let _ = std::io::stdout().lock().write_all(&tail);
         }
         Ok(out)
     }
 }
 
-/// The live echo of an upload's progress (the helper's console passes every `fs data ok off=<n>` reply through): hidden, and one
+/// The live echo of a capture: an upload's progress (the helper's console passes every `fs data ok off=<n>` reply through): hidden, and one
 /// summary line when the run of them ends (chunks, bytes, ms), so a 5 MiB upload does not put 200 KB of lines into the caller's
-/// context. The full text stays in `out`, which the run's log keeps. `LICHEN_BENCH_VERBOSE=1` restores every line.
+/// context. With `fold` (a capture) the boot log and every other console line is folded too: the echo keeps the helper's own
+/// `--- ` notes (sends, replies), the `>> ` echoes and any line that looks like an error, panic or crash, and puts one line
+/// for the rest when the first kept line follows it (lines, kernel-ready time, build). The full text stays in `out`, which the
+/// run's log keeps. `LICHEN_BENCH_VERBOSE=1` restores every line.
 #[derive(Default)]
 struct UploadQuiet {
     chunks: u32,
     bytes: u64,
     since: Option<std::time::Instant>,
+    fold: bool,
+    hidden: u32,
+    folded_at: u32,
+    ready: Option<String>,
+    build: Option<String>,
+}
+
+/// A console line the echo keeps (a fold hides the others): the helper's notes, and the markers of a failure.
+fn keep_line(line: &str) -> bool {
+    if line.starts_with("--- ") || line.starts_with(">> ") {
+        return true;
+    }
+    let l = line.to_ascii_lowercase();
+    ["panic", "crash", "fault", "error", "fail", "exception", "watchdog", "assert", "err reason=", "trap"]
+        .iter()
+        .any(|m| l.contains(m))
 }
 
 impl UploadQuiet {
@@ -274,11 +294,48 @@ impl UploadQuiet {
                 }
                 None => {
                     self.flush_into(&mut shown);
-                    shown.extend_from_slice(line);
+                    let t = text.trim_end();
+                    if self.fold && !keep_line(t) {
+                        self.hide(t);
+                    } else {
+                        self.announce_into(&mut shown);
+                        shown.extend_from_slice(line);
+                    }
                 }
             }
         }
         shown
+    }
+
+    /// A line the fold hides: counted, and its kernel-ready time and build id remembered for the summary.
+    fn hide(&mut self, line: &str) {
+        self.hidden += 1;
+        if self.ready.is_none() && line.starts_with('[') && line.contains("kernel ready") {
+            self.ready = line.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(t, _)| t.trim().to_string());
+        }
+        if self.build.is_none() {
+            let sha = line.split_once("lichen-v3 ").and_then(|(_, r)| r.split_whitespace().next());
+            self.build = sha.map(|s| format!("fw-{s}"));
+        }
+    }
+
+    /// The one line for the hidden lines so far, before the next kept line (and again for the lines after it, at the end).
+    fn announce_into(&mut self, shown: &mut Vec<u8>) {
+        if self.hidden == self.folded_at {
+            return;
+        }
+        let ready = self.ready.as_deref().map_or("not seen".to_string(), |t| format!("{t} s"));
+        let build = self.build.as_deref().unwrap_or("unknown");
+        let line = if self.folded_at == 0 {
+            format!(
+                "boot: {} lines, kernel ready at {ready}, build {build}; full log in the run's log file\n",
+                self.hidden
+            )
+        } else {
+            format!("({} more console lines hidden; full log in the run's log file)\n", self.hidden - self.folded_at)
+        };
+        shown.extend_from_slice(line.as_bytes());
+        self.folded_at = self.hidden;
     }
 
     fn flush_into(&mut self, shown: &mut Vec<u8>) {
@@ -291,7 +348,8 @@ impl UploadQuiet {
                 )
                 .as_bytes(),
             );
-            *self = UploadQuiet::default();
+            self.chunks = 0;
+            self.bytes = 0;
         }
     }
 }
@@ -360,7 +418,7 @@ impl Transport for Ssh {
             .map_err(|e| io("ssh", e))?;
         let stdin = child.stdin.take(); // held open until the command is done: its EOF means "we are gone"
         let relay = self.relay_stderr(&mut child);
-        let out = match Self::read_stdout(&mut child, self.live && cmd.live()) {
+        let out = match Self::read_stdout(&mut child, self.live && cmd.live(), matches!(cmd, Remote::Capture(_))) {
             Ok(o) => o,
             Err(e) => {
                 end_child(&mut child);
@@ -717,5 +775,32 @@ mod upload_quiet_tests {
         let mut tail = Vec::new();
         q.flush_into(&mut tail);
         assert!(String::from_utf8(tail).unwrap().starts_with("upload: 1 chunks, 512 bytes"));
+    }
+
+    #[test]
+    fn a_capture_echo_folds_the_boot_log_and_keeps_notes_errors_and_panics() {
+        let mut q = UploadQuiet { fold: true, ..UploadQuiet::default() };
+        let text = "ESP-ROM:esp32p4\n[     0.004512] p4.0 lichen-v3 db36835f platform esp32p4 abi 2 prod\n\
+[     0.007722] p4.0 kernel: boot info a1=0x14\n[     3.765993] p4.0 kernel ready: 9 apps on core 1\n\
+--- send ver\n[     4.1] p4.0 heartbeat ok\n--- got ver kernel=x\n--- reply ver ok\n\
+[     9.0] p4.0 PANIC: store fault at 0x0\n";
+        let mut out = String::from_utf8(q.filter(text.as_bytes())).unwrap();
+        let mut tail = Vec::new();
+        q.flush_into(&mut tail);
+        q.announce_into(&mut tail);
+        out.push_str(&String::from_utf8(tail).unwrap());
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0], "boot: 4 lines, kernel ready at 3.765993 s, build fw-db36835f; full log in the run's log file",
+            "{out}"
+        );
+        assert_eq!(lines[1], "--- send ver");
+        assert!(lines[2].starts_with("(1 more console lines hidden"), "{out}");
+        assert_eq!(
+            &lines[3..],
+            ["--- got ver kernel=x", "--- reply ver ok", "[     9.0] p4.0 PANIC: store fault at 0x0"],
+            "{out}"
+        );
+        assert!(!out.contains("ESP-ROM") && !out.contains("heartbeat"), "{out}");
     }
 }
