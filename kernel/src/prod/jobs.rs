@@ -21,16 +21,19 @@ pub(crate) fn queue() -> &'static mut Ingress {
     unsafe { QUEUE.get() }
 }
 
-/// The staging block, empty before its first use.
-pub(crate) fn staging() -> &'static mut [u8] {
+/// The staging block to read, empty before its first use. Nothing writes through this: a write goes through the
+/// queue, which only hands the memory out to the phase that owns it (`slot`, `Ingress::stage`; #911).
+pub(crate) fn staging() -> &'static [u8] {
+    block().map_or(&[], |b| &*b)
+}
+
+fn block() -> Option<&'static mut [u8]> {
     // SAFETY: as `queue`.
     let at = unsafe { *STAGE.get() };
-    if at == 0 {
-        return &mut [];
-    }
     // SAFETY: a live kernel PSRAM block of STAGE_LEN bytes, never freed; core 0 alone uses it, and the queue's phase
-    // says who writes it: the console while an upload is open, the block service while a load is taken, never both.
-    unsafe { core::slice::from_raw_parts_mut(at as *mut u8, STAGE_LEN) }
+    // says who writes it: the console while an upload is open, the block service while a load is taken, the kernel's
+    // own `Stager` while it lays out a put, never two of them.
+    (at != 0).then(|| unsafe { core::slice::from_raw_parts_mut(at as *mut u8, STAGE_LEN) })
 }
 
 /// Allocate the staging block if there is none: false while the heap's pages wait for the scrub.
@@ -49,10 +52,11 @@ pub(crate) fn stage_ready() -> bool {
     }
 }
 
-/// The block service's view (`blksvc::Host::jobs`).
+/// The queue with the memory it guards, for the callers that pass both to it (`blksvc::Host::jobs`, the console's
+/// pushes, the install's `Stager`): the memory is written only as the queue's phase allows.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub(super) fn slot() -> (&'static mut Ingress, &'static mut [u8]) {
-    (queue(), staging())
+pub(crate) fn slot() -> (&'static mut Ingress, &'static mut [u8]) {
+    (queue(), block().unwrap_or(&mut []))
 }
 
 /// Why the kernel reads an app's record file (#640, #864).

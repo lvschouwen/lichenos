@@ -10,13 +10,14 @@
 //! with it, so an SD app's load waits at most `CONFIRM_MS`); the question's bytes are the bytes installed (`instjob`).
 //!
 //! Cold code (KCOLD, kernel/build.rs) except the key hook's few lines. Core 0 only.
-use super::jobs::{queue, staging, Why, STAGE_LEN};
+use super::jobs::{queue, staging, Why};
 use crate::global::Global;
 use crate::kprintln;
 use lichen_abi::apprec::{self, AppRecord, Part, MAX_LEN};
 use lichen_abi::{err, Errno};
 use lichen_kcore::appinstall::{self, Flow, Next, Put};
 use lichen_kcore::apppkg::TrustStore;
+use lichen_kcore::ingress::Stager;
 use lichen_kcore::input::{KeyEvent, Origin as Src};
 use lichen_kcore::instjob::{InstallJob, Prepared, Step};
 use lichen_kcore::pubtrust::{Key, Origin};
@@ -268,7 +269,7 @@ fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 #[inline(never)]
 fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> {
-    let q = queue();
+    let (q, mem) = super::jobs::slot();
     let len = q.held_record().ok_or("staging_lost")? as usize;
     let mut own = [0u8; lichen_abi::svc::blk::APP_MAX];
     let n = job.id().len();
@@ -287,26 +288,24 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     if super::svc::load_card(elf, id).is_err() {
         return Err("image");
     }
-    q.release();
+    // the hold becomes the install's own write over the very bytes judged; nothing else was ever handed the memory
     let (first, second) = (&prep.first[..usize::from(prep.na)], &prep.second[..usize::from(prep.nb)]);
-    let (flow, put) = Flow::begin(&span, first, second, &mut staging()[..STAGE_LEN]).ok_or("pkg_size")?;
+    let mut s = q.stage_over_held(mem).map_err(|_| "staging_lost")?;
+    let (flow, put) = Flow::begin(&span, first, second, s.bytes()).ok_or("pkg_size")?;
     (run.flow, run.last, run.stage) = (flow, put.part, Stage::Writing);
-    start_put(id, put)
+    submit_put(s, id, put)
 }
 
-/// Begin the install's next write of `put` from the staging memory.
+/// Begin the install's next write: `put`'s bytes were laid out in the reserved staging memory `s`.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-pub(super) fn start_put(id: &str, put: Put) -> Result<(), &'static str> {
+fn submit_put(s: Stager<'_>, id: &str, put: Put) -> Result<(), &'static str> {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = match put.part {
         Part::Elf => appinstall::elf_path(id, &mut dest),
         Part::Rec => apprec::path(id, apprec::REC_FILE, &mut dest),
     };
     let path = n.and_then(|n| core::str::from_utf8(&dest[..n]).ok()).ok_or("pkg_path")?;
-    let q = queue();
-    q.begin_staged(put.len, STAGE_LEN, path).map_err(|e| e.name())?;
-    q.commit(staging(), &put.digest, |d| lichen_kcore::sha::sha256_parts(&[d])).map_err(|e| e.name())?;
-    Ok(())
+    s.submit(put.len, path, &put.digest, |d| lichen_kcore::sha::sha256_parts(&[d])).map(drop).map_err(|e| e.name())
 }
 
 /// A put finished: if it is this install's step, take it and say so. False for anyone else's job.
@@ -323,10 +322,18 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
     let mut own = [0u8; lichen_abi::svc::blk::APP_MAX];
     own[..job.id().len()].copy_from_slice(job.id().as_bytes());
     let id = core::str::from_utf8(&own[..job.id().len()]).unwrap_or("");
-    match run.flow.next(status == 0, staging()) {
+    // the next write is laid out only in memory this install has reserved (a put just ended, so the slot is free)
+    let (q, mem) = super::jobs::slot();
+    let Ok(mut s) = q.stage(mem) else {
+        job.finished(false);
+        run.stage = Stage::Idle;
+        log("err", "busy", id);
+        return true;
+    };
+    match run.flow.next(status == 0, s.bytes()) {
         Next::Put(put) => {
             run.last = put.part;
-            if let Err(why) = start_put(id, put) {
+            if let Err(why) = submit_put(s, id, put) {
                 job.finished(false);
                 run.stage = Stage::Idle;
                 log("err", why, id);

@@ -306,12 +306,10 @@ fn put_tombstone(id: &str, bytes: &[u8]) -> Result<(), &'static str> {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = apprec::path(id, apprec::REC_FILE, &mut dest).ok_or("pkg_path")?;
     let path = core::str::from_utf8(&dest[..n]).map_err(|_| "pkg_path")?;
-    staging().get_mut(..bytes.len()).ok_or("notready")?.copy_from_slice(bytes);
-    let q = queue();
-    q.begin_staged(bytes.len() as u32, STAGE_LEN, path).map_err(Refusal::name)?;
-    q.commit(staging(), &lichen_kcore::sha::sha256_parts(&[bytes]), |d| lichen_kcore::sha::sha256_parts(&[d]))
-        .map_err(Refusal::name)?;
-    Ok(())
+    // the slot is reserved before the first byte is copied: a job holding the staging memory (an install's question, an
+    // update window) is refused with its bytes untouched (#912)
+    let (q, staging) = super::jobs::slot();
+    q.stage_bytes(staging, path, bytes, |d| lichen_kcore::sha::sha256_parts(&[d])).map(drop).map_err(Refusal::name)
 }
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -391,7 +389,7 @@ pub(crate) fn command(line: &str) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = fscmd::parse(line)?;
-    let q = queue();
+    let (q, stage) = super::jobs::slot();
     // a new job needs a running fs to take it
     let starts =
         !matches!(cmd, FsCmd::Data { .. } | FsCmd::Commit(_) | FsCmd::Abort | FsCmd::Wipe(_) | FsCmd::Eject(_));
@@ -443,8 +441,8 @@ fn run(line: &str) -> Result<(), &'static str> {
         }
         FsCmd::Data { bytes, len, at } => {
             let off = match at {
-                Some(at) => q.push_at(staging(), at, &bytes[..len]),
-                None => q.push(staging(), &bytes[..len]),
+                Some(at) => q.push_at(stage, at, &bytes[..len]),
+                None => q.push(stage, &bytes[..len]),
             }
             .map_err(refused)?;
             kreplyln!("fs data ok off={off}");

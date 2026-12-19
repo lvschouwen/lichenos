@@ -137,12 +137,38 @@ impl Ingress {
         (self.phase == Phase::Checking).then_some(self.got)
     }
 
-    /// An upload of `len` bytes that is already in the staging memory (#640: the install's own next write, laid out by
-    /// `appinstall::Flow`): open and complete, so `commit` still checks its digest before fs sees it.
-    pub fn begin_staged(&mut self, len: u32, room: usize, path: &str) -> Result<(), Refusal> {
-        self.begin_upload(Job::Put, len, room, path)?;
-        (self.got, self.step) = (len, true);
-        Ok(())
+    /// The kernel's own write into the staging memory (#911, #912): the slot is reserved (`Busy` when any job, upload or
+    /// held package has it) before a byte is written, and the bytes are only reachable through the `Stager`. Nothing
+    /// but this, `push` (an open upload) and `write` (a taken load) ever hands out the memory to write.
+    pub fn stage<'a>(&'a mut self, staging: &'a mut [u8]) -> Result<Stager<'a>, Refusal> {
+        self.open(Job::Put, 0, "", Phase::Receiving)?;
+        self.step = true;
+        Ok(Stager { q: self, staging })
+    }
+
+    /// `stage`, over the record the kernel holds (#640: an install lays its writes out over the package it judged): the
+    /// held bytes stay until the writer replaces them; `Order` when no record is held.
+    pub fn stage_over_held<'a>(&'a mut self, staging: &'a mut [u8]) -> Result<Stager<'a>, Refusal> {
+        if self.held_record().is_none() {
+            return Err(Refusal::Order);
+        }
+        self.phase = Phase::Idle;
+        self.stage(staging)
+    }
+
+    /// Stage `bytes` as a put of its own to `path` (a tombstone record): reserve first, then copy, then commit on the
+    /// bytes' digest. A refused reservation leaves the staging memory as it was (#912).
+    pub fn stage_bytes(
+        &mut self,
+        staging: &mut [u8],
+        path: &str,
+        bytes: &[u8],
+        hash: impl Fn(&[u8]) -> [u8; 32],
+    ) -> Result<u32, Refusal> {
+        let mut s = self.stage(staging)?;
+        s.bytes().get_mut(..bytes.len()).ok_or(Refusal::Size)?.copy_from_slice(bytes);
+        let digest = hash(bytes);
+        s.submit(bytes.len() as u32, path, &digest, hash)
     }
 
     /// An upload of `len` bytes to be appended to `path` (#734: a file larger than the staging memory, in pieces).
@@ -381,6 +407,49 @@ impl Ingress {
     }
 }
 
+/// The staging memory reserved for the kernel's own write (`Ingress::stage`). Dropped before `submit`, the reservation
+/// ends and the slot is free again.
+pub struct Stager<'a> {
+    q: &'a mut Ingress,
+    staging: &'a mut [u8],
+}
+
+impl Stager<'_> {
+    /// The memory to lay the bytes out in, from its start.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        self.staging
+    }
+
+    /// The first `len` bytes are the write to `path`: a put that commits on `digest` (`Ingress::commit`).
+    pub fn submit(
+        self,
+        len: u32,
+        path: &str,
+        digest: &[u8; 32],
+        hash: impl FnOnce(&[u8]) -> [u8; 32],
+    ) -> Result<u32, Refusal> {
+        if len == 0 || len as usize > self.staging.len() {
+            return Err(Refusal::Size);
+        }
+        let q = &mut *self.q;
+        if path.is_empty() {
+            return Err(Refusal::Path);
+        }
+        q.path.get_mut(..path.len()).ok_or(Refusal::Path)?.copy_from_slice(path.as_bytes());
+        (q.path_len, q.arg, q.got, q.got_max) = (path.len() as u8, len, len, len);
+        q.commit(self.staging, digest, hash)
+    }
+}
+
+impl Drop for Stager<'_> {
+    fn drop(&mut self) {
+        // not committed (a committed one is `Pending`): the reservation ends, whatever was laid out is not a job
+        if self.q.phase == Phase::Receiving {
+            self.q.phase = Phase::Idle;
+        }
+    }
+}
+
 impl Default for Ingress {
     fn default() -> Self {
         Self::new()
@@ -577,15 +646,18 @@ mod tests {
     #[test]
     fn a_staged_put_commits_on_its_digest_without_pushes() {
         let mut q = Ingress::new();
-        let staging = [5u8; 8];
-        q.begin_staged(4, staging.len(), "/apps/a/app.rec").unwrap();
-        assert_eq!(q.commit(&staging, &[0; 32], hash), Err(Refusal::Digest), "a wrong digest drops it");
-        q.begin_staged(4, staging.len(), "/apps/a/app.rec").unwrap();
-        assert_eq!(q.commit(&staging, &hash(&staging[..4]), hash), Ok(4));
+        let mut staging = [5u8; 8];
+        let mut s = q.stage(&mut staging).unwrap();
+        assert_eq!(s.bytes().len(), 8);
+        assert_eq!(s.submit(4, "/apps/a/app.rec", &[0; 32], hash), Err(Refusal::Digest), "a wrong digest drops it");
+        let d = hash(&[5; 4]);
+        q.stage(&mut staging).unwrap().submit(4, "/apps/a/app.rec", &d, hash).unwrap();
         assert_eq!(q.take(), (Job::Put, 4, "/apps/a/app.rec"));
-        assert_eq!(q.begin_staged(4, staging.len(), "/x"), Err(Refusal::Busy));
+        assert_eq!(q.stage(&mut staging).err(), Some(Refusal::Busy));
         q.done(true);
-        assert_eq!(q.begin_staged(9, staging.len(), "/x"), Err(Refusal::Size));
+        assert_eq!(q.stage(&mut staging).unwrap().submit(9, "/x", &d, hash), Err(Refusal::Size));
+        assert_eq!(q.stage(&mut staging).unwrap().submit(4, "", &d, hash), Err(Refusal::Path));
+        assert_eq!(q.request(Job::Remove, 0, "/x"), Ok(()), "a failed submit left the slot free");
     }
 
     /// #864: a package held for the kernel's check is invisible to fs until it is retargeted, and a failed check drops it.
@@ -622,8 +694,7 @@ mod tests {
         let mut staging = [0u8; 16];
         let d = hash(&staging[..4]);
         // the install's staged put: pending, then taken
-        q.begin_staged(4, staging.len(), "/apps/a/app.elf").unwrap();
-        q.commit(&staging, &d, hash).unwrap();
+        q.stage(&mut staging).unwrap().submit(4, "/apps/a/app.elf", &d, hash).unwrap();
         assert!(!q.abort(), "pending, kernel's own");
         q.take();
         assert!(!q.abort(), "taken");
@@ -647,5 +718,64 @@ mod tests {
         q.request(Job::Remove, 0, "/x").unwrap();
         assert!(q.abort());
         assert_eq!(q.take().0, Job::None);
+    }
+
+    /// A package read whole and held for the owner's question.
+    fn held_package(q: &mut Ingress, staging: &mut [u8], bytes: &[u8]) {
+        q.request_record("/apps/a/app.pkg").unwrap();
+        q.take();
+        q.write(staging, 0, bytes).unwrap();
+        q.done(true);
+        assert_eq!(q.held_record(), Some(bytes.len() as u32));
+    }
+
+    /// #911/#912: nothing can write the staging memory while a package waits for a question: a tombstone, a stage, a
+    /// load, a record read, an upload, a window, and a console abort all leave the held bytes exactly as they were.
+    #[test]
+    fn a_held_package_survives_every_other_writer() {
+        let (mut q, mut staging) = (Ingress::new(), [0u8; 32]);
+        held_package(&mut q, &mut staging, &[7; 20]);
+        let before = staging;
+        assert_eq!(q.stage_bytes(&mut staging, "/apps/a/app.rec", &[1; 6], hash), Err(Refusal::Busy));
+        assert_eq!(q.stage(&mut staging).err(), Some(Refusal::Busy));
+        assert_eq!(q.request_load("/apps/b/app.elf"), Err(Refusal::Busy));
+        assert_eq!(q.request_record("/apps/b/app.rec"), Err(Refusal::Busy));
+        assert_eq!(q.request_window("/c6/fw", 0), Err(Refusal::Busy));
+        assert_eq!(q.begin_put(4, staging.len(), "/x"), Err(Refusal::Busy));
+        assert_eq!(q.push(&mut staging, &[9; 4]), Err(Refusal::Order));
+        assert_eq!(q.write(&mut staging, 20, &[9; 4]), Err(err::ENOENT));
+        assert!(!q.abort() && !q.drop_window());
+        assert_eq!(q.take().0, Job::None);
+        assert_eq!((staging, q.held_record()), (before, Some(20)));
+    }
+
+    /// #912: a tombstone is written only once it owns the slot, then commits on its digest; a stage dropped unsent
+    /// frees the slot again.
+    #[test]
+    fn a_tombstone_reserves_before_it_copies() {
+        let (mut q, mut staging) = (Ingress::new(), [0u8; 16]);
+        assert_eq!(q.stage_bytes(&mut staging, "/apps/a/app.rec", &[1, 2, 3], hash), Ok(3));
+        assert_eq!(&staging[..3], &[1, 2, 3]);
+        assert_eq!(q.take(), (Job::Put, 3, "/apps/a/app.rec"));
+        assert_eq!(q.stage_bytes(&mut staging, "/x", &[4], hash), Err(Refusal::Busy));
+        assert_eq!(&staging[..3], &[1, 2, 3], "a refused tombstone copied nothing");
+        q.done(true);
+        assert_eq!(q.stage_bytes(&mut staging, "/x", &[0; 17], hash), Err(Refusal::Size));
+        drop(q.stage(&mut staging).unwrap());
+        assert_eq!(q.request(Job::Remove, 0, "/x"), Ok(()), "an unsent stage ends with its reservation");
+    }
+
+    /// #640: an install's writes are laid out over the held package: it is the same hold until they are submitted.
+    #[test]
+    fn the_install_stages_over_the_held_package() {
+        let (mut q, mut staging) = (Ingress::new(), [0u8; 32]);
+        assert_eq!(q.stage_over_held(&mut staging).err(), Some(Refusal::Order), "nothing held");
+        held_package(&mut q, &mut staging, &[7; 20]);
+        let mut s = q.stage_over_held(&mut staging).unwrap();
+        assert_eq!(s.bytes()[..20], [7; 20], "the package is still there to read");
+        s.bytes()[..2].copy_from_slice(&[1, 2]);
+        let d = hash(&[1, 2]);
+        s.submit(2, "/apps/a/app.rec", &d, hash).unwrap();
+        assert_eq!((q.held_record(), q.take().0), (None, Job::Put));
     }
 }
