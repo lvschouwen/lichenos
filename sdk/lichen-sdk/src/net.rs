@@ -244,8 +244,12 @@ impl<O: Os> Net<O> {
         Err(Error::TIMEDOUT)
     }
 
-    /// A whole lookup: start, then poll with `wait` between polls.
+    /// A whole lookup: start, then poll with `wait` between polls. A literal address answers at once, without a
+    /// request to the service (the resolver only knows names).
     pub fn lookup(&mut self, host: &str, family: Family, tries: u32, wait: impl FnMut()) -> Result<Addrs> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return literal(ip, family);
+        }
         let l = self.dns_start(host, family)?;
         let r = self.wait_for(tries, wait, |n| n.dns_poll(l));
         if r.is_err() {
@@ -254,6 +258,18 @@ impl<O: Os> Net<O> {
         }
         r
     }
+}
+
+/// A literal address as its own lookup result. A family the address is not of has no address for the request, which
+/// the resolver reports as `NOENT` for a name, so a literal reports the same.
+fn literal(ip: IpAddr, family: Family) -> Result<Addrs> {
+    let fits = matches!((family, ip), (Family::Any, _) | (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_)));
+    if !fits {
+        return Err(Error::NOENT);
+    }
+    let mut a = [None; ADDRS_MAX];
+    a[0] = Some(ip);
+    Ok(Addrs(a))
 }
 
 /// Convenience on the status: a connect is finished when it is `Established` (or has `Failed`, see `error`).
@@ -393,6 +409,59 @@ mod tests {
         serve(&os);
         let mut n = Net::connect(&os).unwrap();
         assert_eq!(n.lookup("dual.test", Family::Any, 2, || {}), Err(Error::TIMEDOUT));
+    }
+
+    /// A service that counts the requests it gets and fails each one: a literal must not reach it.
+    fn counting(os: &MockOs) -> std::rc::Rc<std::cell::Cell<u32>> {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        os.serve(id::NET, move |_, bytes| {
+            seen.set(seen.get() + 1);
+            let (h, _) = msg::decode::<wire::Request>(bytes).unwrap();
+            error(&h, crate::abi::err::ENOSYS)
+        });
+        asked
+    }
+
+    #[test]
+    fn a_literal_address_answers_at_once_without_a_request() {
+        const DOC4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        const DOC6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+        let os = MockOs::new();
+        let asked = counting(&os);
+        let mut n = Net::connect(&os).unwrap();
+        asked.set(0);
+        for (host, family, ip) in [
+            ("192.0.2.7", Family::Any, DOC4),
+            ("192.0.2.7", Family::V4, DOC4),
+            ("2001:db8::7", Family::Any, DOC6),
+            ("2001:db8::7", Family::V6, DOC6),
+        ] {
+            let a = n.lookup(host, family, 1, || {}).unwrap();
+            assert_eq!((a.first(), a.iter().count()), (Some(ip), 1), "{host}");
+        }
+        assert_eq!(asked.get(), 0, "a literal never reaches the service");
+    }
+
+    #[test]
+    fn a_literal_of_the_wrong_family_is_noent() {
+        let os = MockOs::new();
+        let asked = counting(&os);
+        let mut n = Net::connect(&os).unwrap();
+        asked.set(0);
+        assert_eq!(n.lookup("192.0.2.7", Family::V6, 1, || {}), Err(Error::NOENT));
+        assert_eq!(n.lookup("2001:db8::7", Family::V4, 1, || {}), Err(Error::NOENT));
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn a_name_still_goes_to_the_service() {
+        let os = MockOs::new();
+        let asked = counting(&os);
+        let mut n = Net::connect(&os).unwrap();
+        asked.set(0);
+        assert!(n.lookup("dual.test", Family::Any, 1, || {}).is_err());
+        assert_eq!(asked.get(), 1, "a name is one request to the resolver");
     }
 
     #[test]
