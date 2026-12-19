@@ -218,6 +218,8 @@ impl Ssh {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         let mut shown = 0; // bytes of `out` up to the last whole line already echoed
+        let mut quiet = UploadQuiet::default();
+        let plain = verbose();
         if let Some(mut so) = child.stdout.take() {
             loop {
                 let n = so.read(&mut buf)?;
@@ -227,17 +229,75 @@ impl Ssh {
                 out.extend_from_slice(&buf[..n]);
                 if let Some(end) = out.iter().rposition(|&b| b == b'\n').map(|i| i + 1).filter(|&e| live && e > shown) {
                     let mut o = std::io::stdout().lock();
-                    let _ = o.write_all(&mask_mac(&out[shown..end]));
+                    let text = if plain { out[shown..end].to_vec() } else { quiet.filter(&out[shown..end]) };
+                    let _ = o.write_all(&mask_mac(&text));
                     let _ = o.flush();
                     shown = end;
                 }
             }
         }
         if live && shown < out.len() {
-            let _ = std::io::stdout().lock().write_all(&mask_mac(&out[shown..]));
+            let text = if plain { out[shown..].to_vec() } else { quiet.filter(&out[shown..]) };
+            let _ = std::io::stdout().lock().write_all(&mask_mac(&text));
+        }
+        if live && !plain {
+            let mut tail = Vec::new();
+            quiet.flush_into(&mut tail);
+            let _ = std::io::stdout().lock().write_all(&tail);
         }
         Ok(out)
     }
+}
+
+/// The live echo of an upload's progress (the helper's console passes every `fs data ok off=<n>` reply through): hidden, and one
+/// summary line when the run of them ends (chunks, bytes, ms), so a 5 MiB upload does not put 200 KB of lines into the caller's
+/// context. The full text stays in `out`, which the run's log keeps. `LICHEN_BENCH_VERBOSE=1` restores every line.
+#[derive(Default)]
+struct UploadQuiet {
+    chunks: u32,
+    bytes: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl UploadQuiet {
+    /// The part of `lines` (whole lines) to show.
+    fn filter(&mut self, lines: &[u8]) -> Vec<u8> {
+        let mut shown = Vec::new();
+        for line in lines.split_inclusive(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            let off = text.trim_end().strip_prefix("fs data ok off=").and_then(|n| n.parse::<u64>().ok());
+            match off {
+                Some(n) => {
+                    self.since.get_or_insert_with(std::time::Instant::now);
+                    self.chunks += 1;
+                    self.bytes = n;
+                }
+                None => {
+                    self.flush_into(&mut shown);
+                    shown.extend_from_slice(line);
+                }
+            }
+        }
+        shown
+    }
+
+    fn flush_into(&mut self, shown: &mut Vec<u8>) {
+        if let Some(t) = self.since.take() {
+            let ms = t.elapsed().as_millis();
+            shown.extend_from_slice(
+                format!(
+                    "upload: {} chunks, {} bytes, {ms} ms (per-chunk lines are in the log)\n",
+                    self.chunks, self.bytes
+                )
+                .as_bytes(),
+            );
+            *self = UploadQuiet::default();
+        }
+    }
+}
+
+fn verbose() -> bool {
+    std::env::var_os("LICHEN_BENCH_VERBOSE").is_some_and(|v| v == "1")
 }
 
 impl Drop for Ssh {
@@ -626,5 +686,36 @@ pub mod fake {
             self.serial_log.push(text.to_string());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_quiet_tests {
+    use super::UploadQuiet;
+
+    #[test]
+    fn a_run_of_fs_data_ok_lines_becomes_one_summary_line() {
+        let mut q = UploadQuiet::default();
+        let mut text = String::from("--- send fs upload /a\n");
+        for i in 1..=300u64 {
+            text.push_str(&format!("fs data ok off={}\n", i * 512));
+        }
+        text.push_str("fs upload ok bytes=153600 sha=ab\n");
+        let out = String::from_utf8(q.filter(text.as_bytes())).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(lines[0], "--- send fs upload /a");
+        assert!(lines[1].starts_with("upload: 300 chunks, 153600 bytes, "), "{}", lines[1]);
+        assert_eq!(lines[2], "fs upload ok bytes=153600 sha=ab", "an error, a retry or the result passes in full");
+    }
+
+    #[test]
+    fn lines_split_over_reads_and_other_output_pass_unchanged() {
+        let mut q = UploadQuiet::default();
+        assert_eq!(q.filter(b"err reason=no_card\n"), b"err reason=no_card\n");
+        assert!(q.filter(b"fs data ok off=512\n").is_empty());
+        let mut tail = Vec::new();
+        q.flush_into(&mut tail);
+        assert!(String::from_utf8(tail).unwrap().starts_with("upload: 1 chunks, 512 bytes"));
     }
 }
