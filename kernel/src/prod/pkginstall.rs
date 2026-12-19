@@ -495,6 +495,26 @@ fn watch_block0(staged: &[u8]) {
     let (old, new) = (hex16(&snap.0[at..n]), hex16(&staged[at..n]));
     let (old, new) = (core::str::from_utf8(&old).unwrap_or(""), core::str::from_utf8(&new).unwrap_or(""));
     kprintln!("pkg install diag0 after_ms={} at={at} bytes={diff} old={old} new={new}", now_ms() - snap.1);
+    blocks_diag();
+}
+
+/// The staging block and the live blocks within 4 MiB of it, one line each: psram offset, length, owner (a process id; the
+/// kernel's is the highest), purpose (palloc's `Purpose` order), life.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn blocks_diag() {
+    let at = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
+    kprintln!("pkg install diag0 staging off={at:#x} len={STAGE_LEN:#x}");
+    for b in crate::psram::blocks_near(at, 4 << 20).iter().flatten() {
+        kprintln!(
+            "pkg install diag0 blk off={:#x} len={:#x} owner={} purpose={}",
+            b.off,
+            b.len,
+            b.owner,
+            b.purpose as u8
+        );
+    }
 }
 
 #[cfg(feature = "sys-dev")]

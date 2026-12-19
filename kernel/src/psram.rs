@@ -241,6 +241,18 @@ pub fn free_shm(h: Handle) -> Result<bool, Error> {
 pub fn stats() -> Stats {
     with(|a| a.stats())
 }
+/// The live blocks within `span` bytes of `off` at most 24: a bench diagnosis of memory that
+/// changes under its owner (#911).
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+pub fn blocks_near(off: usize, span: usize) -> [Option<Block>; 24] {
+    let mut out = [None; 24];
+    with(|a| {
+        let near = a.blocks().filter(|b| b.off < off + span && off < b.off + b.len + span);
+        out.iter_mut().zip(near).for_each(|(o, b)| *o = Some(b));
+    });
+    out
+}
 /// The app memory counters (#659 W2 A): bytes held and live blocks, over the processes' (the kernel's own blocks, the
 /// gfx bench's scratch among them, are in `stats()`).
 pub fn mem() -> lichen_kcore::life::Mem {
