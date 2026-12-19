@@ -84,6 +84,11 @@ static PREP: Global<Prepared> = Global::new(Prepared::empty());
 static SUMS: Global<[u32; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]> =
     Global::new([0; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]);
 
+/// The first 4 KiB of the held package at the question, and the time of the question and whether a change was told (#911):
+/// a sys-dev image says when block 0 first differs and how.
+#[cfg(feature = "sys-dev")]
+static SNAP: Global<([u8; 4096], u64, bool)> = Global::new(([0; 4096], 0, false));
+
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
 
@@ -247,6 +252,11 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     if let Some(p) = pkg.filter(|_| step == Step::Wait) {
         // SAFETY: core 0 only, as everything here.
         lichen_kcore::instjob::block_sums(p, unsafe { SUMS.get() });
+        // SAFETY: as above.
+        let snap = unsafe { SNAP.get() };
+        let n = p.len().min(snap.0.len());
+        snap.0[..n].copy_from_slice(&p[..n]);
+        (snap.1, snap.2) = (now_ms(), false);
     }
     after(job, run, step);
 }
@@ -401,6 +411,8 @@ pub(super) fn tick() {
         return;
     }
     let len = queue().held_record().unwrap_or(0) as usize;
+    #[cfg(feature = "sys-dev")]
+    watch_block0(staging().get(..len).unwrap_or(&[]));
     let step = job.tick(now_ms(), staging().get(..len).unwrap_or(&[]));
     after(job, run, step);
 }
@@ -466,6 +478,35 @@ fn answer(edge: &KeyEvent, focus: bool) {
     after(job, run, step);
 }
 
+/// Tell once when the held package's first 4 KiB stop being what they were at the question: when (ms after it), the first
+/// differing byte, how many differ, and 16 bytes there, then and now.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn watch_block0(staged: &[u8]) {
+    // SAFETY: core 0 only, as everything here.
+    let snap = unsafe { SNAP.get() };
+    let n = staged.len().min(snap.0.len());
+    if snap.2 || staged[..n] == snap.0[..n] {
+        return;
+    }
+    snap.2 = true;
+    let at = staged[..n].iter().zip(&snap.0[..n]).position(|(a, b)| a != b).unwrap_or(0);
+    let diff = staged[..n].iter().zip(&snap.0[..n]).filter(|(a, b)| a != b).count();
+    let (old, new) = (hex16(&snap.0[at..n]), hex16(&staged[at..n]));
+    let (old, new) = (core::str::from_utf8(&old).unwrap_or(""), core::str::from_utf8(&new).unwrap_or(""));
+    kprintln!("pkg install diag0 after_ms={} at={at} bytes={diff} old={old} new={new}", now_ms() - snap.1);
+}
+
+#[cfg(feature = "sys-dev")]
+fn hex16(b: &[u8]) -> [u8; 32] {
+    let mut h = [b'.'; 32];
+    for (i, x) in b.iter().take(16).enumerate() {
+        h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
+        h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
+    }
+    h
+}
+
 /// What a refused confirm found, one line: the held length, the first changed block and how many, and the held bytes at
 /// the start of the package and of that block (package bytes only).
 #[cfg(feature = "sys-dev")]
@@ -477,15 +518,7 @@ fn refused_diag(staged: &[u8]) {
     let blocks = staged.len().div_ceil(lichen_kcore::instjob::SUM_BLOCK).min(sums.len());
     let (blk, n) = lichen_kcore::instjob::changed_blocks(staged, &sums[..blocks]).unwrap_or((0, 0));
     let at = blk * lichen_kcore::instjob::SUM_BLOCK;
-    let hex = |b: &[u8]| {
-        let mut h = [b'.'; 32];
-        for (i, x) in b.iter().take(16).enumerate() {
-            h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
-            h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
-        }
-        h
-    };
-    let (a, b) = (hex(staged), hex(staged.get(at..).unwrap_or(&[])));
+    let (a, b) = (hex16(staged), hex16(staged.get(at..).unwrap_or(&[])));
     let (a, b) = (core::str::from_utf8(&a).unwrap_or(""), core::str::from_utf8(&b).unwrap_or(""));
     kprintln!("pkg install diag len={} changed_blocks={n} first_block={blk} head={a} at_block={b}", staged.len());
 }
