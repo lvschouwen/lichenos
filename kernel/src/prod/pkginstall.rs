@@ -10,8 +10,6 @@
 //! with it, so an SD app's load waits at most `CONFIRM_MS`); the question's bytes are the bytes installed (`instjob`).
 //!
 //! Cold code (KCOLD, kernel/build.rs) except the key hook's few lines. Core 0 only.
-#[cfg(feature = "sys-dev")]
-use super::jobs::STAGE_LEN;
 use super::jobs::{queue, staging, Why};
 use crate::global::Global;
 use crate::kprintln;
@@ -513,10 +511,14 @@ fn snap_take(pkg: &[u8]) {
     // SAFETY: a live kernel block of SNAP_LEN bytes, never freed, written here only (core 0).
     unsafe { core::slice::from_raw_parts_mut(s.0 as *mut u8, n) }.copy_from_slice(&pkg[..n]);
     (s.1, s.2, s.3) = (now_ms(), now_ms(), false);
+    // the held lines to the chip now, and the chip against the copy at once: flips made by the write-back show here,
+    // flips that come later (retention) do not
+    let at = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
+    let wrote = crate::psram::writeback(at, n);
     kprintln!(
-        "pkg install diag0 held len={} staging off={:#x}",
+        "pkg install diag0 held len={} staging off={at:#x} writeback={wrote} chip_words_differing={}",
         pkg.len(),
-        staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE
+        chip_diff(n)
     );
 }
 
@@ -558,35 +560,30 @@ fn snap_diff(staged: &[u8], tag: &str) -> usize {
         let w = i & !3;
         let base = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
         let chip = crate::psram::read_uncached(base + w);
-        let cpu = u32::from_le_bytes([staged[w], staged[w + 1], staged[w + 2], staged[w + 3]]);
+        let cpu = word(staged, w);
         kprintln!(
             "pkg install {tag} off={i:#x} old={old:#04x} new={new:#04x} chip_word={chip:#010x} cpu_word={cpu:#010x}"
         );
     }
-    blocks_diag();
+    kprintln!("pkg install {tag} chip_words_differing={}", chip_diff(n));
     total
 }
 
-/// The staging block and the live blocks within 4 MiB of it, one line each: psram offset, length, owner (a process id; the
-/// kernel's is the highest), purpose (palloc's `Purpose` order), life.
+/// How many words of the held package differ on the chip (read past every cache) from the copy taken at the question.
 #[cfg(feature = "sys-dev")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-#[inline(never)]
-fn blocks_diag() {
-    let at = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
-    // does a loaded user view of either hart reach the staging block now, through either alias? (a stale grant would)
-    let (c, u) = (lichen_kcore::palloc::CACHED_BASE + at, lichen_kcore::palloc::UNCACHED_BASE + at);
-    let (gc, gu) = (crate::pmp::any_shadow_grants(c, c + STAGE_LEN), crate::pmp::any_shadow_grants(u, u + STAGE_LEN));
-    kprintln!("pkg install diag0 staging off={at:#x} len={STAGE_LEN:#x} user_view cached={gc} uncached={gu}");
-    for b in crate::psram::blocks_near(at, 4 << 20).iter().flatten() {
-        kprintln!(
-            "pkg install diag0 blk off={:#x} len={:#x} owner={} purpose={}",
-            b.off,
-            b.len,
-            b.owner,
-            b.purpose as u8
-        );
-    }
+fn chip_diff(n: usize) -> usize {
+    // SAFETY: core 0 only, as everything here.
+    let s = unsafe { SNAP.get() };
+    let base = staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE;
+    // SAFETY: the snapshot block (`snap_take`), at least `n` bytes of it written at the question.
+    let old = unsafe { core::slice::from_raw_parts(s.0 as *const u8, n) };
+    (0..n / 4 * 4).step_by(4).filter(|&w| crate::psram::read_uncached(base + w) != word(old, w)).count()
+}
+
+#[cfg(feature = "sys-dev")]
+fn word(b: &[u8], w: usize) -> u32 {
+    u32::from_le_bytes([b[w], b[w + 1], b[w + 2], b[w + 3]])
 }
 
 /// The keymap's usage of Return.
