@@ -51,6 +51,9 @@ struct Run {
     publisher: [u8; 8],
     sha: [u8; 32],
     secrets: bool,
+    /// Why the image was refused (`svcsup::COLD_*`, -1: no staging block for the check), 0 when it was not: said with the
+    /// `image` error, taken by `fail` (#915).
+    code: i32,
     /// Started by the dev console (`begin_dev`): no process asked, so no focus is required of one.
     dev: bool,
 }
@@ -66,6 +69,7 @@ static RUN: Global<Run> = Global::new(Run {
     publisher: [0; 8],
     sha: [0; 32],
     secrets: false,
+    code: 0,
     dev: false,
 });
 
@@ -168,7 +172,22 @@ pub(super) fn status<'v>(
 /// since cold code is KCOLD's scarcest resource.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn log(kind: &str, why: &str, id: &str) {
-    kprintln!("pkg install {kind} reason={why} id={id}");
+    log_code(kind, why, id, 0);
+}
+
+/// `log` with the refusal code of the check that said no, when there is one (` code=<n>` after the id; #915).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn log_code(kind: &str, why: &str, id: &str, code: i32) {
+    struct Code(i32);
+    impl core::fmt::Display for Code {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            if self.0 == 0 {
+                return Ok(());
+            }
+            write!(f, " code={}", self.0)
+        }
+    }
+    kprintln!("pkg install {kind} reason={why} id={id}{}", Code(code));
 }
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -176,7 +195,7 @@ fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
     job.cancel(reason);
     run.stage = Stage::Idle;
     queue().release();
-    log("err", reason, job.id());
+    log_code("err", reason, job.id(), core::mem::take(&mut run.code));
 }
 
 /// PKG_INSTALL: start reading app `id`'s record, then its package.
@@ -308,7 +327,8 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     (run.publisher, run.sha, run.secrets) = (prep.publisher, prep.sha, prep.secrets);
     let span = prep.span;
     let elf = &staging()[span.elf_offset..span.elf_offset + span.elf_len];
-    if super::svc::load_card(elf, id).is_err() {
+    if let Err(refused) = super::svc::load_card(elf, id) {
+        run.code = refused.unwrap_or(-1);
         return Err("image");
     }
     // the hold becomes the install's own write over the very bytes judged; nothing else was ever handed the memory
