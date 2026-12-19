@@ -133,7 +133,7 @@ pub struct SendReply {
 pub fn retry_ok(word: &str) -> bool {
     !matches!(
         word.split(' ').next(),
-        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs")
+        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs" | "wifi")
     )
 }
 
@@ -251,6 +251,9 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
     if is_c6(word) {
         return pick_c6_reply(lines);
     }
+    if word.starts_with("wifi ") {
+        return pick_wifi_reply(lines);
+    }
     if is_line_reply(word) {
         // the helper framed exactly the reply line; an `err` token in it ends it as an err
         let l = lines.first()?;
@@ -279,6 +282,25 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
                 .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         {
             return diag::parse_reply(l).ok();
+        }
+    }
+    None
+}
+
+/// A wifi word's reply (#871): `wifi ...` lines (a scan list has several), each free text, then `ok`; or `err reason=<x>` before
+/// any. They are not `tag key=value` records, so the reply carries none; only its terminator counts. Other lines are ignored.
+fn pick_wifi_reply(lines: &[&str]) -> Option<Reply> {
+    let mut seen = false;
+    for &l in lines {
+        if l.starts_with("wifi ") {
+            seen = true;
+        } else if l == "ok" && seen {
+            return Some(Reply { records: Vec::new(), err: None });
+        } else if !seen {
+            let r = l.strip_prefix("err reason=")?;
+            if !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Some(Reply { records: Vec::new(), err: Some(r.to_string()) });
+            }
         }
     }
     None
@@ -433,6 +455,37 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
             // a reply that is not this word's line does not parse
             assert!(pick_reply(word, &["kernel ready"]).is_none(), "{word}");
         }
+    }
+
+    #[test]
+    fn the_wifi_words_reply_with_their_own_lines_then_ok_or_err_871() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("wifi scan", &["wifi scan asked"]),
+            (
+                "wifi list",
+                &[
+                    "wifi list n=2",
+                    "wifi ap i=0 ssid=a bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
+                    "wifi ap i=1 ssid=b bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open",
+                ],
+            ),
+            ("wifi status", &["wifi status state=2 rssi=-50 kind=none halted=false"]),
+            ("wifi join", &["wifi join sent=true"]),
+            ("wifi leave", &["wifi leave sent"]),
+        ];
+        for (word, recs) in cases {
+            let mut got = recs.to_vec();
+            got.push("ok");
+            let r = pick_reply(word, &got).unwrap_or_else(|| panic!("{word}"));
+            assert!(r.err.is_none(), "{word}");
+            // without the terminator, or with a bare ok, it does not parse
+            assert!(pick_reply(word, recs).is_none(), "{word}");
+            assert!(pick_reply(word, &["ok"]).is_none(), "{word}");
+            assert!(!retry_ok(word), "{word}");
+        }
+        let r = pick_reply("wifi scan", &["err reason=busy"]).unwrap();
+        assert_eq!(r.err.as_deref(), Some("busy"));
+        assert!(pick_reply("wifi scan", &["kernel ready"]).is_none());
     }
 
     #[test]
