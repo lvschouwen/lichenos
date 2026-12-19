@@ -411,8 +411,9 @@ impl InstallJob {
     }
 }
 
-/// The size of the blocks `block_sums` covers: a bench diagnosis finds which part of a held package changed (#911).
-pub const SUM_BLOCK: usize = 4096;
+/// The size of the blocks `block_sums` covers: a bench diagnosis finds which part of a held package changed (#911). One
+/// cache line, so the pattern of what changed says whether a write, a cache line or a page did it.
+pub const SUM_BLOCK: usize = 64;
 
 /// A checksum of each `SUM_BLOCK` of `data` into `out` (a package past `out`'s reach is summed as far as it goes); the
 /// number of blocks summed.
@@ -455,6 +456,23 @@ fn ask_of(s: &Signed<'_>, caps: u32) -> Ask {
     a.title[..m.title.len()].copy_from_slice(m.title.as_bytes());
     a.version[..m.version.len()].copy_from_slice(m.version.as_bytes());
     a
+}
+
+/// The indices of the first blocks (as many as `out` holds) of `data` whose checksum is not the one in `before`, and how
+/// many differ in all (#911).
+pub fn changed_list(data: &[u8], before: &[u32], out: &mut [u16]) -> usize {
+    let mut now = [0u32; 1];
+    let mut count = 0;
+    for (i, chunk) in data.chunks(SUM_BLOCK).enumerate().take(before.len()) {
+        block_sums(chunk, &mut now);
+        if now[0] != before[i] {
+            if let Some(o) = out.get_mut(count) {
+                *o = i as u16;
+            }
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]

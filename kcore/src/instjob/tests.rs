@@ -465,11 +465,14 @@ impl Glue {
 /// #911's bench diagnosis: the checksums name the first block that changed and how many did.
 #[test]
 fn block_sums_name_the_changed_blocks() {
-    let mut data: Vec<u8> = (0..3 * SUM_BLOCK + 100).map(|i| (i * 7) as u8).collect();
+    let mut data: Vec<u8> = (0..3 * SUM_BLOCK + 10).map(|i| (i * 7) as u8).collect();
     let mut sums = [0u32; 8];
     assert_eq!(block_sums(&data, &mut sums), 4);
     assert_eq!(changed_blocks(&data, &sums[..4]), None);
     data[SUM_BLOCK + 5] ^= 1;
-    data[3 * SUM_BLOCK + 99] ^= 1;
+    data[3 * SUM_BLOCK + 9] ^= 1;
     assert_eq!(changed_blocks(&data, &sums[..4]), Some((1, 2)));
+    let mut list = [0u16; 1];
+    assert_eq!(changed_list(&data, &sums[..4], &mut list), 2, "all counted, the first one listed");
+    assert_eq!(list, [1]);
 }

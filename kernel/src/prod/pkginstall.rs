@@ -51,6 +51,9 @@ struct Run {
     publisher: [u8; 8],
     sha: [u8; 32],
     secrets: bool,
+    /// Why the image was refused (`svcsup::COLD_*`, -1: no staging block for the check), 0 when it was not: said with the
+    /// `image` error, taken by `fail` (#915).
+    code: i32,
     /// Started by the dev console (`begin_dev`): no process asked, so no focus is required of one.
     dev: bool,
 }
@@ -66,6 +69,7 @@ static RUN: Global<Run> = Global::new(Run {
     publisher: [0; 8],
     sha: [0; 32],
     secrets: false,
+    code: 0,
     dev: false,
 });
 
@@ -78,16 +82,13 @@ static DEV: Global<TrustStore> = Global::new(TrustStore::new());
 /// under the signature check, the deepest call in the kernel.
 static PREP: Global<Prepared> = Global::new(Prepared::empty());
 
-/// Checksums of the held package's blocks at the question, for a bench diagnosis of a refused confirm (#911). A `sys-dev`
-/// image only.
+/// A copy of the held package at the question, in a block of the kernel's own (the address, 0 before the first question),
+/// with the time of the question, of the last comparison and whether a change was told (#911): a sys-dev image names
+/// the bytes that change under a question and how. 64 KiB covers every package the bench installs.
 #[cfg(feature = "sys-dev")]
-static SUMS: Global<[u32; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]> =
-    Global::new([0; STAGE_LEN / lichen_kcore::instjob::SUM_BLOCK]);
-
-/// The first 4 KiB of the held package at the question, and the time of the question and whether a change was told (#911):
-/// a sys-dev image says when block 0 first differs and how.
+static SNAP: Global<(usize, u64, u64, bool)> = Global::new((0, 0, 0, false));
 #[cfg(feature = "sys-dev")]
-static SNAP: Global<([u8; 4096], u64, bool)> = Global::new(([0; 4096], 0, false));
+const SNAP_LEN: usize = 64 * 1024;
 
 /// The job and the trusted publishers it keeps. No publisher is built in: the store is what the owner confirmed.
 static JOB: Global<InstallJob> = Global::new(InstallJob::new());
@@ -168,7 +169,22 @@ pub(super) fn status<'v>(
 /// since cold code is KCOLD's scarcest resource.
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn log(kind: &str, why: &str, id: &str) {
-    kprintln!("pkg install {kind} reason={why} id={id}");
+    log_code(kind, why, id, 0);
+}
+
+/// `log` with the refusal code of the check that said no, when there is one (` code=<n>` after the id; #915).
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn log_code(kind: &str, why: &str, id: &str, code: i32) {
+    struct Code(i32);
+    impl core::fmt::Display for Code {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            if self.0 == 0 {
+                return Ok(());
+            }
+            write!(f, " code={}", self.0)
+        }
+    }
+    kprintln!("pkg install {kind} reason={why} id={id}{}", Code(code));
 }
 
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
@@ -176,7 +192,7 @@ fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
     job.cancel(reason);
     run.stage = Stage::Idle;
     queue().release();
-    log("err", reason, job.id());
+    log_code("err", reason, job.id(), core::mem::take(&mut run.code));
 }
 
 /// PKG_INSTALL: start reading app `id`'s record, then its package.
@@ -250,13 +266,7 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     let step = job.arrived_with(pkg, old.as_ref(), lichen_abi::ABI_VERSION, now_ms(), prep);
     #[cfg(feature = "sys-dev")]
     if let Some(p) = pkg.filter(|_| step == Step::Wait) {
-        // SAFETY: core 0 only, as everything here.
-        lichen_kcore::instjob::block_sums(p, unsafe { SUMS.get() });
-        // SAFETY: as above.
-        let snap = unsafe { SNAP.get() };
-        let n = p.len().min(snap.0.len());
-        snap.0[..n].copy_from_slice(&p[..n]);
-        (snap.1, snap.2) = (now_ms(), false);
+        snap_take(p);
     }
     after(job, run, step);
 }
@@ -308,7 +318,8 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     (run.publisher, run.sha, run.secrets) = (prep.publisher, prep.sha, prep.secrets);
     let span = prep.span;
     let elf = &staging()[span.elf_offset..span.elf_offset + span.elf_len];
-    if super::svc::load_card(elf, id).is_err() {
+    if let Err(refused) = super::svc::load_card(elf, id) {
+        run.code = refused.unwrap_or(-1);
         return Err("image");
     }
     // the hold becomes the install's own write over the very bytes judged; nothing else was ever handed the memory
@@ -412,7 +423,7 @@ pub(super) fn tick() {
     }
     let len = queue().held_record().unwrap_or(0) as usize;
     #[cfg(feature = "sys-dev")]
-    watch_block0(staging().get(..len).unwrap_or(&[]));
+    snap_watch(staging().get(..len).unwrap_or(&[]));
     let step = job.tick(now_ms(), staging().get(..len).unwrap_or(&[]));
     after(job, run, step);
 }
@@ -473,29 +484,80 @@ fn answer(edge: &KeyEvent, focus: bool) {
     let step = job.input(now_ms(), (origin, key, edge.pressed), focus, staged, save);
     #[cfg(feature = "sys-dev")]
     if step == Step::Ended && job.reason().starts_with("staging_") {
-        refused_diag(staged);
+        snap_diff(staged, "diag");
     }
     after(job, run, step);
 }
 
-/// Tell once when the held package's first 4 KiB stop being what they were at the question: when (ms after it), the first
-/// differing byte, how many differ, and 16 bytes there, then and now.
+/// Copy the package just held (the question is open) into the snapshot block, taking it on the first question.
 #[cfg(feature = "sys-dev")]
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-fn watch_block0(staged: &[u8]) {
+#[inline(never)]
+fn snap_take(pkg: &[u8]) {
     // SAFETY: core 0 only, as everything here.
-    let snap = unsafe { SNAP.get() };
-    let n = staged.len().min(snap.0.len());
-    if snap.2 || staged[..n] == snap.0[..n] {
+    let s = unsafe { SNAP.get() };
+    if s.0 == 0 {
+        if let Ok((_, b)) = crate::psram::alloc_kernel(
+            lichen_kcore::palloc::Kind::Data,
+            SNAP_LEN,
+            lichen_kcore::palloc::Purpose::KernelData,
+            lichen_kcore::palloc::Life::Service,
+        ) {
+            s.0 = lichen_kcore::palloc::CACHED_BASE + b.off;
+        }
+    }
+    if s.0 == 0 {
         return;
     }
-    snap.2 = true;
-    let at = staged[..n].iter().zip(&snap.0[..n]).position(|(a, b)| a != b).unwrap_or(0);
-    let diff = staged[..n].iter().zip(&snap.0[..n]).filter(|(a, b)| a != b).count();
-    let (old, new) = (hex16(&snap.0[at..n]), hex16(&staged[at..n]));
-    let (old, new) = (core::str::from_utf8(&old).unwrap_or(""), core::str::from_utf8(&new).unwrap_or(""));
-    kprintln!("pkg install diag0 after_ms={} at={at} bytes={diff} old={old} new={new}", now_ms() - snap.1);
+    let n = pkg.len().min(SNAP_LEN);
+    // SAFETY: a live kernel block of SNAP_LEN bytes, never freed, written here only (core 0).
+    unsafe { core::slice::from_raw_parts_mut(s.0 as *mut u8, n) }.copy_from_slice(&pkg[..n]);
+    (s.1, s.2, s.3) = (now_ms(), now_ms(), false);
+    kprintln!(
+        "pkg install diag0 held len={} staging off={:#x}",
+        pkg.len(),
+        staging().as_ptr() as usize - lichen_kcore::palloc::CACHED_BASE
+    );
+}
+
+/// Every 500 ms while the question is open (rarely, so the held lines are not kept hot): tell once if the package changed.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn snap_watch(staged: &[u8]) {
+    // SAFETY: core 0 only, as everything here.
+    let s = unsafe { SNAP.get() };
+    if s.3 || now_ms() - s.2 < 500 {
+        return;
+    }
+    s.2 = now_ms();
+    s.3 = snap_diff(staged, "diag0") > 0;
+}
+
+/// The bytes of the held package that are not what they were at the question: how many, and the first four with the old and
+/// the new value (a flipped bit, a stale line or foreign data tell apart), then where the neighbours are.
+#[cfg(feature = "sys-dev")]
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[inline(never)]
+fn snap_diff(staged: &[u8], tag: &str) -> usize {
+    // SAFETY: core 0 only, as everything here.
+    let s = unsafe { SNAP.get() };
+    if s.0 == 0 {
+        return 0;
+    }
+    let n = staged.len().min(SNAP_LEN);
+    // SAFETY: the snapshot block (`snap_take`), at least `n` bytes of it written at the question.
+    let old = unsafe { core::slice::from_raw_parts(s.0 as *const u8, n) };
+    let mut diffs = staged[..n].iter().zip(old).enumerate().filter(|(_, (a, b))| a != b);
+    let total = staged[..n].iter().zip(old).filter(|(a, b)| a != b).count();
+    if total == 0 {
+        return 0;
+    }
+    kprintln!("pkg install {tag} bytes={total} len={} after_ms={}", staged.len(), now_ms() - s.1);
+    for (i, (new, old)) in diffs.by_ref().take(4) {
+        kprintln!("pkg install {tag} off={i:#x} old={old:#04x} new={new:#04x}");
+    }
     blocks_diag();
+    total
 }
 
 /// The staging block and the live blocks within 4 MiB of it, one line each: psram offset, length, owner (a process id; the
@@ -515,32 +577,6 @@ fn blocks_diag() {
             b.purpose as u8
         );
     }
-}
-
-#[cfg(feature = "sys-dev")]
-fn hex16(b: &[u8]) -> [u8; 32] {
-    let mut h = [b'.'; 32];
-    for (i, x) in b.iter().take(16).enumerate() {
-        h[2 * i] = b"0123456789abcdef"[usize::from(x >> 4)];
-        h[2 * i + 1] = b"0123456789abcdef"[usize::from(x & 15)];
-    }
-    h
-}
-
-/// What a refused confirm found, one line: the held length, the first changed block and how many, and the held bytes at
-/// the start of the package and of that block (package bytes only).
-#[cfg(feature = "sys-dev")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
-#[inline(never)]
-fn refused_diag(staged: &[u8]) {
-    // SAFETY: core 0 only, as everything here.
-    let sums = unsafe { SUMS.get() };
-    let blocks = staged.len().div_ceil(lichen_kcore::instjob::SUM_BLOCK).min(sums.len());
-    let (blk, n) = lichen_kcore::instjob::changed_blocks(staged, &sums[..blocks]).unwrap_or((0, 0));
-    let at = blk * lichen_kcore::instjob::SUM_BLOCK;
-    let (a, b) = (hex16(staged), hex16(staged.get(at..).unwrap_or(&[])));
-    let (a, b) = (core::str::from_utf8(&a).unwrap_or(""), core::str::from_utf8(&b).unwrap_or(""));
-    kprintln!("pkg install diag len={} changed_blocks={n} first_block={blk} head={a} at_block={b}", staged.len());
 }
 
 /// The keymap's usage of Return.
