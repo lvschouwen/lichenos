@@ -416,6 +416,28 @@ fn a_question_read_many_times_is_told_once_and_a_confirm_after_the_dwell_install
     }
 }
 
+/// #911/#912: while the question is open every other writer of the staging memory is refused (a record read, a load, a
+/// tombstone, an upload, a stage), the held bytes are the judged bytes, and the confirm installs them.
+#[test]
+fn a_question_held_across_other_writers_still_installs() {
+    let p = pkg(&pair(23), "hello", 2);
+    let mut g = Glue::asking(&p);
+    g.wait(5, 1_000);
+    let before = g.staging.clone();
+    let hash = |d: &[u8]| crate::sha::sha256_parts(&[d]);
+    assert_eq!(g.q.request_record("/apps/a/app.rec"), Err(crate::ingress::Refusal::Busy));
+    assert_eq!(g.q.request_load("/apps/a/app.elf"), Err(crate::ingress::Refusal::Busy));
+    assert_eq!(
+        g.q.stage_bytes(&mut g.staging, "/apps/hello/app.rec", &[0xEE; 40], hash),
+        Err(crate::ingress::Refusal::Busy)
+    );
+    assert!(g.q.begin_put(8, g.staging.len(), "/x").is_err());
+    assert_eq!(g.q.push(&mut g.staging, &[0xEE; 8]), Err(crate::ingress::Refusal::Order));
+    assert!(!g.q.abort());
+    assert_eq!(g.staging, before, "the held package is the judged package");
+    assert_eq!(g.press(Origin::Matrix, 5_000).0, Step::Write);
+}
+
 /// #911: the binding stays: bytes that really change while the question is open (or a hold that is gone) still refuse
 /// the install, with a reason that tells the two apart, and trust nobody.
 #[test]
