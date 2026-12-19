@@ -337,6 +337,7 @@ pub fn start_coreapp(
     start_system(l, i, place, name, img, grant, false)
 }
 
+#[cfg_attr(not(feature = "blk"), allow(dead_code))]
 /// Start an installed card app as process `i` (its first place) under its own grant, in the group its image header names
 /// (#749, #639): the image is linked for place `i` (`elf::load_installed` admitted it), the book holds the group's other
 /// places for its life, and a place of the group that is not free is `Busy` (a later try).
