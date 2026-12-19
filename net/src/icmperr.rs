@@ -108,6 +108,8 @@ fn v6(p: &[u8]) -> Option<Msg> {
     Some(Msg::Unreach { inner, port_closed: icmp.msg_code() == 4 })
 }
 
+/// Only TCP and UDP flows are classified: the stack has no ICMP socket, so no ping of ours exists for a Packet Too Big about
+/// another protocol to belong to (it is not believed, by design).
 /// TCP needs the eight quoted bytes (ports and sequence number), UDP the four of the ports.
 fn inner(proto: u8, dst: IpAddr, t: &[u8]) -> Option<Inner> {
     if proto != TCP && proto != UDP {

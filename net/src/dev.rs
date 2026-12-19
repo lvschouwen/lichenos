@@ -153,11 +153,13 @@ pub(crate) struct Egress {
     syns: [Option<(IpAddr, u16, u16, u32)>; SYNS_MAX],
     next: usize,
     deny: [Option<IpAddr>; DENY_MAX],
+    /// More addresses were denied than there are slots: nothing leaves until `allow_all` (fail closed).
+    deny_overflow: bool,
 }
 
 impl Egress {
     pub const fn new() -> Egress {
-        Egress { syns: [None; SYNS_MAX], next: 0, deny: [None; DENY_MAX] }
+        Egress { syns: [None; SYNS_MAX], next: 0, deny: [None; DENY_MAX], deny_overflow: false }
     }
 
     fn note(&mut self, frame: &[u8]) {
@@ -184,6 +186,9 @@ impl Egress {
         if !self.deny.contains(&Some(a)) {
             if let Some(s) = self.deny.iter_mut().find(|s| s.is_none()) {
                 *s = Some(a);
+            } else {
+                // forgetting the address would let it be used again: block every source instead
+                self.deny_overflow = true;
             }
         }
     }
@@ -196,10 +201,11 @@ impl Egress {
 
     pub fn allow_all(&mut self) {
         self.deny = [None; DENY_MAX];
+        self.deny_overflow = false;
     }
 
     fn denied(&self, frame: &[u8]) -> bool {
-        crate::mss::source_of(frame).is_some_and(|a| self.deny.contains(&Some(a)))
+        self.deny_overflow || crate::mss::source_of(frame).is_some_and(|a| self.deny.contains(&Some(a)))
     }
 }
 
@@ -257,5 +263,34 @@ impl<L: Link> Device for Dev<L> {
         c.medium = Medium::Ethernet;
         c.max_transmission_unit = self.link.mtu().min(FRAME_MAX);
         c
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod egress_tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+
+    fn frame_from(a: [u8; 4]) -> std::vec::Vec<u8> {
+        let mut f = std::vec![0u8; 34];
+        f[12] = 0x08;
+        f[14] = 0x45;
+        f[26..30].copy_from_slice(&a);
+        f
+    }
+
+    #[test]
+    fn a_full_deny_list_blocks_everything_instead_of_forgetting_an_address() {
+        let mut e = Egress::new();
+        for i in 0..DENY_MAX as u8 {
+            e.deny(IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)));
+        }
+        assert!(!e.denied(&frame_from([10, 0, 1, 1])));
+        e.deny(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)));
+        assert!(e.denied(&frame_from([10, 0, 0, 99])), "the fifth address is not let out");
+        assert!(e.denied(&frame_from([10, 0, 1, 1])), "fail closed until the list is cleared");
+        e.allow_all();
+        assert!(!e.denied(&frame_from([10, 0, 0, 99])));
     }
 }
