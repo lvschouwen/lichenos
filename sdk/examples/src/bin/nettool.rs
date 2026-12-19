@@ -32,7 +32,7 @@ use lichen_sdk::{entry, manifest, println, Error, Result, Sys};
 
 const SPEC: Spec = Spec {
     name: "nettool",
-    version: "0.1.0",
+    version: "0.1.1",
     caps: cap::NET,
     services: services(&[id::NET, id::FS]),
     heap_max: 32 * 1024,
