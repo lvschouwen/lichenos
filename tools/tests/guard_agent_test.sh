@@ -279,6 +279,10 @@ expect pass "$B 640 run PORT --reset-only --send \"pkg list\" --send \"pkg add 0
 expect deny "$B 640 run PORT --reset-only --send \"pkg add 00\""
 expect deny "$B 640 run PORT --reset-only --send \"pkg add 00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff\""
 expect deny "$B 640 run PORT --reset-only --send \"pkg list; ls\""
+expect pass "$B 871 run PORT --reset-only --send \"wifi scan\" --send \"wifi list\" --send \"wifi status\" --send \"wifi join\" --send \"wifi leave\""
+expect deny "$B 871 run PORT --reset-only --send \"wifi join somenet secret\""
+expect deny "$B 871 run PORT --reset-only --send \"wifi forget\""
+expect deny "$B 871 run PORT --reset-only --send \"wifi status; ls\""
 # #861: the P4 slot update words; `p4up usb` and `p4up c6 usb` are the helper's own lines
 expect pass "$B 861 run PORT --reset-only --send \"p4up put 4c53554d0101040003000000\" --send \"p4up verify\" --send \"p4up status\" --send \"p4up sd /up/kernel.slot.bin\" --send \"p4up c6 sd /up/fw.c6img\""
 expect pass "$B 861 run PORT --reset-only --upload $slot/c6.bin --send \"p4up upload 1869380\" --send \"p4up c6 upload 1869380\""

@@ -97,6 +97,10 @@ if [ -n "$agent_id" ]; then
     # #640: the app publisher trust words of the sys-dev images (a public key or an id as lowercase hex; never on air)
     pkgre=' --send "pkg (list|clear|add [0-9a-f]{64}|remove [0-9a-f]{16})" '
     while [[ $wcmd =~ $pkgre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #871 (Lucas 12-19): the sys-dev-net Wi-Fi words, argument-free only; `join` uses the image's built-in network, no
+    # word takes or prints a secret. `wifi list` names neighbouring networks: its output stays in local logs. Never on air
+    wifire=' --send "wifi (scan|list|status|join|leave)" '
+    while [[ $wcmd =~ $wifire ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'
