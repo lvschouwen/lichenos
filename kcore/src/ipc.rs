@@ -26,8 +26,13 @@ pub mod peers;
 
 /// The largest message: the bounce buffer of a place (`msg::MSG_MAX`).
 pub const MSG_MAX: usize = lichen_abi::msg::MSG_MAX;
-/// Connections the router holds at once.
-pub const CONN_MAX: usize = 16;
+/// Connections the router holds at once, for every process together: a graphical app with the radio needs six
+/// (#639), so sixteen ran out with only Home beside it. Mirrored by `fs::server::CONN_MAX` (it is this constant) and by
+/// bitmasks over the slots (`lorasvc` holders, the echo service's signals: one `u32` bit per slot), and the id carries the
+/// slot in one byte. The asserts tie them.
+pub const CONN_MAX: usize = 32;
+const _: () = assert!(CONN_MAX <= u32::BITS as usize, "a u32 mask per connection slot (lorasvc, echo)");
+const _: () = assert!(CONN_MAX <= 256, "the connection id and `ConnInfo::conn` carry the slot in one byte");
 /// App endpoints the router tracks (core 1's endpoint pool, `objects::EP_MAX`).
 pub const EP_MAX: usize = crate::objects::EP_MAX;
 /// Connection ids have this bit set, endpoint ids never: one id space, never confused.

@@ -114,9 +114,9 @@ pub struct LoraSvc {
     statuses: [Status; STATUSES],
     status_next: usize,
     link_up: bool,
-    /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them): the radio receives only
+    /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them, at most 32: see its assert): the radio receives only
     /// while there is one.
-    holders: u16,
+    holders: u32,
     airplane: bool,
     /// Receive was just wanted and the C6 has not reported since: a TX is `EAGAIN`, not `ENODEV`.
     awaiting: bool,
@@ -165,11 +165,11 @@ impl LoraSvc {
 
     /// A connection made a request: it holds the service until it closes.
     fn hold(&mut self, conn: u8) {
-        self.change_holding(|s| s.holders |= 1u16.checked_shl(u32::from(conn)).unwrap_or(0));
+        self.change_holding(|s| s.holders |= 1u32.checked_shl(u32::from(conn)).unwrap_or(0));
     }
 
     fn drop_hold(&mut self, conn: u8) {
-        self.change_holding(|s| s.holders &= !1u16.checked_shl(u32::from(conn)).unwrap_or(0));
+        self.change_holding(|s| s.holders &= !1u32.checked_shl(u32::from(conn)).unwrap_or(0));
     }
 
     fn change_holding(&mut self, f: impl FnOnce(&mut Self)) {

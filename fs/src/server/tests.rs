@@ -936,3 +936,6 @@ fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
     let sd = Peer { caps: cap::SPAWN, ..app(5, 0) };
     assert_eq!(call(&mut s, &sd, Request::Stat { path: "/sd/apps" }), Err(err::EACCES), "not system: no role");
 }
+
+/// The fs service serves as many connections as the router hands out (#639): a graphical app asks for six.
+const _: () = assert!(CONN_MAX == lichen_kcore::ipc::CONN_MAX, "fs::server::CONN_MAX mirrors ipc::CONN_MAX");

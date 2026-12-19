@@ -1649,3 +1649,39 @@ fn bind_replacing_swaps_a_stale_binding_and_ends_its_clients() {
     assert!(r.bind_replacing(id::ECHO, 0x0303, 2, 0x300, &mut NoServices, &mut w));
     assert_eq!(r.bound_ep(id::ECHO), Some(0x0303));
 }
+
+const _: () = assert!(CONN_MAX >= 32, "a graphical radio app (six) beside the core apps and services must fit, #639");
+
+/// The router's connection slots (#639): `CONN_MAX` are admitted, the next is ENOSPC, and a closed one comes back.
+#[test]
+fn the_last_connection_slot_is_admitted_and_the_next_is_refused() {
+    let mut r: Router<P> = Router::new();
+    let mut svc = Holder::default();
+    let mut w = Wire::new();
+    let who = Caller { pid: 0x101, services: 1 << id::ECHO, ..Caller::default() };
+    let conn = |r: &mut Router<P>, svc: &mut Holder, w: &mut Wire, badge: u32| {
+        r.request(1, who, Req::Connect { service: id::ECHO, badge }, svc, w);
+        let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
+        a.a0
+    };
+    let ids: Vec<isize> = (0..CONN_MAX as u32).map(|b| conn(&mut r, &mut svc, &mut w, b + 1)).collect();
+    assert!(ids.iter().all(|&i| i > 0), "all {CONN_MAX} are admitted: {ids:?}");
+    assert_eq!(r.connections(), CONN_MAX);
+    assert_eq!(conn(&mut r, &mut svc, &mut w, 99), err::ENOSPC, "connection {} is refused", CONN_MAX + 1);
+    r.disconnect(ids[5] as u32, &mut svc, &mut w);
+    assert!(conn(&mut r, &mut svc, &mut w, 100) > 0, "a closed slot comes back");
+}
+
+/// A process's connections go with it: when it is killed every slot it held is free again (nothing leaks).
+#[test]
+fn a_killed_process_frees_its_connection_slots() {
+    let mut s = Sim::new();
+    for _ in 0..6 {
+        s.connect(1, id::ECHO, None).unwrap();
+        s.settle();
+    }
+    assert_eq!(s.r.connections(), 6);
+    s.kill(1);
+    s.settle();
+    assert_eq!(s.r.connections(), 0, "the six connections went with the process");
+}
