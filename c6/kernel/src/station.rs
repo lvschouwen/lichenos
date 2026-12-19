@@ -378,6 +378,10 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
     const PASS: usize = 8;
     let mut moved = false;
     for _ in 0..PASS {
+        // a full queue toward the P4: leave the rest in the driver until the SDIO thread has drained one (#770)
+        if !sdio::net_room() {
+            break;
+        }
         // the reply token is not used
         let Some((rx, _)) = ifc.receive() else { break };
         rx.consume_token(|d| {

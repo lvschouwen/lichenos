@@ -668,6 +668,12 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
+    /// Whether `put_net` has a slot: the radio side takes the next frame from the air only then, so a burst waits in the
+    /// driver (TCP retransmits what the driver itself drops) instead of being tail-dropped here (#770).
+    pub fn net_room(&self) -> bool {
+        !self.net_out.is_full()
+    }
+
     /// The radio side: a frame received on the station, to go to the host. False: dropped (the station is down, the frame has a
     /// bad length, or the queue is full: tail drop).
     pub fn put_net(&mut self, frame: &[u8]) -> bool {

@@ -503,6 +503,12 @@ pub fn net_take(out: &mut [u8]) -> Option<usize> {
     })
 }
 
+/// Whether the queue toward the P4 has room for a received frame (the pump asks before it takes one from the air).
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn net_room() -> bool {
+    threads::irq_off(|| engine().net_room())
+}
+
 /// A frame received on the station, for the P4. False: dropped (down, bad length, or the queue is full).
 #[cfg_attr(not(feature = "radio"), allow(dead_code))]
 pub fn net_put(frame: &[u8]) -> bool {

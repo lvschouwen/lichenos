@@ -822,6 +822,21 @@ fn frames_from_the_radio_reach_the_host_whole_and_in_order() {
 }
 
 #[test]
+fn the_radio_asks_for_room_before_it_takes_a_frame_from_the_air() {
+    use crate::engine::NET_Q;
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    for i in 0..NET_Q {
+        assert!(s.eng.net_room(), "slot {i}");
+        assert!(s.eng.put_net(&eth(100, 2 * i as u8)));
+    }
+    assert!(!s.eng.net_room(), "full: the pump leaves the next frame in the driver");
+    s.pump();
+    assert!(s.eng.net_room(), "the SDIO thread drained the queue");
+    assert_eq!(s.eng.stats.net().drop_full, 0);
+}
+
+#[test]
 fn a_net_body_that_is_not_a_frame_is_refused_and_its_credit_returned() {
     let mut s = Sim::up();
     s.eng.set_net_up(true);
