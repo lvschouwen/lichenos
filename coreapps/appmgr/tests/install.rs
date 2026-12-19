@@ -37,6 +37,8 @@ fn status(phase: Phase, reason: &str) -> PkgStatus {
 #[derive(Default)]
 struct World {
     packages: Vec<&'static str>,
+    /// Ids whose ELF is on the card already.
+    installed: Vec<&'static str>,
     start: Option<Error>,
     /// What status answers, one per call, the last one repeating.
     script: Vec<PkgStatus>,
@@ -74,6 +76,9 @@ impl Installer for Fake {
         let i = w.calls.min(w.script.len() - 1);
         w.calls += 1;
         Ok(w.script[i])
+    }
+    fn installed(&mut self, id: &str) -> bool {
+        self.0.borrow().installed.contains(&id)
     }
 }
 
@@ -172,6 +177,22 @@ fn an_install_is_followed_to_its_end() {
     s.refresh();
     assert!(!s.busy());
     assert_eq!(s.notice(), "Installed tetris.");
+}
+
+#[test]
+fn an_install_over_an_installed_app_ends_as_an_update() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.installed = vec!["tetris"];
+        w.script = vec![status(Phase::Writing, ""), status(Phase::Done, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w);
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    s.refresh();
+    s.refresh();
+    assert_eq!(s.notice(), "Updated tetris.");
 }
 
 #[test]

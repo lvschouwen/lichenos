@@ -19,6 +19,8 @@ pub const HINT: &str = "Enter: install. Back: close.";
 #[derive(Clone, Copy)]
 struct Running {
     id: Line,
+    /// The app was installed when the install started: it ends as an update.
+    update: bool,
     /// The last status read; None until the first read.
     status: Option<PkgStatus>,
 }
@@ -28,7 +30,7 @@ struct Packages<I: Installer> {
     inst: I,
     pkgs: Vec<Line>,
     /// The act's outcome for the page: the id that started, or that another install already runs.
-    started: Option<Line>,
+    started: Option<(Line, bool)>,
     busy: bool,
 }
 
@@ -64,9 +66,10 @@ impl<I: Installer> Items for Packages<I> {
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
         let id = *self.pkgs.get(i).ok_or("That did not work. Try again.")?;
+        let update = self.inst.installed(id.as_str());
         match self.inst.install(id.as_str()) {
             Ok(()) => {
-                self.started = Some(id);
+                self.started = Some((id, update));
                 Ok(Line::new())
             }
             Err(e) => {
@@ -98,7 +101,7 @@ impl<I: Installer> InstallScreen<I> {
     fn adopt(&mut self) {
         if let Ok(st) = self.items.inst.status() {
             if matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing) {
-                self.run = Some(Running { id: Line::new(), status: Some(st) });
+                self.run = Some(Running { id: Line::new(), update: false, status: Some(st) });
             }
         }
     }
@@ -136,7 +139,7 @@ impl<I: Installer> InstallScreen<I> {
         match st.phase {
             Phase::Done => {
                 let mut l = Line::new();
-                let _ = write!(l, "Installed {}.", run.id.as_str());
+                let _ = write!(l, "{} {}.", if run.update { "Updated" } else { "Installed" }, run.id.as_str());
                 self.finish(l.as_str());
                 self.page.reload(&mut self.items);
             }
@@ -178,8 +181,8 @@ impl<I: Installer> InstallScreen<I> {
             }
         }
         let f = self.page.frame(&mut self.items, s, key);
-        if let Some(id) = self.items.started.take() {
-            self.run = Some(Running { id, status: None });
+        if let Some((id, update)) = self.items.started.take() {
+            self.run = Some(Running { id, update, status: None });
             self.refresh();
             return Frame { damage: self.draw_run(s), exit: false };
         }

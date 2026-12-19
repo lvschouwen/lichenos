@@ -188,6 +188,8 @@ pub trait Installer {
     /// Start installing `id`'s package; Ok only means it started.
     fn install(&mut self, id: &str) -> Result<(), Error>;
     fn status(&mut self) -> Result<PkgStatus, Error>;
+    /// Whether `id` is installed now (its ELF is on the card): the install then is an update.
+    fn installed(&mut self, id: &str) -> bool;
 }
 
 /// The trusted publishers: list and revoke. There is no way to add one here.
@@ -269,6 +271,11 @@ impl<O: Os> Installer for SdkSystem<O> {
     }
     fn status(&mut self) -> Result<PkgStatus, Error> {
         self.sys()?.pkg_status()
+    }
+    fn installed(&mut self, id: &str) -> bool {
+        let mut p = [0u8; PATH_CAP];
+        let Some(fs) = self.fs.as_mut() else { return false };
+        app_path(id, ELF_FILE, &mut p).is_ok_and(|path| fs.stat(path).is_ok())
     }
 }
 
