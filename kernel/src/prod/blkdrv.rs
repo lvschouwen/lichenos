@@ -302,9 +302,31 @@ impl Host for Board {
     }
 }
 
+/// `fs eject` / `fs insert` (sys-dev only, #863): the card is reported absent while set, as if it were out of the slot, so the
+/// no-card screens run on a bench where it cannot come out. Each change is a new generation, as a real swap would be.
+#[cfg(feature = "sys-dev")]
+static EJECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(feature = "sys-dev", not(feature = "sd-image")))]
+pub(super) fn set_ejected(on: bool) {
+    if EJECTED.swap(on, Relaxed) != on {
+        let d = drv();
+        d.generation = d.generation.wrapping_add(1).max(1);
+    }
+}
+
+#[cfg(all(feature = "sys-dev", feature = "sd-image"))]
+pub(super) fn set_ejected(on: bool) {
+    EJECTED.store(on, Relaxed);
+}
+
 #[cfg(not(feature = "sd-image"))]
 fn card_info() -> Info {
     let d = drv();
+    #[cfg(feature = "sys-dev")]
+    if EJECTED.load(Relaxed) {
+        return Info { state: State::Absent, generation: d.generation, sectors: 0, read_only: false };
+    }
     let state = match d.phase {
         Phase::Up(_) => State::Ready,
         Phase::Failed => State::Failed,

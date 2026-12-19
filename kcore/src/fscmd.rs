@@ -24,6 +24,8 @@ pub enum FsCmd<'a> {
     },
     Format(Volume),
     Wipe(Volume),
+    /// The card is reported absent (`true`) or present again (`false`): a bench stand-in for taking it out (#863).
+    Eject(bool),
     Sum(&'a str),
     Remove(&'a str),
     Put {
@@ -144,6 +146,8 @@ pub fn parse(line: &str) -> Result<FsCmd<'_>, &'static str> {
             Volume::Ok => Err("bad_state"),
             v => Ok(FsCmd::Wipe(v)),
         },
+        ("eject", None, None) => Ok(FsCmd::Eject(true)),
+        ("insert", None, None) => Ok(FsCmd::Eject(false)),
         ("sum", Some(p), None) => path_ok(p).map(FsCmd::Sum),
         ("rm", Some(p), None) => path_ok(p).map(FsCmd::Remove),
         ("put", Some(len), Some(p)) => {
@@ -181,6 +185,9 @@ mod tests {
         assert_eq!(parse("fs check deep"), Ok(FsCmd::Check { deep: true }));
         assert_eq!(parse("fs format foreign"), Ok(FsCmd::Format(Volume::Foreign)));
         assert_eq!(parse("fs wipe corrupt"), Ok(FsCmd::Wipe(Volume::Corrupt)));
+        assert_eq!(parse("fs eject"), Ok(FsCmd::Eject(true)));
+        assert_eq!(parse("fs insert"), Ok(FsCmd::Eject(false)));
+        assert!(parse("fs eject now").is_err());
         assert!(parse("fs wipe ok").is_err() && parse("fs wipe").is_err());
         assert_eq!(parse("fs sum /apps/a/app.elf"), Ok(FsCmd::Sum("/apps/a/app.elf")));
         assert_eq!(parse("fs put 900 /data/x"), Ok(FsCmd::Put { len: 900, path: "/data/x" }));

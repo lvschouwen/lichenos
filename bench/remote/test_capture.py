@@ -1283,7 +1283,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(dev.written, b"")
 
     def test_the_storage_words_have_their_own_grammar(self):
-        for ok in ("fs check", "fs check deep", "fs format foreign", "fs format ok", "fs wipe blank", "fs abort",
+        for ok in ("fs check", "fs check deep", "fs format foreign", "fs format ok", "fs wipe blank", "fs abort", "fs eject", "fs insert",
                    "fs sum /apps/a.b-c/app.elf", "fs rm /apps/a", "fs upload /data/x/f_1"):
             self.assertTrue(capture.word_ok(ok), ok)
         for bad in ("fs", "fs format", "fs format all", "fs wipe ok", "fs put 1 /a", "fs data AAAA", "fs sum a", "fs sum /",

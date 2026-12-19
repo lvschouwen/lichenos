@@ -393,7 +393,8 @@ fn run(line: &str) -> Result<(), &'static str> {
     let cmd = fscmd::parse(line)?;
     let q = queue();
     // a new job needs a running fs to take it
-    let starts = !matches!(cmd, FsCmd::Data { .. } | FsCmd::Commit(_) | FsCmd::Abort | FsCmd::Wipe(_));
+    let starts =
+        !matches!(cmd, FsCmd::Data { .. } | FsCmd::Commit(_) | FsCmd::Abort | FsCmd::Wipe(_) | FsCmd::Eject(_));
     if starts && super::blk::FS_PID.load(Acquire) == 0 {
         return Err("nofs");
     }
@@ -403,6 +404,11 @@ fn run(line: &str) -> Result<(), &'static str> {
         FsCmd::Format(state) => q.request(Job::Format, state as u32, "").map_err(refused),
         FsCmd::Sum(path) => q.request(Job::Sum, 0, path).map_err(refused),
         FsCmd::Remove(path) => q.request(Job::Remove, 0, path).map_err(refused),
+        FsCmd::Eject(on) => {
+            super::blkdrv::set_ejected(on);
+            kreplyln!("fs {} ok", if on { "eject" } else { "insert" });
+            Ok(())
+        }
         // the kernel writes it itself: fs sees the damage at its next boot or probe
         FsCmd::Wipe(state) => {
             match super::blkdrv::svc().wipe(state) {
