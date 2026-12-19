@@ -251,16 +251,24 @@ pub fn word(line: &str) {
     use lichen_kcore::wificmd::{self, Wifi};
     let cmd = match wificmd::parse(line) {
         Ok(c) => c,
-        Err(reason) => return kreplyln!("wifi err reason={reason}"),
+        Err(reason) => return kreplyln!("err reason={reason}"),
     };
-    let Some(()) = super::super::prodlink::with_session(|s| run(s, cmd)) else {
-        return kreplyln!("wifi err reason=no_link");
+    let Some(done) = super::super::prodlink::with_session(|s| run(s, cmd)) else {
+        return kreplyln!("err reason=no_link");
     };
-    fn run(s: &mut Session, cmd: Wifi) {
+    // every reply ends with one terminator (`ok` or `err reason=`): lichen-bench's `--send` waits for it before the next word
+    if done {
+        kreplyln!("ok");
+    }
+    /// False when the word already ended its reply with an `err`.
+    fn run(s: &mut Session, cmd: Wifi) -> bool {
         match cmd {
             Wifi::Scan => match s.request_scan() {
                 Ok(()) => kreplyln!("wifi scan asked"),
-                Err(_) => kreplyln!("wifi err reason=busy"),
+                Err(_) => {
+                    kreplyln!("err reason=busy");
+                    return false;
+                }
             },
             Wifi::List => {
                 kreplyln!("wifi list n={}", s.scan().len());
@@ -310,6 +318,7 @@ pub fn word(line: &str) {
                 kreplyln!("wifi leave sent");
             }
         }
+        true
     }
 }
 

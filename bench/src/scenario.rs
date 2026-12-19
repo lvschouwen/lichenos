@@ -135,6 +135,8 @@ pub fn send_allowed(w: &str) -> bool {
         ["keys", rest @ ..] => (1..=8).contains(&rest.len()) && rest.iter().all(|k| key_ok(k)),
         // #850: the settings words of the sys-dev image, the guard's row
         ["setting", ..] => crate::remote::setting_word_ok(w),
+        // #871: the sys-dev-net Wi-Fi words, argument-free (`join` uses the image's own network; the guard's list, `net` stays out)
+        ["wifi", "scan" | "list" | "status" | "join" | "leave"] => true,
         // #764: the clock words of the sys-dev image
         ["time", "get"] => true,
         ["time", "get", c] => caps_ok(c),
@@ -381,6 +383,11 @@ mod tests {
     #[test]
     fn the_send_allowlist_mirrors_the_guard() {
         for ok in [
+            "wifi scan",
+            "wifi list",
+            "wifi status",
+            "wifi join",
+            "wifi leave",
             "c6link start",
             "c6link status",
             "c6link reset",
@@ -424,6 +431,9 @@ mod tests {
             assert!(send_allowed(ok), "{ok}");
         }
         for bad in [
+            "wifi",
+            "wifi net",
+            "wifi join lab secret",
             "c6link flash",
             "c6link",
             "c6link echo hello",
