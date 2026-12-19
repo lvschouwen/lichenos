@@ -73,7 +73,9 @@ pub fn details(a: &App) -> [Line; 6] {
 /// Why a list or a remove did not work.
 pub fn failure(e: Error) -> &'static str {
     match e {
-        Error::NODEV => "The SD card is not available.",
+        Error::NODEV => "No SD card: insert one.",
+        Error::IO => "The SD card cannot be read: blank, damaged or from another device.",
+        Error::NOSYS => "Storage is not answering: restart the badge.",
         Error::NOSPC => "The SD card is full.",
         // `apps::remove` on a record that does not decode
         Error::INVAL => "Its record is damaged: clear it on the console.",
@@ -135,7 +137,9 @@ pub fn install_failure(reason: &str) -> &'static str {
 pub fn install_start(e: Error) -> &'static str {
     match e {
         Error::BUSY => "Another install is running. Wait for it.",
-        Error::NODEV => "The SD card is not available.",
+        Error::NODEV => "No SD card: insert one.",
+        Error::IO => "The SD card cannot be read: blank, damaged or from another device.",
+        Error::NOSYS => "Storage is not answering: restart the badge.",
         Error::AGAIN => "The badge is busy. Try again in a moment.",
         Error::PERM | Error::ACCES => "Not allowed to do this.",
         _ => "That did not work. Try again.",

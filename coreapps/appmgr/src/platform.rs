@@ -24,6 +24,17 @@ fn app_path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a
     core::str::from_utf8(&buf[..MOUNT.len() + n]).map_err(|_| Error::INVAL)
 }
 
+/// The card is there and mounted, else why not (R5, R11): NODEV no card, IO a card that cannot be read, NOSYS no answer.
+/// Asked first, because the volume's own errors do not tell an empty card from an absent one.
+fn card_ready<O: Os>(fs: Option<&mut Fs<O>>) -> Result<(), Error> {
+    match fs.ok_or(Error::NOSYS)?.card() {
+        Ok(c) if !c.present => Err(Error::NODEV),
+        Ok(c) if !c.mounted => Err(Error::IO),
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::NOSYS),
+    }
+}
+
 /// One installed app as the page shows it.
 #[derive(Clone, Copy)]
 pub struct App {
@@ -118,6 +129,7 @@ impl<O: Os> SdkPlatform<O> {
 
 impl<O: Os> Platform for SdkPlatform<O> {
     fn list(&mut self) -> Result<Vec<App>, Error> {
+        card_ready(self.fs.as_mut())?;
         let mut out = Vec::new();
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
         let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
@@ -244,6 +256,7 @@ impl<O: Os> SdkSystem<O> {
 
 impl<O: Os> Installer for SdkSystem<O> {
     fn packages(&mut self) -> Result<Vec<Line>, Error> {
+        card_ready(self.fs.as_mut())?;
         let mut out = Vec::new();
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
         let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {

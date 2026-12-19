@@ -1,7 +1,7 @@
 //! The installed apps page over a scripted platform: the list and its states, an empty card, the details with what an app
 //! may use, Remove asked twice, Back, and failures shown with their reason.
 use lichen_appmgr::platform::{App, Platform};
-use lichen_appmgr::{text, AppsScreen};
+use lichen_appmgr::{text, AppsScreen, SdkPlatform};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::apprec::Health;
@@ -160,22 +160,53 @@ fn an_empty_card_and_a_refused_remove_say_why() {
 #[test]
 fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
     use lichen_appmgr::SdkPlatform;
-    use lichen_sdk::abi::msg;
-    use lichen_sdk::abi::svc::{fs, id};
-    use lichen_sdk::mock::{Answer, MockOs};
+    use lichen_sdk::abi::svc::id;
+    use lichen_sdk::mock::MockOs;
     let os = MockOs::new();
-    os.serve(id::FS, |_, bytes| {
-        let (h, _) = msg::decode::<fs::Request>(bytes).unwrap();
-        let mut out = [0u8; msg::MSG_MAX];
-        let h = msg::Header { kind: msg::Kind::Request, ..h };
-        let n = msg::encode_error(&h, lichen_sdk::abi::err::ENOENT, &mut out).unwrap();
-        Answer::from(out[..n].to_vec())
-    });
+    os.serve(id::FS, |_, bytes| card_server(bytes, true, true));
     assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), Ok(0));
     let none = MockOs::new();
     let mut p = SdkPlatform::connect(&none);
-    assert_eq!(p.list().map(|a| a.len()), Err(Error::NODEV));
+    assert_eq!(p.list().map(|a| a.len()), Err(Error::NOSYS));
     assert_eq!(p.remove("x"), Err(Error::NODEV));
+}
+
+/// A fs service that answers CARD as given and every other request ENOENT (an empty volume).
+fn card_server(bytes: &[u8], present: bool, mounted: bool) -> lichen_sdk::mock::Answer {
+    use lichen_sdk::abi::msg;
+    use lichen_sdk::abi::svc::fs::{Card, Reply, Request};
+    let (h, req) = msg::decode::<Request>(bytes).unwrap();
+    let mut out = [0u8; msg::MSG_MAX];
+    let h = msg::Header { kind: msg::Kind::Request, ..h };
+    let n = match req.unwrap() {
+        Request::Card => {
+            msg::encode(&Reply::Card(Card { present, mounted, read_only: false, capacity: 0 }), h.txn, &mut out)
+        }
+        _ => msg::encode_error(&h, lichen_sdk::abi::err::ENOENT, &mut out),
+    }
+    .unwrap();
+    lichen_sdk::mock::Answer::from(out[..n].to_vec())
+}
+
+/// No card, a card that cannot be mounted and a card that is fine are three different answers (R5, R11), on the Installed
+/// apps list and the install page's package list alike.
+#[test]
+fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
+    use lichen_appmgr::platform::Installer;
+    use lichen_appmgr::platform::SdkSystem;
+    use lichen_sdk::abi::svc::id;
+    use lichen_sdk::mock::MockOs;
+    for (present, mounted, want) in
+        [(false, false, Err(Error::NODEV)), (true, false, Err(Error::IO)), (true, true, Ok(0))]
+    {
+        let os = MockOs::new();
+        os.serve(id::FS, move |_, b| card_server(b, present, mounted));
+        assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), want);
+        assert_eq!(SdkSystem::connect(&os).packages().map(|a| a.len()), want);
+    }
+    assert!(text::failure(Error::NODEV).contains("insert"));
+    assert!(text::failure(Error::IO).contains("cannot be read"));
+    assert!(text::install_start(Error::NODEV).contains("insert"));
 }
 
 mod card {
@@ -185,7 +216,7 @@ mod card {
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
     use lichen_sdk::abi::manifest::Limits;
     use lichen_sdk::abi::msg::{self, Payload};
-    use lichen_sdk::abi::svc::fs::{open, DirEntry, FileKind, Reply, Request, Stat};
+    use lichen_sdk::abi::svc::fs::{open, Card, DirEntry, FileKind, Reply, Request, Stat};
     use lichen_sdk::abi::svc::id;
     use lichen_sdk::mock::{Answer, MockOs};
     use lichen_sdk::Error;
@@ -251,6 +282,9 @@ mod card {
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
                 },
                 Request::Close { .. } => reply(&h, &Reply::Closed),
+                Request::Card => {
+                    reply(&h, &Reply::Card(Card { present: true, mounted: true, read_only: false, capacity: 1 }))
+                }
                 Request::Stat { path } => match fs.get(path) {
                     Some(d) => reply(&h, &Reply::Stat(Stat { kind: FileKind::File, size: d.len() as u64, mtime: 0 })),
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
