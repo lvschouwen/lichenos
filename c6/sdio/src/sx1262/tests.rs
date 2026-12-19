@@ -26,6 +26,8 @@ struct Chip {
     /// What GetStatus and GetDeviceErrors answer.
     status: u8,
     errors: u16,
+    /// The DIO1 wire is open: the driver never sees the pin high.
+    dio1_open: bool,
 }
 
 impl Chip {
@@ -93,7 +95,7 @@ impl Bus for Chip {
         self.txen = on;
     }
     fn dio1(&mut self) -> bool {
-        self.flags != 0
+        self.flags != 0 && !self.dio1_open
     }
     fn delay_us(&mut self, us: u64) {
         if us >= 1 {
@@ -368,4 +370,17 @@ fn a_command_error_or_a_device_error_after_bring_up_is_a_fault_and_nothing_is_se
         assert_eq!(c.count(SET_TX), 0);
     }
     assert_eq!(bring_up(&mut Chip { status: 0x22, ..Chip::default() }), Ok(()));
+}
+
+#[test]
+fn a_frame_that_went_on_air_with_dio1_unseen_is_not_reported_failed_at_the_deadline() {
+    let (mut c, mut p, mut s) = listening();
+    c.dio1_open = true;
+    queue(&mut p, 7, &[1; 100]);
+    s.step(&mut c, &mut p, 0);
+    let _ = owed(&mut p);
+    c.flags = IRQ_TX_DONE;
+    s.step(&mut c, &mut p, 10_000_000);
+    let seen = owed(&mut p);
+    assert!(!seen.iter().any(|m| m.contains("Failed")), "{seen:?}");
 }

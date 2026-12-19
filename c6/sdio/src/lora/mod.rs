@@ -76,6 +76,8 @@ pub struct LoraPath {
     ack: Option<(u16, Result<(), TxRefusal>)>,
     jobs: Fifo<Job, JOBS>,
     inflight: Option<Job>,
+    /// The in-flight job belongs to a session that has ended: the radio still finishes it, nobody is told.
+    stale: bool,
     done: Fifo<(u16, u32), DONES>,
     failed: Fifo<(u16, TxRefusal), FAILS>,
     heard: Fifo<Heard, HEARD>,
@@ -112,6 +114,7 @@ impl LoraPath {
             ack: None,
             jobs: Fifo::new(),
             inflight: None,
+            stale: false,
             done: Fifo::new(),
             failed: Fifo::new(),
             heard: Fifo::new(),
@@ -208,6 +211,8 @@ impl LoraPath {
         // nobody is left to tell
         self.refund_jobs();
         self.failed.clear();
+        // the frame on the radio stays in flight (one at a time) but its outcome is the old session's
+        self.stale = self.inflight.is_some();
     }
 
     fn refund_jobs(&mut self) {
@@ -288,6 +293,12 @@ impl LoraPath {
     /// to the meter and is reported `Failed`.
     pub fn job_done(&mut self, sent: bool) {
         let Some(j) = self.inflight.take() else { return };
+        if core::mem::take(&mut self.stale) {
+            if !sent {
+                self.meter.refund(j.class, j.cost_us, self.now_ms);
+            }
+            return;
+        }
         if sent {
             if self.done.push((j.seq, j.cost_us)).is_err() {
                 self.dropped = self.dropped.saturating_add(1);
@@ -303,7 +314,9 @@ impl LoraPath {
     /// may have been on air, so the charge stays.
     pub fn job_lost(&mut self) {
         if let Some(j) = self.inflight.take() {
-            self.report_failed(j.seq, TxRefusal::Failed);
+            if !core::mem::take(&mut self.stale) {
+                self.report_failed(j.seq, TxRefusal::Failed);
+            }
             self.airtime_owed = true;
         }
     }

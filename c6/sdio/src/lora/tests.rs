@@ -312,3 +312,26 @@ fn a_radio_body_that_does_not_decode_turns_the_radio_off() {
         assert_eq!(p.bad, 1);
     }
 }
+
+#[test]
+fn the_outcome_of_a_frame_in_flight_when_the_session_ended_reaches_nobody() {
+    for lost in [false, true] {
+        let mut p = ready();
+        while next(&mut p).is_some() {}
+        let (b, n) = tx_body(9, Class::Mesh, &[1; 50]);
+        p.from_host(&b[..n]);
+        p.next_job().unwrap();
+        p.session_reset();
+        while next(&mut p).is_some() {}
+        assert!(p.next_job().is_none(), "the radio is still busy with it");
+        if lost {
+            p.job_lost();
+        } else {
+            p.job_done(false);
+        }
+        let mut out = [0u8; BODY_MAX];
+        let picks: std::vec::Vec<_> = std::iter::from_fn(|| next(&mut p)).map(|(k, _)| k).collect();
+        assert!(!picks.contains(&Pick::Failed) && !picks.contains(&Pick::Ack), "{lost}: {picks:?}");
+        let _ = &mut out;
+    }
+}

@@ -372,7 +372,9 @@ impl Service {
     }
 
     fn finish<B: Bus, P: Port>(&mut self, b: &mut B, port: &mut P, now_us: u64, deadline_us: u64) -> Result<(), Fault> {
-        let flags = if b.dio1() { irq(b)? } else { 0 };
+        // DIO1 may be unseen (an open wire): at the deadline the chip's own status decides, so a frame that went on air is
+        // not reported failed
+        let flags = if b.dio1() || now_us >= deadline_us { irq(b)? } else { 0 };
         if flags & IRQ_TX_DONE != 0 {
             b.txen(false);
             port.path(|p| p.job_done(true));
