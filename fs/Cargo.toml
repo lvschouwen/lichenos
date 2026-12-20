@@ -9,12 +9,12 @@ description = "Lichen v3 filesystem service (#630): capability-scoped FAT12/16/3
 # Its types never leave this crate (see dev.rs); swapping the engine changes only dev.rs and service.rs.
 [dependencies]
 lichen-abi = { path = "../abi" }
-hadris-fat = { version = "=3.0.0-rc.4", default-features = false, features = ["sync", "write"] }
-hadris-fs = { version = "=3.0.0-rc.4", default-features = false }
-hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
+hadris-fat = { version = "=3.0.0-rc.5", default-features = false, features = ["sync", "write"] }
+hadris-fs = { version = "=3.0.0-rc.5", default-features = false }
+hadris-storage = { version = "=3.0.0-rc.5", default-features = false, features = ["sync"] }
 # littlefs (BSD-3-Clause, owner-approved for this crate only, #832) is vendored under third_party/ (#840).
 littlefs = { path = "../third_party/littlefs" }
-hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["sync"] }
+hadris-io = { version = "=3.0.0-rc.5", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
