@@ -686,3 +686,12 @@ fn a_new_app_shows_up_after_the_relist_and_the_focus_stays_on_its_app() {
     assert_eq!(h.apps().len(), 4);
     assert_eq!(h.focused(), Some(3), "still on app2, now one later");
 }
+
+#[test]
+fn nine_downs_reach_the_fourth_page() {
+    let mut h = Home::new(Fake::new(3 * PER_PAGE + 2));
+    assert_eq!(h.pages(), 4);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Down; 9]);
+    assert_eq!((h.page(), h.focused()), (3, Some(3 * PER_PAGE)));
+}
