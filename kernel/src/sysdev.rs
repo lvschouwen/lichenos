@@ -104,7 +104,7 @@ pub fn console_poll() {
 
 /// A line this console answers itself.
 fn is_word(l: &str) -> bool {
-    setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
+    setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ") || l.starts_with("psram flips ")
         // #640 publishers' trust store, dispatched in `command` under the same feature (#906)
         || (cfg!(feature = "blk") && lichen_kcore::pkgcmd::is_pkg(l))
         // resident: a prefix test, the parser itself is cold (#734)
@@ -134,6 +134,11 @@ fn command(line: &str) {
     }
     if line.starts_with("fs ") {
         return fs(line);
+    }
+    // #917: the PSRAM retention diagnosis
+    #[cfg(feature = "blk")]
+    if line.starts_with("psram flips ") {
+        return crate::prod::psramflip::word(line);
     }
     // #640: the app publishers' trust store
     #[cfg(feature = "blk")]

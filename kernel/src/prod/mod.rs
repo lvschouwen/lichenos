@@ -155,6 +155,13 @@ pub(crate) mod jobs;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod pkginstall;
+/// The PSRAM retention diagnosis word (#917), a dev diagnostic image only.
+#[cfg(all(
+    feature = "sys-dev",
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+pub(crate) mod psramflip;
 /// Without the card there is no install: the key scan's hook is empty.
 #[cfg(not(all(
     feature = "blk",

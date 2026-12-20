@@ -69,6 +69,8 @@ fn now() -> u32 {
 #[inline(never)]
 fn step(l: &mut Link) {
     super::pkginstall::tick();
+    #[cfg(feature = "sys-dev")]
+    super::psramflip::tick();
     let q = super::jobs::queue();
     if let Some((why, status)) = super::jobs::record_done() {
         return recorded(why, status);
