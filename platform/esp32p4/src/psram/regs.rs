@@ -121,18 +121,88 @@ pub unsafe fn set_bus_clock(div: u32) {
     }
 }
 
-// CS timing, split transfers, page size and "ECC off" (s_set_psram_cs_timing, split_trans, page_size 2048,
-// s_configure_psram_ecc without CONFIG_SPIRAM_ECC_ENABLE), in the order impl_enable does them.
-pub const CS_AND_ECC: [Op; 8] = [
+// CS timing, split transfers and page size (s_set_psram_cs_timing, split_trans, page_size 2048), in the order
+// impl_enable does them; `ECC_ON` or `ECC_OFF` (s_configure_psram_ecc) follows.
+pub const CS_TIMING: [Op; 5] = [
     (SPIMEM2 + 0x1A0, 0x0000_007D, 0x0000_000D), // cs_setup 4
     (SPIMEM2 + 0x1A0, 0x0000_0F82, 0x0000_0182), // cs_hold 4
     (SPIMEM2 + 0x1A0, 0x7E00_0000, 0x0400_0000), // cs_hold_delay 3
     (SPIMEM2 + 0x1A0, 0x8000_0000, 0x8000_0000), // split transfers on
     (SPIMEM2 + 0x174, 0x000C_0000, 0x000C_0000), // page size 2048
-    (SPIMEM2 + 0x1A0, 0x0001_0000, 0),           // 16-to-18 ECC off
-    (SPIMEM2 + 0x174, 0x0010_0000, 0),           // ECC address conversion off
-    (SPIMEM2 + 0x130, 0x0000_0004, 0),           // PMS region 0 ECC off
 ];
+
+// The ECC registers of the cache (AXI) side (#917). They survive a software reset, so both tables own the same bits and
+// every init writes all of them: an image without ECC after one with it gets the reset values back.
+pub const ECC_CTRL: usize = SPIMEM2 + 0x168; // SPI_MEM_S_ECC_CTRL_REG: error count [10:5], error bit [31:25]
+pub const ECC_ERR_ADDR: usize = SPIMEM2 + 0x16C; // SPI_MEM_S_ECC_ERR_ADDR_REG [26:0]
+pub const INT_CLR: usize = SPIMEM2 + 0xC4; // SPI_MEM_S_INT_CLR_REG
+pub const ECC_ERR_INT_CLR: u32 = 1 << 5; // clears the error count and address as well
+/// PMS region 0's size in 4 KiB units (the reset value 4096 is 16 MiB): 32 MiB, the whole chip in both the logical and
+/// the physical address space. The unit is read from the reset values (four regions 16 MiB apart, each 4096 long, filling
+/// the 64 MiB window); IDF's hex driver keeps 4096, enough only for its 8 MB parts.
+pub const PMS0_ECC_UNITS: u32 = 0x2000;
+const PMS0_RESET_UNITS: u32 = 0x1000;
+/// Region 1's reset start (16 MiB - 1) lies inside region 0 once that covers the chip: with ECC it moves to the chip's end,
+/// so region 0 alone decides every address in use whichever region the controller prefers.
+const PMS1_RESET_START: u32 = 0x00FF_FFFF;
+const PMS1_ECC_START: u32 = 0x0200_0000;
+
+/// `s_configure_psram_ecc` with CONFIG_SPIRAM_ECC_ENABLE: 16 data bytes stored as 18 (7/8 of the chip usable), address
+/// conversion on 2048 B pages without crossing a page corner, ECC CS hold 4 (`s_set_psram_cs_timing`), PMS region 0 with
+/// ECC over the whole chip (IDF's quad driver writes start, size and attributes too). Beyond IDF: read errors are counted
+/// (`SMEM_ECC_ERR_INT_EN`, no interrupt is enabled), so `ecc_take` can tell how often a flip was corrected.
+pub const ECC_ON: [Op; 8] = [
+    (SPIMEM2 + 0x140, 0x07FF_FFFF, 0),              // region 0 start
+    (SPIMEM2 + 0x150, 0x0000_7FFF, PMS0_ECC_UNITS), // region 0 size: 32 MiB
+    (SPIMEM2 + 0x144, 0x07FF_FFFF, PMS1_ECC_START), // region 1 start: past the chip
+    (SPIMEM2 + 0x1A0, 0x0000_7000, 0x0000_3000),    // ECC CS hold 4
+    (SPIMEM2 + 0x1A0, 0x0000_8000, 0x0000_8000),    // skip the page corner
+    (SPIMEM2 + 0x1A0, 0x0001_0000, 0x0001_0000),    // 16-to-18 ECC on
+    (SPIMEM2 + 0x174, 0x0012_0000, 0x0012_0000),    // address conversion and error counting on
+    (SPIMEM2 + 0x130, 0x0000_0007, 0x0000_0007),    // region 0: read, write, ECC
+];
+/// The same bits at their reset values, ECC off (`s_configure_psram_ecc` without CONFIG_SPIRAM_ECC_ENABLE, plus the
+/// region geometry `ECC_ON` moved).
+pub const ECC_OFF: [Op; 8] = [
+    (SPIMEM2 + 0x140, 0x07FF_FFFF, 0),
+    (SPIMEM2 + 0x150, 0x0000_7FFF, PMS0_RESET_UNITS),
+    (SPIMEM2 + 0x144, 0x07FF_FFFF, PMS1_RESET_START),
+    (SPIMEM2 + 0x1A0, 0x0000_7000, 0x0000_3000),
+    (SPIMEM2 + 0x1A0, 0x0000_8000, 0x0000_8000),
+    (SPIMEM2 + 0x1A0, 0x0001_0000, 0),
+    (SPIMEM2 + 0x174, 0x0012_0000, 0),
+    (SPIMEM2 + 0x130, 0x0000_0007, 0x0000_0003),
+];
+/// ECC errors the controller counted since the last clear: (count, bit of the last one within its 16 bytes, 0..127).
+/// The count field is 6 bits and stops at 63, so callers clear it often (`ecc_take`).
+pub const fn ecc_decode(ctrl: u32) -> (u32, u32) {
+    ((ctrl >> 5) & 0x3F, ctrl >> 25)
+}
+
+/// The usable bytes of a chip of `physical` bytes: 16 of every 18 stored bytes are data, and a 2048 B page holds whole
+/// 18 B groups only (IDF `esp_psram_impl_get_available_size`: 7/8 of the chip).
+pub const fn ecc_usable(physical: usize) -> usize {
+    physical / 8 * 7
+}
+
+/// One counter read: `Some((count, bit, address))` when ECC errors were counted, after which the count and address are
+/// cleared; `None` (one register read) when there were none. Corrected and uncorrectable errors count alike; reads of
+/// bytes never written since ECC came on count too (their check bytes are whatever the chip held).
+///
+/// # Safety
+/// The PSRAM controller after `init` with ECC on; one caller at a time (a read and a clear race another reader).
+pub unsafe fn ecc_take() -> Option<(u32, u32, u32)> {
+    unsafe {
+        let (n, bit) = ecc_decode(read32(ECC_CTRL));
+        if n == 0 {
+            return None;
+        }
+        let addr = read32(ECC_ERR_ADDR) & 0x07FF_FFFF;
+        write32(INT_CLR, ECC_ERR_INT_CLR);
+        Some((n, bit, addr))
+    }
+}
+
 // psram_ctrlr_ll_enable_dll(true) for the cache side and the FIFO side
 pub const DLL_ON: [Op; 2] = [(SPIMEM2 + 0x190, 0x20, 0x20), (SPIMEM2 + 0x180, 0x20, 0x20)];
 
@@ -190,5 +260,57 @@ mod tests {
         assert_eq!(PIN_REG0 + 4 * PIN_DQS0, DQS0_PHASE_REG);
         assert_eq!(PIN_REG0 + 4 * PIN_DQS1, DQS1_PHASE_REG);
         assert_eq!(PIN_REG0 + 4 * PIN_COUNT - 4, MSPI_IOMUX + 0x68);
+    }
+
+    #[test]
+    fn ecc_on_and_off_own_the_same_bits() {
+        // The registers survive a software reset: whichever table an init applies, it must overwrite every bit the other set.
+        for (on, off) in ECC_ON.iter().zip(ECC_OFF.iter()) {
+            assert_eq!((on.0, on.1), (off.0, off.1));
+            assert_eq!(on.2 & !on.1, 0);
+            assert_eq!(off.2 & !off.1, 0);
+        }
+        // and none of them is a CS-timing bit
+        for t in CS_TIMING {
+            assert!(ECC_ON.iter().all(|e| e.0 != t.0 || e.1 & t.1 == 0), "{t:x?}");
+        }
+    }
+
+    fn field(ops: &[Op], addr: usize, mask: u32) -> u32 {
+        ops.iter().filter(|o| o.0 == addr && o.1 & mask == mask).map(|o| o.2 & mask).last().unwrap()
+    }
+
+    #[test]
+    fn ecc_on_is_idf_s_configuration_over_the_whole_chip() {
+        let ac = SPIMEM2 + 0x1A0;
+        assert_eq!(field(&ECC_ON, ac, 1 << 16), 1 << 16, "16-to-18");
+        assert_eq!(field(&ECC_ON, ac, 1 << 15), 1 << 15, "skip page corner");
+        assert_eq!(field(&ECC_ON, ac, 0x7000) >> 12, 4 - 1, "ECC CS hold 4");
+        assert_eq!(field(&ECC_ON, SPIMEM2 + 0x174, 1 << 20), 1 << 20, "address conversion");
+        assert_eq!(field(&ECC_ON, SPIMEM2 + 0x174, 1 << 17), 1 << 17, "error count");
+        assert_eq!(field(&ECC_ON, SPIMEM2 + 0x130, 7), 7, "region 0 read, write, ECC");
+        assert_eq!(field(&ECC_ON, SPIMEM2 + 0x140, 0x07FF_FFFF), 0);
+        assert_eq!(field(&ECC_ON, SPIMEM2 + 0x150, 0x7FFF) as usize * 4096, 32 << 20);
+        assert!(field(&ECC_ON, SPIMEM2 + 0x144, 0x07FF_FFFF) as usize >= 32 << 20, "region 1 past the chip");
+        // page size 2048 stays (the ECC address conversion is on 2048 B pages)
+        assert_eq!(field(&CS_TIMING, SPIMEM2 + 0x174, 0x000C_0000), 0x000C_0000);
+    }
+
+    #[test]
+    fn ecc_off_is_the_reset_state() {
+        assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x1A0, 1 << 16), 0);
+        assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x174, 0x0012_0000), 0);
+        assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x130, 7), 3);
+        assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x150, 0x7FFF), 4096);
+        assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x144, 0x07FF_FFFF), 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn ecc_counter_fields_and_usable_size() {
+        assert_eq!(ecc_decode(0), (0, 0));
+        assert_eq!(ecc_decode((63 << 5) | (127 << 25) | (1 << 24) | 0x1F), (63, 127));
+        assert_eq!(ecc_decode((2 << 5) | (9 << 25)), (2, 9));
+        assert_eq!(ecc_usable(32 << 20), 28 << 20);
+        assert_eq!(ecc_usable(8 << 20), 7 << 20);
     }
 }

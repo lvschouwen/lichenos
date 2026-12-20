@@ -44,8 +44,9 @@ pub enum StartError {
     Code,
     /// A heap grant over `heap::CAP` (#750), or a heap block outside its half of the band.
     Heap,
-    /// #755: an SD app's heap grant over `SD_HEAP_MAX`, or no room for its block in the SD half of the band. The
-    /// system half is never used for it, so system apps keep their heap room whatever SD apps hold.
+    /// #755: an SD app's heap grant over `SD_HEAP_MAX` (a system one's over `SYS_HEAP_MAX`, #917), or no room for an SD
+    /// block in the SD half of the band. The system half is never used for it, so system apps keep their heap room
+    /// whatever SD apps hold.
     HeapBudget,
 }
 impl From<LifeError> for StartError {
@@ -148,7 +149,7 @@ fn prepare_placed(
 ) -> Result<Prepared, StartError> {
     let (entry, start) = validate(img, &slot).map_err(StartError::Image)?;
     let block = heap::block_len_for(grant.limits.heap_max, svc).map_err(|_| StartError::Heap)?;
-    if !heap::sd_fits(grant.limits.heap_max, grant.origin) {
+    if !heap::origin_fits(grant.limits.heap_max, grant.origin) {
         return Err(StartError::HeapBudget);
     }
     // the quota is the blocks plus the heap block, exactly: a second heap block is over it; text and data are each

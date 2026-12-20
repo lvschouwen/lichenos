@@ -25,8 +25,8 @@ use crate::sched::MAX_PROCS;
 use crate::smp::Link;
 use crate::{kprintln, psram};
 use lichen_kcore::console::{
-    self as con, Action, BootInfo as BootView, ClockInfo, Command, FaultRecord, IpcInfo, PoolInfo, ProcInfo, ProcState,
-    Snapshot, VersionInfo, WdtInfo,
+    self as con, Action, BootInfo as BootView, ClockInfo, Command, EccInfo, FaultRecord, IpcInfo, PoolInfo, ProcInfo,
+    ProcState, Snapshot, VersionInfo, WdtInfo,
 };
 use lichen_kcore::life::{LifeError, Snap};
 use lichen_kcore::procdiag::{self as pd, FaultLog, Step};
@@ -390,6 +390,10 @@ fn reply_body(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[F
             timeout_ms: wd.timeout_ms.min(u32::MAX as u64) as u32,
             feeds: wd.feeds,
             since_feed_ms: wd.since_feed_ms.unwrap_or(0).min(u32::MAX as u64) as u32,
+        },
+        ecc: {
+            let (errors, addr, bit) = psram::ecc();
+            EccInfo { errors, addr, bit }
         },
     };
     let _ = con::render_or_truncated(cmd, &snap, &mut crate::console::Raw);

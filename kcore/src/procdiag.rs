@@ -291,7 +291,18 @@ const IDLE_ROW: usize = line(
 const IPC_ROOM: usize = IPC_HEAD + 2 * IDLE_ROW + TERM;
 const PS_ROW: usize =
     line("proc pid=".len() + U8 + " name=".len() + NAME + " state=".len() + "blocked".len() + " cycles=".len() + U64);
-const MEM_HEAD: usize = line("mem pools=".len() + U8 + " procs=".len() + U8);
+const MEM_HEAD: usize = line(
+    "mem pools=".len()
+        + U8
+        + " procs=".len()
+        + U8
+        + " ecc_errors=".len()
+        + U32
+        + " ecc_addr=0x".len()
+        + 8
+        + " ecc_bit=".len()
+        + U32,
+);
 const MEM_POOL: usize =
     line("pool name=".len() + NAME + " total=".len() + U32 + " used=".len() + U32 + " peak=".len() + U32);
 const MEM_PROC: usize = line("memproc pid=".len() + U8 + " name=".len() + NAME + " used=".len() + U32);
@@ -329,7 +340,7 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::console::{
-        render_or_truncated, BootInfo, ClockInfo, IpcInfo, PoolInfo, ProcInfo, Snapshot, VersionInfo, WdtInfo,
+        render_or_truncated, BootInfo, ClockInfo, EccInfo, IpcInfo, PoolInfo, ProcInfo, Snapshot, VersionInfo, WdtInfo,
     };
     use core::fmt::{self, Write};
 
@@ -356,6 +367,7 @@ mod tests {
             idle: [worst_idle(); 2],
             faults,
             wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
+            ecc: EccInfo { errors: u32::MAX, addr: u32::MAX, bit: u32::MAX },
         };
         let mut c = Count(0);
         render_or_truncated(cmd, &snap, &mut c).unwrap();
@@ -384,6 +396,7 @@ mod tests {
             idle: [worst_idle(); 2],
             faults: &[],
             wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
+            ecc: EccInfo { errors: u32::MAX, addr: u32::MAX, bit: u32::MAX },
         };
         ipc(&mut snap);
         let mut c = Count(0);

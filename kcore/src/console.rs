@@ -17,7 +17,8 @@
 //!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
 //!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)
 //! wdt enabled=<0|1> timeout_ms=<n> feeds=<n> since_feed_ms=<n>
-//! mem pools=<n> procs=<n>   then n x  pool name=<s> total=<n> used=<n> peak=<n>
+//! mem pools=<n> procs=<n> ecc_errors=<n> ecc_addr=0x<8 hex> ecc_bit=<n>   (the PSRAM ECC counter, #917)
+//!                           then n x  pool name=<s> total=<n> used=<n> peak=<n>
 //!                           then m x  memproc pid=<n> name=<s> used=<n>
 //! ps count=<n>              then n x  proc pid=<n> name=<s> state=<ready|run|blocked|zombie> cycles=<n>
 //! faults count=<n>          then n x  fault idx=<n> pid=<n> cause=0x.. pc=0x.. tval=0x.. cycle=<n>   (newest first)
@@ -286,6 +287,15 @@ pub struct PoolInfo<'a> {
     pub used: u32,
     pub peak: u32,
 }
+/// The PSRAM ECC counter (#917): errors the controller counted since boot (corrected ones and any uncorrectable alike;
+/// reads of bytes never written since ECC came on count too), and the last one's controller address and bit (0..127
+/// within its 16 data bytes). All 0 while none was seen.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct EccInfo {
+    pub errors: u32,
+    pub addr: u32,
+    pub bit: u32,
+}
 #[derive(Clone, Copy)]
 pub struct ProcInfo<'a> {
     pub pid: u8,
@@ -333,6 +343,7 @@ pub struct Snapshot<'a> {
     pub idle: [IdleStats; 2],
     pub faults: &'a [FaultRecord],
     pub wdt: WdtInfo,
+    pub ecc: EccInfo,
 }
 
 /// A text value made safe for the `key=value` grammar.
@@ -410,7 +421,16 @@ pub fn render<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) -> fmt::Resul
 }
 
 fn render_mem<W: Write>(snap: &Snapshot, w: &mut W) -> fmt::Result {
-    writeln!(w, "mem pools={} procs={}", snap.pools.len(), snap.procs.len())?;
+    let e = snap.ecc;
+    writeln!(
+        w,
+        "mem pools={} procs={} ecc_errors={} ecc_addr={:#010x} ecc_bit={}",
+        snap.pools.len(),
+        snap.procs.len(),
+        e.errors,
+        e.addr,
+        e.bit
+    )?;
     for p in snap.pools {
         writeln!(w, "pool name={} total={} used={} peak={}", Tok(p.name), p.total, p.used, p.peak)?;
     }
@@ -674,6 +694,7 @@ mod tests {
             ],
             faults: &faults,
             wdt: WdtInfo { enabled: true, timeout_ms: 5000, feeds: 8, since_feed_ms: 12 },
+            ecc: EccInfo { errors: 3, addr: 0xA8_0B4C, bit: 9 },
         };
         let t = |c| render_to(&c, &snap);
         assert_eq!(t(Command::Ver), "ver kernel=0.1.0 stage=- build=fw-abc\nok\n");
@@ -684,7 +705,7 @@ mod tests {
         assert_eq!(t(Command::Clk), "clk cpu_hz=400000000 psram_hz=120000000\nok\n");
         assert_eq!(
             t(Command::Mem),
-            "mem pools=2 procs=1\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
+            "mem pools=2 procs=1 ecc_errors=3 ecc_addr=0x00a80b4c ecc_bit=9\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
         );
         assert_eq!(t(Command::Ps), "ps count=1\nproc pid=1 name=a_b state=run cycles=9000000000\nok\n");
         assert_eq!(
@@ -741,6 +762,7 @@ mod tests {
             idle: Default::default(),
             faults: &[],
             wdt: WdtInfo { enabled: false, timeout_ms: 0, feeds: 0, since_feed_ms: 0 },
+            ecc: EccInfo::default(),
         }
     }
 

@@ -49,6 +49,8 @@ pub(super) fn serve(l: &mut Link) -> ! {
         // After the try_recv loop: once E's doorbell clear runs there, no control-reply wake is lost (review-659-2e).
         super::procmgr::poll(l);
         crate::health::poll();
+        // #917: drain the PSRAM ECC count (6 bits, stops at 63) into the book the `mem` reply shows.
+        crate::psram::ecc_poll();
         super::display::poll();
         // The #689 bench draws first; the status screen takes over once it is done.
         #[cfg(feature = "gfx-bench")]

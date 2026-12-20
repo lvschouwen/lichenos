@@ -195,7 +195,7 @@ unsafe fn psram_init(mhz: u32, log: &mut dyn FnMut(core::fmt::Arguments)) -> Res
         let speed = match mhz {
             160 => psram::SPEED_160,
             200 => psram::SPEED_200,
-            _ => return psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), log),
+            _ => return psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), psram::Ecc::Off, log),
         };
         psram::init_with(psram::Upto::Tuned, psram::TuneOverride::default(), speed, log)
     }

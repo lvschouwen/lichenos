@@ -453,10 +453,12 @@ fn the_static_first_map_is_the_741_map() {
     assert_eq!(EXEC_ARENA, (0x28_0000, 0x2C_0000));
     assert_eq!(EXEC_LINK, (0x30_0000, 0x20_0000));
     assert_eq!((HOLE_START, HOLE_END), (0x54_0000, 0x5C_0000));
-    assert_eq!(DATA_ARENA, (0x5C_0000, 0x1A4_0000));
+    assert_eq!(DATA_ARENA, (0x5C_0000, 0x164_0000));
     assert_eq!(DATA_LINK, (0x60_0000, 0x1F_0000));
-    // `mem`'s pool total (kernel diag: the two arenas) drops by the 2.5 MB static region minus the old 1.25 MB.
-    assert_eq!(EXEC_ARENA.1 + DATA_ARENA.1, 30_408_704);
+    // `mem`'s pool total (kernel diag: the two arenas) drops by the 2.5 MB static region minus the old 1.25 MB, and by
+    // the 4 MB the PSRAM ECC keeps for its check bytes (#917).
+    assert_eq!(EXEC_ARENA.1 + DATA_ARENA.1, 30_408_704 - (4 << 20));
+    assert_eq!(PSRAM_BYTES, 28 << 20, "7/8 of the 32 MB chip with ECC");
     let end = |r: (usize, usize)| r.0 + r.1;
     // In address order: the framebuffers each a whole MMU page clear of what is below them (K0 guard, FB0); the spare
     // may abut FB1 (both kernel-only, the map's 0x22_0000); the arenas abut kernel PSRAM and the hole by design
