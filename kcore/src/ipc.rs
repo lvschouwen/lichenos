@@ -912,11 +912,11 @@ impl<const P: usize> Router<P> {
                 (g.want, g.sent) = (false, true);
             }
         }
-        for i in 0..CONN_MAX {
-            let c = self.conns[i];
+        for (i, conn) in self.conns.iter_mut().enumerate().take(CONN_MAX) {
+            let c = *conn;
             if c.used && c.want && !c.sent && port.signal(c.client as usize, CONN_BIT | (c.gen as u32) << 8 | i as u32)
             {
-                (self.conns[i].want, self.conns[i].sent) = (false, true);
+                (conn.want, conn.sent) = (false, true);
             }
         }
     }
