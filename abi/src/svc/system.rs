@@ -110,6 +110,21 @@ pub mod op {
     pub const PUBLISHERS: u16 = 28;
     /// Stop trusting a publisher: needs `cap::SETTINGS_WRITE`. Its installed apps keep launching.
     pub const PUBLISHER_REVOKE: u16 = 29;
+    /// A background app's count for the shell's strip (#880): `cap::BACKGROUND`. One count per calling process, 0 clears it.
+    pub const NOTIFY_SET: u16 = 30;
+    /// The notice at `index` of the few the kernel holds (#880): `cap::SHELL`, so only the launcher reads them.
+    pub const NOTIFY_GET: u16 = 31;
+}
+
+/// How many processes may hold a notice at once.
+pub const NOTICES_MAX: usize = 4;
+
+/// NOTIFY_GET's reply: the process that set it (its kernel-attested pid, which the shell matches to the app it launched)
+/// and its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub pid: u32,
+    pub count: u16,
 }
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
@@ -472,6 +487,12 @@ pub enum Request<'a> {
     PublisherRevoke {
         id: [u8; pkginstall::ID_LEN],
     },
+    NotifySet {
+        count: u16,
+    },
+    NotifyGet {
+        index: u8,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -484,6 +505,8 @@ impl<'a> Request<'a> {
             Request::PkgStatus => op::PKG_STATUS,
             Request::Publishers { .. } => op::PUBLISHERS,
             Request::PublisherRevoke { .. } => op::PUBLISHER_REVOKE,
+            Request::NotifySet { .. } => op::NOTIFY_SET,
+            Request::NotifyGet { .. } => op::NOTIFY_GET,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -514,6 +537,8 @@ impl<'a> Request<'a> {
             Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
             Request::Publishers { index } => w.u8(index),
             Request::PublisherRevoke { id } => w.raw(&id),
+            Request::NotifySet { count } => w.u16(count),
+            Request::NotifyGet { index } => w.u8(index),
             Request::UpdaterInstall(i) => i.put(w),
             Request::Log { level, text } => {
                 level.put(w)?;
@@ -556,6 +581,8 @@ impl<'a> Request<'a> {
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
                 Request::PublisherRevoke { id }
             }
+            op::NOTIFY_SET => Request::NotifySet { count: r.u16()? },
+            op::NOTIFY_GET => Request::NotifyGet { index: r.u8()? },
             op::LOG => Request::Log { level: Level::get(r)?, text: r.str(LOG_MAX)? },
             op::SYSINFO => Request::SysInfo,
             op::HEALTH => Request::Health,
@@ -628,6 +655,8 @@ pub enum Reply<'a> {
     PkgStatus(pkginstall::PkgStatus<'a>),
     Publisher(pkginstall::Publisher),
     PublisherRevoked,
+    NotifySet,
+    Notice(Notice),
 }
 
 impl<'a> Reply<'a> {
@@ -640,6 +669,8 @@ impl<'a> Reply<'a> {
             Reply::PkgStatus(_) => op::PKG_STATUS,
             Reply::Publisher(_) => op::PUBLISHERS,
             Reply::PublisherRevoked => op::PUBLISHER_REVOKE,
+            Reply::NotifySet => op::NOTIFY_SET,
+            Reply::Notice(_) => op::NOTIFY_GET,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -667,7 +698,11 @@ impl<'a> Reply<'a> {
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::UpdaterAccepted | Reply::UpdaterAborted => Ok(()),
-            Reply::PkgAccepted | Reply::PublisherRevoked => Ok(()),
+            Reply::PkgAccepted | Reply::PublisherRevoked | Reply::NotifySet => Ok(()),
+            Reply::Notice(n) => {
+                w.u32(n.pid)?;
+                w.u16(n.count)
+            }
             Reply::PkgStatus(s) => s.put(w),
             Reply::Publisher(p) => p.put(w),
             Reply::UpdaterStatus(s) => s.put(w),
@@ -757,6 +792,8 @@ impl<'a> Reply<'a> {
             op::PKG_STATUS => Reply::PkgStatus(pkginstall::PkgStatus::get(r)?),
             op::PUBLISHERS => Reply::Publisher(pkginstall::Publisher::get(r)?),
             op::PUBLISHER_REVOKE => Reply::PublisherRevoked,
+            op::NOTIFY_SET => Reply::NotifySet,
+            op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
                 build: r.str(LABEL_MAX)?,
@@ -896,6 +933,19 @@ mod tests {
         assert_eq!(op_needs(id::SYSTEM, op::UPDATER_ABORT), cap::UPDATE);
         assert_eq!(cap::SD_CEILING & cap::UPDATE, 0, "an SD app can never hold it");
         assert_eq!(op::UPDATER_STATUS, op::WIFI_JOIN_SAVED + 2, "op 22 stays free");
+    }
+
+    #[test]
+    fn the_notice_ops_round_trip_with_their_caps_and_sit_after_the_package_ops() {
+        let ops = check_payload!(Request, &[Request::NotifySet { count: 7 }, Request::NotifyGet { index: 3 }]);
+        assert!(ops[op::NOTIFY_SET as usize] && ops[op::NOTIFY_GET as usize]);
+        let ops = check_payload!(Reply, &[Reply::NotifySet, Reply::Notice(Notice { pid: 0x0101_0007, count: 65535 })]);
+        assert!(ops[op::NOTIFY_SET as usize] && ops[op::NOTIFY_GET as usize]);
+        assert_eq!((op::NOTIFY_SET, op::NOTIFY_GET), (op::PUBLISHER_REVOKE + 1, op::PUBLISHER_REVOKE + 2));
+        use crate::manifest::{cap, op_needs};
+        assert_eq!(op_needs(id::SYSTEM, op::NOTIFY_SET), cap::BACKGROUND);
+        assert_eq!(op_needs(id::SYSTEM, op::NOTIFY_GET), cap::SHELL);
+        assert_eq!(cap::SD_CEILING & cap::SHELL, 0, "an SD app is never the one that reads them");
     }
 
     #[test]

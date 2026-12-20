@@ -57,6 +57,7 @@ pub mod lorasvc;
 pub mod mailbox;
 pub mod netlinksvc;
 pub mod nor;
+pub mod notices;
 pub mod objects;
 pub mod p4up;
 pub mod p4upcmd;

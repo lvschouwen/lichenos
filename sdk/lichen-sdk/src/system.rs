@@ -269,6 +269,24 @@ impl<O: Os> System<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// Tells the shell how many things wait for the person in this app (unread messages): shown on Home's strip while the
+    /// app runs behind another. 0 takes it away. Needs `cap::BACKGROUND` (EPERM otherwise); ENOSPC when four other apps
+    /// already hold one. The count goes with this connection: keep the `System` for as long as the app runs.
+    pub fn notify(&mut self, count: u16) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::NotifySet { count }, &mut b)? {
+            Reply::NotifySet => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// The notice at `index` (the shell only: EPERM for anyone else), ENOENT past the last.
+    pub fn notice(&mut self, index: u8) -> Result<system::Notice> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::NotifyGet { index }, &mut b)? {
+            Reply::Notice(n) => Ok(n),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// The wall clock; any app may read it. Timezones are the app's business (`time.zone` setting).
     pub fn time(&mut self) -> Result<WallTime> {
         let mut b = [0; MSG_MAX];
@@ -437,6 +455,35 @@ mod tests {
         assert_eq!(sys.setting_get("radio.wifi.psk", &mut v), Err(Error::PERM));
         assert_eq!(sys.setting_get("ui.theme", &mut [0u8; 2]), Err(Error::TOO_BIG));
         assert_eq!(sys.setting_set("k", &[0; VALUE_MAX + 1]), Err(Error::TOO_BIG));
+    }
+
+    #[test]
+    fn a_notice_is_set_and_read_back_and_the_refusals_come_through() {
+        let os = MockOs::new();
+        let held: Rc<RefCell<Option<u16>>> = Rc::default();
+        let h2 = held.clone();
+        os.serve(id::SYSTEM, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::NotifySet { count: 9 } => error(&h, crate::abi::err::ENOSPC),
+                Request::NotifySet { count } => {
+                    *h2.borrow_mut() = Some(count);
+                    reply(&h, &Reply::NotifySet, None)
+                }
+                Request::NotifyGet { index: 0 } => match *h2.borrow() {
+                    Some(count) => reply(&h, &Reply::Notice(system::Notice { pid: 12, count }), None),
+                    None => error(&h, crate::abi::err::ENOENT),
+                },
+                Request::NotifyGet { .. } => error(&h, crate::abi::err::EPERM),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut sys = System::connect(&os).unwrap();
+        assert_eq!(sys.notice(0), Err(Error::NOENT));
+        sys.notify(3).unwrap();
+        assert_eq!(sys.notice(0), Ok(system::Notice { pid: 12, count: 3 }));
+        assert_eq!(sys.notice(1), Err(Error::PERM));
+        assert_eq!(sys.notify(9), Err(Error::NOSPC));
     }
 
     #[test]

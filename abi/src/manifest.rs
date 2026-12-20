@@ -73,10 +73,15 @@ pub mod cap {
     /// at the system's own trees (`/sys`, `/apps`, `/data`), so it never replaces an image or a record. Outside
     /// `SD_CEILING`: only a system app from flash can hold it.
     pub const FILES: u32 = 1 << 13;
-    pub const ALL: u32 = (1 << 14) - 1;
+    /// Staying useful while another app has the screen (#880): system NOTIFY_SET, a count the shell shows (the unread
+    /// messages of a mesh app). Every unfocused app keeps running at the background share whether it holds this or not; this
+    /// is the permission to say something to the person from there, and what the shell takes as "leave it running" when
+    /// another app is launched. Inside `SD_CEILING`: an ordinary SD app may ask and the user approves at install, as for `LORA`.
+    pub const BACKGROUND: u32 = 1 << 14;
+    pub const ALL: u32 = (1 << 15) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
-    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA;
+    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | BACKGROUND;
 }
 
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
@@ -120,6 +125,9 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::PKG_INSTALL) => cap::UPDATE,
         (id::SYSTEM, svc::system::op::SETTING_SET | svc::system::op::PUBLISHER_REVOKE) => cap::SETTINGS_WRITE,
         (id::SYSTEM, svc::system::op::TIME_SET) => cap::TIME_SET,
+        // a count for the shell's strip (#880): from a background app, read by the shell (the launcher) alone
+        (id::SYSTEM, svc::system::op::NOTIFY_SET) => cap::BACKGROUND,
+        (id::SYSTEM, svc::system::op::NOTIFY_GET) => cap::SHELL,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (
             id::SYSTEM,
@@ -497,6 +505,13 @@ mod tests {
             assert_eq!(sd & denied, 0);
         }
         assert_eq!(effective_caps(M.caps, Origin::Sd), cap::NET);
+        // #880: an SD app may hold BACKGROUND; only the shell reads what it says, and no SD app is the shell
+        assert_ne!(sd & cap::BACKGROUND, 0);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::NOTIFY_SET), cap::BACKGROUND);
+        assert_eq!(op_needs(id::SYSTEM, svc::system::op::NOTIFY_GET), cap::SHELL);
+        assert_eq!(permits(sd, id::SYSTEM, svc::system::op::NOTIFY_GET, None), Err(err::EPERM));
+        assert_eq!(permits(0, id::SYSTEM, svc::system::op::NOTIFY_SET, None), Err(err::EPERM));
+        assert_eq!(permits(cap::BACKGROUND, id::SYSTEM, svc::system::op::NOTIFY_SET, None), Ok(()));
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::POWER), cap::POWER);
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::UPDATE), cap::UPDATE);
         assert_eq!(op_needs(id::SYSTEM, svc::system::op::SETTING_SET), cap::SETTINGS_WRITE);
@@ -543,7 +558,8 @@ mod tests {
         let privileged = cap::UPDATE | cap::POWER | cap::SETTINGS_WRITE;
         for parent_asked in 0..=cap::ALL {
             let parent = effective_caps(parent_asked, Origin::Sd);
-            for child_asked in 0..=cap::ALL {
+            // the child side is bitwise (every cap is one bit): each single bit, none and all stand for every combination
+            for child_asked in (0..14).map(|b| 1u32 << b).chain([0, cap::ALL]) {
                 assert_eq!(spawn_caps(parent, child_asked, Origin::Sd) & privileged, 0);
                 // a system image is refused outright; even if a kernel skipped that, the parent mask still holds
                 assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));
