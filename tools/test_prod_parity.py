@@ -13,7 +13,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Features only the bench image enables (the closure of `sys-dev` minus prod's own): the console words and nothing a user
 # needs. `lichen-link-host?/wifi-scan` is already in prod through `c6-link`, so it is not a difference.
-ALLOWED_DEV = {"sys-dev", "dev-p4up"}
+ALLOWED_DEV = {"sys-dev", "dev-p4up", "dev-screen"}
 # #909: the bench network image adds the credentials feature and the C6 and Wi-Fi console words instead of the update words
 ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi"}
 
