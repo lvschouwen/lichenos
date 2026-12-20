@@ -10,6 +10,12 @@ pub struct SystemPort<O: Os> {
     net: Option<Net<O>>,
 }
 
+impl<O: Os> SystemTime<O> {
+    fn sys(&mut self) -> core::result::Result<&mut System<O>, PortError> {
+        self.system.as_mut().ok_or(PortError::Unavailable)
+    }
+}
+
 impl<O: Os> SystemPort<O> {
     pub fn connect(os: O) -> Self {
         SystemPort { system: System::connect(os).ok(), net: Net::connect(os).ok() }
@@ -52,5 +58,32 @@ impl<O: Os> WifiPort for SystemPort<O> {
     }
     fn join_saved(&mut self, ssid: &[u8]) -> core::result::Result<(), PortError> {
         map(self.sys()?.wifi_join_saved(ssid))
+    }
+}
+
+/// The date and time page's port: the clock and the zone setting over the system service.
+pub struct SystemTime<O: Os> {
+    system: Option<System<O>>,
+}
+
+impl<O: Os> SystemTime<O> {
+    pub fn connect(os: O) -> Self {
+        SystemTime { system: System::connect(os).ok() }
+    }
+}
+
+impl<O: Os> crate::timepage::TimePort for SystemTime<O> {
+    fn now(&mut self) -> Option<u64> {
+        self.system.as_mut()?.time().ok()?.utc_us()
+    }
+    fn zone(&mut self, out: &mut [u8]) -> usize {
+        self.system.as_mut().and_then(|s| s.setting_get("time.zone", out).ok()).unwrap_or(0)
+    }
+    fn set_zone(&mut self, rule: &str) -> core::result::Result<(), PortError> {
+        map(self.sys()?.setting_set("time.zone", rule.as_bytes()))
+    }
+    fn set_clock(&mut self, utc_us: u64) -> core::result::Result<(), PortError> {
+        // the system service names an uncertainty; a person's own entry is good to a minute
+        map(self.sys()?.set_time(utc_us, lichen_sdk::system::TimeSource::Manual, 60_000_000).map(|_| ()))
     }
 }

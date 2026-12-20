@@ -8,6 +8,7 @@ pub mod model;
 pub mod port;
 pub mod screen;
 pub mod store;
+pub mod timepage;
 pub mod wifi;
 pub mod wifiscreen;
 
