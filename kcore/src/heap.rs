@@ -14,7 +14,7 @@
 //!   0x80_0000 (DATA_LINK and its guard fill 0x60_0000..0x80_0000), so heap blocks live in the 8 MB slots of the
 //!   first-fit band, never below it (`#741` revised map).
 //! - **SD half (#755, option A):** the band is split by origin. An SD app's heap block goes only in `SD_BAND`
-//!   (0x100_0000..0x1C0_0000: one 8 MB block and a 4 MB one, or smaller ones), a system app's only in `SYS_BAND`
+//!   (0x100_0000..0x1C0_0000: one 8 MB block, or a 4 MB block and smaller ones), a system app's only in `SYS_BAND`
 //!   (0x80_0000 up to a guard below `SD_BAND`: a 4 MB block at 0x80_0000 and smaller blocks above it). However many SD
 //!   apps run, the system half keeps its room; an SD start that does not fit its half is refused (`reaper`'s
 //!   `HeapBudget`), as is a grant over its origin's cap (`SD_HEAP_MAX`, `SYS_HEAP_MAX`). Places stay

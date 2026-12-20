@@ -24,7 +24,8 @@ const MMU_INDEX: usize = SPIMEM2 + 0x380;
 const MMU_VALID: u32 = 1 << 11;
 const MMU_ACCESS_PSRAM: u32 = 1 << 10;
 
-/// Physical offsets `[EXCLUDED_START, EXCLUDED_END)` are never handed out (#620): uncached single-word writes of address-like data
+/// Offsets `[EXCLUDED_START, EXCLUDED_END)` (controller addresses: with ECC no longer the chip cells #620 found, see
+/// `palloc::HOLE_START`) are never handed out (#620): uncached single-word writes of address-like data
 /// corrupt bit 8 there on this chip, and the workaround keeps allocators and DMA out of the range. Its MMU pages stay unmapped.
 pub const EXCLUDED_START: usize = 0x54_0000;
 pub const EXCLUDED_END: usize = 0x5C_0000;
