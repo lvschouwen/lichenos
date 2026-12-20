@@ -498,6 +498,7 @@ fn the_strip_shows_the_clock_in_the_zone_and_nothing_while_it_is_unset() {
     let s = |clock| strip(&Status { sd: Sd::Ready, battery_pct: None, clock }, 0, 1).as_str().to_string();
     assert_eq!(s(Some(cet)), "SD card ready \u{2022} 14:05 CET");
     assert_eq!(s(None), "SD card ready");
+}
 
 // ---- an app that holds cap::BACKGROUND stays running behind another (#880) ----
 
@@ -541,8 +542,12 @@ fn a_background_app_is_parked_when_another_is_opened_and_comes_back_when_picked_
     h.poll_child();
     h.poll_parked();
     h.on_focus(true);
-    let strip =
-        lichen_home::home::strip_with(&Status { sd: Sd::Ready, battery_pct: Some(80) }, 0, 1, Some(("app0", 3)));
+    let strip = lichen_home::home::strip_with(
+        &Status { sd: Sd::Ready, battery_pct: Some(80), clock: None },
+        0,
+        1,
+        Some(("app0", 3)),
+    );
     assert!(strip.as_str().ends_with(&format!("{SEP} app0: 3 new")), "{}", strip.as_str());
     // picking app0 again raises the parked process, no new start
     run(&mut h, &mut b, &[Key::Left, Key::Enter]);
