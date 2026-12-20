@@ -6,7 +6,7 @@ pub const NAME_MAX: usize = lichen_sdk::abi::svc::proc::NAME_MAX;
 /// Apps Home lists; more are ignored, with `AppList::full` set so the screen can say so.
 pub const MAX_APPS: usize = 32;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AppName {
     buf: [u8; NAME_MAX],
     len: u8,

@@ -71,6 +71,7 @@ fn main(_: Args) -> Result<()> {
             home.refresh();
         }
         home.poll_child();
+        home.poll_parked();
         for key in keys.iter() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
         }

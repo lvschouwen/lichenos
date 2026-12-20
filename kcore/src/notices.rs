@@ -45,11 +45,7 @@ impl Notices {
 
     /// The `index`th notice, in the order they were first set (a freed place is filled by the next newcomer).
     pub fn get(&self, index: u8) -> Option<Notice> {
-        self.slots
-            .iter()
-            .flatten()
-            .nth(usize::from(index))
-            .map(|s| Notice { pid: s.pid, count: s.count })
+        self.slots.iter().flatten().nth(usize::from(index)).map(|s| Notice { pid: s.pid, count: s.count })
     }
 
     /// A connection ended: the notices set on it go.
@@ -75,7 +71,6 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
-
 
     #[test]
     fn a_process_has_one_notice_that_it_changes_and_clears() {
