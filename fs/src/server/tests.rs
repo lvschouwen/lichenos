@@ -964,7 +964,7 @@ fn the_files_role_changes_user_files_and_never_the_system_trees() {
         Err(err::EACCES)
     );
     assert_eq!(call(&mut s, &files, Request::Remove { path: "/sd/music/a.txt" }), Ok(Out::Done));
-    assert!(matches!(call(&mut s, &files, Request::Stat { path: "/sd/music/a.txt" }), Err(_)), "it is gone");
+    assert!(call(&mut s, &files, Request::Stat { path: "/sd/music/a.txt" }).is_err(), "it is gone");
     let plain = role(2, 1, cap::POWER);
     assert_eq!(call(&mut s, &plain, Request::Stat { path: "/sd/music" }), Err(err::EACCES), "no FILES, no card");
 }
