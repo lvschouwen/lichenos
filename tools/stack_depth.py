@@ -158,11 +158,27 @@ def far_jump(op, args, reg):
     return link in ("zero", "x0") or (link == "ra" and reg == "ra")
 
 
+def offset_in_place(op, args, reg):
+    """Whether the instruction replaces `reg` with `reg` plus a non-zero immediate (`addi reg, reg, imm`, `c.addi reg,
+    imm`): the value `reg` held is then gone before any other use."""
+    try:
+        if op == "addi" and len(args) == 3 and args[0] == args[1] == reg:
+            return imm(args[2]) != 0
+        if op == "c.addi" and len(args) == 2 and args[0] == reg:
+            return imm(args[1]) != 0
+    except ValueError:
+        return False
+    return False
+
+
 def materialised(lines):
     """Every value the code builds as an address: `auipc` (pc-relative) or `lui`, optionally plus an `addi` on the same
     register (#852: a trampoline's address in a register means a call through a pointer may reach it). A bare
     `auipc`/`lui` that the next instruction jumps through as a far direct call or tail call (`far_jump`, which `parse`
-    already follows) is a call, not a pointer."""
+    already follows) is a call, not a pointer. Neither is a bare `lui`/`auipc` value that the next instruction overwrites
+    in place with a non-zero `addi` (#917: `lui a0, <page>; addi a0, a0, -0x694` builds a lower address, and a
+    trampoline that happens to start that page was counted as taken): the register never holds the page value, and the
+    sum is counted as built."""
     vals, regs, pending = set(), {}, None
     for line in lines:
         if FUNC.match(line):
@@ -174,7 +190,7 @@ def materialised(lines):
         pc = int(line.split(":")[0], 16)
         op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
         if pending is not None:
-            if not far_jump(op, args, pending[1]):
+            if not far_jump(op, args, pending[1]) and not offset_in_place(op, args, pending[1]):
                 vals.add(pending[0])
             pending = None
         try:
