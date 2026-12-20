@@ -969,6 +969,31 @@ fn the_files_role_changes_user_files_and_never_the_system_trees() {
     assert_eq!(call(&mut s, &plain, Request::Stat { path: "/sd/music" }), Err(err::EACCES), "no FILES, no card");
 }
 
+/// A FAT-only card matches names without case, so `/APPS` is the system's `/apps` too; the root is nobody's to remove.
+#[test]
+fn the_files_role_matches_system_trees_without_case_and_never_touches_the_root() {
+    use lichen_abi::manifest::cap;
+    let mut s = rooted(&["/sd/apps", "/sd/apps/x"], &[("/sd/apps/x/app.rec", b"record"), ("/sd/mine.txt", b"m")]);
+    let files = role(1, 0, cap::FILES);
+    for p in ["/sd/APPS/x/app.rec", "/sd/Apps/x/app.rec", "/sd/SYS/k", "/sd/Data"] {
+        assert_eq!(call(&mut s, &files, Request::Remove { path: p }), Err(err::EACCES), "{p}");
+    }
+    assert_eq!(
+        call(&mut s, &files, Request::Rename { from: "/sd/mine.txt", to: "/sd/APPS/mine.txt" }),
+        Err(err::EACCES)
+    );
+    assert_eq!(call(&mut s, &files, Request::Rename { from: "/sd/APPS/x", to: "/sd/y" }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &files, Request::Remove { path: "/sd" }), Err(err::EACCES), "the root");
+    assert_eq!(call(&mut s, &files, Request::Rename { from: "/sd", to: "/sd/z" }), Err(err::EACCES), "the root");
+    let f = opened(call(&mut s, &files, Request::Open { path: "/sd/apps/x/app.rec", flags: open::READ }));
+    assert_eq!(
+        call(&mut s, &files, Request::Read { file: f, len: 16 }),
+        Ok(Out::Data(b"record".to_vec())),
+        "still there"
+    );
+    assert_eq!(call(&mut s, &files, Request::Remove { path: "/sd/mine.txt" }), Ok(Out::Done), "user files still go");
+}
+
 #[test]
 fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
     use lichen_abi::manifest::cap;

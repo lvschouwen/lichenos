@@ -204,9 +204,12 @@ impl Policy for CoreRoles {
     }
 }
 
-/// The system's own trees: what a user's file manager never changes (images, records, settings, app data).
+/// The system's own trees: what a user's file manager never changes (images, records, settings, app data). Compared by
+/// component and without case, as a FAT-only card (`HybridBackend::mount`'s fallback) matches names: `/APPS` is `/apps`
+/// there. A path that does not parse, and the card's root itself, are refused too (fail closed).
 fn system_tree(path: &str) -> bool {
-    ["/sys", "/apps", "/data"].iter().any(|t| path.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+    let Ok(mut c) = crate::path::components(path) else { return true };
+    c.next().is_none_or(|first| ["sys", "apps", "data"].iter().any(|t| first.eq_ignore_ascii_case(t)))
 }
 
 /// The changes the Files app may make: anything outside the system's trees.
