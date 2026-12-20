@@ -43,7 +43,7 @@ token=none
 
 # --- tasks -------------------------------------------------------------------------------------------------------
 # What every cached task has in common, stated once as comments because TOML has no anchors:
-#  toolchain: `rustc -Vv` (rust-toolchain.toml pins 1.99.1 with the riscv32imac target, llvm-tools; the shim in
+#  toolchain: `rustc -Vv` (rust-toolchain.toml pins nightly-2026-12-20 with the riscv32imac target, llvm-tools; the shim in
 #     ~/.cargo/bin resolves it in the task's directory), `cargo -V`, `qemu-system-riscv32 --version` (check.sh runs the
 #     QEMU harness), `python3 --version` (every tools/*.py runs `python3 -I`). `cc --version` is a GUESS: build scripts
 #     of dependencies may call the host C compiler; the repository has no C of its own since #776.
@@ -73,7 +73,7 @@ timeout = "2h"   # a cold gate in a new slot (#900: first run 991 s) fits with r
 # verify example in boot/, so boot/target is written by c6 too; coreapps/check.sh writes sdk/target/pack (the packer).
 writes = ["target", "boot/target", "c6/target", "sdk/target", "sdk/examples/target", "coreapps/target", "bench/target"]
 cache = "evidence"
-toolchain = ["rustc -Vv", "cargo -V", "rustc +nightly -Vv", "qemu-system-riscv32 --version", "python3 --version", "cc --version"]   # nightly: the miri step
+toolchain = ["rustc -Vv", "cargo -V", "qemu-system-riscv32 --version", "python3 --version", "cc --version"]
 extra_inputs = ["~/.cargo/config.toml"]
 # check.sh exits 1 when LICHEN_WIFI_FILE is set (a bench network's credentials must never reach a gate image): it is
 # deliberately NOT passed. LICHEN_PIN_BUILD_ID only changes the banner id of images, not a verdict; not passed either.

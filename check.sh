@@ -63,7 +63,7 @@ no_tmp_leaks() {
 # tools/test_check_affected.py holds to what must be in it. What reads the images as a whole (the guards below) follows, one by one.
 #
 # - the gate and guard suites: nothing guards the guards otherwise (#666, #679, #686, #726, #614, #776)
-# - miri (optional, #619): the SPSC mailbox under its data race detector; skipped with a note without the nightly component
+# - miri (optional, #619): the SPSC mailbox under its data race detector; skipped with a note without the miri component
 # - images (#659 and the profile notes in build.sh): `links` builds what several profiles embed, then one step a profile;
 #   the service profiles come from tools/service-profiles.txt. The wifi image holds the gate's dummy network (#770)
 # - c6 packs with boot's tools and coreapps with sdk's lichen-pack, so each waits for the other's gate
@@ -107,7 +107,7 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
   printf 'sdk\t-\t./sdk/check.sh\n'
   printf 'coreapps\tsdk\t./coreapps/check.sh\n'
   printf 'bench\t-\t./bench/check.sh\n'
-  printf 'miri\t-\t%s\n' "if cargo +nightly miri --version >/dev/null 2>&1; then cargo +nightly miri test --locked -q -p lichen-kcore --target $HOST --target-dir target/miri mailbox; else echo 'skipped: no nightly miri (rustup component add --toolchain nightly miri rust-src)'; fi"
+  printf 'miri\t-\t%s\n' "if cargo miri --version >/dev/null 2>&1; then cargo miri test --locked -q -p lichen-kcore --target $HOST --target-dir target/miri mailbox; else echo 'skipped: no miri in the pinned toolchain (rustup component add miri rust-src)'; fi"
   for t in v3_load_ram_test load_ram_run_test serial_log_test sysdev_words_test; do printf '%s\t-\tpython3 -I tools/tests/%s.py\n' "$t" "$t"; done
   printf 'probe-p4\t-\tLICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4 --target %s --target-dir target/probe-p4\n' "$TARGET"
   printf 'probe-psram\t-\tLICHEN_PSRAM_STAGE=all cargo build --locked -q --release -p lichen-probe-psram --target %s --target-dir target/probe-psram\n' "$TARGET"
