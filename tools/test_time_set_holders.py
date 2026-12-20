@@ -1,5 +1,7 @@
-"""#872: only the net service's table entry may hold `cap::TIME_SET`, the right to set the badge's wall clock. The sync lives
-in net-svc (it already holds the network stack); a second holder would be a second process that can move the clock. This
+"""#872: only two table entries may hold `cap::TIME_SET`, the right to set the badge's wall clock: the net service (the sync
+lives there, it already holds the network stack) and Settings (#863: the date and time page sets the clock by hand, source
+Manual, which the clock refuses over a trusted reading only for a weaker network source). A third holder would be another
+process that can move the clock. This
 scans every manifest in the tree (system apps' build.rs, core apps, the SDK's example apps) for a `caps:` line that names it.
 The SD ceiling already keeps an SD app from holding it (`abi::manifest`); this keeps a system image from taking it quietly."""
 import pathlib
@@ -7,7 +9,7 @@ import re
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HOLDERS = {"apps/net-svc/build.rs"}
+HOLDERS = {"apps/net-svc/build.rs", "coreapps/settings-app/src/main.rs"}
 SKIP = ("/target/", "/tools/", "/docs/", "/orchestration/")
 
 
@@ -20,7 +22,7 @@ def manifest_files():
 
 
 class TimeSetHolders(unittest.TestCase):
-    def test_only_net_svc_names_time_set_in_a_manifest(self):
+    def test_only_net_svc_and_settings_name_time_set_in_a_manifest(self):
         found = set()
         for p in manifest_files():
             text = p.read_text(errors="replace")
