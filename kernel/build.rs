@@ -94,7 +94,7 @@ fn main() {
         apps.push(("LICHEN_PAPP_G8", "group8"));
     } else if plat == "esp32p4" {
         // prod (#711) embeds no app at all; health-bench and gfx-bench carry the PSRAM test apps (below).
-        apps = vec![];
+        apps.clear();
     }
     // The PSRAM app links (#659 W2 A, build.sh `papp`): place n's image, in prod and the check images alike.
     let placed: Vec<(String, String)> = (0..9).map(|n| (format!("LICHEN_PAPP_{n}"), format!("place{n}"))).collect();
