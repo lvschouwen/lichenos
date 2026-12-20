@@ -12,6 +12,12 @@ const LOG_RING: usize = 4096;
 pub const CONSOLE_RING: usize = LOG_RING;
 
 static RING: Global<Ring<LOG_RING>> = Global::new(Ring::new());
+/// The history the Logs app reads (#863, `LOG_READ`): the last `HISTORY` bytes core 0 printed, whatever the UART did.
+/// 4 KiB of internal RAM, `.bss`. Core 1's raw path is not in it (its few lines go straight to the wire).
+#[cfg(not(feature = "check"))]
+const HISTORY: usize = 4096;
+#[cfg(not(feature = "check"))]
+static LOG_HISTORY: Global<lichen_kcore::klog::History<HISTORY>> = Global::new(lichen_kcore::klog::History::new());
 /// Set once by a fatal trap path: from then on `putc` writes straight to the UART and never touches RING, which the
 /// faulting code may have been in the middle of updating.
 static FATAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -115,7 +121,23 @@ pub fn putc(b: u8) {
     // SAFETY: single hart, no interrupts or traps use the console (Global invariant); the &mut ends in this call.
     let r = unsafe { RING.get() };
     r.push(b);
+    // the check images have no room below the app slots for it, and no Logs app to read it
+    #[cfg(not(feature = "check"))]
+    if b != b'\r' {
+        // SAFETY: as above: the same single context, a separate Global, its &mut ends here.
+        unsafe { LOG_HISTORY.get() }.push(b);
+    }
     pump(r);
+}
+
+/// The history from byte `from` into `out`: the index of the first byte given, how many, the total since boot. Core 0 only,
+/// like `putc` (the system service runs there).
+#[cfg(not(feature = "check"))]
+pub fn log_history(from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
+    // SAFETY: core 0's serve pass, the context `putc` runs in for the non-raw console; the &mut ends here.
+    let h = unsafe { LOG_HISTORY.get() };
+    let (at, n) = h.read(from, out);
+    Some((at, n, h.total()))
 }
 
 fn pump(r: &mut Ring<LOG_RING>) {

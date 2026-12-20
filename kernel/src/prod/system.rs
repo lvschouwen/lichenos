@@ -109,6 +109,9 @@ impl Host for Badge {
             storage_degraded: super::svc::storage_degraded(),
         }
     }
+    fn log_read(&mut self, from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
+        platform::log_history(from, out)
+    }
     fn c6(&self) -> C6<'static> {
         // The link only (#794): the C6 manager (#734), which will know its firmware and resets, is not in prod yet.
         #[cfg(feature = "c6-link")]

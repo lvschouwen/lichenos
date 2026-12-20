@@ -95,6 +95,13 @@ impl<'a> Host for TestHost<'a> {
     fn c6(&self) -> C6<'static> {
         C6 { state: LinkState::Off, fw: "", resets: 0 }
     }
+    fn log_read(&mut self, from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
+        const TEXT: &[u8] = b"kernel: boot\nkernel: last crash: none\n";
+        let at = (from as usize).min(TEXT.len());
+        let n = (TEXT.len() - at).min(out.len());
+        out[..n].copy_from_slice(&TEXT[at..at + n]);
+        Some((at as u32, n, TEXT.len() as u32))
+    }
     fn updater_status(&self) -> Option<lichen_abi::svc::updater::Status<'static>> {
         use lichen_abi::svc::updater::{Phase, SlotState, Status};
         Some(Status {
@@ -371,6 +378,24 @@ fn power_needs_the_cap_and_only_books_the_op() {
     for op in [PowerOp::PowerOff, PowerOp::Sleep] {
         assert_eq!(call(&mut s, CORE, Request::Power { op }, |_| {}), Err(err::ENOTSUP), "{op:?}");
     }
+}
+
+#[test]
+fn the_log_history_needs_its_cap_and_answers_from_the_offset() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let ask = Request::LogRead { offset: 0 };
+    assert_eq!(call(&mut s, SD, ask, |_| {}), Err(err::EPERM), "an SD app never reads it");
+    assert_eq!(call(&mut s, CORE, ask, |_| {}), Err(err::EPERM), "nor does a core app without LOGS");
+    let logs = CORE | cap::LOGS;
+    call(&mut s, logs, ask, |r| {
+        assert!(matches!(r, Reply::LogChunk { at: 0, total: 38, data } if data.starts_with(b"kernel: boot")), "{r:?}");
+    })
+    .unwrap();
+    call(&mut s, logs, Request::LogRead { offset: 30 }, |r| {
+        assert!(matches!(r, Reply::LogChunk { at: 30, total: 38, data } if data.len() == 8));
+    })
+    .unwrap();
 }
 
 #[test]

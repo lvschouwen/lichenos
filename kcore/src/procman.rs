@@ -40,8 +40,8 @@ const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the 
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
 /// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
-pub const CORE_APPS: [(&str, usize); 7] =
-    [("home", 0), ("settings", 1), ("status", 2), ("updater", 3), ("apps", 3), ("wifi", 3), ("files", 3)];
+pub const CORE_APPS: [(&str, usize); 8] =
+    [("home", 0), ("settings", 1), ("status", 2), ("updater", 3), ("apps", 3), ("wifi", 3), ("files", 3), ("logs", 3)];
 /// The place (and process index) of core app `ordinal` in table order. Two launch-only core apps, the Updater and Apps,
 /// share place 3 (#864): 64 KiB text each, so both do not fit one app, and the places 8-15 are the SD apps' (O4). A
 /// place holds one process at a time; what a process is (its table entry, grant, pid, name) never comes from the place.

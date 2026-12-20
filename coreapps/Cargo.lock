@@ -120,6 +120,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-logs"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-logs-app"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-logs",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
 name = "lichen-sdk"
 version = "0.1.0"
 dependencies = [

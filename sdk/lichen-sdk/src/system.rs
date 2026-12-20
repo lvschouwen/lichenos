@@ -97,6 +97,15 @@ impl WallTime {
     }
 }
 
+/// What `System::log_read` found: the history's index of the first byte copied, the bytes written since boot, and how
+/// many bytes were copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogChunk {
+    pub at: u32,
+    pub total: u32,
+    pub len: usize,
+}
+
 /// A short label from the service (a build id, a firmware version), owned and cut to `LABEL_MAX` bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Label {
@@ -286,6 +295,18 @@ impl<O: Os> System<O> {
             Reply::Notice(n) => Ok(n),
             _ => Err(Error::PROTO),
         }
+    }
+    /// The kernel log's history from byte `offset` of everything written since boot, into `out` (needs `cap::LOGS`,
+    /// EPERM otherwise; ENOTSUP where the kernel keeps none). An offset that was overwritten starts at the oldest
+    /// byte kept, so read `at` of the answer rather than assuming `offset`.
+    pub fn log_read(&mut self, offset: u32, out: &mut [u8]) -> Result<LogChunk> {
+        let mut b = [0; MSG_MAX];
+        let Reply::LogChunk { at, total, data } = self.call(&Request::LogRead { offset }, &mut b)? else {
+            return Err(Error::PROTO);
+        };
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        Ok(LogChunk { at, total, len: n })
     }
     /// The wall clock; any app may read it. Timezones are the app's business (`time.zone` setting).
     pub fn time(&mut self) -> Result<WallTime> {
@@ -484,6 +505,24 @@ mod tests {
         assert_eq!(sys.notice(0), Ok(system::Notice { pid: 12, count: 3 }));
         assert_eq!(sys.notice(1), Err(Error::PERM));
         assert_eq!(sys.notify(9), Err(Error::NOSPC));
+    }
+
+    #[test]
+    fn log_read_gives_the_chunk_and_where_it_starts() {
+        let os = MockOs::new();
+        os.serve(id::SYSTEM, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::LogRead { offset: 0 } => reply(&h, &Reply::LogChunk { at: 4, total: 9, data: b"abcde" }, None),
+                Request::LogRead { .. } => error(&h, crate::abi::err::EPERM),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut sys = System::connect(&os).unwrap();
+        let mut out = [0u8; 3];
+        assert_eq!(sys.log_read(0, &mut out), Ok(LogChunk { at: 4, total: 9, len: 3 }), "cut to the buffer");
+        assert_eq!(&out, b"abc");
+        assert_eq!(sys.log_read(1, &mut out), Err(Error::PERM));
     }
 
     #[test]

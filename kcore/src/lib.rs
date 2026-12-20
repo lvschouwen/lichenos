@@ -48,6 +48,7 @@ pub mod jobpath;
 pub mod kcold;
 pub mod keycmd;
 pub mod keymap;
+pub mod klog;
 pub mod l2;
 pub mod launch;
 pub mod life;

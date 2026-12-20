@@ -78,7 +78,10 @@ pub mod cap {
     /// is the permission to say something to the person from there, and what the shell takes as "leave it running" when
     /// another app is launched. Inside `SD_CEILING`: an ordinary SD app may ask and the user approves at install, as for `LORA`.
     pub const BACKGROUND: u32 = 1 << 14;
-    pub const ALL: u32 = (1 << 15) - 1;
+    /// system LOG_READ (#863): the kernel log's history, which holds other apps' log lines and the boot record. Outside
+    /// `SD_CEILING`: only a system app from flash (the Logs core app) can hold it.
+    pub const LOGS: u32 = 1 << 15;
+    pub const ALL: u32 = (1 << 16) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | BACKGROUND;
@@ -128,6 +131,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         // a count for the shell's strip (#880): from a background app, read by the shell (the launcher) alone
         (id::SYSTEM, svc::system::op::NOTIFY_SET) => cap::BACKGROUND,
         (id::SYSTEM, svc::system::op::NOTIFY_GET) => cap::SHELL,
+        (id::SYSTEM, svc::system::op::LOG_READ) => cap::LOGS,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (
             id::SYSTEM,
@@ -543,6 +547,7 @@ mod tests {
             cap::SHELL,
             cap::TIME_SET,
             cap::FILES,
+            cap::LOGS,
         ] {
             assert_eq!(sd & denied, 0);
         }

@@ -114,6 +114,8 @@ pub mod op {
     pub const NOTIFY_SET: u16 = 30;
     /// The notice at `index` of the few the kernel holds (#880): `cap::SHELL`, so only the launcher reads them.
     pub const NOTIFY_GET: u16 = 31;
+    /// The kernel log's history from a byte index (`Reply::LogChunk`): needs `cap::LOGS` (#863).
+    pub const LOG_READ: u16 = 32;
 }
 
 /// How many processes may hold a notice at once.
@@ -126,6 +128,8 @@ pub struct Notice {
     pub pid: u32,
     pub count: u16,
 }
+/// The most log bytes one LOG_READ reply carries.
+pub const LOG_CHUNK: usize = VALUE_MAX;
 
 /// The longest SSID, and a passphrase's bounds (IEEE 802.11i: 8..=63 printable characters, or exactly 64 hex digits).
 pub const WIFI_SSID_MAX: usize = 32;
@@ -493,6 +497,10 @@ pub enum Request<'a> {
     NotifyGet {
         index: u8,
     },
+    /// The history from byte `offset` since boot; an offset the ring no longer holds starts at its oldest byte.
+    LogRead {
+        offset: u32,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -507,6 +515,7 @@ impl<'a> Request<'a> {
             Request::PublisherRevoke { .. } => op::PUBLISHER_REVOKE,
             Request::NotifySet { .. } => op::NOTIFY_SET,
             Request::NotifyGet { .. } => op::NOTIFY_GET,
+            Request::LogRead { .. } => op::LOG_READ,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -539,6 +548,7 @@ impl<'a> Request<'a> {
             Request::PublisherRevoke { id } => w.raw(&id),
             Request::NotifySet { count } => w.u16(count),
             Request::NotifyGet { index } => w.u8(index),
+            Request::LogRead { offset } => w.u32(offset),
             Request::UpdaterInstall(i) => i.put(w),
             Request::Log { level, text } => {
                 level.put(w)?;
@@ -576,6 +586,7 @@ impl<'a> Request<'a> {
             op::PKG_INSTALL => Request::PkgInstall { id: r.str(crate::svc::proc::NAME_MAX)? },
             op::PKG_STATUS => Request::PkgStatus,
             op::PUBLISHERS => Request::Publishers { index: r.u8()? },
+            op::LOG_READ => Request::LogRead { offset: r.u32()? },
             op::PUBLISHER_REVOKE => {
                 let mut id = [0u8; pkginstall::ID_LEN];
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
@@ -657,6 +668,13 @@ pub enum Reply<'a> {
     PublisherRevoked,
     NotifySet,
     Notice(Notice),
+    /// LOG_READ: `data` starts at byte index `at` of the history; `total` bytes were written since boot, so the
+    /// reader is caught up when `at + data.len() == total`.
+    LogChunk {
+        at: u32,
+        total: u32,
+        data: &'a [u8],
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -671,6 +689,7 @@ impl<'a> Reply<'a> {
             Reply::PublisherRevoked => op::PUBLISHER_REVOKE,
             Reply::NotifySet => op::NOTIFY_SET,
             Reply::Notice(_) => op::NOTIFY_GET,
+            Reply::LogChunk { .. } => op::LOG_READ,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -705,6 +724,11 @@ impl<'a> Reply<'a> {
             }
             Reply::PkgStatus(s) => s.put(w),
             Reply::Publisher(p) => p.put(w),
+            Reply::LogChunk { at, total, data } => {
+                w.u32(at)?;
+                w.u32(total)?;
+                w.bytes(data, LOG_CHUNK)
+            }
             Reply::UpdaterStatus(s) => s.put(w),
             Reply::Logged | Reply::SettingSet | Reply::PowerAccepted | Reply::UpdateAccepted => Ok(()),
             Reply::WifiScanAsked | Reply::WifiJoined | Reply::WifiLeft => Ok(()),
@@ -794,6 +818,7 @@ impl<'a> Reply<'a> {
             op::PUBLISHER_REVOKE => Reply::PublisherRevoked,
             op::NOTIFY_SET => Reply::NotifySet,
             op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
+            op::LOG_READ => Reply::LogChunk { at: r.u32()?, total: r.u32()?, data: r.bytes(LOG_CHUNK)? },
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
                 build: r.str(LABEL_MAX)?,
@@ -984,6 +1009,24 @@ mod tests {
         assert_eq!((op_needs(id::SYSTEM, op::PKG_STATUS), op_needs(id::SYSTEM, op::PUBLISHERS)), (0, 0));
         // the last op is the revoke: no op after it adds or confirms a publisher
         assert_eq!(op::PUBLISHER_REVOKE, op::PKG_INSTALL + 3);
+    }
+
+    #[test]
+    fn the_log_read_op_round_trips_and_needs_its_cap() {
+        let ops = check_payload!(Request, &[Request::LogRead { offset: 0 }, Request::LogRead { offset: u32::MAX }]);
+        assert!(ops[op::LOG_READ as usize]);
+        let ops = check_payload!(
+            Reply,
+            &[Reply::LogChunk { at: 7, total: 9, data: b"hi" }, Reply::LogChunk { at: 0, total: 0, data: b"" }]
+        );
+        assert!(ops[op::LOG_READ as usize]);
+        use crate::manifest::{cap, op_needs};
+        assert_eq!(op_needs(id::SYSTEM, op::LOG_READ), cap::LOGS);
+        assert_eq!(cap::SD_CEILING & cap::LOGS, 0, "an SD app never reads the kernel's log");
+        // a chunk over the bound is refused on the wire
+        let big = [0u8; LOG_CHUNK + 1];
+        let mut buf = [0u8; 400];
+        assert!(crate::msg::encode_at(&Reply::LogChunk { at: 0, total: 0, data: &big }, 1, 1, &mut buf).is_err());
     }
 
     #[test]

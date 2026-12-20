@@ -142,7 +142,18 @@ fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
     // torn ("half"), removed ("gone") and kernel-refused names ("Status", "Hand Made") are not offered; a signed app and a hand-placed one are
     assert_eq!(
         names,
-        [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], CORE_APPS[3], CORE_APPS[4], CORE_APPS[5], "doom", "notes", "fine"]
+        [
+            CORE_APPS[0],
+            CORE_APPS[1],
+            CORE_APPS[2],
+            CORE_APPS[3],
+            CORE_APPS[4],
+            CORE_APPS[5],
+            CORE_APPS[6],
+            "doom",
+            "notes",
+            "fine"
+        ]
     );
 }
 

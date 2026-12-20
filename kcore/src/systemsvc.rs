@@ -54,6 +54,11 @@ pub trait Host {
     fn sysinfo(&self) -> SysInfo<'static>;
     fn health(&self) -> Health;
     fn c6(&self) -> C6<'static>;
+    /// The kernel log's history from byte `from` into `out`: the index of the first byte given, how many, and the
+    /// total written since boot. `None` where the kernel keeps none (the answer is ENOTSUP).
+    fn log_read(&mut self, _from: u32, _out: &mut [u8]) -> Option<(u32, usize, u32)> {
+        None
+    }
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
@@ -327,6 +332,10 @@ impl<H: Host> SystemSvc<H> {
             Request::SysInfo => Reply::SysInfo(self.host.sysinfo()),
             Request::Health => Reply::Health(self.host.health()),
             Request::C6Status => Reply::C6(self.host.c6()),
+            Request::LogRead { offset } => {
+                let (at, n, total) = self.host.log_read(offset, val).ok_or(err::ENOTSUP)?;
+                Reply::LogChunk { at, total, data: &val[..n] }
+            }
             Request::SettingGet { key } => {
                 if kernel_key(key) {
                     return Err(err::ENOENT);
