@@ -130,7 +130,15 @@ SHM objects are palloc blocks asked of core 0 (`cfg(shm_palloc)`, set by `kernel
 health-bench, gfx-bench, c6-dev (test or dev images with no SHM caller, at the loaded-image window's edge) and check-b (it
 must stay under the intact end; its SHM rows run on hart 0's pool). There SHM_CREATE answers ENOSYS, which fails closed.
 
-## PSRAM (32 MB chip, physical offsets)
+## PSRAM (32 MB chip, 28 MB addressed: offsets on the cache side)
+
+Since #917 the MSPI ECC is on: every 16 data bytes are stored as 18 (16-to-18 mode, 2048 B pages, no group across a
+page corner), a single flipped bit is corrected, and the cache side addresses 7/8 of the chip, 0x0000000-0x1C00000
+(`palloc::PSRAM_BYTES` = platform `map::MAPPED_BYTES` = 28 MB). The offsets below are those logical addresses; the
+controller converts them to chip addresses, so a chip landmark (the #620 hole's cells, the #917 weak band at chip
+0xC00000-0xD10000) sits at about 7/8 of its chip offset here. The hole stays where it was in this space (owner #741:
+keep it until there is evidence to reclaim it). The MMU pages past 28 MB are written invalid at every map
+(`map::entry_update`). Errors the ECC counted show in the `mem` reply (`ecc_errors`, `ecc_addr`, `ecc_bit`).
 
 | offset | use | enforced by |
 |---|---|---|
@@ -146,12 +154,12 @@ must stay under the intact end; its SHM rows run on hart 0's pool). There SHM_CR
 | 0x300000-0x500000 | in the exec arena: `palloc::EXEC_LINK`, the 16 text link places of the PSRAM apps (128 KB stride, 64 KB each, #659), 1 MB-aligned; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PTEXT0`, `PTEND`, `PSTRIDE`, `PLEN`, compared with palloc by `v3/tools/test_link_places.py`), host (`life::link_slot` against the build.sh values, `image::psram_place`, `an_image_linked_for_the_pre_748_places_is_refused`) |
 | 0x500000-0x540000 | the exec tail past the app windows (the last 1 MB group block ends at 0x500000): **S7, net's 128 KB text, at 0x520000-0x540000** (`palloc::SYS_TAIL`, #789, owner decision 2026-12-08), GUARD clear of the group block and abutting the hole; 0x501000-0x51F000 (120 KB) is what first-fit exec has left (largest block 32 KB, 15 one-page blocks); the rest of the tail stays unassigned (a 256 KB net place would need 0x500000, which has no guard below it) | palloc const asserts, host (palloc: `the_first_fit_exec_tail_after_the_system_places`) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
-| 0x5C0000-0x2000000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
+| 0x5C0000-0x1C00000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
 | 0x5C0000-0x600000 | in the data arena: `palloc::SYS_DATA`, the data of the eight system places (#782, #789, re-laid out by #840): S0 fs 64 KB at 0x5C0000 (both engines' state, about 27 KB of statics, and its stack, bounded at about 23 KB), 32 KB for S1 gfx at 0x5D8000 and S2 at 0x5E8000, 8 KB regions for S3 to S7 at 0x5D2000, 0x5E2000, 0x5F2000, 0x5F6000 and 0x5FA000 (S7 net's was 32 KB until S0 needed the room; net can take a data-arena grant or ask for a larger place; `.data` and `.bss` only: a process's stack is the free room above its statics). Reserved from first-fit | palloc const asserts, host (as the exec rows), the ELF reader refuses a segment past its place's data size |
 | 0x600000-0x7F0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size), 1 MB-aligned, ending with its last place so its guard stays clear of 0x800000; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`, `PDEND`, `v3/tools/test_link_places.py`), host (`life::link_slot`, `image::psram_place`) |
-| 0x800000-0x2000000 | in the data arena: first-fit heaps and stacks (8 MB NAPOT slots at 0x800000, 0x1000000, 0x1800000) | host (palloc: `the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows`) |
+| 0x800000-0x1C00000 | in the data arena: first-fit heaps and stacks (8 MB NAPOT slots at 0x800000 and 0x1000000, a 4 MB one at 0x1800000); heap blocks by origin (#755, #917): system 0x800000-0xFFF000 (at most `SYS_HEAP_MAX` = 4 MB), SD 0x1000000-0x1C00000 (at most `SD_HEAP_MAX` = 8 MB) | host (palloc: `the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows`) |
 
-`mem`'s pool total is the two arenas: 0x2C0000 + 0x1A40000 = 30,408,704 B (was 31,719,424 B before #748).
+`mem`'s pool total is the two arenas: 0x2C0000 + 0x1640000 = 26,214,400 B (30,408,704 B before the ECC of #917, 31,719,424 B before #748).
 
 The whole chip is mapped once at boot (`psram::map::map_identity`, 64 KB MMU pages), except the hole. App memory is
 handed out by `lichen_kcore::palloc` in power-of-two NAPOT blocks of 4 KB pages with 4 KB guards (#621).
@@ -177,7 +185,7 @@ Compared with the chip at boot:
 
 | value | read from | if it disagrees | evidence |
 |---|---|---|---|
-| PSRAM size against `palloc::PSRAM_BYTES` (32 MB) | MR2 density after init (platform `psram::mspi` `ModeRegs::size_bytes`) | **smaller:** the degraded-boot gate starts no apps. It prints `apps: none (PSRAM down or short)`, and the console's `boot` reply shows `degraded=psram` (kcore `gate.rs`, `prod/boot.rs`). **larger:** fine, the extra stays unused | host (`gate` tests); check-a rows `gate.found`, `gate.psram` |
+| PSRAM size against `palloc::PSRAM_BYTES` (28 MB) | MR2 density after init (platform `psram::mspi` `ModeRegs::size_bytes`), 7/8 of it with ECC (`Info::usable_bytes`) | **smaller:** the degraded-boot gate starts no apps. It prints `apps: none (PSRAM down or short)`, and the console's `boot` reply shows `degraded=psram` (kcore `gate.rs`, `prod/boot.rs`). **larger:** fine, the extra stays unused | host (`gate` tests); check-a rows `gate.found`, `gate.psram` |
 | Flash capacity against the partition table's end | JEDEC id (RDID); the stage reads it three times (boot-core `jedec_agreed`) | the stage refuses the table (`NoBoot::Capacity`, download mode). An unreadable or implausible id boots without the check | host (boot-core); badge: `flash: jedec 0x000b4018 capacity 0x01000000 table end 0x01000000 ok` (#681) |
 | PMA table, each core | read back after programming; core 1 reads its own (`pma::core1_plan`, `core1_outcome`) | either core off the kernel's table: the degraded-boot gate starts no apps (`PMA core N not the kernel's table`) | host (pma, gate); rows `map.table`, `core1.pma`, `gate.pma0`, `gate.pma1` |
 | L2 cache size against the 256 KB carve | `CACHE_L2_CACHE_CACHESIZE_CONF` | row FAIL (check images only) | row `l2.fit` |
