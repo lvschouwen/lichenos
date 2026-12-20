@@ -975,7 +975,16 @@ fn the_files_role_matches_system_trees_without_case_and_never_touches_the_root()
     use lichen_abi::manifest::cap;
     let mut s = rooted(&["/sd/apps", "/sd/apps/x"], &[("/sd/apps/x/app.rec", b"record"), ("/sd/mine.txt", b"m")]);
     let files = role(1, 0, cap::FILES);
-    for p in ["/sd/APPS/x/app.rec", "/sd/Apps/x/app.rec", "/sd/SYS/k", "/sd/Data"] {
+    for p in [
+        "/sd/APPS/x/app.rec",
+        "/sd/Apps/x/app.rec",
+        "/sd/SYS/k",
+        "/sd/Data",
+        "/sd/apps./x/app.rec",
+        "/sd/APPS /x/app.rec",
+        "/sd/sys./x",
+        "/sd/data. .",
+    ] {
         assert_eq!(call(&mut s, &files, Request::Remove { path: p }), Err(err::EACCES), "{p}");
     }
     assert_eq!(
