@@ -43,11 +43,7 @@ const FW_ID: u32 = {
         Some(s) => s,
         None => "0",
     });
-    if cfg!(feature = "radio") {
-        id
-    } else {
-        !id
-    }
+    if cfg!(feature = "radio") { id } else { !id }
 };
 
 /// The stage's BootInfo, if a0 says there is one and a1 points into the stage's RAM; copied before anything else.
@@ -67,7 +63,7 @@ fn boot_info(magic: u32, at: u32) -> Option<BootInfo> {
     BootInfo::from_bytes(bytes).ok()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     let info = boot_info(magic, info_at);
     hw::rwdt_feed();
@@ -702,7 +698,7 @@ fn hal_line(con: &mut Uart, h: Hal) {
 #[cfg(feature = "radio")]
 /// Where link.ld points esp-hal's runtime symbols (DefaultHandler, ExceptionHandler, `main`, ...): none of that code is
 /// kept or run, so reaching this is a bug to name, not to survive.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn lichen_rt_unused() -> ! {
     panic!("c6: esp-hal runtime code reached")
 }

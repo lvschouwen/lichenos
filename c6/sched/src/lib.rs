@@ -415,11 +415,7 @@ pub const fn deadline_after_us(now: u64, us: u64, hz: u32) -> u64 {
 /// The tick deadline for an absolute time `target_us` when tick `now` began at `now_us` (both on SYSTIMER, the clock
 /// esp-radio's `now()` must share with its wake-ups); a target in the past is `now` (a yield).
 pub const fn deadline_at_us(now: u64, now_us: u64, target_us: u64, hz: u32) -> u64 {
-    if target_us <= now_us {
-        now
-    } else {
-        deadline_after_us(now, target_us - now_us, hz)
-    }
+    if target_us <= now_us { now } else { deadline_after_us(now, target_us - now_us, hz) }
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ mod driver {
     use super::IDLE_MS;
     use crate::{hw, threads};
     use lichen_c6_sdio::lora::LoraPath;
-    use lichen_c6_sdio::sx1262::{quiet, Bus, Port, Service};
+    use lichen_c6_sdio::sx1262::{Bus, Port, Service, quiet};
     use lichen_link::lora::{RadioMode, RadioState};
 
     /// Between passes while the radio is on: DIO1 is polled, and the chip holds a heard frame until the next one.

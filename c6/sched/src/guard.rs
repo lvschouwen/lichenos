@@ -163,11 +163,11 @@ pub struct Plans {
 pub fn plan_all(stacks: &[(u32, u32)], cfg: &[u8; PMP_ENTRIES], addr: &[u32; PMP_ENTRIES], out: &mut [Entry]) -> Plans {
     let spi1 = plan_region(SPI1, cfg, addr, 0);
     let (mut cfg2, mut addr2) = (*cfg, *addr);
-    if let Ok(e) = &spi1 {
-        if let (Some(c), Some(a)) = (cfg2.get_mut(e.index), addr2.get_mut(e.index)) {
-            *c = CFG_GUARD;
-            *a = e.pmpaddr;
-        }
+    if let Ok(e) = &spi1
+        && let (Some(c), Some(a)) = (cfg2.get_mut(e.index), addr2.get_mut(e.index))
+    {
+        *c = CFG_GUARD;
+        *a = e.pmpaddr;
     }
     Plans { spi1, stacks: plan(stacks, &cfg2, &addr2, out) }
 }

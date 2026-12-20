@@ -5,8 +5,8 @@
 use crate::{hw, tick};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use lichen_c6_sched::guard::{self, Entry, GUARD};
-use lichen_c6_sched::pool::{Ids, PoolError, StackPool, RADIO_SLOTS};
-use lichen_c6_sched::{wdt::IdleWatch, Sched, SchedError, Tid, MAX_THREADS, STACK_FILL};
+use lichen_c6_sched::pool::{Ids, PoolError, RADIO_SLOTS, StackPool};
+use lichen_c6_sched::{MAX_THREADS, STACK_FILL, Sched, SchedError, Tid, wdt::IdleWatch};
 
 /// The trap frame (start.S): word 0 mepc, word i register xi, `MSTATUS` mstatus; 16-byte aligned.
 pub const FRAME: usize = 144;
@@ -563,8 +563,8 @@ fn pmpaddr_write(i: usize, v: u32) {
 /// A load or store access fault (start.S's fast path: it never pushes a frame, since the faulting thread's `sp` may
 /// sit in its guard): name the stack whose guard was hit, or report the access. Then stop with interrupts off: the
 /// tick stops feeding the 1 s RWDT and the chip resets, the stage counting it as a watchdog reset (crash-loop record).
-#[no_mangle]
-#[link_section = ".rwtext.k_access_fault"]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".rwtext.k_access_fault")]
 extern "C" fn k_access_fault(cause: u32, sp: u32) -> ! {
     use boot_core::console::Console;
     let (mepc, mtval): (u32, u32);
@@ -665,8 +665,8 @@ const RADIO_LINE: u32 = crate::radio::LINE;
 const RADIO_LINE: u32 = 16;
 
 /// The trap handler (start.S): `frame` is the interrupted context's saved frame; returns the frame to resume.
-#[no_mangle]
-#[link_section = ".rwtext.k_trap"]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".rwtext.k_trap")]
 extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
     let cur = current_in_trap();
     // SAFETY: trap context, interrupts off; this reference ends before the radio handler runs (it takes its own).

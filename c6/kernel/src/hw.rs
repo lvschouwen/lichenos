@@ -2,7 +2,7 @@
 //! (v3/boot/boot-esp32c6/src/hw.rs, from IDF v6.1 soc/esp32c6/register/soc/*.h); a platform-esp32c6 crate takes them
 //! over when the kernel grows drivers.
 use boot_core::console::Console;
-use boot_core::logstamp::{emit, Cpu, Stamper};
+use boot_core::logstamp::{Cpu, Stamper, emit};
 
 #[inline(always)]
 unsafe fn rd(addr: usize) -> u32 {

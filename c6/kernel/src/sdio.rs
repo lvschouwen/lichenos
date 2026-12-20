@@ -29,8 +29,8 @@ use crate::backlight::Ledc;
 use crate::hw;
 use crate::threads;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
-use lichen_c6_sdio::engine::{Bufs, Engine, Time, FRAME_BUF, RX_BUFS};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
+use lichen_c6_sdio::engine::{Bufs, Engine, FRAME_BUF, RX_BUFS, Time};
 use lichen_c6_sdio::stats::Stats;
 use lichen_c6_sdio::tx::TxStart;
 

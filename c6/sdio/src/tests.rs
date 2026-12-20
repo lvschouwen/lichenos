@@ -2,7 +2,7 @@
 //! the SDIO hardware does, so the whole path (handshake, channels, credits, priority, loss, pools) runs as on the badge.
 use crate::engine::*;
 use crate::pool::Owner;
-use lichen_link::{Channel, Config, Control, Event, Link, Role, SendError, State, CHANNELS, HEADER_LEN};
+use lichen_link::{CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Link, Role, SendError, State};
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec::Vec;
@@ -246,14 +246,14 @@ fn time_answers_with_the_device_clock_and_a_nonzero_generation() {
     s.now = 5000;
     s.send_ctl(Control::TimeReq { t1: 777 });
     s.pump();
-    assert_eq!(s.take(), vec![Got::Ctl(Control::Time { t1: 777, t2: 5_000_000, gen: 42 })]);
+    assert_eq!(s.take(), vec![Got::Ctl(Control::Time { t1: 777, t2: 5_000_000, r#gen: 42 })]);
     // a boot generation of 0 is never offered: the engine makes it 1
     let mut s = Sim::new(true);
     s.eng = Engine::new(1, [0; 16], 0, TestBl::default());
     s.hello();
     s.send_ctl(Control::TimeReq { t1: 1 });
     s.pump();
-    assert!(matches!(s.take().as_slice(), [Got::Ctl(Control::Time { gen: 1, .. })]));
+    assert!(matches!(s.take().as_slice(), [Got::Ctl(Control::Time { r#gen: 1, .. })]));
 }
 
 #[test]

@@ -16,7 +16,7 @@ use esp_radio::wifi::{ControllerConfig, WifiController};
 use esp_radio_rtos_driver::semaphore::{SemaphoreHandle, SemaphoreKind, SemaphorePtr};
 use esp_radio_rtos_driver::wait_queue::{WaitQueueImplementation, WaitQueuePtr};
 use esp_radio_rtos_driver::{SchedulerImplementation, ThreadPtr};
-use lichen_c6_sched::{Tid, MAX_PRIO};
+use lichen_c6_sched::{MAX_PRIO, Tid};
 
 /// The CPU line esp-radio's `set_isr` maps the Wi-Fi MAC and PWR interrupts to: esp-hal's Priority1 line, the first
 /// of the C6's vectored range (esp-metadata-generated esp32c6 `[vector 0] 16`). esp-hal programs only the matrix map
@@ -78,11 +78,7 @@ impl SchedulerImplementation for Adapter {
     }
 
     fn yield_task(&self) {
-        if threads::in_isr() {
-            threads::isr_yield()
-        } else {
-            threads::yield_now()
-        }
+        if threads::in_isr() { threads::isr_yield() } else { threads::yield_now() }
     }
 
     fn yield_task_from_isr(&self) {

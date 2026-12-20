@@ -11,8 +11,8 @@
 //! receive gain, TXEN on a GPIO (DIO2 is not the RF switch), BUSY and DIO1 wired. Register and command numbers: the SX1261/2
 //! datasheet (chapters 9, 13 and the known limitations of chapter 15).
 use crate::lora::{Job, LoraPath};
-use lichen_link::airtime::{frame_airtime_us, MESH_PARAMS};
-use lichen_link::lora::{RadioMode, RadioState, FRAME_MAX};
+use lichen_link::airtime::{MESH_PARAMS, frame_airtime_us};
+use lichen_link::lora::{FRAME_MAX, RadioMode, RadioState};
 
 /// The synthesizer word for 869.618 MHz (32 MHz / 2^25 per step), computed exactly in integers (#637, the rule carried over
 /// from #370: floats drift).

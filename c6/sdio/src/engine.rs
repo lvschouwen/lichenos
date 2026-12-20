@@ -19,12 +19,12 @@ use crate::rx::{Ready, RxPath};
 use crate::stats::Stats;
 use crate::tx::{TxPath, TxStart};
 use lichen_link::wifi::{
-    Request, ScanEntry, ScanPage, ScanStatus, StaState, Status, SCAN_MAX_APS, SCAN_MAX_PAGES, SCAN_PAGE_ENTRIES,
-    SCAN_PAGE_MAX, STATUS_LEN,
+    Request, SCAN_MAX_APS, SCAN_MAX_PAGES, SCAN_PAGE_ENTRIES, SCAN_PAGE_MAX, STATUS_LEN, ScanEntry, ScanPage,
+    ScanStatus, StaState, Status,
 };
 use lichen_link::{
-    frame::frame_len, Channel, Config, Control, Event, Ident, Link, Role, Scheduler, CHANNELS, HEADER_LEN, MAX_FRAME,
-    VERSION_MAJOR, VERSION_MINOR,
+    CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Ident, Link, MAX_FRAME, Role, Scheduler, VERSION_MAJOR,
+    VERSION_MINOR, frame::frame_len,
 };
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
@@ -382,14 +382,13 @@ impl<B: Backlight> Engine<B> {
     pub fn set_wifi_status(&mut self, s: Status) {
         self.wifi_out = Some(s);
         self.wifi_last = Some(s);
-        if station_off(Some(s)) {
-            if let Some(token) = self.quiesce_hold.take() {
-                if self.ctl.push(Pending::QuiesceAck(token)).is_err() {
-                    // unreachable: the held QUIESCE kept its control credit, so its queue slot is free
-                    Stats::bump(&mut self.stats.ctl_dropped);
-                    let _ = self.link.grant(Channel::Control, 1);
-                }
-            }
+        if station_off(Some(s))
+            && let Some(token) = self.quiesce_hold.take()
+            && self.ctl.push(Pending::QuiesceAck(token)).is_err()
+        {
+            // unreachable: the held QUIESCE kept its control credit, so its queue slot is free
+            Stats::bump(&mut self.stats.ctl_dropped);
+            let _ = self.link.grant(Channel::Control, 1);
         }
     }
 
@@ -930,7 +929,7 @@ impl<B: Backlight> Engine<B> {
                 min_heap: 0,
             }),
             Pending::QuiesceAck(token) => Control::QuiesceAck { token },
-            Pending::Time(t1) => Control::Time { t1, t2: t.us, gen: self.boot_gen },
+            Pending::Time(t1) => Control::Time { t1, t2: t.us, r#gen: self.boot_gen },
         };
         let built = self.link.send_control(&msg, out);
         match built {

@@ -8,7 +8,7 @@
 //! Every start applies #637's facts: power save NONE (esp-radio's default, applied by `WifiController::new`), the
 //! country NL set and read back. The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
 //! issue): channel, RSSI, counters and the driver's reason code only.
-use crate::radio::{block_on, now_us, say, LINE};
+use crate::radio::{LINE, block_on, now_us, say};
 use crate::{sdio, threads};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
@@ -298,11 +298,7 @@ fn apply_tx_power(level: i8) -> i8 {
         esp_wifi_set_max_tx_power(level.min(lichen_c6_sdio::txpower::MAX_LEVEL)) == 0
             && esp_wifi_get_max_tx_power(&mut got) == 0
     };
-    if ok {
-        got
-    } else {
-        0
-    }
+    if ok { got } else { 0 }
 }
 
 /// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d; esp-radio

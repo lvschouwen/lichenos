@@ -16,9 +16,9 @@
 //! credit goes back (when the ack is built), so one slot holds it and no queue can overflow. Frames heard, TX_DONE and the
 //! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
 use crate::fifo::Fifo;
-use lichen_link::airtime::{frame_airtime_us, Meter, Policy, Refuse, DEFAULT_DUTY_PM, MESH_PARAMS, REGION_CAP_PM};
+use lichen_link::airtime::{DEFAULT_DUTY_PM, MESH_PARAMS, Meter, Policy, REGION_CAP_PM, Refuse, frame_airtime_us};
 use lichen_link::lora::{
-    Bad, Class, Event, RadioMode, RadioState, Request, TxRefusal, BODY_MAX, FRAME_MAX, L_RADIO, L_TX,
+    BODY_MAX, Bad, Class, Event, FRAME_MAX, L_RADIO, L_TX, RadioMode, RadioState, Request, TxRefusal,
 };
 
 /// Accepted frames waiting for the radio thread.

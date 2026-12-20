@@ -1,5 +1,5 @@
 use super::*;
-use lichen_link::lora::{Prio, AIRTIME_STATUS_LEN};
+use lichen_link::lora::{AIRTIME_STATUS_LEN, Prio};
 
 fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
     let mut b = [0u8; BODY_MAX];

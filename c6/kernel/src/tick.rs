@@ -6,7 +6,7 @@
 //! On the C6's PLIC a CPU line reaches the core only when both the PLIC enable and its `mie` bit are set (esp-hal 1.2.3
 //! `_setup_interrupts` writes `mie = !0` on PLIC chips; bench 2026-12-07: with `mie` 0 the line went pending, the tick
 //! never trapped and the threads never ran).
-use lichen_c6_sched::wdt::{mwdt0_hold, MWDT0_PRESCALER, MWDT0_TIMEOUT_MS};
+use lichen_c6_sched::wdt::{MWDT0_PRESCALER, MWDT0_TIMEOUT_MS, mwdt0_hold};
 
 #[inline(always)]
 unsafe fn rd(addr: usize) -> u32 {
