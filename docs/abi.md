@@ -197,7 +197,7 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
 - **What an app does about it.** Apps written now must not assume full CPU while unfocused. A game pauses itself when told it is in the
   background (the lifecycle event, appended as event tags 4+ with a feature bit when slice 3 lands). Audio plays for the focused app only unless
   an app is approved for background audio. The compositor keeps composing an unfocused surface at a limited damage rate.
-- **Background apps** (MeshCore, IRC, MQTT) hold `cap::BACKGROUND` (bit 13, inside `SD_CEILING`: an ordinary SD app may ask and the user
+- **Background apps** (MeshCore, IRC, MQTT) hold `cap::BACKGROUND` (bit 14, inside `SD_CEILING`: an ordinary SD app may ask and the user
   approves at install, as for `LORA`); an app without it is still not suspended, only held to the background share. What the bit gives
   (#880): **NOTIFY_SET** (system op 30), a count (`u16`, 0 clears) for the shell's strip, one per process, keyed by the caller's
   kernel-attested pid and held while the connection that set it is open (a process that ends takes it with it); at most four

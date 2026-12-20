@@ -559,7 +559,7 @@ mod tests {
         for parent_asked in 0..=cap::ALL {
             let parent = effective_caps(parent_asked, Origin::Sd);
             // the child side is bitwise (every cap is one bit): each single bit, none and all stand for every combination
-            for child_asked in (0..14).map(|b| 1u32 << b).chain([0, cap::ALL]) {
+            for child_asked in (0..15).map(|b| 1u32 << b).chain([0, cap::ALL]) {
                 assert_eq!(spawn_caps(parent, child_asked, Origin::Sd) & privileged, 0);
                 // a system image is refused outright; even if a kernel skipped that, the parent mask still holds
                 assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));
