@@ -4,6 +4,7 @@
 use meshcore_proto::advert::{Advert, AdvertError};
 use meshcore_proto::group::{Channel, GroupError};
 use meshcore_proto::packet::*;
+use meshcore_proto::scope::ScopeKey;
 use meshcore_proto::seen::SeenTable;
 use meshcore_proto::{MAX_ADVERT_DATA_SIZE, MAX_GROUP_DATA_LENGTH};
 use proptest::prelude::*;
@@ -232,4 +233,57 @@ proptest! {
         let _ = ch.open_data(&mut buf, &payload);
         let _ = Advert::parse(&payload).map(|a| a.verify());
     }
+}
+
+/// The payload the generator (`gen_scope.cpp`) gave a scope case: `i * 7 + 3 + region` for each byte.
+fn scope_payload(len: usize, region: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3 + region)).collect()
+}
+
+#[test]
+fn the_scope_keys_and_transport_codes_are_the_firmwares() {
+    let regions = [("a", "nl-hhw-badgetest", 0u8), ("b", "badgetest", 1)];
+    let cases =
+        [("grp", TYPE_GRP_TXT, 21usize, false), ("txt", TYPE_TXT_MSG, 40, false), ("adv", TYPE_ADVERT, 105, true)];
+    for (tag, name, r) in regions {
+        let key = ScopeKey::from_name(name);
+        assert_eq!(key.as_bytes().to_vec(), v(&format!("scope_{tag}_key")), "{name}");
+        // the leading # is optional: it is the same region
+        assert_eq!(key, ScopeKey::from_name(&format!("#{name}")));
+        for (ct, ty, len, zero_hop) in cases {
+            let payload = scope_payload(len, r);
+            let code = key.code(ty, &payload);
+            assert_eq!(code.to_le_bytes().to_vec(), v(&format!("scope_{tag}_{ct}_code")), "{name} {ct}");
+            let p = Packet::new(ty << 2, 0, &[], &payload).unwrap();
+            let p = if zero_hop { p.into_scoped_zero_hop(&key) } else { p.into_scoped_flood(&key) };
+            let mut out = [0u8; 255];
+            let n = p.write_to(&mut out).unwrap();
+            assert_eq!(out[..n].to_vec(), v(&format!("scope_{tag}_{ct}_raw")), "{name} {ct}");
+        }
+    }
+}
+
+#[test]
+fn another_region_or_payload_gives_another_code_and_the_scoped_packet_reads_back() {
+    let (a, b) = (ScopeKey::from_name("nl-hhw-badgetest"), ScopeKey::from_name("nl-hhw"));
+    assert_ne!(a, b);
+    assert_ne!(a.code(TYPE_GRP_TXT, b"x"), b.code(TYPE_GRP_TXT, b"x"));
+    assert_ne!(a.code(TYPE_GRP_TXT, b"x"), a.code(TYPE_TXT_MSG, b"x"));
+    assert_ne!(a.code(TYPE_GRP_TXT, b"x"), a.code(TYPE_GRP_TXT, b"y"));
+    let p = Packet::new(TYPE_GRP_TXT << 2 | ROUTE_FLOOD, 0, &[], b"payload").unwrap().into_scoped_flood(&a);
+    assert!(p.has_transport_codes() && p.is_flood() && p.path_len == 0);
+    let mut out = [0u8; 255];
+    let n = p.write_to(&mut out).unwrap();
+    assert_eq!(Packet::read_from(&out[..n]).unwrap(), p);
+}
+
+#[test]
+fn zero_hop_and_unscoped_routes_are_the_firmwares() {
+    let adv = || Packet::new(TYPE_ADVERT << 2 | ROUTE_FLOOD, 0, &[], &[1, 2, 3]).unwrap();
+    let z = adv().into_zero_hop();
+    assert!(z.is_direct() && !z.has_transport_codes() && z.path_len == 0 && z.payload_type() == TYPE_ADVERT);
+    let f = z.into_flood();
+    assert!(f.is_flood() && !f.has_transport_codes());
+    let s = adv().into_scoped_zero_hop(&ScopeKey::from_name("x"));
+    assert!(s.is_direct() && s.has_transport_codes() && s.path_len == 0);
 }
