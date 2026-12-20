@@ -89,6 +89,8 @@ pub fn command() -> Command {
         def_analyze(),
         def_log_diff(),
         def_diag(),
+        def_screenshot(),
+        def_screenshot_decode(),
         def_set_trial(),
         def_scenario(),
         def_c6img(),
@@ -239,6 +241,28 @@ fn def_diag() -> Command {
         .arg(Arg::new("command").required(true))
         .arg(Arg::new("json").long("json").value_parser(value_parser!(PathBuf)).help("save the reply's records as JSON"))
         .arg(hold_arg())
+}
+
+fn shot_args(c: Command) -> Command {
+    c.arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)).help("the PNG to write"))
+        .arg(Arg::new("scale").long("scale").value_parser(value_parser!(u32).range(1..=8)).default_value("1").help("sample every n-th pixel: a 720x720 frame is 1 MB of console text at worst (about 10 to 170 s at 115200 baud); --scale 2 is a quarter"))
+        .arg(Arg::new("region").long("region").help("x,y,w,h of the glass to take (a part of the screen is faster)"))
+}
+
+fn def_screenshot() -> Command {
+    shot_args(
+        Command::new("screenshot")
+            .about("(#916) the frame on the glass of a sys-dev-prod badge as a PNG: sends the `screen` word through the running serial logger, reassembles the console lines (CRC per line, a bad row stays magenta); exit 1 when rows are missing or the screen changed")
+            .arg(port_arg()),
+    )
+    .arg(hold_arg())
+}
+
+fn def_screenshot_decode() -> Command {
+    Command::new("screenshot-decode")
+        .about("(#916) the PNG of the last `screen` capture in a saved console log (a `run --send \"screen\"` log, the serial log)")
+        .arg(Arg::new("log").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)).help("the PNG to write"))
 }
 
 fn def_set_trial() -> Command {
@@ -623,6 +647,8 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("recover", s)) => badgecmd::cmd_recover(s, env),
         Some(("loop", s)) => badgecmd::cmd_loop(s, env),
         Some(("diag", s)) => badgecmd::cmd_diag(s, env),
+        Some(("screenshot", s)) => badgecmd::cmd_screenshot(s, env),
+        Some(("screenshot-decode", s)) => badgecmd::cmd_screenshot_decode(s),
         Some(("set-trial", s)) => badgecmd::cmd_set_trial(s, env),
         Some(("scenario", s)) => badgecmd::cmd_scenario(s, env),
         Some(("c6img", s)) => cmd_c6img(s),

@@ -676,7 +676,7 @@ pub mod fake {
                 }
                 Remote::Esptool(inv) => self.esptool(inv),
                 Remote::LogLine(_) | Remote::JobHold { .. } => Output::default(),
-                Remote::Console { .. } => {
+                Remote::Console { .. } | Remote::Screen { .. } => {
                     let reply = if self.console.is_empty() {
                         "err reason=no_reply".to_string()
                     } else {

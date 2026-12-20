@@ -573,9 +573,97 @@ pub fn cmd_diag(m: &ArgMatches, env: &Env) -> Result<i32> {
     Ok(code)
 }
 
+/// The region of `--region x,y,w,h`.
+fn region_arg(m: &ArgMatches) -> Result<Option<(usize, usize, usize, usize)>> {
+    let Some(r) = m.get_one::<String>("region") else { return Ok(None) };
+    let n: Vec<usize> = r.split(',').filter_map(|v| v.parse().ok()).collect();
+    match n[..] {
+        [x, y, w, h] if r.split(',').count() == 4 => Ok(Some((x, y, w, h))),
+        _ => usage("--region takes x,y,w,h in glass pixels"),
+    }
+}
+
+/// Write the PNG of `text`'s capture and say what came of it: 0 whole, 1 rows missing or the screen moved.
+fn shot_to_png(text: &str, out: &Path) -> Result<(i32, String)> {
+    let s = crate::screenshot::decode(text).map_err(BenchError::Bench)?;
+    write_file(out, &crate::screenshot::png(s.w, s.h, &s.rgb))?;
+    let mut note = format!("{}x{} written to {}", s.w, s.h, out.display());
+    if !s.missing.is_empty() {
+        note +=
+            &format!(", {} rows missing (magenta), first {:?}", s.missing.len(), &s.missing[..s.missing.len().min(8)]);
+    }
+    if s.still == Some(false) {
+        note += ", the screen changed during the capture";
+    }
+    if s.still.is_none() {
+        note += ", no end line (cut off)";
+    }
+    println!("screenshot: {note}");
+    Ok((i32::from(!s.missing.is_empty() || s.still != Some(true)), note))
+}
+
+/// `screenshot <port> <out.png>` (#916): the frame on the glass through the running logger's console socket.
+pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
+    let scale = *m.get_one::<u32>("scale").expect("default") as usize;
+    let line = crate::screenshot::word(region_arg(m)?, scale);
+    let out = m.get_one::<PathBuf>("out").expect("required");
+    let mut b = badge(m, env)?;
+    let port = b.port.clone();
+    logged(&mut b.ssh, Via::Console, "screenshot", &line, |t| {
+        let o = t.run(&crate::remote::Remote::Screen { port, line: line.clone() })?;
+        match o.code {
+            0 => {}
+            3 => return crate::error::bench("the serial logger's console socket is not usable for this port"),
+            c => return crate::error::bench(format!("console client exit {c} for '{line}'")),
+        }
+        shot_to_png(&o.text(), out)
+    })
+}
+
+/// `screenshot-decode <log> <out.png>`: no badge, the capture a saved log holds.
+pub fn cmd_screenshot_decode(m: &ArgMatches) -> Result<i32> {
+    let log = m.get_one::<PathBuf>("log").expect("required");
+    let text = read_file(log)?;
+    shot_to_png(&String::from_utf8_lossy(&text), m.get_one::<PathBuf>("out").expect("required")).map(|(c, _)| c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_decode_writes_the_png_from_a_log() {
+        let d = crate::lock::tests::tmpdir("shot");
+        let mut log = String::from("kernel: x\nscreen begin 4 2 0 0 1 0\n");
+        for y in 0..2 {
+            crate::screenshot::fbcap::emit_row(y, |_| 0x07E0, 4, |l| log += &format!("{l}\n"));
+        }
+        log += "screen end 2 1\n";
+        std::fs::write(d.join("log"), &log).unwrap();
+        let m = crate::cli::command()
+            .try_get_matches_from([
+                "lichen-bench",
+                "screenshot-decode",
+                d.join("log").to_str().unwrap(),
+                d.join("o.png").to_str().unwrap(),
+            ])
+            .unwrap();
+        let sub = m.subcommand_matches("screenshot-decode").unwrap();
+        assert_eq!(cmd_screenshot_decode(sub).unwrap(), 0);
+        let png = std::fs::read(d.join("o.png")).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        // a cut-off capture (no end line) is exit 1
+        std::fs::write(d.join("cut"), log.replace("screen end 2 1\n", "")).unwrap();
+        let m = crate::cli::command()
+            .try_get_matches_from([
+                "lichen-bench",
+                "screenshot-decode",
+                d.join("cut").to_str().unwrap(),
+                d.join("o2.png").to_str().unwrap(),
+            ])
+            .unwrap();
+        assert_eq!(cmd_screenshot_decode(m.subcommand_matches("screenshot-decode").unwrap()).unwrap(), 1);
+    }
 
     #[test]
     fn for_sets_the_capture_after_ready_and_lengthens_the_run() {

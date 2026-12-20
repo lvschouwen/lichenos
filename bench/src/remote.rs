@@ -412,6 +412,9 @@ pub enum Remote {
     /// One diag console command through the running serial logger's socket (the logger keeps the port; nothing is
     /// paused). The reply ends at its `ok` line or after 1 s of quiet (an `err` line), at most 5 s.
     Console { port: String, line: String },
+    /// The `screen` word of a sys-dev-prod image (#916) through the same socket, but waiting for the whole capture: it
+    /// ends at the `screen end` line, or after 20 s of quiet, at most 280 s (a noisy 720x720 frame is about 170 s at 115200).
+    Screen { port: String, line: String },
 }
 
 impl Remote {
@@ -564,6 +567,18 @@ timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>
                 base64(line.as_bytes())
             )
         }
+        Remote::Screen { port, line } => {
+            validate_port(port, Some(port)).map_err(|e| e.to_string())?;
+            if !crate::screenshot::fbcap::is_screen(line) || crate::screenshot::fbcap::parse(line, 720, 720).is_err() {
+                return Err(format!("not a screen word: {line:?}"));
+            }
+            format!(
+                "timeout 300 {VENV}/python -I {LOGGER_CLIENT} --b64 --session {} {} 20 280 {}",
+                shell_quote(port),
+                base64(line.as_bytes()),
+                shell_quote("screen end")
+            )
+        }
     })
 }
 
@@ -574,6 +589,16 @@ mod tests {
     use std::path::Path;
 
     const P: &str = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+
+    #[test]
+    fn the_screen_session_waits_for_the_end_line_and_takes_only_screen_words() {
+        let c = render(&Remote::Screen { port: P.into(), line: "screen 2".into() }).unwrap();
+        assert!(c.starts_with("timeout 300 ") && c.contains("--session") && c.contains(" 20 280 "), "{c}");
+        assert!(c.contains("screen end"));
+        for bad in ["screen 9", "ps", "screen x", "screenx"] {
+            assert!(render(&Remote::Screen { port: P.into(), line: bad.into() }).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn esptool_runs_paused_from_the_venv_with_fixed_paths() {

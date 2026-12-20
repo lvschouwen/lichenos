@@ -44,5 +44,6 @@ pub mod remote;
 pub mod report;
 pub mod scenario;
 pub mod scenario_run;
+pub mod screenshot;
 pub mod transport;
 pub mod trial;

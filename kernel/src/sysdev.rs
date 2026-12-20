@@ -79,6 +79,11 @@ pub fn console_poll() {
         // The line the bench waits for before its first word: the console reads UART0 from here on.
         kreplyln!("sysdev: console ready");
     }
+    #[cfg(feature = "dev-screen")]
+    if crate::prod::shot::active() {
+        // a capture in progress sends a few rows a pass (#916)
+        let _ = crate::prod::shot::step_cold();
+    }
     for _ in 0..RX_BURST {
         let Some(c) = hw::uart::get_byte() else { return };
         let mut line = [0u8; LINE_MAX];
@@ -111,6 +116,8 @@ fn is_word(l: &str) -> bool {
         || (cfg!(feature = "dev-c6up") && l.starts_with("c6up "))
         || (cfg!(feature = "dev-p4up") && l.starts_with("p4up "))
         || (cfg!(feature = "dev-wifi") && l.starts_with("wifi "))
+        // #916: a prefix test, resident; the grammar is `lichen_kcore::fbcap`'s, run in cold code
+        || (cfg!(feature = "dev-screen") && (l == "screen" || l.starts_with("screen ")))
 }
 
 // The dev words' parsing, requests and replies are cold code (#842, #844): a person typing a line, never a fast path. Only
@@ -134,6 +141,10 @@ fn command(line: &str) {
     }
     if line.starts_with("fs ") {
         return fs(line);
+    }
+    #[cfg(feature = "dev-screen")]
+    if lichen_kcore::fbcap::is_screen(line) {
+        return crate::prod::shot::start(line);
     }
     // #640: the app publishers' trust store
     #[cfg(feature = "blk")]

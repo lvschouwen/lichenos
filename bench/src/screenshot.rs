@@ -1,0 +1,237 @@
+//! `screenshot` (#916): the frame of a `sys-dev-prod` badge as a PNG. The badge's `screen` word (`lichen_kcore::fbcap`,
+//! whose source file this module includes, so both ends run one codec) prints the frame as console lines; this module
+//! turns the lines of a session or of any saved log into an image. Pure: no transport, no files.
+//!
+//! The decoder looks for `screen ...` anywhere in a line (a saved log has a time stamp in front), skips every other
+//! line, and takes the last capture in the text. A damaged or missing line costs its row only: the row stays magenta
+//! and is reported.
+#[path = "../../kcore/src/fbcap.rs"]
+#[allow(dead_code)]
+pub mod fbcap;
+
+/// One capture: RGB888 pixels, `w * h * 3` bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shot {
+    pub w: usize,
+    pub h: usize,
+    pub rgb: Vec<u8>,
+    /// Output rows that did not arrive whole.
+    pub missing: Vec<usize>,
+    /// The screen was unchanged during the capture (`still` of the end line); None without an end line.
+    pub still: Option<bool>,
+}
+
+const BAD_ROW: [u8; 3] = [255, 0, 255];
+
+fn parse_begin(s: &str) -> Option<(usize, usize)> {
+    let mut t = s.strip_prefix("screen begin ")?.split(' ');
+    let (w, h) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
+    ((1..=4096).contains(&w) && (1..=4096).contains(&h)).then_some((w, h))
+}
+
+/// The capture in `text`.
+pub fn decode(text: &str) -> Result<Shot, String> {
+    let lines = || text.lines().filter_map(|l| l.find("screen ").map(|i| l[i..].trim_end()));
+    let (begin, (w, h)) = lines()
+        .enumerate()
+        .filter_map(|(i, l)| parse_begin(l).map(|d| (i, d)))
+        .last()
+        .ok_or("no `screen begin` line: the word was not answered (a sys-dev-prod image with the screen word?)")?;
+    if let Some(e) = lines().skip(begin).find_map(|l| l.strip_prefix("screen err ")) {
+        return Err(format!("the badge refused: {e}"));
+    }
+    let mut chunks: Vec<Vec<Option<Vec<u8>>>> = vec![Vec::new(); h];
+    let mut still = None;
+    for l in lines().skip(begin + 1) {
+        if let Some(d) = fbcap::parse_data(l) {
+            if let Some(row) = chunks.get_mut(d.row as usize) {
+                let i = d.idx as usize;
+                if i < 64 {
+                    row.resize(row.len().max(i + 1), None);
+                    row[i] = Some(d.bytes[..d.len].to_vec());
+                    if d.last {
+                        row.truncate(i + 1);
+                    }
+                }
+            }
+        } else if let Some(e) = l.strip_prefix("screen end ") {
+            still = e.split(' ').nth(1).map(|s| s == "1");
+        }
+    }
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut missing = Vec::new();
+    let mut px = vec![0u16; w];
+    for (y, row) in chunks.iter().enumerate() {
+        let bytes: Option<Vec<u8>> = row.iter().cloned().collect::<Option<Vec<_>>>().map(|c| c.concat());
+        if !bytes.as_ref().is_some_and(|b| !row.is_empty() && fbcap::decode_row(b, &mut px)) {
+            missing.push(y);
+            rgb.extend(BAD_ROW.iter().cycle().take(w * 3));
+            continue;
+        }
+        for &p in &px {
+            let (r, g, b) = ((p >> 11) as u8 & 31, (p >> 5) as u8 & 63, p as u8 & 31);
+            rgb.extend([r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]);
+        }
+    }
+    Ok(Shot { w, h, rgb, missing, still })
+}
+
+fn crc32(data: impl IntoIterator<Item = u8>) -> u32 {
+    let mut c = !0u32;
+    for b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend((data.len() as u32).to_be_bytes());
+    out.extend(kind);
+    out.extend(data);
+    out.extend(crc32(kind.iter().chain(data).copied()).to_be_bytes());
+}
+
+/// An 8-bit RGB PNG with stored (uncompressed) deflate blocks: no dependency, any viewer reads it; the size is the raw
+/// pixels (1.5 MB for a whole frame), a local file.
+pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(h * (w * 3 + 1));
+    for row in rgb.chunks(w * 3) {
+        raw.push(0);
+        raw.extend(row);
+    }
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        z.extend((b.len() as u16).to_le_bytes());
+        z.extend((!(b.len() as u16)).to_le_bytes());
+        z.extend(*b);
+    }
+    let (mut a, mut s) = (1u32, 0u32);
+    for &b in &raw {
+        a = (a + b as u32) % 65521;
+        s = (s + a) % 65521;
+    }
+    z.extend((s << 16 | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// The `screen` word for a region (`x,y,w,h`) and scale; none: the whole frame.
+pub fn word(region: Option<(usize, usize, usize, usize)>, scale: usize) -> String {
+    match region {
+        Some((x, y, w, h)) => format!("screen {x} {y} {w} {h} {scale}"),
+        None if scale == 1 => "screen".into(),
+        None => format!("screen {scale}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the badge prints for a frame: the same encoder, over `px`.
+    fn badge_says(px: &[u16], w: usize, h: usize) -> Vec<String> {
+        let mut v = vec![format!("screen begin {w} {h} 0 0 1 0")];
+        for y in 0..h {
+            fbcap::emit_row(y as u16, |i| px[y * w + i], w, |l| v.push(l.to_string()));
+        }
+        v.push(format!("screen end {h} 1"));
+        v
+    }
+
+    fn frame(w: usize, h: usize) -> Vec<u16> {
+        (0..w * h).map(|i| if (i % w) < w / 2 { 0xF800 } else { (i * 37) as u16 }).collect()
+    }
+
+    #[test]
+    fn a_frame_round_trips_through_the_console_text() {
+        let (w, h) = (90, 40);
+        let px = frame(w, h);
+        // kernel lines in between and a time stamp in front, as a saved log has them
+        let mut text = String::from("kernel: heartbeat\n");
+        for l in badge_says(&px, w, h) {
+            text += &format!("12:00:01 {l}\nkernel: noise\n");
+        }
+        let s = decode(&text).unwrap();
+        assert_eq!((s.w, s.h, s.still), (w, h, Some(true)));
+        assert!(s.missing.is_empty());
+        let want: Vec<u8> = px
+            .iter()
+            .flat_map(|&p| {
+                let (r, g, b) = ((p >> 11) as u8 & 31, (p >> 5) as u8 & 63, p as u8 & 31);
+                [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
+            })
+            .collect();
+        assert_eq!(s.rgb, want);
+    }
+
+    #[test]
+    fn a_lost_or_damaged_line_costs_its_row_only() {
+        let (w, h) = (90, 8);
+        let mut lines = badge_says(&frame(w, h), w, h);
+        lines.remove(3); // a data line of row 1 or 2
+        let k = lines.iter().position(|l| l.starts_with("screen d 5 ")).unwrap();
+        lines[k] = lines[k].replacen('A', "B", 1);
+        let s = decode(&lines.join("\n")).unwrap();
+        assert_eq!(s.missing.len(), 2, "{:?}", s.missing);
+        assert!(s.missing.contains(&5));
+        let bad = s.missing[0];
+        assert_eq!(&s.rgb[bad * w * 3..bad * w * 3 + 3], &BAD_ROW);
+    }
+
+    #[test]
+    fn the_last_capture_wins_and_a_refusal_is_the_error() {
+        let mut lines = badge_says(&[0; 4], 2, 2);
+        lines.extend(badge_says(&[0xFFFF; 4], 2, 2));
+        assert_eq!(decode(&lines.join("\n")).unwrap().rgb, vec![255; 12]);
+        assert!(decode("screen begin 2 2 0 0 1 0\nscreen err reason=busy").unwrap_err().contains("busy"));
+        assert!(decode("kernel: nothing").is_err());
+    }
+
+    #[test]
+    fn the_png_has_the_container_a_viewer_needs() {
+        let p = png(2, 1, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&p[12..16], b"IHDR");
+        // crc of IHDR, the known value for a 2x1 8-bit RGB header
+        assert_eq!(crc32(*b"123456789"), 0xCBF4_3926);
+        assert!(p.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+        // a frame needs several stored blocks
+        let big = png(720, 720, &vec![9; 720 * 720 * 3]);
+        assert!(big.len() > 720 * 720 * 3);
+    }
+
+    #[test]
+    fn the_words() {
+        assert_eq!(word(None, 1), "screen");
+        assert_eq!(word(None, 4), "screen 4");
+        assert_eq!(word(Some((1, 2, 30, 40)), 2), "screen 1 2 30 40 2");
+        assert!(crate::scenario::send_allowed(&word(None, 2)));
+    }
+
+    /// Frame cost on the console: a UI-like frame (flat fills, glyph noise) and the worst case, at 115200 baud.
+    #[test]
+    fn what_a_frame_costs_on_the_console() {
+        let (w, h) = (720, 720);
+        let ui: Vec<u16> =
+            (0..w * h).map(|i| if (i / w / 24) % 3 == 0 && (i % w) % 9 < 3 { 0xFFFF } else { 0x0841 }).collect();
+        let noise: Vec<u16> = (0..w * h).map(|i| (i as u32).wrapping_mul(2654435761).rotate_left(7) as u16).collect();
+        for (name, px, max_s) in [("ui", &ui, 60.0), ("noise", &noise, 220.0)] {
+            let bytes: usize = badge_says(px, w, h).iter().map(|l| l.len() + 1).sum();
+            let secs = bytes as f64 / 11520.0;
+            eprintln!("{name}: {bytes} B, {secs:.1} s at 115200 baud");
+            assert!(secs < max_s, "{name} {secs}");
+        }
+    }
+}

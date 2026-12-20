@@ -181,6 +181,8 @@ mod sdapps {
 mod poweroff;
 mod procmgr;
 mod serve;
+#[cfg(feature = "dev-screen")]
+pub(crate) mod shot;
 mod splash;
 mod status;
 #[cfg(not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench")))]

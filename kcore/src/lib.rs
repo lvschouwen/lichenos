@@ -24,6 +24,7 @@ pub mod crash;
 pub mod dispsvc;
 pub mod elf;
 pub mod entropysvc;
+pub mod fbcap;
 pub mod forward;
 pub mod fscmd;
 pub mod gate;
