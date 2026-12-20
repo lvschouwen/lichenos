@@ -79,6 +79,8 @@ pub enum Error {
     TuningFallback,
     /// The mode registers read back after the write are not what was written (or the chip is not the expected part).
     ModeMismatch,
+    /// The ECC registers do not read back as the requested `Ecc` (#917): never reported as on when it is not.
+    EccMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -113,6 +115,14 @@ unsafe fn clear_tuning() {
     unsafe {
         regs::set_dqs_phase(0);
         regs::set_delaylines(0, 0);
+    }
+}
+
+fn ecc_word(s: regs::EccState) -> &'static str {
+    match s {
+        regs::EccState::On => "on",
+        regs::EccState::Off => "off",
+        regs::EccState::Mismatch => "MISMATCH",
     }
 }
 
@@ -201,7 +211,10 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, ecc: Ecc, log: Log
         regs::apply(&regs::CS_TIMING);
         // Both tables write every ECC bit: they survive a software reset, so an earlier image's ECC never lingers.
         regs::apply(if ecc == Ecc::On { &regs::ECC_ON } else { &regs::ECC_OFF });
-        info.ecc = ecc == Ecc::On;
+        // reported from the registers, not from the request: a write that did not take fails the init
+        let want = if ecc == Ecc::On { regs::EccState::On } else { regs::EccState::Off };
+        let got = regs::ecc_read_back();
+        info.ecc = got == regs::EccState::On;
         regs::set_bus_clock(sp.mpll / sp.mhz);
         regs::apply(&regs::DLL_ON);
         log(format_args!(
@@ -213,13 +226,17 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, ecc: Ecc, log: Log
             read32(regs::BUS_CLOCK_SPIMEM3)
         ));
         log(format_args!(
-            "ctrl: ecc {} (ac {:#010x} ecc_ctrl {:#010x} pms0 {:#x} size {:#x})",
-            if info.ecc { "on" } else { "off" },
+            "ctrl: ecc {} read back, {} wanted (ac {:#010x} ecc_ctrl {:#010x} pms0 {:#x} pms1 {:#x})",
+            ecc_word(got),
+            ecc_word(want),
             read32(regs::SPIMEM2 + 0x1A0),
             read32(regs::SPIMEM2 + 0x174),
             read32(regs::SPIMEM2 + 0x130),
-            read32(regs::SPIMEM2 + 0x150)
+            read32(regs::SPIMEM2 + 0x134)
         ));
+        if got != want {
+            return Err(Error::EccMismatch);
+        }
 
         // 3. the chip: mode registers (latency codes, refresh 4x, burst), then the connection check
         // A failed earlier speed change can leave the chip at another latency than the dummies say: read MR0 with the dummy that

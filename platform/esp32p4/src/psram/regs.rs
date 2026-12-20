@@ -183,6 +183,36 @@ pub const ECC_OFF: [Op; 10] = [
     (SPIMEM2 + 0x134, 0x7, PMS_RW),
 ];
 
+/// What the ECC registers say after a table was applied: every enable bit set, every one clear, or a mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EccState {
+    On,
+    Off,
+    Mismatch,
+}
+
+/// The ECC state from the read-back words of SPIMEM2 + 0x1A0 (16-to-18, bit 16), + 0x174 (address conversion, bit 20)
+/// and the PMS region 0 and 1 attributes at + 0x130 and + 0x134 (ECC, bit 2): `init` reports ECC only from these, so a
+/// write that did not take fails the init instead of being printed as on.
+pub const fn ecc_state(ac: u32, smem_ecc_ctrl: u32, pms0: u32, pms1: u32) -> EccState {
+    let on = [ac & (1 << 16) != 0, smem_ecc_ctrl & (1 << 20) != 0, pms0 & PMS_ECC != 0, pms1 & PMS_ECC != 0];
+    match on {
+        [true, true, true, true] => EccState::On,
+        [false, false, false, false] => EccState::Off,
+        _ => EccState::Mismatch,
+    }
+}
+
+/// `ecc_state` of the live registers.
+///
+/// # Safety
+/// PSRAM controller registers (reads only).
+pub unsafe fn ecc_read_back() -> EccState {
+    unsafe {
+        ecc_state(read32(SPIMEM2 + 0x1A0), read32(SPIMEM2 + 0x174), read32(SPIMEM2 + 0x130), read32(SPIMEM2 + 0x134))
+    }
+}
+
 /// ECC errors the controller counted since the last clear: (count, bit of the last one within its 16 bytes, 0..127).
 /// The count field is 6 bits and stops at 63, so callers clear it often (`ecc_take`).
 pub const fn ecc_decode(ctrl: u32) -> (u32, u32) {
@@ -323,6 +353,43 @@ mod tests {
         assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x134, 7), 3);
         assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x150, 0x7FFF), 4096);
         assert_eq!(field(&ECC_OFF, SPIMEM2 + 0x144, 0x07FF_FFFF), 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn ecc_state_is_on_or_off_only_when_every_enable_agrees() {
+        let all = (1 << 16, 1 << 20, 7, 7);
+        assert_eq!(ecc_state(all.0, all.1, all.2, all.3), EccState::On);
+        assert_eq!(ecc_state(0, 0, 3, 3), EccState::Off);
+        assert_eq!(ecc_state(!(1 << 16), !(1 << 20), !4, !4), EccState::Off, "other bits do not count");
+        // any one enable missing or left over is a mismatch
+        assert_eq!(ecc_state(0, all.1, all.2, all.3), EccState::Mismatch);
+        assert_eq!(ecc_state(all.0, 0, all.2, all.3), EccState::Mismatch);
+        assert_eq!(ecc_state(all.0, all.1, 3, all.3), EccState::Mismatch);
+        assert_eq!(ecc_state(all.0, all.1, all.2, 3), EccState::Mismatch);
+        assert_eq!(ecc_state(0, 0, 3, 7), EccState::Mismatch, "region 1 left on by an earlier image");
+    }
+
+    /// The tables, applied over any register contents, read back as the state they name.
+    #[test]
+    fn the_tables_read_back_as_what_they_set() {
+        for start in [0u32, u32::MAX, 0x5A5A_5A5A] {
+            let apply = |ops: &[Op]| {
+                let mut r: [(usize, u32); 8] = [(0, 0); 8];
+                let mut n = 0;
+                for &(a, m, v) in ops {
+                    let i = r[..n].iter().position(|e| e.0 == a).unwrap_or_else(|| {
+                        r[n] = (a, start);
+                        n += 1;
+                        n - 1
+                    });
+                    r[i].1 = (r[i].1 & !m) | v;
+                }
+                let g = |a: usize| r[..n].iter().find(|e| e.0 == a).map_or(start, |e| e.1);
+                ecc_state(g(SPIMEM2 + 0x1A0), g(SPIMEM2 + 0x174), g(SPIMEM2 + 0x130), g(SPIMEM2 + 0x134))
+            };
+            assert_eq!(apply(&ECC_ON), EccState::On);
+            assert_eq!(apply(&ECC_OFF), EccState::Off);
+        }
     }
 
     #[test]
