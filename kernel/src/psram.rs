@@ -219,6 +219,7 @@ pub fn alloc_scrubbed(
 }
 /// A kernel block at the fixed physical `off` (`Palloc::reserve`, #917's diagnostic word; zeroed).
 #[cfg(feature = "sys-dev")]
+#[inline(never)]
 pub fn reserve_kernel(
     kind: Kind,
     off: usize,
