@@ -62,8 +62,12 @@ pub enum Error {
     HashMismatch,
     /// The ELF's own manifest names another app than the signed name.
     NameMismatch,
-    /// The ELF is not one the loader takes for an SD place (`elf::load_installed`).
+    /// The ELF is not one the loader takes for an SD place (`elf::load_installed`), or has no manifest to read.
     Elf,
+    /// The ELF's manifest asks for a capability this kernel does not define: the package is newer than the OS (#934).
+    UnknownCap,
+    /// The ELF's manifest is there and refused for another reason (a service bit, a quota, a string; #934).
+    ElfManifest,
 }
 
 impl Error {
@@ -76,6 +80,8 @@ impl Error {
             Error::HashMismatch => "pkg_hash",
             Error::NameMismatch => "pkg_name",
             Error::Elf => "pkg_elf",
+            Error::UnknownCap => "pkg_unknown_cap",
+            Error::ElfManifest => "pkg_elf_manifest",
         }
     }
 }

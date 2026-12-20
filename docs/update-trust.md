@@ -111,7 +111,7 @@ On a `sys-dev` image the publisher trust store is the console's: `pkg list`, `pk
 `pkg remove <16 hex>` (the publisher id `lichen-pack publisher-id` prints) and `pkg clear`. The store is in memory (until
 reboot). `fs put /apps/<id>/app.pkg` (an upload of `lichen-pack package`'s output) is then checked at `fs commit`: the signature
 of a trusted publisher, the ELF hash, the ABI, and the signed name equal to `<id>` (`apppkg::install_span`); a refusal is named
-(`pkg_unknown_publisher`, `pkg_sig_bad`, `pkg_name`, `pkg_hash`, `pkg_too_new`, `pkg_format`) and nothing reaches the card. What
+(`pkg_unknown_publisher`, `pkg_sig_bad`, `pkg_name`, `pkg_hash`, `pkg_too_new`, `pkg_format`; and for the ELF inside: `pkg_unknown_cap` (its manifest asks for a capability this kernel does not define, a package newer than the OS), `pkg_elf_manifest` (its manifest is refused for another reason), `pkg_elf` (no manifest to read)) and nothing reaches the card. What
 is written is the ELF, as `/apps/<id>/app.elf`, after the launch's own admission (place, window, manifest, name). An unsigned
 `fs put /apps/<id>/app.elf` still works on a sys-dev image (the development badge); the released OS has no `fs` words, and installs
 through the production job above.

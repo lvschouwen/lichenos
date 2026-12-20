@@ -376,13 +376,24 @@ impl<'a> Manifest<'a> {
     /// Strict: a wrong magic or format, an undefined cap or service bit, a quota out of range, a bad string or a
     /// trailing byte refuses the image.
     pub fn decode(b: &'a [u8]) -> WireResult<Self> {
+        Self::decode_caps(b, cap::ALL)
+    }
+
+    /// Whether `decode` refuses `b` for no other reason than a capability bit this build does not define (a package made
+    /// for a newer OS: #880 added bit 14, and a kernel without it cannot admit an app that asks for it). Anything else wrong
+    /// with the manifest, or nothing wrong, is false.
+    pub fn refused_for_unknown_caps(b: &[u8]) -> bool {
+        Manifest::decode(b).is_err() && Manifest::decode_caps(b, u32::MAX).is_ok()
+    }
+
+    fn decode_caps(b: &'a [u8], caps_allowed: u32) -> WireResult<Self> {
         let mut r = Reader::new(b);
         if r.u32()? != MAGIC || r.u16()? != FORMAT {
             return Err(WireError::Header);
         }
         let m = Manifest {
             abi: r.u32()?,
-            caps: r.flags(cap::ALL)?,
+            caps: r.flags(caps_allowed)?,
             services: r.flags(SERVICES_ALL)?,
             heap_max: r.u32()?,
             shm_max: r.u32()?,
@@ -490,6 +501,32 @@ mod tests {
             sd,
             SERVICES_ALL & !(1 << id::ECHO | 1 << id::DISPLAY | 1 << id::BLK | 1 << id::ENTROPY | 1 << id::NETLINK)
         );
+    }
+
+    #[test]
+    fn a_manifest_refused_only_for_a_cap_bit_this_build_lacks_is_told_apart_from_a_bad_one() {
+        let mut buf = [0u8; 128];
+        let n = M.encode(&mut buf).unwrap();
+        assert!(Manifest::decode(&buf[..n]).is_ok() && !Manifest::refused_for_unknown_caps(&buf[..n]));
+        // caps sit after magic (4), format (2) and abi (4); the bit beyond `cap::ALL` is what a newer OS defines
+        let mut newer = buf;
+        newer[10..14].copy_from_slice(&(cap::ALL + 1).to_le_bytes());
+        assert!(Manifest::decode(&newer[..n]).is_err());
+        assert!(Manifest::refused_for_unknown_caps(&newer[..n]));
+        // an unknown service bit, a bad magic, a cut manifest and a trailing byte are other faults
+        let mut svc = buf;
+        svc[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut magic = buf;
+        magic[0] ^= 1;
+        let mut trailing = buf;
+        trailing[n] = 7;
+        for bad in [&svc[..n], &magic[..n], &buf[..n - 1], &trailing[..n + 1]] {
+            assert!(Manifest::decode(bad).is_err() && !Manifest::refused_for_unknown_caps(bad));
+        }
+        // both at once is not "only" the caps
+        let mut both = svc;
+        both[10..14].copy_from_slice(&(cap::ALL + 1).to_le_bytes());
+        assert!(!Manifest::refused_for_unknown_caps(&both[..n]));
     }
 
     #[test]

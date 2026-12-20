@@ -19,12 +19,17 @@ fn pkg(kp: &KeyPair, version: &str) -> Vec<u8> {
 }
 
 fn pkg_named(kp: &KeyPair, version: &str, name: &str) -> Vec<u8> {
+    pkg_with_elf(kp, version, name, HELLO)
+}
+
+/// A signed package around `elf`, whatever it holds.
+fn pkg_with_elf(kp: &KeyPair, version: &str, name: &str, elf: &[u8]) -> Vec<u8> {
     let m = PkgManifest {
         publisher: publisher_id(&PublisherKey(*kp.pk)),
         key: PublisherKey(*kp.pk),
         min_abi: 2,
-        elf_len: HELLO.len() as u32,
-        elf_sha256: Sha256::digest(HELLO).into(),
+        elf_len: elf.len() as u32,
+        elf_sha256: Sha256::digest(elf).into(),
         name,
         version,
         title: "Hello",
@@ -35,7 +40,7 @@ fn pkg_named(kp: &KeyPair, version: &str, name: &str) -> Vec<u8> {
     let mut out = b[..n].to_vec();
     let mut buf = [0u8; MSG_MAX];
     out.extend(*kp.sk.sign(sigdomain::tagged(Domain::App, &b[..n], &mut buf).unwrap(), None));
-    out.extend(HELLO);
+    out.extend(elf);
     out
 }
 
@@ -273,4 +278,37 @@ fn a_byte_that_changes_after_the_confirm_is_refused_before_the_elf_is_written() 
     assert_eq!(put.digest, sha256_parts(&[HELLO]), "the digest is the signed one, not a hash of what is there now");
     assert_eq!(s.submit(put.len, "/apps/hello/app.elf", &put.digest, hash), Err(Refusal::Digest));
     assert_eq!(q.take().0, lichen_abi::svc::blk::Job::None, "nothing was handed to fs");
+}
+
+/// `HELLO` with `bytes` written into its manifest at `at` (the manifest is magic 4, format 2, abi 4, caps 4, services 4, ...).
+fn hello_with_manifest_patch(at: usize, bytes: &[u8]) -> Vec<u8> {
+    let m = crate::elf::manifest_of(HELLO).unwrap();
+    let start = m.as_ptr() as usize - HELLO.as_ptr() as usize;
+    let mut elf = HELLO.to_vec();
+    elf[start + at..start + at + bytes.len()].copy_from_slice(bytes);
+    elf
+}
+
+#[test]
+fn a_package_whose_manifest_asks_for_a_capability_this_kernel_lacks_says_so_and_a_broken_one_does_not() {
+    use lichen_abi::manifest::cap;
+    let kp = pair(1);
+    let judge = |elf: &[u8]| {
+        let p = pkg_with_elf(&kp, "1.0", "hello", elf);
+        plan(&p, "hello", &store(&kp), 2, None).map(drop)
+    };
+    // the same package with a cap bit beyond `cap::ALL`: what a newer OS defines (#880 added bit 14 on a kernel without it)
+    let newer = hello_with_manifest_patch(10, &(cap::ALL + 1).to_le_bytes());
+    let e = judge(&newer).unwrap_err();
+    assert_eq!(e, PlanError::Package(apppkg::Error::UnknownCap));
+    assert_eq!(e.name(), "pkg_unknown_cap");
+    // an unknown service bit is a manifest refused for another reason
+    let svc = hello_with_manifest_patch(14, &u32::MAX.to_le_bytes());
+    let e = judge(&svc).unwrap_err();
+    assert_eq!((e, e.name()), (PlanError::Package(apppkg::Error::ElfManifest), "pkg_elf_manifest"));
+    // an ELF with no manifest at all is the plain refusal, as before
+    let e = judge(b"not an elf").unwrap_err();
+    assert_eq!((e, e.name()), (PlanError::Package(apppkg::Error::Elf), "pkg_elf"));
+    // and the unpatched one still installs
+    assert!(judge(HELLO).is_ok());
 }

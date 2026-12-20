@@ -109,12 +109,13 @@ pub fn question(st: &PkgStatus) -> [Line; 6] {
 
 /// Why an install ended, in words (R5): what happened and what to do. A table, not a match: one scan, no string
 /// compare per arm.
-const FAILURES: [(&str, &str); 12] = [
+const FAILURES: [(&str, &str); 13] = [
     ("not_confirmed", "Not installed: the publisher was not trusted."),
     ("asker_ended", "Not installed: the page was closed."),
     ("pkg_format", "The package is damaged. Copy it to the card again."),
     ("pkg_sig_bad", "The signature is not valid. The package was refused."),
     ("pkg_too_new", "This package needs a newer Lichen OS."),
+    ("pkg_unknown_cap", "This package asks for something this Lichen OS does not have. Update the OS first."),
     ("pkg_downgrade", "A newer version is installed already."),
     ("pkg_same_version", "This version is installed already."),
     ("pkg_publisher", "The installed app is from another publisher. Remove it first."),
@@ -127,7 +128,7 @@ const FAILURES: [(&str, &str); 12] = [
 pub fn install_failure(reason: &str) -> &'static str {
     // the other ways a package is damaged, and a read that failed, share two sentences
     let reason = match reason {
-        "pkg_elf" | "pkg_name" | "pkg_hash" => "pkg_format",
+        "pkg_elf" | "pkg_elf_manifest" | "pkg_name" | "pkg_hash" => "pkg_format",
         "pkg_read" | "pkg_rec_read" => return "The package could not be read from the card.",
         r => r,
     };
