@@ -13,7 +13,7 @@ indirect-dyn | 4boot6select | rwdt_feed
 # constant in 0x4fc00000..0x4fc20000 in the function. 1 KiB of ROM stack per call, to be confirmed by the bench row.
 indirect-rom | 12boot_esp32p44boot$ | 1024
 indirect-rom | 12boot_esp32p47no_boot$ | 1024
-indirect-rom | 8RomFlashNtNtCs7nuViJ2RMVi_9boot_core5flash9FlashRead4read$ | 1024
+indirect-rom | 8RomFlashNtNtC[A-Za-z0-9]*_9boot_core5flash9FlashRead4read$ | 1024
 indirect-rom | ^stage_main$ | 1024
 # hw::jump calls the trampoline copy in the handoff page through a pointer that is a runtime address, not a constant:
 # one such call in boot(); that code runs on its own stack there and never returns (0 bytes of this one).
