@@ -3,7 +3,7 @@
 //! flood, and the flood scope (region key and transport code, `scope`). The oracle is the MeshCore C++ source (MIT, Scott
 //! Powell / rippleradios): `src/Packet.cpp`, `src/Utils.cpp`, `src/Mesh.cpp` and `src/helpers/TransportKeyStore.cpp` of
 //! meshcore-fw, and `tests/vectors.txt` holds what that code printed for fixed inputs (`tests/gen_vectors.cpp` and
-//! `tests/gen_scope.cpp` make it).
+//! `tests/gen_scope.cpp` and `tests/gen_trace.cpp` make it).
 //! Attribution is in the repository NOTICE. Nothing here touches a radio or allocates; the app and the radio service
 //! (#637, #638) build on it.
 #![no_std]
@@ -13,6 +13,7 @@ pub mod group;
 pub mod packet;
 pub mod scope;
 pub mod seen;
+pub mod trace;
 
 pub const PUB_KEY_SIZE: usize = 32;
 pub const SIGNATURE_SIZE: usize = 64;
