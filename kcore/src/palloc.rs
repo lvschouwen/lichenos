@@ -31,6 +31,10 @@
 //!   (`Life`); `stats()` adds them up (`stats.rs`).
 //!
 //! Single context: the kernel owns one `Palloc` and calls it from core 0 only.
+//!
+//! "Physical" offsets here and in `heap` are the PSRAM controller's addresses behind the MMU, the cache side's. Since
+//! the MSPI ECC (#917) the controller converts them to chip addresses (16 data bytes stored as 18), so an offset is no
+//! longer a chip cell's: a chip landmark sits at about 7/8 of its chip offset here (`docs/v3-memory-map.md`).
 use crate::pmp::{Region, R, W, X};
 pub use fence::{Acks, Drops, Tag, HARTS};
 
@@ -50,7 +54,9 @@ pub const MAX_PAGES: usize = PSRAM_BYTES / PAGE;
 pub const CACHED_BASE: usize = 0x4800_0000;
 /// The uncached alias of the same bytes (platform `map::CACHED_BASE + UNCACHED_OFFSET`): kernel only.
 pub const UNCACHED_BASE: usize = 0x8800_0000;
-/// The excluded physical range (#620, platform `map::EXCLUDED_START/END`): unmapped, never in an arena.
+/// The excluded range (#620, platform `map::EXCLUDED_START/END`): unmapped, never in an arena. It was laid out over chip
+/// cells; since the ECC address conversion (#917) the same offsets reach other cells (the old ones sit near
+/// 0x49_8000..0x51_4000), and ECC corrects a single flip anyway. Kept in place for the owner's decision (#741, #917).
 pub const HOLE_START: usize = 0x54_0000;
 pub const HOLE_END: usize = 0x5C_0000;
 /// Owners (process ids) with a quota (#659: at least 8 resident processes, and room to spare).
