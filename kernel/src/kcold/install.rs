@@ -6,7 +6,10 @@
 //! and before any app or service starts:
 //! 1. the descriptor decodes, the header is read and checked against it (`kcold::plan`);
 //! 2. the body is read straight into the still-writable region, written back, both ICaches dropped;
-//! 3. both hashes are taken over the PSRAM bytes through the uncached alias (`kcold::verify_placed`);
+//! 3. both hashes are taken over the PSRAM bytes as the chip holds them: the region's data-cache lines are dropped and
+//!    the bytes read again through the cached alias, each line filled from the chip (`kcold::verify_placed`). Not through
+//!    the uncached alias: under the MSPI ECC (#917) the controller only reads whole 16-byte groups, and a word load there
+//!    returns wrong bytes (IDF's `SOC_MEMSPI_ENCRYPTION_ALIGNMENT`, 16 B in address and size);
 //! 4. the region is locked R+X on core 0 (its own write and `fence.i`), then on core 1 (`OP_KLOCK`, its own);
 //! 5. only then the entries become callable.
 //!
@@ -26,7 +29,6 @@ const _: () = assert!(lichen_kcore::sysimg::BUNDLE_OFFSET == boot_core::layout::
 
 const OFF: usize = palloc::KCOLD.0;
 const BASE: usize = hw::mem::PSRAM_CACHED + OFF;
-const ALIAS: usize = hw::mem::PSRAM_UNCACHED + OFF;
 
 /// The image's descriptor: all zero in the link, patched into the ELF before it is made an image. Read with
 /// `read_volatile` so the compiler never folds the zeros in.
@@ -171,9 +173,16 @@ fn place(desc: &Desc, at: u32) -> Result<(kcold::Plan, usize), &'static str> {
         if unsafe { hw::cache::sync_icache(BASE, n) } != 0 {
             return Err("cache sync failed");
         }
-        // the bytes that will run, read where they now sit (not the cache's copy)
-        // SAFETY: the uncached alias of the same bytes, read-only for M; mapped.
-        let seen = unsafe { core::slice::from_raw_parts(ALIAS as *const u8, n) };
+        // the bytes that will run, read where they now sit (not the cache's copy): drop the region's data-cache lines (all
+        // clean after the write-back above), so every read below fills its line from the chip, a whole aligned burst the
+        // ECC decodes (#917; an uncached word load is no such burst)
+        // SAFETY: core 0, one caller; the region's own lines, nothing else uses them.
+        if unsafe { hw::psram::map::cache_writeback_invalidate(BASE, n) } != 0 {
+            return Err("cache sync failed");
+        }
+        // read through the region itself (a reborrow, no second slice over the same bytes); the cache calls' `fence` asm
+        // is a compiler memory barrier, so these are fresh loads
+        let seen: &[u8] = region;
         kcold::verify_placed(desc, &head, &plan, seen).map_err(|_| "SHA-256 of the placed code differs")
     })();
     match placed {

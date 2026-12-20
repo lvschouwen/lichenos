@@ -73,7 +73,10 @@ pub const fn cached_range(off: usize, len: usize) -> Option<usize> {
     }
 }
 
-/// Read one word through the uncached alias (the memory itself, no cache): diagnostics only.
+/// Read one word through the uncached alias (the memory itself, no cache): diagnostics only, and only without ECC. Under the
+/// MSPI ECC (#917) the controller decodes whole 16-byte groups only (IDF's MSPI alignment: 16 B in address and size), so a
+/// word load here does not return the bytes the cache side wrote; drop the lines (`cache_writeback_invalidate`) and read
+/// through the cached alias instead.
 ///
 /// # Safety
 /// The page of `off` must be mapped (`map_identity`, or `map_identity_with_hole` for the excluded range); `off` 4-byte aligned.
