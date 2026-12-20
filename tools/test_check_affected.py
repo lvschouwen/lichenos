@@ -180,6 +180,16 @@ class SharedWithTheGate(unittest.TestCase):
         self.assertRegex(read("check.sh"), r"(?m)^gate_steps \| python3 -I tools/par\.py$")
         self.assertNotIn("cargo clippy", read("check.sh"))
 
+    def test_every_guard_runs_in_the_second_block(self):
+        """#920: the guards on the finished images run as a second par.py block; a guard function nobody lists never runs."""
+        src = read("check.sh")
+        self.assertRegex(src, r"(?m)^guard_steps \| python3 -I tools/par\.py -j \"\$\(nproc\)\"$")
+        funcs = set(re.findall(r"(?m)^(guard_[a-z0-9_]+)\(\) \{", src)) - {"guard_steps"}
+        body = src.split("guard_steps() {", 1)[1].split("\n}", 1)[0]
+        listed = set(re.findall(r"(guard_[a-z0-9_]+)$", body, re.M))
+        self.assertEqual(funcs, listed)
+        self.assertGreater(len(funcs), 25)
+
     def test_service_profiles_match_build_sh(self):
         linked = {}
         for name, body in re.findall(r"^    ([a-z0-9-]+)\)(.*?);;", read("build.sh"), re.M | re.S):
