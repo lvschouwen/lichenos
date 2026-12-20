@@ -89,10 +89,11 @@ grep -q ' T trap_vectors$' <<<"$nm" || { echo "no trap_vectors" >&2; exit 1; }
 echo "trap vectors: 32 x 4 B, 256-aligned"
 # k_trap returns into k_resume by falling through: the instruction after `call k_trap` must be k_resume's first
 # (bench 2026-12-08: a block placed between them turned every trap's return into a fault report)
-kt_call=$(awk '/<trap_common>:/{on=1} on&&/jalr.*<k_trap>/{sub(":", "", $1); print $1; exit}' <<<"$dis")
+# the call is `call` (auipc+jalr) or, relaxed by the linker, a 2- or 4-byte `jal`: take the address of the next line (a label or an instruction)
+kt_next=$(awk '/<trap_common>:/{on=1} on&&/(jalr|jal).*<k_trap>/{f=1; next} f&&NF{sub(":", "", $1); print $1; exit}' <<<"$dis")
 kr=$(awk '$3=="k_resume"{print $1}' <<<"$nm")
-kt_next=$(printf '%08x' $((0x${kt_call:-0} + 4)))
-[ -n "$kt_call" ] && [ -n "$kr" ] && [ "$kt_next" = "$kr" ] ||
+kt_next=$(printf '%08x' $((0x${kt_next:-0})))
+[ "$kt_next" != 00000000 ] && [ -n "$kr" ] && [ "$kt_next" = "$kr" ] ||
   { echo "the instruction after call k_trap ($kt_next) is not k_resume ($kr)" >&2; exit 1; }
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 # every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
