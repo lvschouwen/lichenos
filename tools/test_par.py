@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -16,6 +17,97 @@ import par  # noqa: E402
 def go(text, places=4):
     out = io.StringIO()
     return par.run(par.parse(text), places, out), out.getvalue()
+
+
+class FakeFifo:
+    """A jobserver fifo holding n bytes; `left` reads what is in it."""
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "tokens")
+        os.mkfifo(self.path)
+        self.js = par.Jobserver(self.path)
+        return self
+
+    def put(self, data):
+        os.write(self.js.fd, data)
+
+    def left(self):
+        got = b""
+        while True:
+            b = self.js.take()
+            if b is None:
+                return got
+            got += b
+
+    def __exit__(self, *a):
+        self.js.close()
+        os.unlink(self.path)
+        os.rmdir(self.dir)
+
+
+class Jobserver(unittest.TestCase):
+    def run_with(self, text, tokens, places=99):
+        out = io.StringIO()
+        with FakeFifo() as f:
+            f.put(tokens)
+            t = time.monotonic()
+            rc = par.run(par.parse(text), places, out, jobs=f.js)
+            return rc, out.getvalue(), time.monotonic() - t, f.left()
+
+    def test_tokens_set_the_width_and_come_back_exact(self):
+        text = "".join("s%d\t-\tsleep 0.4\n" % i for i in range(4))
+        rc, _, took, left = self.run_with(text, b"AB")  # implicit + 2 = 3 at once: two rounds
+        self.assertEqual(rc, 0)
+        self.assertGreater(took, 0.75)
+        self.assertEqual(sorted(left), [ord("A"), ord("B")])
+
+    def test_no_tokens_means_one_step_at_a_time(self):
+        text = "".join("s%d\t-\tsleep 0.3\n" % i for i in range(3))
+        rc, _, took, left = self.run_with(text, b"")
+        self.assertEqual(rc, 0)
+        self.assertGreater(took, 0.85)
+        self.assertEqual(left, b"")
+
+    def test_a_token_that_turns_up_later_widens_the_run(self):
+        text = "a\t-\tsleep 0.8\nb\t-\tsleep 0.8\n"
+        out = io.StringIO()
+        with FakeFifo() as f:
+            threading.Timer(0.2, f.put, (b"X",)).start()
+            t = time.monotonic()
+            rc = par.run(par.parse(text), 99, out, jobs=f.js)
+            took = time.monotonic() - t
+            self.assertEqual(f.left(), b"X")
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 1.4)
+
+    def test_tokens_come_back_after_a_failure(self):
+        text = "a\t-\tsleep 5\nb\t-\tsleep 5\nc\t-\tsleep 0.2; false\n"
+        rc, _, took, left = self.run_with(text, b"PQ")
+        self.assertEqual(rc, 1)
+        self.assertLess(took, 3)
+        self.assertEqual(sorted(left), [ord("P"), ord("Q")])
+
+    def test_the_implicit_token_is_reused_not_a_byte(self):
+        # a long first step and short ones after it: with one byte the short ones run one after another on that byte
+        text = "a\t-\tsleep 0.8\nb\t-\tsleep 0.2\nc\t-\tsleep 0.2\nd\t-\tsleep 0.2\n"
+        rc, _, took, left = self.run_with(text, b"Z")
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 1.2)
+        self.assertEqual(left, b"Z")
+
+    def test_the_jobserver_is_read_from_the_environment(self):
+        with FakeFifo() as f:
+            env = {"MAKEFLAGS": " -j --jobserver-auth=fifo:%s" % f.path}
+            js = par.Jobserver.from_env(env)
+            self.assertIsNotNone(js)
+            js.close()
+        self.assertIsNone(par.Jobserver.from_env({"MAKEFLAGS": "-j4"}))
+        self.assertIsNone(par.Jobserver.from_env({}))
+
+    def test_every_step_line_carries_its_duration(self):
+        rc, out = go("a\t-\tsleep 0.2\n")
+        self.assertRegex(out, r"== a \(0\.[2-9] s\)")
 
 
 class Par(unittest.TestCase):
