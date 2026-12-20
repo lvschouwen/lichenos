@@ -19,7 +19,7 @@ pub fn value_text(i: usize, v: u16) -> Line {
     let _ = match DEFS[i].kind {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
-        Kind::Page => l.write_str("Networks"),
+        Kind::Page => l.write_str("Set"),
         Kind::Choice(list) => {
             let w = list.get(v as usize).copied().unwrap_or("");
             let mut c = w.chars();

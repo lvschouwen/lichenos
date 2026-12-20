@@ -124,7 +124,7 @@ impl<P: WifiPort> WifiScreen<P> {
         }
         let (st, sc) = (&mut self.ui, &mut self.scroll);
         let out = Ui::frame(s, st, if entry { None } else { key }, |ui| {
-            let (kind, subject) = if entry { ("Join network", state.as_str()) } else { ("Settings", "Wi-Fi") };
+            let (kind, subject) = if entry { ("Join network", state.as_str()) } else { ("Lichen OS", "Wi-Fi") };
             ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), kind, subject);
             if entry {
                 ui.row(0, Rect::new(MARGIN, 140, b.w - 2 * MARGIN - 8, ROW_H), label.as_str(), value.as_str());
