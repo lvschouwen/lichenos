@@ -89,6 +89,7 @@ pub(crate) mod cold {
                 ow,
                 |l| {
                     sent += l.len() + 1;
+                    wait_room(l.len() + 2);
                     kreplyln!("{l}");
                 },
             );
@@ -99,6 +100,18 @@ pub(crate) mod cold {
             kreplyln!("screen end {oh} {still}");
             // SAFETY: as above; `job` is not used after this.
             *unsafe { JOB.get() } = None;
+        }
+    }
+
+    /// Waits until the console ring takes `n` more bytes. The ring drops its oldest bytes when it is full, and a row of flat
+    /// colour is a short line sent in a burst: at 115200 baud the UART drains about 11 KB/s, so a capture that does not wait
+    /// loses whole rows (bench 12-20). Bounded, so a dead UART cannot hold the serve loop.
+    fn wait_room(n: usize) {
+        for _ in 0..4_000_000 {
+            if crate::platform::console_free() >= n {
+                return;
+            }
+            crate::platform::console_pump();
         }
     }
 
