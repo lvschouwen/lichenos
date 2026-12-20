@@ -238,6 +238,7 @@ SCHEMA = {
     "help": {"help": ["cmds"]},
     "mem": {
         "mem": ["pools", "procs"],
+        "ecc": ["errors", "addr", "bit"],
         "pool": ["name", "total", "used", "peak"],
         "memproc": ["pid", "name", "used"],
     },
