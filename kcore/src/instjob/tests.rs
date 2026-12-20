@@ -381,7 +381,7 @@ impl Glue {
         use crate::appinstall::{Flow, Next};
         let (first, second) =
             (&self.prep.first[..usize::from(self.prep.na)], &self.prep.second[..usize::from(self.prep.nb)]);
-        let (mut flow, put) = Flow::begin(&self.prep.span, first, second, &mut self.staging).unwrap();
+        let (mut flow, put) = Flow::begin(&self.prep.span, first, second, &self.prep.sha, &mut self.staging).unwrap();
         let mut out = std::vec![(put.part, self.staging[..put.len as usize].to_vec())];
         while let Next::Put(put) = flow.next(true, &mut self.staging) {
             out.push((put.part, self.staging[..put.len as usize].to_vec()));

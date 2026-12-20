@@ -103,7 +103,7 @@ fn the_three_puts_come_in_order_over_one_staging_memory() {
     let (na, nb) = pl.encode(&mut a, &mut b).unwrap();
     let mut staging = std::vec![0u8; 0x4000];
     staging[..p.len()].copy_from_slice(&p);
-    let (mut flow, put) = Flow::begin(&pl.span, &a[..na], &b[..nb], &mut staging).unwrap();
+    let (mut flow, put) = Flow::begin(&pl.span, &a[..na], &b[..nb], &sha256_parts(&[HELLO]), &mut staging).unwrap();
     // 1: the record that says Installing, from the start
     assert_eq!((put.part, put.len as usize), (Part::Rec, na));
     let r1 = AppRecord::decode(&staging[..na]).unwrap();
@@ -130,14 +130,14 @@ fn a_failed_put_stops_the_install_where_it_is() {
     let (na, nb) = pl.encode(&mut a, &mut b).unwrap();
     let mut staging = std::vec![0u8; 0x4000];
     staging[..p.len()].copy_from_slice(&p);
-    let (mut flow, _) = Flow::begin(&pl.span, &a[..na], &b[..nb], &mut staging).unwrap();
+    let (mut flow, _) = Flow::begin(&pl.span, &a[..na], &b[..nb], &sha256_parts(&[HELLO]), &mut staging).unwrap();
     assert!(matches!(flow.next(true, &mut staging), Next::Put(_)));
     assert_eq!(flow.next(false, &mut staging), Next::Failed(Part::Elf));
     assert_eq!(flow.next(true, &mut staging), Next::Done, "nothing continues after a stop");
     // a package the staging memory cannot hold is refused before anything is laid out
     let mut tiny = std::vec![0u8; p.len() - 1];
     tiny.copy_from_slice(&p[..p.len() - 1]);
-    assert!(Flow::begin(&pl.span, &a[..na], &b[..nb], &mut tiny).is_none());
+    assert!(Flow::begin(&pl.span, &a[..na], &b[..nb], &sha256_parts(&[HELLO]), &mut tiny).is_none());
 }
 
 #[test]
@@ -219,8 +219,8 @@ fn any_header_size_installs_not_only_one_of_256_bytes_or_more() {
         let first = record(rec);
         let mut staging = std::vec![0xEEu8; header + elf.len() + rec];
         staging[header..header + elf.len()].copy_from_slice(&elf);
-        let (mut flow, put) =
-            Flow::begin(&span, &first, &second, &mut staging).unwrap_or_else(|| panic!("header {header}"));
+        let (mut flow, put) = Flow::begin(&span, &first, &second, &sha256_parts(&[&elf]), &mut staging)
+            .unwrap_or_else(|| panic!("header {header}"));
         assert_eq!(&staging[..rec], &first[..], "header {header}: the first record from the start");
         assert_eq!((put.part, put.len as usize), (Part::Rec, rec));
         let Next::Put(put) = flow.next(true, &mut staging) else { panic!("header {header}") };
@@ -235,11 +235,42 @@ fn any_header_size_installs_not_only_one_of_256_bytes_or_more() {
     let span = Install { elf_offset: 180, elf_len: elf.len(), publisher: [0; 8] };
     let mut full = std::vec![0u8; 180 + elf.len()];
     full[180..].copy_from_slice(&elf);
-    assert!(Flow::begin(&span, &record(180), &second, &mut full).is_some());
+    assert!(Flow::begin(&span, &record(180), &second, &sha256_parts(&[&elf]), &mut full).is_some());
     // and one byte short is refused, as is a record that needs more room than the package leaves
     let mut short = std::vec![0u8; 180 + elf.len() - 1];
-    assert!(Flow::begin(&span, &record(180), &second, &mut short).is_none());
+    assert!(Flow::begin(&span, &record(180), &second, &sha256_parts(&[&elf]), &mut short).is_none());
     let span = Install { elf_offset: 100, elf_len: elf.len(), publisher: [0; 8] };
     let mut full = std::vec![0u8; 100 + elf.len()];
-    assert!(Flow::begin(&span, &record(180), &second, &mut full).is_none(), "the record pushes the ELF past the end");
+    assert!(
+        Flow::begin(&span, &record(180), &second, &sha256_parts(&[&elf]), &mut full).is_none(),
+        "the record pushes the ELF past the end"
+    );
+}
+
+/// #917: the ELF's put is checked against the signed digest, so a byte that changes in the staging memory after the
+/// confirm (a PSRAM flip) is refused by the install, never written to the card.
+#[test]
+fn a_byte_that_changes_after_the_confirm_is_refused_before_the_elf_is_written() {
+    use crate::ingress::{Ingress, Refusal};
+    let kp = pair(1);
+    let p = pkg(&kp, "1.0");
+    let pl = run(&p, &kp, None).unwrap();
+    let (mut a, mut b) = ([0u8; MAX_LEN], [0u8; MAX_LEN]);
+    let (na, nb) = pl.encode(&mut a, &mut b).unwrap();
+    let mut staging = std::vec![0u8; 0x4000];
+    staging[..p.len()].copy_from_slice(&p);
+    let hash = |d: &[u8]| sha256_parts(&[d]);
+    let mut q = Ingress::new();
+    let mut s = q.stage(&mut staging).unwrap();
+    let (mut flow, put) = Flow::begin(&pl.span, &a[..na], &b[..nb], &sha256_parts(&[HELLO]), s.bytes()).unwrap();
+    s.submit(put.len, "/apps/hello/app.rec", &put.digest, hash).unwrap();
+    q.take();
+    q.done(true);
+    // the ELF waits in the staging memory while the record is written; one bit of it flips
+    staging[pl.span.elf_offset.max(na) + 5] ^= 0x02;
+    let mut s = q.stage(&mut staging).unwrap();
+    let Next::Put(put) = flow.next(true, s.bytes()) else { panic!() };
+    assert_eq!(put.digest, sha256_parts(&[HELLO]), "the digest is the signed one, not a hash of what is there now");
+    assert_eq!(s.submit(put.len, "/apps/hello/app.elf", &put.digest, hash), Err(Refusal::Digest));
+    assert_eq!(q.take().0, lichen_abi::svc::blk::Job::None, "nothing was handed to fs");
 }

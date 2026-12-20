@@ -298,12 +298,12 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     let prep = unsafe { PREP.get() };
     // the bytes held are the bytes judged: a question's answer checked them (`InstallJob::input`), a trusted publisher's
     // package came straight from `arrived_with`
-    if staging().get(..len).is_none() || prep.span.elf_offset + prep.span.elf_len > len {
+    if mem.get(..len).is_none() || prep.span.elf_offset + prep.span.elf_len > len {
         return Err("staging_lost");
     }
     (run.publisher, run.sha, run.secrets) = (prep.publisher, prep.sha, prep.secrets);
     let span = prep.span;
-    let elf = &staging()[span.elf_offset..span.elf_offset + span.elf_len];
+    let elf = &mem[span.elf_offset..span.elf_offset + span.elf_len];
     if let Err(refused) = super::svc::load_card(elf, id) {
         run.code = refused.unwrap_or(-1);
         return Err("image");
@@ -311,7 +311,7 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
     // the hold becomes the install's own write over the very bytes judged; nothing else was ever handed the memory
     let (first, second) = (&prep.first[..usize::from(prep.na)], &prep.second[..usize::from(prep.nb)]);
     let mut s = q.stage_over_held(mem).map_err(|_| "staging_lost")?;
-    let (flow, put) = Flow::begin(&span, first, second, s.bytes()).ok_or("pkg_size")?;
+    let (flow, put) = Flow::begin(&span, first, second, &prep.sha, s.bytes()).ok_or("pkg_size")?;
     (run.flow, run.last, run.stage) = (flow, put.part, Stage::Writing);
     submit_put(s, id, put)
 }

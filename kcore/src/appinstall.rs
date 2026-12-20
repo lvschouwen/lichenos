@@ -214,17 +214,27 @@ pub struct Flow {
     elf_len: u32,
     /// Where the ELF waits in the staging memory while the first record is written from its start.
     elf_at: u32,
+    /// The ELF's SHA-256 as the signed package says it (`Verified`): the digest of the ELF's put, so bytes that change in
+    /// the staging memory between the confirm and the put are refused by the install, not found by the first launch (#917).
+    elf_sha: [u8; 32],
     second: [u8; MAX_LEN],
     second_len: u8,
 }
 
 impl Flow {
     /// A flow that does nothing: every `next` is `Done`.
-    pub const IDLE: Flow = Flow { step: Step::Done, elf_len: 0, elf_at: 0, second: [0; MAX_LEN], second_len: 0 };
+    pub const IDLE: Flow =
+        Flow { step: Step::Done, elf_len: 0, elf_at: 0, elf_sha: [0; 32], second: [0; MAX_LEN], second_len: 0 };
 
     /// `staging` holds the package whose ELF is at `span`; `first` and `second` are the encoded records. Lays out the
     /// first put and returns it. None when something does not fit (the caller refuses the install).
-    pub fn begin(span: &Install, first: &[u8], second: &[u8], staging: &mut [u8]) -> Option<(Flow, Put)> {
+    pub fn begin(
+        span: &Install,
+        first: &[u8],
+        second: &[u8],
+        elf_sha: &[u8; 32],
+        staging: &mut [u8],
+    ) -> Option<(Flow, Put)> {
         let end = span.elf_offset.checked_add(span.elf_len)?;
         // The ELF stays where the package has it when the record fits before it (a package without an icon has a short
         // header, and a large ELF then needs no room for a move); else it moves up just far enough, so a package that fits
@@ -241,6 +251,7 @@ impl Flow {
             step: Step::Rec1,
             elf_len: span.elf_len as u32,
             elf_at: at as u32,
+            elf_sha: *elf_sha,
             second: sec,
             second_len: second.len() as u8,
         };
@@ -260,7 +271,7 @@ impl Flow {
                 let (n, at) = (self.elf_len as usize, self.elf_at as usize);
                 staging.copy_within(at..at + n, 0);
                 self.step = Step::Elf;
-                Next::Put(Put { part: Part::Elf, len: self.elf_len, digest: sha256_parts(&[&staging[..n]]) })
+                Next::Put(Put { part: Part::Elf, len: self.elf_len, digest: self.elf_sha })
             }
             Step::Elf => {
                 let n = self.second_len as usize;
