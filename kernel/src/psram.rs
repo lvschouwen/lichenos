@@ -380,8 +380,22 @@ pub fn read_cached(off: usize) -> u32 {
     unsafe { core::ptr::read_volatile(a as *const u32) }
 }
 
-/// The chip's content at `off`, past every cache (diagnostics: a cached-only check passes while the chip is stale).
+/// The chip's content at `off` (diagnostics): `map::uncached_read32`, which with the ECC on writes the word's line back,
+/// drops it and reads it through the cached alias (#917). Core 0 only (the cache sync registers, review-917b L3). The
+/// #917 diagnostic word's read; no prod path uses it.
+#[allow(dead_code)]
 pub fn read_uncached(off: usize) -> u32 {
-    // SAFETY: `off` is in a mapped page (callers pass arena offsets) and 4-byte aligned (asserted inside).
+    on_core0();
+    // SAFETY: `off` is in a mapped page (callers pass arena offsets) and 4-byte aligned (asserted inside); core 0.
     unsafe { map::uncached_read32(off) }
+}
+
+/// The chip's content at `off`, for checks that a write-back happened: `map::chip_read32`, which with the ECC on drops
+/// the word's line *without* writing it back, so a missing write-back still shows (review-917b M3). The line's unwritten
+/// bytes are lost: only for blocks the caller wrote back whole. Core 0 only.
+#[cfg_attr(not(feature = "check"), allow(dead_code))]
+pub fn read_chip(off: usize) -> u32 {
+    on_core0();
+    // SAFETY: as `read_uncached`; the callers' blocks are their own and written back.
+    unsafe { map::chip_read32(off) }
 }

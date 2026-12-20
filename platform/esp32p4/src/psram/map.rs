@@ -2,6 +2,9 @@
 //! and the cache maintenance (ported from IDF's patched write-back, see `sync`). Entries as in ESP-IDF v6.1 `ext_mem_defs.h` (SOC_MMU_PSRAM_VALID
 //! bit 11, SOC_MMU_ACCESS_PSRAM bit 10, 64 KB pages, 1024 entries) written through the PSRAM controller's MMU window
 //! (index register SPIMEM2 + 0x380, content register + 0x37C), as the #609 probe did.
+//!
+//! Chip reads past the caches (#917): with the MSPI ECC on, the uncached alias cannot be read (a word load is no whole
+//! 16-byte group), so `uncached_read32` and `chip_read32` drop the word's line and read it through the cached alias.
 use crate::mmio::write32;
 use crate::psram::regs::SPIMEM2;
 
@@ -9,7 +12,8 @@ use crate::psram::regs::SPIMEM2;
 pub const CACHED_BASE: usize = 0x4800_0000;
 /// Offset of the uncached alias (SOC_NON_CACHEABLE_OFFSET_PSRAM): the same bytes at CACHED_BASE + 0x4000_0000. Not public:
 /// single-word stores through it flip bit 8 on this chip (#620), so PSRAM is written through the cached alias (`cached_addr`) with
-/// `cache_writeback_invalidate` where the data must reach the chip. Reads for diagnostics go through `uncached_read32`.
+/// `cache_writeback_invalidate` where the data must reach the chip. Diagnostic reads go through `uncached_read32` or
+/// `chip_read32`, which do not load through it while the ECC is on (#917).
 pub(crate) const UNCACHED_OFFSET: usize = 0x4000_0000;
 pub const PAGE_BYTES: usize = 0x1_0000;
 pub const MMU_ENTRIES: usize = 1024;
@@ -108,6 +112,34 @@ pub unsafe fn uncached_read32(off: usize) -> u32 {
             return if synced { w } else { !w };
         }
         core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32)
+    }
+}
+
+/// One word as the chip holds it, for checks that a write-back happened: without ECC the uncached alias (as
+/// `uncached_read32`); with the MSPI ECC the word's line is dropped from the data caches *without* a write-back and the
+/// word read through the cached alias, so a line the caller changed but never wrote back reads as the chip's old bytes,
+/// which the check then catches (review-917b M3). A failed drop returns the complement of the cached word (the check fails).
+///
+/// # Safety
+/// As `uncached_read32`, and the word's line (128 bytes) must hold nothing unwritten that anyone still needs: it is
+/// discarded (callers check whole blocks or framebuffers they wrote back themselves).
+pub unsafe fn chip_read32(off: usize) -> u32 {
+    unsafe {
+        assert!(off < MAPPED_BYTES && off & 3 == 0);
+        if !ecc_on() {
+            return core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32);
+        }
+        let a = CACHED_BASE + off;
+        let dropped = cache_invalidate(a, 4) == 0;
+        #[cfg(target_arch = "riscv32")]
+        // SAFETY: a fence only orders this hart's accesses: the load below after the ROM's invalidate.
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        let w = core::ptr::read_volatile(a as *const u32);
+        if dropped {
+            w
+        } else {
+            !w
+        }
     }
 }
 
@@ -412,7 +444,15 @@ unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
     unsafe {
         core::arch::asm!("fence iorw, iorw", options(nostack))
     };
-    sync_with(&mut Regs, &FLAGS, Caller::Shared, ctrl_op, addr as u32, len as u32, SYNC_SPINS)
+    let rc = sync_with(&mut Regs, &FLAGS, Caller::Shared, ctrl_op, addr as u32, len as u32, SYNC_SPINS);
+    // and the caller's loads after the operation (DONE was polled through I/O): a read of a dropped line must not be
+    // taken before the drop is complete (review-917b L1)
+    #[cfg(target_arch = "riscv32")]
+    // SAFETY: as above.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack))
+    };
+    rc
 }
 
 /// The display's write-back (#684), in RAM like `sync`.

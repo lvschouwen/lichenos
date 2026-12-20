@@ -187,10 +187,11 @@ mod cold {
     /// The pixels the read-back checks (lichen-gfx's, host-tested against its renderer).
     const PROBES: [(usize, usize, u32); 6] = lichen_gfx::FIRST_LIGHT_PROBES;
 
-    /// The uncached read-back: the slack marker and `PROBES`; true when all match.
+    /// The chip read-back: the slack marker and `PROBES`; true when all match. `chip_word` (no write-back first, so a
+    /// missing `fb_writeback` still fails here, review-917b M3; ECC-safe, #917).
     fn verify(fb: &ScanoutBuf) -> (bool, u32, [u32; PROBES.len()]) {
-        // SAFETY: PSRAM is up (`claim`); reads of the uncached alias inside the region (checked by the callee).
-        let rd = |off: usize| unsafe { fb.uncached_word(off as u32) }.unwrap_or(0);
+        // SAFETY: PSRAM is up (`claim`); words inside the region (checked by the callee), which `paint` wrote back whole.
+        let rd = |off: usize| unsafe { fb.chip_word(off as u32) }.unwrap_or(0);
         let mark = rd(fb.region_len() as usize - 4);
         let mut got = [0u32; PROBES.len()];
         let mut ok = mark == FB_MARK;

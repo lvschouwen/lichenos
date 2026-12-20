@@ -115,17 +115,13 @@ pub(crate) mod cold {
         }
     }
 
-    /// Source row `y` of buffer `buf` into `out`, through the uncached alias.
+    /// Source row `y` of buffer `buf` into `out`, as the chip holds it: the row's lines are written back and dropped once,
+    /// then read through the cached alias (one line fill each, ECC-safe, #917; review-917b L4).
     fn read_row(buf: usize, y: usize, out: &mut [u16; W]) -> bool {
         display::with_front(buf, |fb| {
-            for (k, pair) in out.chunks_mut(2).enumerate() {
-                let off = ((y * W + 2 * k) * 2) as u32;
-                // SAFETY: the display is up (`with_front` ran), so PSRAM and the framebuffer region are mapped.
-                let Some(w) = (unsafe { fb.uncached_word(off) }) else { return false };
-                pair[0] = w as u16;
-                pair[1] = (w >> 16) as u16;
-            }
-            true
+            let off = (y * W) as u32;
+            // SAFETY: the display is up (`with_front` ran), so PSRAM and the framebuffer region are mapped.
+            unsafe { fb.drop_lines(off * 2, (W * 2) as u32) && fb.read_pixels(off, out) == W }
         })
         .unwrap_or(false)
     }

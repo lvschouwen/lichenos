@@ -348,8 +348,8 @@ fn report(s: &mut State, metric: &str) {
     }
 }
 
-/// Draw the bench screen (first pass only) through the guard, which writes it back; then the CRC of the frame read
-/// through the uncached alias, what the DMA sees.
+/// Draw the bench screen (first pass only) through the guard, which writes it back; then the CRC of the frame as the
+/// chip holds it, what the DMA sees: per 720-pixel row the lines are dropped once, then read (ECC-safe, #917).
 pub(super) fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
     if draw {
         let mut f = crate::dma::frame_mut(fb)?;
@@ -359,11 +359,16 @@ pub(super) fn crc(fb: &mut hw::dma::ScanoutBuf, draw: bool) -> Option<u32> {
         }
     }
     let mut c = lichen_gfx::Crc32::new();
-    let mut off = 0;
-    while off < fb.len() {
-        // SAFETY: PSRAM is up (the display is live); reads of the uncached alias inside the region.
-        c.word_le(unsafe { fb.uncached_word(off) }?);
-        off += 4;
+    let w = lichen_gfx::WIDTH;
+    let mut row = [0u16; lichen_gfx::WIDTH as usize];
+    for y in 0..fb.len() / (2 * w) {
+        // SAFETY: PSRAM is up (the display is live); the row is inside the frame.
+        if !unsafe { fb.drop_lines(y * w * 2, w * 2) } || unsafe { fb.read_pixels(y * w, &mut row) } != row.len() {
+            return None;
+        }
+        for p in row.as_chunks::<2>().0 {
+            c.word_le(u32::from(p[0]) | (u32::from(p[1]) << 16));
+        }
     }
     Some(c.finish())
 }

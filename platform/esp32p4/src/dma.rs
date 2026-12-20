@@ -169,6 +169,18 @@ impl DmaMap {
     }
 }
 
+/// Whether this is core 0 (read from mhartid; the host build is core 0).
+fn core0() -> bool {
+    #[cfg(target_arch = "riscv32")]
+    {
+        crate::trap::mhartid() == 0
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        true
+    }
+}
+
 /// Where a framebuffer's scan-out ring starts (#632): the first bytes of the region's slack after the frame,
 /// never scanned out, 128-byte aligned like the frame.
 pub const LLI_OFF: u32 = FRAME_BYTES;
@@ -306,18 +318,45 @@ impl ScanoutBuf {
         }
     }
     /// The region's word at byte `off` as the chip holds it (what the DMA sees: `psram::map::uncached_read32`, which with
-    /// the ECC on drops the word's cache line and reads it again, #917); None past the region or unaligned.
+    /// the ECC on writes the word's line back, drops it and reads it again, #917); None past the region, unaligned, or
+    /// off core 0 (the cache sync registers' one caller, review-917b L3).
     ///
     /// # Safety
-    /// PSRAM is up and the region mapped; core 0 (the cache sync registers' one caller).
+    /// PSRAM is up and the region mapped.
     pub unsafe fn uncached_word(&self, off: u32) -> Option<u32> {
         unsafe {
-            let (a, _) = self.range(off, 4)?;
-            if off & 3 != 0 {
-                return None;
-            }
+            let a = self.word_at(off)?;
             Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
         }
+    }
+    /// As `uncached_word`, but for a check that the buffer was written back: with the ECC on the line is dropped without
+    /// a write-back first (`psram::map::chip_read32`), so pixels the CPU drew and never wrote back read as the chip's old
+    /// ones (review-917b M3). The word's line is discarded: only for a buffer its caller wrote back whole.
+    ///
+    /// # Safety
+    /// As `uncached_word`, and nothing unwritten in the word's line is needed any more.
+    pub unsafe fn chip_word(&self, off: u32) -> Option<u32> {
+        unsafe {
+            let a = self.word_at(off)?;
+            Some(crate::psram::map::chip_read32(a as usize - crate::psram::map::CACHED_BASE))
+        }
+    }
+    /// Write `[off, off + len)` (bytes) back and drop it from the data caches, so the next `read_pixels` there reads what
+    /// the chip holds, one line fill each (the frame captures, #916, review-917b L4; under the ECC a fill is the only
+    /// read the controller decodes, #917). False past the region, off core 0, or when the sync timed out.
+    ///
+    /// # Safety
+    /// PSRAM is up and the region mapped.
+    pub unsafe fn drop_lines(&self, off: u32, len: u32) -> bool {
+        unsafe {
+            let Some((a, n)) = self.range(off, len) else { return false };
+            core0() && crate::psram::map::cache_writeback_invalidate(a as usize, n as usize) == 0
+        }
+    }
+    /// The absolute address of the word at `off`, on core 0 only.
+    fn word_at(&self, off: u32) -> Option<u32> {
+        let (a, _) = self.range(off, 4)?;
+        (off & 3 == 0 && core0()).then_some(a)
     }
     /// The frame's pixels from `off` (a pixel index), `out.len()` of them, read through the cached alias (#632's
     /// correctness rows). After a write-back the cache and PSRAM agree on every clean line, and a CPU write into the

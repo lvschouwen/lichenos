@@ -184,9 +184,44 @@ pub fn run(t: &mut Tally) -> Option<usize> {
     deny_rows(t, &a.b, &b.b, a_sp);
     zero_row(t, a, ax, b);
     icache_row(t);
+    drop_row(t);
     let errs = psram::mspi_errors();
     record(t, "psram.mspi", Some(errs == 0), format_args!("MSPI FIFO error flags {errs:#x} after the rows (want 0)"));
     size
+}
+
+/// #917 (review-917b M1): `read_chip` reads the chip, not the cache's copy, and with the ECC on the drop behind it really
+/// drops. A kernel page's first word holds A, written back; then B through the cache only (a dirty line). The chip read
+/// must say A. With the ECC on its line was dropped without a write-back, so the cached read after it says A too (B is
+/// gone); without ECC the chip read went through the uncached alias and the line still holds B.
+fn drop_row(t: &mut Tally) {
+    use lichen_kcore::palloc::{Life, Purpose};
+    const A: u32 = 0xA5A5_0917;
+    const B: u32 = !A;
+    let Ok((h, b)) = psram::alloc_kernel(Kind::Data, PAGE, Purpose::KernelData, Life::Service) else {
+        return record(t, "psram.drop", Some(false), format_args!("no kernel page"));
+    };
+    let p = (CACHED_BASE + b.off) as *mut u32;
+    // SAFETY: the kernel page just taken, mapped, nothing else uses it.
+    unsafe { p.write_volatile(A) };
+    let wrote = psram::writeback(b.off, PAGE);
+    // SAFETY: as above; this store stays in the cache.
+    unsafe { p.write_volatile(B) };
+    let chip = psram::read_chip(b.off);
+    let after = psram::read_cached(b.off);
+    let ecc = hw::psram::map::ecc_on();
+    let freed = psram::free_kernel(h).is_ok();
+    let ok = wrote && chip == A && after == if ecc { A } else { B } && freed;
+    record(
+        t,
+        "psram.drop",
+        Some(ok),
+        format_args!(
+            "ECC {}: chip {chip:#010x} (want {A:#010x}), cached after {after:#010x} (want {:#010x}), write-back {wrote}, freed {freed}",
+            if ecc { "on" } else { "off" },
+            if ecc { A } else { B }
+        ),
+    );
 }
 
 /// Owners 0 and 1 get a data block each; an exec block for 0; a block over 0's quota is refused.
@@ -305,13 +340,13 @@ fn fill(b: &Block) -> usize {
     if !psram::writeback(b.off, b.len) {
         return usize::MAX;
     }
-    (b.off..b.off + b.len).step_by(4).filter(|&o| psram::read_uncached(o) != (o ^ MARK) as u32).count()
+    (b.off..b.off + b.len).step_by(4).filter(|&o| psram::read_chip(o) != (o ^ MARK) as u32).count()
 }
 
 /// Non-zero words of `b` through (cached, uncached).
 fn nonzero(b: &Block) -> (usize, usize) {
     let w = (b.off..b.off + b.len).step_by(4);
-    (w.clone().filter(|&o| psram::read_cached(o) != 0).count(), w.filter(|&o| psram::read_uncached(o) != 0).count())
+    (w.clone().filter(|&o| psram::read_cached(o) != 0).count(), w.filter(|&o| psram::read_chip(o) != 0).count())
 }
 
 /// A's data and exec blocks are filled and written back (the chip must hold the fill: write-back at CPU 360 / PSRAM 120

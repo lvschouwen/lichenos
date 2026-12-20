@@ -183,7 +183,13 @@ fn place(desc: &Desc, at: u32) -> Result<(kcold::Plan, usize), &'static str> {
         // read through the region itself (a reborrow, no second slice over the same bytes); the cache calls' `fence` asm
         // is a compiler memory barrier, so these are fresh loads
         let seen: &[u8] = region;
-        kcold::verify_placed(desc, &head, &plan, seen).map_err(|_| "SHA-256 of the placed code differs")
+        kcold::verify_placed(desc, &head, &plan, seen).map_err(|_| "SHA-256 of the placed code differs")?;
+        // as app placement does (`psram::CachedZero`): a sticky MSPI FIFO fault means a write-back or a fill may not have
+        // been what it reported, so bytes that hashed right are not trusted either (review-917b M1)
+        if crate::psram::mspi_errors() != 0 {
+            return Err("MSPI FIFO error flags set");
+        }
+        Ok(())
     })();
     match placed {
         Ok(()) => Ok((plan, n)),
