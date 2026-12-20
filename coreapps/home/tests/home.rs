@@ -22,7 +22,7 @@ impl Fake {
     fn new(n: usize) -> Self {
         Fake {
             apps: (0..n).map(|i| format!("app{i}")).collect(),
-            status: Status { sd: Sd::Ready, battery_pct: Some(80) },
+            status: Status { sd: Sd::Ready, battery_pct: Some(80), clock: None },
             launched: vec![],
             fail: None,
             stopped: vec![],
@@ -133,19 +133,19 @@ fn focus_survives_a_refresh_by_name() {
 #[test]
 fn a_missing_sd_card_is_shown_not_fatal() {
     let mut f = Fake::new(3);
-    f.status = Status { sd: Sd::Missing, battery_pct: None };
+    f.status = Status { sd: Sd::Missing, battery_pct: None, clock: None };
     let mut h = Home::new(f);
     run(&mut h, &mut buf(), &[Key::Enter]);
     assert_eq!(h.platform().launched, ["app0"]);
-    let s = strip(&Status { sd: Sd::Missing, battery_pct: None }, 0, 1);
+    let s = strip(&Status { sd: Sd::Missing, battery_pct: None, clock: None }, 0, 1);
     assert_eq!(s.as_str(), "No SD card: insert one to add apps");
 }
 
 #[test]
 fn the_strip_names_card_battery_and_page() {
-    let s = strip(&Status { sd: Sd::Ready, battery_pct: Some(82) }, 1, 3);
+    let s = strip(&Status { sd: Sd::Ready, battery_pct: Some(82), clock: None }, 1, 3);
     assert_eq!(s.as_str(), format!("SD card ready {SEP} Battery 82% {SEP} Page 2 of 3"));
-    let s = strip(&Status { sd: Sd::Unreadable, battery_pct: None }, 0, 1);
+    let s = strip(&Status { sd: Sd::Unreadable, battery_pct: None, clock: None }, 0, 1);
     assert!(s.as_str().starts_with("SD card not readable"));
 }
 
@@ -455,11 +455,27 @@ fn a_start_without_the_focus_still_shows_the_first_frame() {
 
 #[test]
 fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
-    let words = |sd| strip(&Status { sd, battery_pct: None }, 0, 1).as_str().to_string();
+    let words = |sd| strip(&Status { sd, battery_pct: None, clock: None }, 0, 1).as_str().to_string();
     assert!(words(Sd::Missing).starts_with("No SD card"));
     assert!(words(Sd::Unreadable).contains("blank, damaged or from another device"));
     assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
     assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Apps"));
     assert_eq!(lichen_home::home::empty_note(true, 1), None);
     assert_eq!(lichen_home::home::empty_note(false, 0), None, "no card: the strip says so");
+}
+
+#[test]
+fn the_strip_shows_the_clock_in_the_zone_and_nothing_while_it_is_unset() {
+    use lichen_home::platform::clock_face;
+    // 2026-12-20 13:05:00 UTC
+    let utc = 1_797_771_900_000_000u64;
+    let cet = clock_face(utc, "CET-1CEST,M3.5.0,M10.5.0/3");
+    assert_eq!((cet.hour, cet.minute, cet.abbr.as_str()), (14, 5, "CET"));
+    let bad = clock_face(utc, "not a zone");
+    assert_eq!((bad.hour, bad.minute, bad.abbr.as_str()), (13, 5, "UTC"));
+    let empty = clock_face(utc, "");
+    assert_eq!((empty.hour, empty.abbr.as_str()), (13, "UTC"));
+    let s = |clock| strip(&Status { sd: Sd::Ready, battery_pct: None, clock }, 0, 1).as_str().to_string();
+    assert_eq!(s(Some(cet)), "SD card ready \u{2022} 14:05 CET");
+    assert_eq!(s(None), "SD card ready");
 }
