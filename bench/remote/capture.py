@@ -248,7 +248,12 @@ SCHEMA = {
     },
     "wdt": {"wdt": ["enabled", "timeout_ms", "feeds", "since_feed_ms"]},
     "help": {"help": ["cmds"]},
-    "mem": {"mem": ["pools", "procs"], "pool": ["name", "total", "used", "peak"], "memproc": ["pid", "name", "used"]},
+    "mem": {
+        "mem": ["pools", "procs"],
+        "ecc": ["errors", "addr", "bit"],
+        "pool": ["name", "total", "used", "peak"],
+        "memproc": ["pid", "name", "used"],
+    },
     "ps": {"ps": ["count"], "proc": ["pid", "name", "state", "cycles"]},
     "faults": {"faults": ["count"], "fault": ["idx", "pid", "cause", "pc", "tval", "cycle"]},
     "run": {"run": ["app", "state"]},
