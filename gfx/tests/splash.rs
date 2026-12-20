@@ -191,6 +191,11 @@ fn the_console_line_tells_every_way_the_splash_goes() {
         console_line(false, Outcome::Missing),
         (false, Some("kernel: boot splash: its cold entry is not installed"))
     );
+    // a splash that cannot draw at its very first step was never on: it still says so (the case #851 is about)
+    assert_eq!(
+        console_line(false, Outcome::GiveUp),
+        (false, Some("kernel: boot splash gave up: the screen cannot be drawn on"))
+    );
     // an end seen when it was not running (a poll after it ended) says nothing
     assert_eq!(console_line(false, Outcome::Over), (false, None));
 }

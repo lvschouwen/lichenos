@@ -109,7 +109,7 @@ pub const fn console_line(was_on: bool, o: Outcome) -> (bool, Option<&'static st
         (true, Outcome::Keep) => (true, None),
         (true, Outcome::Over) => (false, Some("kernel: boot splash over: gfx has the screen")),
         (_, Outcome::Failed) => (false, Some("kernel: boot splash: a step failed, diagnostics frame")),
-        (true, Outcome::GiveUp) => (false, Some("kernel: boot splash gave up: the screen cannot be drawn on")),
+        (_, Outcome::GiveUp) => (false, Some("kernel: boot splash gave up: the screen cannot be drawn on")),
         (false, Outcome::Missing) => (false, Some("kernel: boot splash: its cold entry is not installed")),
         (_, _) => (false, None),
     }
