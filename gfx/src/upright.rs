@@ -218,8 +218,8 @@ fn draw_glyphs(
         if gx0 + cw as i64 * sc <= sink.clip.x0 as i64 || gx0 >= sink.clip.x1 as i64 {
             continue;
         }
-        for gy in 0..ch {
-            let mut bits = glyph.rows[gy] as u32;
+        for (gy, &row) in glyph.rows.iter().enumerate().take(ch) {
+            let mut bits = row as u32;
             let mut at = 0u32;
             while bits != 0 {
                 let skip = bits.trailing_zeros();

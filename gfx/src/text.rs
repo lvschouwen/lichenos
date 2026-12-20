@@ -236,9 +236,9 @@ fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb
             let _ = font.image.sub_image(&cell).draw(&mut glyph);
             last = Some(c);
         }
-        for gx in 0..cw {
+        for (gx, &col) in glyph.cols.iter().enumerate().take(cw) {
             for gy in 0..ch {
-                let v = if glyph.cols[gx] >> gy & 1 != 0 { fg } else { bg };
+                let v = if col >> gy & 1 != 0 { fg } else { bg };
                 if sc == 1 {
                     run[gy] = v;
                 } else {
