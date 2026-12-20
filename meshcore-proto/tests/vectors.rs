@@ -323,3 +323,175 @@ fn trace_payloads_are_parsed_strictly() {
     assert!(trace::build(0, 0, 0, &[0u8; 200]).is_err());
     assert!(trace::returned(&Packet::new(TYPE_ACK << 2 | ROUTE_DIRECT, 0, &[], &[1; 9]).unwrap()).is_none());
 }
+
+// ---- remote admin: what the firmware's repeater and client put on air ----
+
+mod admin_vectors {
+    use super::*;
+    use meshcore_proto::admin::*;
+    use meshcore_proto::MAX_PACKET_PAYLOAD;
+
+    fn key(name: &str) -> [u8; 32] {
+        v(name).try_into().unwrap()
+    }
+
+    fn payload(f: impl FnOnce(&mut [u8; MAX_PACKET_PAYLOAD]) -> usize) -> Vec<u8> {
+        let mut out = [0u8; MAX_PACKET_PAYLOAD];
+        let n = f(&mut out);
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn a_login_equals_what_the_firmware_sends_and_opens_to_its_password() {
+        let (secret, mine, theirs) = (key("admin_secret"), key("admin_mine"), key("admin_theirs"));
+        let mut plain = [0u8; 32];
+        let n = login_plain(&mut plain, 0x6543_2100, "hunter2").unwrap();
+        let sent = payload(|o| seal_anon(o, &secret, &mine, &theirs, &plain[..n]).unwrap());
+        assert_eq!(sent, v("admin_login_anon"));
+        // the repeater's side: the sender's whole key is in the packet, the plaintext is timestamp and password
+        let (dest, from, _) = parse_anon(&sent).unwrap();
+        assert_eq!((dest, from), (theirs[0], mine));
+        let mut out = [0u8; 64];
+        let m = open_anon(&mut out, &secret, &sent).unwrap();
+        assert_eq!(&out[..8], &[0x00, 0x21, 0x43, 0x65, b'h', b'u', b'n', b't']);
+        assert!(out[..m].starts_with(b"\x00\x21\x43\x65hunter2") && out[11..m].iter().all(|&b| b == 0));
+        // a blank password is the timestamp alone
+        let n = login_plain(&mut plain, 0x6543_2101, "").unwrap();
+        assert_eq!(
+            payload(|o| seal_anon(o, &secret, &mine, &theirs, &plain[..n]).unwrap()),
+            v("admin_login_blank_anon")
+        );
+        // another secret does not open it
+        let mut wrong = secret;
+        wrong[0] ^= 1;
+        assert_eq!(open_anon(&mut out, &wrong, &sent), Err(AdminError::BadMac));
+    }
+
+    #[test]
+    fn a_password_is_cut_where_the_firmware_cuts_it() {
+        let mut out = [0u8; 32];
+        let n = login_plain(&mut out, 1, "0123456789abcdefXYZ").unwrap();
+        assert_eq!(&out[4..n], b"0123456789abcde");
+        let n = login_plain(&mut out, 1, "ab\0cd").unwrap();
+        assert_eq!(&out[4..n], b"ab", "a NUL ends the string the repeater reads");
+        assert_eq!(login_plain(&mut out[..6], 1, "abc"), Err(AdminError::NoRoom));
+    }
+
+    #[test]
+    fn requests_equal_what_the_firmware_builds() {
+        let (secret, mine, theirs) = (key("admin_secret"), key("admin_mine"), key("admin_theirs"));
+        let mut plain = [0u8; 13];
+        request_plain(&mut plain, 0x1122_3344, REQ_GET_STATUS, [0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(payload(|o| seal_peer(o, &secret, &mine, &theirs, &plain).unwrap()), v("admin_req_status"));
+        request_plain(&mut plain, 0x1122_3344, REQ_GET_TELEMETRY, [0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(payload(|o| seal_peer(o, &secret, &mine, &theirs, &plain).unwrap()), v("admin_req_telemetry"));
+        let mut n = [0u8; 15];
+        neighbours_request_plain(&mut n, 0x5566_7788, 8, 2, Order::StrongestFirst, 4, [1, 2, 3, 4]);
+        assert_eq!(payload(|o| seal_peer(o, &secret, &mine, &theirs, &n).unwrap()), v("admin_req_neighbours"));
+        // the hashes are who it is for and who sent it
+        assert_eq!(peer_hashes(&v("admin_req_status")), Some((theirs[0], mine[0])));
+    }
+
+    #[test]
+    fn the_login_answer_the_firmware_wrote_is_read_and_a_refusal_is_not_an_answer() {
+        let (secret, mine, theirs) = (key("admin_secret"), key("admin_mine"), key("admin_theirs"));
+        let plain = v("admin_resp_login_plain");
+        let sealed = payload(|o| seal_peer(o, &secret, &theirs, &mine, &plain).unwrap());
+        assert_eq!(sealed, v("admin_resp_login"));
+        let mut out = [0u8; 64];
+        let n = open_peer(&mut out, &secret, &sealed).unwrap();
+        let r = Response::parse(&out[..n]).unwrap();
+        assert_eq!(r.tag, 0x6543_2200, "a login's tag is the repeater's clock");
+        assert_eq!(
+            LoginReply::parse(r.body).unwrap(),
+            LoginReply { is_admin: true, permissions: 3, firmware_level: 2 }
+        );
+        assert_eq!(LoginReply::parse(&[1, 0, 0, 0, 0, 0, 0, 0]), Err(AdminError::Malformed));
+        assert_eq!(LoginReply::parse(&[0, 0, 0]), Err(AdminError::Short));
+        // a guest: not admin, older firmware without the level
+        assert_eq!(
+            LoginReply::parse(&[0, 0, 0, 0, 1, 2, 3, 4]).unwrap(),
+            LoginReply { is_admin: false, permissions: 0, firmware_level: 0 }
+        );
+    }
+
+    #[test]
+    fn the_statistics_the_firmware_wrote_are_read_field_by_field() {
+        let (secret, mine, theirs) = (key("admin_secret"), key("admin_mine"), key("admin_theirs"));
+        assert_eq!(v("admin_stats_size"), [STATS_LEN as u8]);
+        let plain = v("admin_resp_status_plain");
+        assert_eq!(payload(|o| seal_peer(o, &secret, &theirs, &mine, &plain).unwrap()), v("admin_resp_status"));
+        let mut out = [0u8; 128];
+        let n = open_peer(&mut out, &secret, &v("admin_resp_status")).unwrap();
+        let r = Response::parse(&out[..n]).unwrap();
+        assert_eq!(r.tag, 0x1122_3344);
+        let s = Stats::parse(r.body).unwrap();
+        assert_eq!(
+            (s.battery_mv, s.tx_queue, s.noise_floor_dbm, s.last_rssi_dbm, s.packets_recv, s.packets_sent),
+            (4012, 3, -118, -97, 1234, 567)
+        );
+        assert_eq!((s.air_time_s, s.uptime_s, s.sent_flood, s.sent_direct), (890, 86400 * 3 + 5, 11, 22));
+        assert_eq!((s.recv_flood, s.recv_direct, s.err_events, s.last_snr_q4), (33, 44, 5, -14));
+        assert_eq!((s.direct_dups, s.flood_dups, s.rx_air_time_s, s.recv_errors), (6, 7, 8000, 99));
+        assert_eq!(Stats::parse(&r.body[..STATS_LEN - 1]), Err(AdminError::Short));
+    }
+
+    #[test]
+    fn the_neighbour_list_the_firmware_wrote_is_read_with_its_prefix_length() {
+        let plain = v("admin_resp_neighbours_plain");
+        let r = Response::parse(&plain).unwrap();
+        assert_eq!(r.tag, 0x5566_7788);
+        let n = Neighbours::parse(r.body, 4).unwrap();
+        assert_eq!((n.total, n.count), (5, 2));
+        let list: Vec<_> = n.iter().map(|e| (e.prefix.to_vec(), e.heard_s_ago, e.snr_q4)).collect();
+        assert_eq!(list, [(vec![0x10, 0x11, 0x12, 0x13], 30, 26), (vec![0x20, 0x21, 0x22, 0x23], 630, -22)]);
+        // the wrong prefix length reads garbage or refuses, but never past the data
+        assert_eq!(Neighbours::parse(r.body, 32), Err(AdminError::Malformed));
+        assert!(Neighbours::parse(&r.body[..3], 4).is_err());
+        assert_eq!(Neighbours::parse(&[0, 0, 0, 0], 4).unwrap().iter().count(), 0);
+    }
+
+    #[test]
+    fn the_telemetry_the_cayenne_library_wrote_is_read_and_padding_ends_it() {
+        let plain = v("admin_resp_telemetry_plain");
+        let r = Response::parse(&plain).unwrap();
+        assert_eq!(r.tag, 0x1122_3344);
+        let got: Vec<_> = telemetry(r.body).map(|x| (x.channel, x.value)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, Value::VoltageMv(4010)),
+                (1, Value::TemperatureDeci(215)),
+                (2, Value::HumidityHalfPercent(91)),
+                (2, Value::PressureDeciHpa(10132)),
+                (3, Value::Gps { lat_e4: 526_321, lon_e4: 48_212, alt_cm: 350 }),
+                (4, Value::Luminosity(1234)),
+            ]
+        );
+        // the cipher pads with zeros: they end the list instead of reading as a digital input
+        let mut padded = r.body.to_vec();
+        padded.extend([0; 7]);
+        assert_eq!(telemetry(&padded).count(), 6);
+        // a negative temperature, a type this reader skips by size, one it cannot size
+        let t: Vec<_> = telemetry(&[1, 103, 0xFF, 0x38, 5, 117, 0x01, 0x02, 9, 250, 1, 2]).collect();
+        assert_eq!(
+            t,
+            [
+                Reading { channel: 1, value: Value::TemperatureDeci(-200) },
+                Reading { channel: 5, value: Value::Other { lpp_type: 117, data: &[1, 2] } },
+            ]
+        );
+        // cut in the middle of a value
+        assert_eq!(telemetry(&[1, 116, 1]).count(), 0);
+    }
+
+    #[test]
+    fn requests_too_long_for_a_packet_are_refused() {
+        let mut out = [0u8; MAX_PACKET_PAYLOAD];
+        let k = [1u8; 32];
+        assert_eq!(seal_peer(&mut out, &k, &k, &k, &[0; MAX_PACKET_PAYLOAD]), Err(AdminError::TooLong));
+        assert_eq!(seal_anon(&mut out, &k, &k, &k, &[0; MAX_PACKET_PAYLOAD - 40]), Err(AdminError::TooLong));
+        assert_eq!(open_peer(&mut [0u8; 64], &k, &[1]), Err(AdminError::Short));
+        assert_eq!(parse_anon(&[1; 20]), Err(AdminError::Short));
+    }
+}
