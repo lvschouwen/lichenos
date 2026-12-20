@@ -349,6 +349,40 @@ mod tests {
         roundtrip(&[1, 1, 2, 2, 3, 3, 3, 9]);
     }
 
+    /// Rows made of runs (what a UI draws: tiles of flat colour with text between), every length: through the line text and back.
+    #[test]
+    fn run_structured_rows_round_trip_through_lines() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = |m: u32| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) % m
+        };
+        for _ in 0..3000 {
+            let n = 1 + rnd(720) as usize;
+            let mut px = std::vec::Vec::new();
+            while px.len() < n {
+                let c = (rnd(5) * 0x1111) as u16;
+                let long = rnd(3) == 0;
+                let len = 1 + rnd(if long { 300 } else { 6 });
+                for _ in 0..len {
+                    px.push(c);
+                }
+            }
+            px.truncate(n);
+            let mut lines = std::vec::Vec::new();
+            emit_row(7, |i| px[i], n, |l| lines.push(l.to_string()));
+            let mut bytes = std::vec::Vec::new();
+            for (k, l) in lines.iter().enumerate() {
+                let d = parse_data(l).unwrap_or_else(|| panic!("line {k} of {} refused: {l}", lines.len()));
+                assert_eq!((d.idx as usize, d.last), (k, k + 1 == lines.len()));
+                bytes.extend_from_slice(&d.bytes[..d.len]);
+            }
+            let mut out = std::vec![0u16; n];
+            assert!(decode_row(&bytes, &mut out), "n={n}");
+            assert_eq!(out, px);
+        }
+    }
+
     #[test]
     fn noise_costs_two_bytes_a_pixel_and_a_token_per_group() {
         let noise: std::vec::Vec<u16> =

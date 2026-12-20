@@ -584,8 +584,9 @@ fn region_arg(m: &ArgMatches) -> Result<Option<(usize, usize, usize, usize)>> {
 }
 
 /// Write the PNG of `text`'s capture and say what came of it: 0 whole, 1 rows missing or the screen moved.
-fn shot_to_png(text: &str, out: &Path) -> Result<(i32, String)> {
+fn shot_to_png(text: &str, out: &Path, panel: bool) -> Result<(i32, String)> {
     let s = crate::screenshot::decode(text).map_err(BenchError::Bench)?;
+    let s = if panel { s } else { s.upright() };
     write_file(out, &crate::screenshot::png(s.w, s.h, &s.rgb))?;
     let mut note = format!("{}x{} written to {}", s.w, s.h, out.display());
     if !s.missing.is_empty() {
@@ -616,7 +617,7 @@ pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
             3 => return crate::error::bench("the serial logger's console socket is not usable for this port"),
             c => return crate::error::bench(format!("console client exit {c} for '{line}'")),
         }
-        shot_to_png(&o.text(), out)
+        shot_to_png(&o.text(), out, m.get_flag("panel"))
     })
 }
 
@@ -624,7 +625,8 @@ pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
 pub fn cmd_screenshot_decode(m: &ArgMatches) -> Result<i32> {
     let log = m.get_one::<PathBuf>("log").expect("required");
     let text = read_file(log)?;
-    shot_to_png(&String::from_utf8_lossy(&text), m.get_one::<PathBuf>("out").expect("required")).map(|(c, _)| c)
+    shot_to_png(&String::from_utf8_lossy(&text), m.get_one::<PathBuf>("out").expect("required"), m.get_flag("panel"))
+        .map(|(c, _)| c)
 }
 
 #[cfg(test)]

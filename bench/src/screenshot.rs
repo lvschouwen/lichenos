@@ -32,11 +32,15 @@ fn parse_begin(s: &str) -> Option<(usize, usize)> {
 /// The capture in `text`.
 pub fn decode(text: &str) -> Result<Shot, String> {
     let lines = || text.lines().filter_map(|l| l.find("screen ").map(|i| l[i..].trim_end()));
-    let (begin, (w, h)) = lines()
-        .enumerate()
-        .filter_map(|(i, l)| parse_begin(l).map(|d| (i, d)))
-        .last()
-        .ok_or("no `screen begin` line: the word was not answered (a sys-dev-prod image with the screen word?)")?;
+    let Some((begin, (w, h))) = lines().enumerate().filter_map(|(i, l)| parse_begin(l).map(|d| (i, d))).last() else {
+        // a refusal comes before any `begin`: say it, not "no answer"
+        if let Some(e) = lines().find_map(|l| l.strip_prefix("screen err ")) {
+            return Err(format!("the badge refused: {e}"));
+        }
+        return Err(
+            "no `screen begin` line: the word was not answered (a sys-dev-prod image with the screen word?)".into()
+        );
+    };
     if let Some(e) = lines().skip(begin).find_map(|l| l.strip_prefix("screen err ")) {
         return Err(format!("the badge refused: {e}"));
     }
@@ -74,6 +78,24 @@ pub fn decode(text: &str) -> Result<Shot, String> {
         }
     }
     Ok(Shot { w, h, rgb, missing, still })
+}
+
+impl Shot {
+    /// The picture turned from the panel's scan-out order to upright (what the user sees): the surface stores logical
+    /// column `c` of a `W x H` upright screen as the run of `H` pixels at `(W - 1 - c) * H` (abi.md, gfx), so a panel row `y`
+    /// is an upright column `h - 1 - y` of this image. The result is `h` wide and `w` high.
+    pub fn upright(&self) -> Shot {
+        let (w, h) = (self.w, self.h);
+        let mut rgb = Vec::with_capacity(self.rgb.len());
+        for r in 0..w {
+            for c in 0..h {
+                let i = ((h - 1 - c) * w + r) * 3;
+                rgb.extend_from_slice(&self.rgb[i..i + 3]);
+            }
+        }
+        // a missing row is an upright column: the rows are named by the panel's y, which is what the badge sent
+        Shot { w: h, h: w, rgb, missing: self.missing.clone(), still: self.still }
+    }
 }
 
 fn crc32(data: impl IntoIterator<Item = u8>) -> u32 {
@@ -197,6 +219,17 @@ mod tests {
         assert_eq!(decode(&lines.join("\n")).unwrap().rgb, vec![255; 12]);
         assert!(decode("screen begin 2 2 0 0 1 0\nscreen err reason=busy").unwrap_err().contains("busy"));
         assert!(decode("kernel: nothing").is_err());
+    }
+
+    #[test]
+    fn upright_is_the_panel_turned() {
+        // a 3 x 2 panel image: row 0 = a b c, row 1 = d e f; upright (c, r) = panel (x = r, y = h - 1 - c)
+        let px = |v: u8| [v, 0, 0];
+        let rgb: Vec<u8> = [1u8, 2, 3, 4, 5, 6].iter().flat_map(|&v| px(v)).collect();
+        let s = Shot { w: 3, h: 2, rgb, missing: vec![], still: Some(true) }.upright();
+        assert_eq!((s.w, s.h), (2, 3));
+        let got: Vec<u8> = s.rgb.chunks(3).map(|p| p[0]).collect();
+        assert_eq!(got, [4, 1, 5, 2, 6, 3]);
     }
 
     #[test]

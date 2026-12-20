@@ -246,6 +246,7 @@ fn def_diag() -> Command {
 fn shot_args(c: Command) -> Command {
     c.arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)).help("the PNG to write"))
         .arg(Arg::new("scale").long("scale").value_parser(value_parser!(u32).range(1..=8)).default_value("1").help("sample every n-th pixel: a 720x720 frame is 1 MB of console text at worst (about 10 to 170 s at 115200 baud); --scale 2 is a quarter"))
+        .arg(Arg::new("panel").long("panel").action(ArgAction::SetTrue).help("keep the panel's scan-out order (turned 90 degrees); the default is the upright picture"))
         .arg(Arg::new("region").long("region").help("x,y,w,h of the glass to take (a part of the screen is faster)"))
 }
 
@@ -262,6 +263,7 @@ fn def_screenshot_decode() -> Command {
     Command::new("screenshot-decode")
         .about("(#916) the PNG of the last `screen` capture in a saved console log (a `run --send \"screen\"` log, the serial log)")
         .arg(Arg::new("log").required(true).value_parser(value_parser!(PathBuf)))
+        .arg(Arg::new("panel").long("panel").action(ArgAction::SetTrue).help("keep the panel's scan-out order"))
         .arg(Arg::new("out").required(true).value_parser(value_parser!(PathBuf)).help("the PNG to write"))
 }
 
