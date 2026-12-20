@@ -34,7 +34,7 @@ impl<'a> Trace<'a> {
             flags: head[8],
             route: &payload[HEADER..],
         };
-        if t.route.len() % t.hash_size() != 0 {
+        if !t.route.len().is_multiple_of(t.hash_size()) {
             return Err(TraceError::Malformed);
         }
         Ok(t)
