@@ -95,7 +95,12 @@ static BENCH_ON: AtomicBool = AtomicBool::new(false);
 static FORWARD_SINCE: AtomicU32 = AtomicU32::new(0);
 
 /// Core 1's forwarded WRITE and SHM_CREATE calls in flight, as `Calls::oldest_bounded` says (#676 L3).
+/// Core 1 is the only writer: each hart has its own Kernel, so core 0's empty calls table would store 0 and clear
+/// a stall core 1 recorded, failing the L3 gate open.
 pub fn forward_pending(oldest: Option<u64>) {
+    if crate::smp::hartid() & 1 != 1 {
+        return;
+    }
     FORWARD_SINCE.store(oldest.map_or(0, |t| (t as u32).max(1)), Ordering::Relaxed);
 }
 
