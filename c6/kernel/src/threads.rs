@@ -424,8 +424,7 @@ pub unsafe fn install_guards() -> GuardReport {
     let mut stacks = [(0u32, 0u32); GUARDS];
     let mut owners = [Owner::Kernel; GUARDS];
     let mut n = 0;
-    for i in 0..MAX_THREADS {
-        let (above, words) = k.stacks[i];
+    for (i, &(above, words)) in k.stacks.iter().enumerate().take(MAX_THREADS) {
         if words > 0 {
             stacks[n] = ((above - GUARD as usize) as u32, (words * 4) as u32 + GUARD);
             owners[n] = Owner::Thread(i as u8);
