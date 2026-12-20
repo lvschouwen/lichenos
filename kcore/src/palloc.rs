@@ -42,8 +42,9 @@ pub use scrub::{DEFERRED, SCRUB_CHUNK, SCRUB_PASS};
 
 pub const PAGE: usize = 4096;
 pub const GUARD: usize = PAGE;
-/// The chip (32 MB, platform `map::MAPPED_BYTES`).
-pub const PSRAM_BYTES: usize = 32 << 20;
+/// What the kernel addresses of the 32 MB chip (platform `map::MAPPED_BYTES`): 28 MB, since the MSPI ECC (#917) stores 16
+/// data bytes as 18 and leaves 7/8 of the chip to the cache side. Offsets here are that side's (logical) addresses.
+pub const PSRAM_BYTES: usize = 28 << 20;
 pub const MAX_PAGES: usize = PSRAM_BYTES / PAGE;
 /// The cached alias (platform `map::CACHED_BASE`): the only window U may be granted.
 pub const CACHED_BASE: usize = 0x4800_0000;

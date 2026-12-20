@@ -81,10 +81,11 @@ impl Scrub for CachedZero {
 pub fn up() -> Result<psram::Info, &'static str> {
     on_core0();
     l2_line()?;
+    // ECC on (#917): this chip flips held bits in one band at 120 MHz; the 16-to-18 code corrects a single flip.
+    let log = &mut |a: core::fmt::Arguments| kprintln!("psram: {a}");
     // SAFETY: the one caller, core 0 during bring-up; nothing else uses PSRAM, MPLL or the MSPI pins.
-    let info =
-        unsafe { psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), &mut |a| kprintln!("psram: {a}")) }
-            .map_err(|_| "init")?;
+    let info = unsafe { psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), psram::Ecc::On, log) }
+        .map_err(|_| "init")?;
     // SAFETY: init reached Tuned. The L2 tags are undefined after a download-mode boot: invalidate before the first map.
     let rc = unsafe { map::cache_invalidate_all_l2() | map::map_identity(PAGES) };
     if rc != 0 {
@@ -162,6 +163,37 @@ static UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(
 #[cfg_attr(feature = "check", allow(dead_code))] // the display is prod-only so far
 pub fn is_up() -> bool {
     UP.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The PSRAM ECC book (#917): the controller's 6-bit count stops at 63 and is cleared on read, so core 0 drains it
+/// every serve pass (`ecc_poll`) into this total; the last address and bit are the controller's for the last drain.
+static ECC_ERRORS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ECC_ADDR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ECC_BIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Drain the controller's ECC error count into the book: one register read when there is nothing. Core 0 only (the
+/// read and the clear are not atomic against a second reader).
+#[cfg_attr(feature = "check", allow(dead_code))]
+pub fn ecc_poll() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !is_up() || crate::smp::hartid() != 0 {
+        return;
+    }
+    // SAFETY: PSRAM is up with ECC (`up`), and core 0 is the one caller.
+    if let Some((n, bit, addr)) = unsafe { hw::psram::regs::ecc_take() } {
+        let total = ECC_ERRORS.load(Relaxed).saturating_add(n);
+        ECC_ERRORS.store(total, Relaxed);
+        ECC_ADDR.store(addr, Relaxed);
+        ECC_BIT.store(bit, Relaxed);
+    }
+}
+
+/// The ECC book after a drain: (errors since boot, last address, last bit).
+#[cfg_attr(feature = "check", allow(dead_code))]
+pub fn ecc() -> (u32, u32, u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    ecc_poll();
+    (ECC_ERRORS.load(Relaxed), ECC_ADDR.load(Relaxed), ECC_BIT.load(Relaxed))
 }
 
 /// Halt unless on core 0 outside any trap handler: the allocator's `Global` is unlocked (a trap that used it would

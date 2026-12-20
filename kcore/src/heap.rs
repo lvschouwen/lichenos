@@ -14,15 +14,19 @@
 //!   0x80_0000 (DATA_LINK and its guard fill 0x60_0000..0x80_0000), so heap blocks live in the 8 MB slots of the
 //!   first-fit band, never below it (`#741` revised map).
 //! - **SD half (#755, option A):** the band is split by origin. An SD app's heap block goes only in `SD_BAND`
-//!   (0x180_0000..0x200_0000: one 8 MB block, or smaller ones), a system app's only in `SYS_BAND` (0x80_0000 up to a
-//!   guard below `SD_BAND`: the 8 MB slot at 0x80_0000 and smaller blocks above it). However many SD apps run, the
-//!   system half keeps its room; an SD start that does not fit its half is refused (`reaper`'s `HeapBudget`), as is an
-//!   SD grant over `SD_HEAP_MAX`. Places stay `RESERVED_SYSTEM_PLACES`' business.
+//!   (0x100_0000..0x1C0_0000: one 8 MB block and a 4 MB one, or smaller ones), a system app's only in `SYS_BAND`
+//!   (0x80_0000 up to a guard below `SD_BAND`: a 4 MB block at 0x80_0000 and smaller blocks above it). However many SD
+//!   apps run, the system half keeps its room; an SD start that does not fit its half is refused (`reaper`'s
+//!   `HeapBudget`), as is a grant over its origin's cap (`SD_HEAP_MAX`, `SYS_HEAP_MAX`). Places stay
+//!   `RESERVED_SYSTEM_PLACES`' business.
+//! - **ECC (#917):** PSRAM ECC leaves 28 of the 32 MB (`palloc::PSRAM_BYTES`), so the band lost its third 8 MB slot:
+//!   the SD half kept the 8 MB block (DOOM-class apps) and the system half went to 8 MB less a guard (`SYS_HEAP_MAX`).
 //! - **Freed with the process:** the block belongs to the process's palloc owner, so the reap's `release_owner` frees
 //!   and zeroes it on every end (exit, fault, kill, a refused start) with the text and data blocks.
 use crate::palloc::{CACHED_BASE, DATA_LINK, GUARD, PAGE, PSRAM_BYTES};
 use lichen_abi::manifest::{
     heap_block, service_heap_block, Origin, HEAP_BLOCK_MIN, HEAP_GRANT_MAX, SD_HEAP_MAX, SD_LIMITS, SVC_HEAP_BLOCK_MIN,
+    SYS_HEAP_MAX,
 };
 use lichen_abi::{err, Errno};
 
@@ -39,12 +43,15 @@ pub const BAND: usize = 0x80_0000;
 const _: () = assert!(DEFAULT < CAP && CAP <= PSRAM_BYTES - BAND && BLOCK_MIN.is_power_of_two());
 const _: () = assert!(DATA_LINK.0 + DATA_LINK.1 + GUARD <= BAND && BAND.is_multiple_of(BLOCK_MIN));
 /// The SD half of the band (physical `[lo, hi)`, #755): SD heap blocks only.
-pub const SD_BAND: (usize, usize) = (0x180_0000, PSRAM_BYTES);
+pub const SD_BAND: (usize, usize) = (0x100_0000, PSRAM_BYTES);
 /// The system half: system heap blocks only, ending a guard below `SD_BAND`, so a system block never keeps an SD one
 /// out of the SD half (the guard rule) and the reverse.
 pub const SYS_BAND: (usize, usize) = (BAND, SD_BAND.0 - GUARD);
 const _: () = assert!(SD_BAND.1 - SD_BAND.0 >= SD_HEAP_MAX as usize && SD_BAND.0.is_multiple_of(SD_HEAP_MAX as usize));
-const _: () = assert!(SYS_BAND.0 + HEAP_GRANT_MAX as usize <= SYS_BAND.1, "the system half holds no largest block");
+const _: () = assert!(
+    SYS_BAND.0 + SYS_HEAP_MAX as usize <= SYS_BAND.1 && SYS_BAND.0.is_multiple_of(SYS_HEAP_MAX as usize),
+    "the system half holds no largest block"
+);
 
 /// The half of the band a heap block of a process loaded from `origin` goes in.
 pub const fn band(origin: Origin) -> (usize, usize) {
@@ -54,9 +61,13 @@ pub const fn band(origin: Origin) -> (usize, usize) {
     }
 }
 
-/// May a process from `origin` hold a heap grant of `heap_max` (#755)? An SD grant over `SD_HEAP_MAX` may not.
-pub const fn sd_fits(heap_max: u32, origin: Origin) -> bool {
-    !matches!(origin, Origin::Sd) || heap_max <= SD_HEAP_MAX
+/// May a process from `origin` hold a heap grant of `heap_max` (#755, #917)? Not over its origin's cap: `SD_HEAP_MAX`
+/// for an SD app, `SYS_HEAP_MAX` for a system one.
+pub const fn origin_fits(heap_max: u32, origin: Origin) -> bool {
+    match origin {
+        Origin::Sd => heap_max <= SD_HEAP_MAX,
+        Origin::System => heap_max <= SYS_HEAP_MAX,
+    }
 }
 
 /// The heap block a start needs: None to stay in place (`heap_max` at most the default), the block's length for a
@@ -336,19 +347,22 @@ mod tests {
     }
 
     #[test]
-    fn a_system_heap_takes_the_8_mb_slot_and_the_quota() {
+    fn a_system_heap_takes_the_4_mb_slot_and_the_quota() {
         let mut a = palloc();
-        assert_eq!(start(&mut a, 8, 8 << 20), Ok((0x80_0000, 8 << 20)));
-        assert_eq!(a.usage(8), QUOTA + (8 << 20), "the quota is the place's two blocks plus the heap block");
-        // the system half has one 8 MB slot (#755: the one above it is the SD half's)
-        assert_eq!(start(&mut a, 9, 8 << 20), Err(Error::NoSpace));
+        assert_eq!(start(&mut a, 8, SYS_HEAP_MAX), Ok((0x80_0000, 4 << 20)));
+        assert_eq!(a.usage(8), QUOTA + (4 << 20), "the quota is the place's two blocks plus the heap block");
+        // the system half has one 4 MB slot (#917: the next one would end on the SD half's start, closer than a guard)
+        assert_eq!(start(&mut a, 9, SYS_HEAP_MAX), Err(Error::NoSpace));
+        // and no 8 MB block at all
+        assert_eq!(start(&mut a, 10, 8 << 20), Err(Error::NoSpace));
+        end(&mut a, 10);
         end(&mut a, 9);
         // one heap block per grant: a second one is over the quota
         assert_eq!(heap_in(&mut a, 8, (1 << 20) + 1, Origin::System), Err(Error::Quota));
         // the heap block is freed at process end, with the place's blocks, and its slot is free again
         end(&mut a, 8);
         assert!(a.blocks().all(|b| b.owner != 8));
-        assert_eq!(start(&mut a, 9, 8 << 20), Ok((0x80_0000, 8 << 20)));
+        assert_eq!(start(&mut a, 9, SYS_HEAP_MAX), Ok((0x80_0000, 4 << 20)));
     }
 
     /// #755: SD apps fill only their half; the next SD heap finds no room there, and system apps still get theirs.
@@ -356,7 +370,8 @@ mod tests {
     fn sd_apps_fill_their_half_and_system_apps_keep_their_room() {
         let mut a = palloc();
         assert_eq!(start_as(&mut a, 8, SD_HEAP_MAX, Origin::Sd), Ok((SD_BAND.0, 8 << 20)));
-        for (o, g) in [(9, SD_HEAP_MAX), (10, (1 << 20) + 1)] {
+        // the rest of the SD half (0x180_0000..0x1C0_0000) holds no 8 MB or 4 MB block next to it
+        for (o, g) in [(9, SD_HEAP_MAX), (10, (2 << 20) + 1)] {
             assert_eq!(
                 start_as(&mut a, o, g, Origin::Sd),
                 Err(Error::NoSpace),
@@ -364,19 +379,22 @@ mod tests {
             );
             end(&mut a, o);
         }
-        assert_eq!(start_as(&mut a, 11, 8 << 20, Origin::System), Ok((0x80_0000, 8 << 20)));
-        // above the 8 MB block, a guard on: 0x100_0000 touches it, so a 2 MB block goes at 0x120_0000
-        assert_eq!(start_as(&mut a, 12, 2 << 20, Origin::System), Ok((0x120_0000, 2 << 20)));
+        assert_eq!(start_as(&mut a, 11, SYS_HEAP_MAX, Origin::System), Ok((0x80_0000, 4 << 20)));
+        // above the 4 MB block, a guard on, no 2 MB block fits the system half (0xC0_0000 touches the 4 MB block,
+        // 0xE0_0000 would end on the SD half's start), however free the SD half's rest is
+        assert_eq!(start_as(&mut a, 12, (1 << 20) + 1, Origin::System), Err(Error::NoSpace));
+        end(&mut a, 12);
         // once the SD app ends, its half takes the next SD heap
         end(&mut a, 8);
         assert_eq!(start_as(&mut a, 9, 2 << 20, Origin::Sd), Ok((SD_BAND.0, 2 << 20)));
     }
 
-    /// #755: an SD grant over `SD_HEAP_MAX` is refused (never clamped); exactly `SD_HEAP_MAX` is accepted.
+    /// #755, #917: a grant over its origin's cap is refused (never clamped); exactly the cap is accepted.
     #[test]
-    fn an_sd_grant_over_sd_heap_max_is_refused() {
-        assert!(sd_fits(SD_HEAP_MAX, Origin::Sd) && !sd_fits(SD_HEAP_MAX + 1, Origin::Sd));
-        assert!(sd_fits(HEAP_GRANT_MAX, Origin::System));
+    fn a_grant_over_its_origins_cap_is_refused() {
+        assert!(origin_fits(SD_HEAP_MAX, Origin::Sd) && !origin_fits(SD_HEAP_MAX + 1, Origin::Sd));
+        assert!(origin_fits(SYS_HEAP_MAX, Origin::System) && !origin_fits(SYS_HEAP_MAX + 1, Origin::System));
+        assert!(!origin_fits(HEAP_GRANT_MAX, Origin::System), "no 8 MB system heap since ECC (#917)");
         assert_eq!(block_len(SD_HEAP_MAX), Ok(Some(SD_HEAP_MAX as usize)));
         assert_eq!(block_len(HEAP_GRANT_MAX + 1), Err(err::EINVAL), "over every origin's cap");
     }
@@ -400,7 +418,7 @@ mod tests {
                 }
             }
         }
-        assert!(placed >= 3, "{placed}");
+        assert!(placed >= 2, "{placed}");
         let sd = crate::palloc::OWNERS - 1;
         end(&mut a, sd);
         a.set_quota(sd, 16 << 20).unwrap();
@@ -472,9 +490,15 @@ mod tests {
     /// (text, data, the heap block, one left for a stack block), wherever its place and whatever its grant.
     #[test]
     fn a_view_with_a_heap_block_takes_at_most_4_entries() {
-        for (place, heap_max) in [(0, DEFAULT as u32 + 1), (8, 3 << 20), (15, 8 << 20), (3, HEAP_GRANT_MAX)] {
+        let cases = [
+            (0, DEFAULT as u32 + 1, Origin::System),
+            (8, 3 << 20, Origin::System),
+            (15, SYS_HEAP_MAX, Origin::System),
+            (3, SD_HEAP_MAX, Origin::Sd),
+        ];
+        for (place, heap_max, origin) in cases {
             let mut a = palloc();
-            start(&mut a, place, heap_max).unwrap();
+            start_as(&mut a, place, heap_max, origin).unwrap();
             let regions: std::vec::Vec<_> = a.blocks().filter(|b| b.owner == place).map(|b| u_region(&b)).collect();
             assert_eq!(regions.len(), 3);
             let p = crate::pmp::plan(&regions, 128).unwrap();

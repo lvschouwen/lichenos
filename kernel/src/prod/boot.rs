@@ -29,8 +29,14 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     let cpu_mhz = clock();
     let psram = match crate::psram::up() {
         Ok(i) => {
-            kprintln!("kernel: PSRAM up at 120 MHz, mapped, {} MB", i.size_bytes >> 20);
-            Some(i.size_bytes as usize)
+            let ecc = if i.ecc { "on" } else { "off" };
+            kprintln!(
+                "kernel: PSRAM up at 120 MHz, mapped, {} MB, ECC {ecc}, {} MB usable",
+                i.size_bytes >> 20,
+                i.usable_bytes >> 20
+            );
+            // the gate weighs what the kernel can address (7/8 of the chip with ECC, #917)
+            Some(i.usable_bytes as usize)
         }
         Err(why) => {
             kprintln!("kernel: PSRAM not up ({why})");

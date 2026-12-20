@@ -130,8 +130,11 @@ extern "C" fn pmain() -> ! {
     if let Some(upto) = upto.filter(|_| !clock_failed) {
         let mut log = |a: core::fmt::Arguments| pl!("psram: {a}");
         // SAFETY: the one caller, on the boot hart, in a RAM-only image that owns the machine (load-ram).
-        let res =
-            if stage == "psram160" { init_160(&mut log) } else { unsafe { psram::init(upto, OVERRIDE, &mut log) } };
+        let res = if stage == "psram160" {
+            init_160(&mut log)
+        } else {
+            unsafe { psram::init(upto, OVERRIDE, psram::Ecc::Off, &mut log) }
+        };
         match res {
             Ok(i) => {
                 pl!("psram: init ok up to {upto:?}: mpll {} MHz, {} MB", i.mpll_mhz, i.size_bytes >> 20);
