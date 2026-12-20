@@ -223,6 +223,8 @@ class ProdBundle(unittest.TestCase):
                 dict(elf="sys-lichen-apps-app.elf", role="coreapp", window="app", place=3, restart="never"),
                 # #863: Wi-Fi (scan, join, saved networks) left Settings; the third app on place 3
                 dict(elf="sys-lichen-wifi-app.elf", role="coreapp", window="app", place=3, restart="never"),
+                # #863: Files (browse, view, delete) too
+                dict(elf="sys-lichen-files-app.elf", role="coreapp", window="app", place=3, restart="never"),
             ],
         )
 
@@ -237,7 +239,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps", "WiFi")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps", "WiFi", "Files")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name), core=e["window"] == "app"))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
@@ -246,7 +248,7 @@ class ProdBundle(unittest.TestCase):
 
     def test_the_generator_accepts_the_prod_spec_and_the_table_has_the_service_then_the_core_app(self):
         t, _ = self.table()
-        self.assertEqual(sb.table_roles(t), [1, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(sb.table_roles(t), [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
         self.assertEqual(t[12:16], b"gfx-")
         self.assertEqual(t[96:100], b"fs-s")
         self.assertEqual(t[180:184], b"rng-")

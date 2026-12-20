@@ -1,0 +1,18 @@
+[package]
+name = "lichen-files-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Files as an app image (#863): browse the card, view text, delete a file. Target-only (no_main); the logic is host-tested in lichen-files."
+
+[dependencies]
+lichen-home = { path = "../home" }
+lichen-files = { path = "../files" }
+lichen-sdk = { path = "../../sdk/lichen-sdk" }
+lichen-ui = { path = "../../ui" }
+
+[[bin]]
+name = "files"
+path = "src/main.rs"
+test = false

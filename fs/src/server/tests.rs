@@ -929,6 +929,46 @@ fn a_core_app_sees_only_what_its_role_needs() {
     }
 }
 
+/// #863: the Files core app (`cap::FILES`) browses and views the whole card and deletes a user's files, never the
+/// system's own trees.
+#[test]
+fn the_files_role_changes_user_files_and_never_the_system_trees() {
+    use lichen_abi::manifest::cap;
+    let mut s = rooted(
+        &["/sd/apps", "/sd/apps/x", "/sd/data", "/sd/sys", "/sd/music"],
+        &[
+            ("/sd/apps/x/app.rec", b"record"),
+            ("/sd/data/state", b"d"),
+            ("/sd/sys/k", b"k"),
+            ("/sd/music/a.txt", b"hello"),
+        ],
+    );
+    let files = role(1, 0, cap::FILES);
+    let f = opened(call(&mut s, &files, Request::Open { path: "/sd/music/a.txt", flags: open::READ }));
+    assert_eq!(call(&mut s, &files, Request::Read { file: f, len: 16 }), Ok(Out::Data(b"hello".to_vec())));
+    assert_eq!(call(&mut s, &files, Request::Close { file: f }), Ok(Out::Done));
+    assert_eq!(
+        call(&mut s, &files, Request::Check { deep: false }),
+        Err(err::EACCES),
+        "a view of the card is no format"
+    );
+    assert_eq!(call(&mut s, &files, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+    for p in ["/sd/apps/x/app.rec", "/sd/data/state", "/sd/sys/k"] {
+        let r = call(&mut s, &files, Request::Open { path: p, flags: open::READ });
+        assert!(matches!(r, Ok(Out::Opened(_))), "reads {p}: {r:?}");
+        assert_eq!(call(&mut s, &files, Request::Remove { path: p }), Err(err::EACCES), "{p}");
+    }
+    assert_eq!(call(&mut s, &files, Request::Remove { path: "/sd/apps" }), Err(err::EACCES));
+    assert_eq!(
+        call(&mut s, &files, Request::Rename { from: "/sd/music/a.txt", to: "/sd/apps/a.txt" }),
+        Err(err::EACCES)
+    );
+    assert_eq!(call(&mut s, &files, Request::Remove { path: "/sd/music/a.txt" }), Ok(Out::Done));
+    assert!(matches!(call(&mut s, &files, Request::Stat { path: "/sd/music/a.txt" }), Err(_)), "it is gone");
+    let plain = role(2, 1, cap::POWER);
+    assert_eq!(call(&mut s, &plain, Request::Stat { path: "/sd/music" }), Err(err::EACCES), "no FILES, no card");
+}
+
 #[test]
 fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
     use lichen_abi::manifest::cap;

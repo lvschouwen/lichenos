@@ -188,7 +188,7 @@ CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
 # The system images more than one profile embeds: one definition each, for the profiles and for `links` alike, so what
 # `--linked` takes is always what the profile would have linked itself.
 SHARED_SYS="gfx-svc fs-svc rng-svc net-svc echo-svc rogue-svc
-  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app"
+  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app"
 shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
   local n
   for n in "$@"; do
@@ -204,6 +204,7 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       lichen-settings-app) PLACECMD=coreplace slink lichen-settings-app 1 settings ;; # #822: Settings (core app place 1, procman::CORE_APPS order)
       lichen-status-app) PLACECMD=coreplace slink lichen-status-app 2 status ;; # #822: Status (core app place 2)
       lichen-updater-app) PLACECMD=coreplace slink lichen-updater-app 3 updater ;; # #640: Updater (core app place 3)
+      lichen-files-app) PLACECMD=coreplace slink lichen-files-app 3 files ;; # #863: Files shares core app place 3 as well
       lichen-wifi-app) PLACECMD=coreplace slink lichen-wifi-app 3 wifi ;; # #863: Wi-Fi (moved out of Settings) shares core app place 3 too
       lichen-apps-app) PLACECMD=coreplace slink lichen-apps-app 3 apps ;; # #864: Apps shares the Updater's core app place 3; the launcher runs one of them
       *) echo "no shared system image $n" >&2; exit 1 ;;
@@ -331,7 +332,7 @@ else
   # the empty table. The health gate guards it (check.sh, #791). KCOLD (#793) may bring it back under the bound.
   prod_image() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager (also in sys-dev-prod and wifi-bench)
@@ -357,7 +358,7 @@ else
   # #909: the C6 words (c6up, wifi) moved to sys-dev-net, so this image keeps KCOLD headroom (the 256 KiB blob is never grown for dev code, #898).
   sys_dev_prod() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released, and not a timing reference: the display, hash, signature and kcore code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864)
@@ -372,7 +373,7 @@ else
   # credentials are the image's own. Built through the `wifi-bench | sys-dev-net` case below (LICHEN_WIFI_OUT).
   sys_dev_net() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app
+    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \

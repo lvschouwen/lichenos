@@ -69,7 +69,11 @@ pub mod cap {
     /// cap (`lichen_link::airtime`), not this bit. Distinct from `RADIO_TX`, the raw radio, which stays outside the ceiling.
     /// Receiving needs nothing.
     pub const LORA: u32 = 1 << 12;
-    pub const ALL: u32 = (1 << 13) - 1;
+    /// fs: the whole card for browsing, viewing and deleting a user's files (#863, the Files core app). Writes still stop
+    /// at the system's own trees (`/sys`, `/apps`, `/data`), so it never replaces an image or a record. Outside
+    /// `SD_CEILING`: only a system app from flash can hold it.
+    pub const FILES: u32 = 1 << 13;
+    pub const ALL: u32 = (1 << 14) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA;
@@ -480,9 +484,16 @@ mod tests {
         let all = cap::ALL;
         assert_eq!(effective_caps(all, Origin::System), all);
         let sd = effective_caps(all, Origin::Sd);
-        for denied in
-            [cap::UPDATE, cap::POWER, cap::SETTINGS_WRITE, cap::RADIO_TX, cap::RAW_DEVICE, cap::SHELL, cap::TIME_SET]
-        {
+        for denied in [
+            cap::UPDATE,
+            cap::POWER,
+            cap::SETTINGS_WRITE,
+            cap::RADIO_TX,
+            cap::RAW_DEVICE,
+            cap::SHELL,
+            cap::TIME_SET,
+            cap::FILES,
+        ] {
             assert_eq!(sd & denied, 0);
         }
         assert_eq!(effective_caps(M.caps, Origin::Sd), cap::NET);
