@@ -45,7 +45,7 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | key                   | value                     | default | consumer                                                      |
 |-----------------------|---------------------------|---------|---------------------------------------------------------------|
 | `display.brightness`  | percent, `0`..`100`       | `80`    | screen backlight; mapped onto the C6's 10..80 %, never off    |
-| `display.timeout`     | seconds, `0` = never      | `60`    | screen and keyboard light off after this long without a key   |
+| `display.timeout`     | seconds, `0` = never      | `60`    | screen dims for the last 10 s (at most half), then both lights off |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
 | `radio.*`             | `0` or `1`, read-only     | `0`     | none yet                                                      |

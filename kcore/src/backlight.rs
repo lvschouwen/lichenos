@@ -15,6 +15,10 @@ pub const SCREEN_MAX: u8 = 80;
 /// The keyboard light when it is on (a toggle in Settings).
 pub const KEYBOARD_ON: u8 = 40;
 
+/// The screen runs at its lowest level for the last `DIM_MS` of the timeout (at most half of it): the warning that the
+/// light is about to go, and the only one a person who looks away gets.
+pub const DIM_MS: u32 = 10_000;
+
 const DEFAULT_BRIGHTNESS: u8 = 80;
 const DEFAULT_TIMEOUT_S: u16 = 60;
 
@@ -86,8 +90,9 @@ impl Backlight {
             return Levels::OFF;
         }
         let span = (SCREEN_MAX - SCREEN_MIN) as u32;
+        let dimming = limit != 0 && now_ms.wrapping_sub(self.active_ms) >= limit - DIM_MS.min(limit / 2);
         Levels {
-            screen: SCREEN_MIN + (self.brightness as u32 * span / 100) as u8,
+            screen: if dimming { SCREEN_MIN } else { SCREEN_MIN + (self.brightness as u32 * span / 100) as u8 },
             keyboard: if self.keyboard { KEYBOARD_ON } else { 0 },
         }
     }
@@ -205,11 +210,25 @@ mod tests {
         b.set(KEYBOARD, b"1");
         b.set(TIMEOUT, b"15");
         assert!(!b.activity(1000));
-        assert_eq!(b.wanted(15_999), levels(66, KEYBOARD_ON));
+        assert_eq!(b.wanted(8_499), levels(66, KEYBOARD_ON));
+        assert_eq!(b.wanted(8_500), levels(SCREEN_MIN, KEYBOARD_ON), "the dim stage: half of a 15 s timeout");
+        assert_eq!(b.wanted(15_999), levels(SCREEN_MIN, KEYBOARD_ON));
         assert_eq!(b.wanted(16_000), Levels::OFF);
         assert!(b.activity(20_000), "the waking press is told apart");
         assert_eq!(b.wanted(20_000), levels(66, KEYBOARD_ON));
         assert!(!b.activity(20_001), "the next one is a plain press");
+    }
+
+    #[test]
+    fn the_dim_stage_is_at_most_half_the_timeout_and_a_key_ends_it() {
+        let mut b = Backlight::new();
+        b.set(TIMEOUT, b"15");
+        b.activity(0);
+        assert_eq!(b.wanted(7_500).screen, SCREEN_MIN, "7.5 s of a 15 s timeout");
+        assert!(!b.activity(7_501), "a press while dim is a plain press: the screen was seen");
+        assert_eq!(b.wanted(7_501).screen, 66);
+        b.set(TIMEOUT, b"0");
+        assert_eq!(b.wanted(u32::MAX).screen, 66, "never does not dim");
     }
 
     #[test]
