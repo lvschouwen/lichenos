@@ -118,6 +118,7 @@ check 0 "load-ram image under the bound" 726 load-ram PORT "$tmp/under.bin" --ti
 check 0 "other verbs skip the load-ram check" 726 run PORT "$tmp/over.bin"
 check 0 "set-trial is a verb under the claim (#797)" 726 set-trial PORT --slot kernel_b --sha 0123abcd --image "$tmp/under.bin"; has "ARGS set-trial"
 check 0 "scenario is a verb under the claim (#809)" 726 scenario c6-link PORT --image "$tmp/under.bin" --slot kernel_b; has "ARGS scenario"
+check 0 "screenshot is a verb under the claim (#916)" 726 screenshot PORT /tmp/shot.png --scale 2; has "ARGS screenshot"
 check 3 "scenario: an over-bound --ram-image is refused" 726 scenario c6-link PORT --ram-image "$tmp/over.bin"; has "outside the loaded window"
 check 3 "scenario: an over-bound --ram-image=path is refused" 726 scenario c6-link PORT "--ram-image=$tmp/over.bin"; has "outside the loaded window"
 check 3 "scenario: trailing --ram-image" 726 scenario c6-link PORT --ram-image; has "needs a file"
