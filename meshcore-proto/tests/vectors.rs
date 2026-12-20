@@ -6,6 +6,7 @@ use meshcore_proto::group::{Channel, GroupError};
 use meshcore_proto::packet::*;
 use meshcore_proto::scope::ScopeKey;
 use meshcore_proto::seen::SeenTable;
+use meshcore_proto::trace::{self, Trace, TraceError};
 use meshcore_proto::{MAX_ADVERT_DATA_SIZE, MAX_GROUP_DATA_LENGTH};
 use proptest::prelude::*;
 
@@ -286,4 +287,39 @@ fn zero_hop_and_unscoped_routes_are_the_firmwares() {
     assert!(f.is_flood() && !f.has_transport_codes());
     let s = adv().into_scoped_zero_hop(&ScopeKey::from_name("x"));
     assert!(s.is_direct() && s.has_transport_codes() && s.path_len == 0);
+}
+
+#[test]
+fn a_trace_out_and_back_is_the_firmwares_bytes() {
+    let out = trace::build(0x1122_3344, 0x5566_7788, 0, &[0xA1, 0xB2, 0xC3]).unwrap();
+    let mut raw = [0u8; 255];
+    let n = out.write_to(&mut raw).unwrap();
+    assert_eq!(raw[..n].to_vec(), v("trace_out_raw"));
+    assert!(trace::returned(&out).is_none(), "not back: no hop has measured anything");
+    // what the firmware wrote after two hops: not back yet, three hashes on the route
+    let two = Packet::read_from(&v("trace_back_raw")).unwrap();
+    assert!(two.is_direct() && two.path_len == 2 && trace::returned(&two).is_none());
+    assert_eq!(two.path(), &[25, 0xf2][..], "SNRs in quarter dB: +6.25 and -3.5 dB");
+    // a route of two hashes with those two SNRs is a trace that is back
+    let two_hop = {
+        let p = trace::build(1, 2, 0, &[0xA1, 0xB2]).unwrap();
+        Packet::new(p.header, 2, &[25, (-14i8) as u8], p.payload()).unwrap()
+    };
+    let (t, snr) = trace::returned(&two_hop).unwrap();
+    assert_eq!((t.tag, t.auth, t.hops(), t.hop(1)), (1, 2, 2, Some(&[0xB2][..])));
+    assert_eq!(snr.collect::<Vec<_>>(), [25, -14]);
+}
+
+#[test]
+fn trace_payloads_are_parsed_strictly() {
+    assert_eq!(Trace::parse(&[0; 8]), Err(TraceError::Malformed));
+    // flags 1: two bytes per hash, so three bytes of route is not a whole number of hashes
+    let mut p = vec![0u8; 8];
+    p.extend([1, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(Trace::parse(&p), Err(TraceError::Malformed));
+    p.push(0xDD);
+    let t = Trace::parse(&p).unwrap();
+    assert_eq!((t.hash_size(), t.hops(), t.hop(1)), (2, 2, Some(&[0xCC, 0xDD][..])));
+    assert!(trace::build(0, 0, 0, &[0u8; 200]).is_err());
+    assert!(trace::returned(&Packet::new(TYPE_ACK << 2 | ROUTE_DIRECT, 0, &[], &[1; 9]).unwrap()).is_none());
 }
