@@ -186,6 +186,10 @@ impl<P: Platform> Home<P> {
     pub fn apps(&self) -> &AppList {
         &self.apps
     }
+    /// The app running behind Home and the count it left for the strip.
+    pub fn parked(&self) -> Option<(&str, u16)> {
+        self.parked.as_ref().map(|(_, n)| (n.as_str(), self.parked_count))
+    }
     pub fn page(&self) -> usize {
         self.page
     }
@@ -220,10 +224,27 @@ impl<P: Platform> Home<P> {
         self.since_list = RELIST_TICKS;
         self.poll_child();
         self.poll_parked();
+        self.park_child();
         if let Some((_, n)) = self.child {
             self.notice = Line::new();
             let _ = write!(self.notice, "{} is still running.", n.as_str());
         }
+    }
+
+    /// Home has the screen back while the child still runs (hold-Esc): a child that holds `cap::BACKGROUND` is parked at
+    /// once, so the strip shows its count now and not only after another app is opened (#880). One app is parked at a
+    /// time; a child that cannot run behind, or a second one, stays the child ("still running", Back stops it).
+    fn park_child(&mut self) {
+        let Some((pid, name)) = self.child else { return };
+        if self.parked.is_some() || !self.platform.background_ok(name.as_str()) {
+            return;
+        }
+        self.parked = Some((pid, name));
+        self.parked_count = self.platform.notice(pid);
+        self.child = None;
+        self.raise = None;
+        self.notice = Line::new();
+        let _ = write!(self.notice, "{} keeps running behind Home.", name.as_str());
     }
 
     /// Looks, without blocking, whether the started app has ended (exit, kill or fault). If so Home forgets it,

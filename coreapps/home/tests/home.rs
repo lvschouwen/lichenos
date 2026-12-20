@@ -557,6 +557,38 @@ fn a_background_app_is_parked_when_another_is_opened_and_comes_back_when_picked_
 }
 
 #[test]
+fn hold_esc_parks_a_background_app_at_once_so_the_strip_shows_its_count() {
+    let mut h = bg_home(3);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]); // app0 starts as pid 41
+    h.platform().counts.insert(41, 2);
+    h.on_focus(true); // hold-Esc: Home is back, app0 still runs behind it
+    assert_eq!(h.child(), None, "no longer the child in front");
+    assert_eq!(h.notice(), "app0 keeps running behind Home.");
+    assert_eq!(h.parked(), Some(("app0", 2)), "the strip shows its count now");
+    // the count moves with what the app tells the system, and picking it raises it, no second start
+    h.platform().counts.insert(41, 5);
+    h.poll_parked();
+    assert_eq!(h.parked(), Some(("app0", 5)));
+    run(&mut h, &mut b, &[Key::Enter]);
+    assert_eq!((h.platform().launched.len(), h.child()), (1, Some("app0")));
+    // Back with nothing in front stops the parked app
+    h.on_focus(true);
+    run(&mut h, &mut b, &[Key::Back]);
+    assert!(h.platform().stopped.contains(&41));
+}
+
+#[test]
+fn a_child_without_the_capability_stays_the_child_after_hold_esc() {
+    let mut h = Home::new(Fake::new(3));
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.on_focus(true);
+    assert_eq!(h.child(), Some("app0"));
+    assert_eq!(h.notice(), "app0 is still running.");
+}
+
+#[test]
 fn an_app_without_the_capability_is_never_parked() {
     let mut h = Home::new(Fake::new(3));
     let mut b = buf();
