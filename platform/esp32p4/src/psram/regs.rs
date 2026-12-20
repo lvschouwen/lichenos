@@ -169,7 +169,8 @@ pub const ECC_ON: [Op; 10] = [
 ];
 /// The same bits at their reset values, ECC off (`s_configure_psram_ecc` without CONFIG_SPIRAM_ECC_ENABLE, and region 1).
 /// An image from before #917 clears only region 0's ECC bit: after a software reset from an ECC image it would run with
-/// region 1's still set, so such a rollback wants a power cycle.
+/// region 1's still set. The P4 stage therefore writes this table before every jump (boot-core `psramecc`, the same
+/// values); only a RAM-only load of such an image, which bypasses the stage, still wants a power cycle first.
 pub const ECC_OFF: [Op; 10] = [
     (PMS_RESET[0].0, PMS_ADDR_MASK, PMS_RESET[0].1),
     (PMS_RESET[0].2, PMS_SIZE_MASK, PMS_RESET[0].3),
@@ -390,6 +391,17 @@ mod tests {
             assert_eq!(apply(&ECC_ON), EccState::On);
             assert_eq!(apply(&ECC_OFF), EccState::Off);
         }
+    }
+
+    /// The P4 stage writes boot-core's copy of `ECC_OFF` before every jump (#917): the two must be the same table.
+    #[test]
+    fn the_stage_clears_exactly_ecc_off() {
+        let stage = boot_core::psramecc::ECC_OFF;
+        assert_eq!(stage.len(), ECC_OFF.len());
+        for (s, o) in stage.iter().zip(ECC_OFF.iter()) {
+            assert_eq!((s.0 as usize, s.1, s.2), *o);
+        }
+        assert_eq!(boot_core::psramecc::SPIMEM2 as usize, SPIMEM2);
     }
 
     #[test]
