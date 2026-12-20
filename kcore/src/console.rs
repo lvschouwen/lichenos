@@ -17,7 +17,7 @@
 //!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
 //!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)
 //! wdt enabled=<0|1> timeout_ms=<n> feeds=<n> since_feed_ms=<n>
-//! mem pools=<n> procs=<n> ecc_errors=<n> ecc_addr=0x<8 hex> ecc_bit=<n>   (the PSRAM ECC counter, #917)
+//! mem pools=<n> procs=<n>   then      ecc errors=<n> addr=0x<8 hex> bit=<n>   (the PSRAM ECC counter, #917)
 //!                           then n x  pool name=<s> total=<n> used=<n> peak=<n>
 //!                           then m x  memproc pid=<n> name=<s> used=<n>
 //! ps count=<n>              then n x  proc pid=<n> name=<s> state=<ready|run|blocked|zombie> cycles=<n>
@@ -421,16 +421,10 @@ pub fn render<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) -> fmt::Resul
 }
 
 fn render_mem<W: Write>(snap: &Snapshot, w: &mut W) -> fmt::Result {
+    writeln!(w, "mem pools={} procs={}", snap.pools.len(), snap.procs.len())?;
+    // its own record (#917): the host parsers hold each record to its exact keys, so the head stays as it was
     let e = snap.ecc;
-    writeln!(
-        w,
-        "mem pools={} procs={} ecc_errors={} ecc_addr={:#010x} ecc_bit={}",
-        snap.pools.len(),
-        snap.procs.len(),
-        e.errors,
-        e.addr,
-        e.bit
-    )?;
+    writeln!(w, "ecc errors={} addr={:#010x} bit={}", e.errors, e.addr, e.bit)?;
     for p in snap.pools {
         writeln!(w, "pool name={} total={} used={} peak={}", Tok(p.name), p.total, p.used, p.peak)?;
     }
@@ -705,7 +699,7 @@ mod tests {
         assert_eq!(t(Command::Clk), "clk cpu_hz=400000000 psram_hz=120000000\nok\n");
         assert_eq!(
             t(Command::Mem),
-            "mem pools=2 procs=1 ecc_errors=3 ecc_addr=0x00a80b4c ecc_bit=9\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
+            "mem pools=2 procs=1\necc errors=3 addr=0x00a80b4c bit=9\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
         );
         assert_eq!(t(Command::Ps), "ps count=1\nproc pid=1 name=a_b state=run cycles=9000000000\nok\n");
         assert_eq!(
@@ -789,7 +783,7 @@ mod tests {
             snap.boot.reset = &reset;
             snap.pools = &pools;
             snap.procs = &procs;
-            let cases = [(Command::Ver, 1usize), (Command::Boot, 1), (Command::Mem, 3), (Command::Ps, 2)];
+            let cases = [(Command::Ver, 1usize), (Command::Boot, 1), (Command::Mem, 4), (Command::Ps, 2)];
             for (cmd, n) in cases {
                 let out = render_to(&cmd, &snap);
                 let lines: std::vec::Vec<&str> = out.split_terminator('\n').collect();

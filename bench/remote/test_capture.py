@@ -419,6 +419,13 @@ class SendTests(unittest.TestCase):
         got = [l[len("--- got "):] for l in out.split("\n") if l.startswith("--- got ")]
         self.assertEqual(got, ["mem pools=1 procs=1", "pool name=dma total=10 used=4 peak=5", "ok"])
 
+    def test_the_mem_reply_keeps_its_ecc_record_917(self):
+        port, out = self.run_sends(["mem"], {"mem": b"mem pools=1 procs=0\necc errors=3 addr=0x00a80b4c bit=9\n"
+                                                    b"pool name=psram total=10 used=4 peak=5\nok\n"})
+        got = [l[len("--- got "):] for l in out.split("\n") if l.startswith("--- got ")]
+        self.assertEqual(got, ["mem pools=1 procs=0", "ecc errors=3 addr=0x00a80b4c bit=9",
+                               "pool name=psram total=10 used=4 peak=5", "ok"])
+
     def test_a_banner_without_kernel_ready_sends_after_the_grace(self):
         port, out = self.run_sends(["ver"], {"ver": b"ver kernel=a stage=b build=c\nok\n"},
                                    boot=(b"lichen-v3 abc platform p\n",))

@@ -219,6 +219,7 @@ pub fn reply_schema(word: &str) -> &'static [(&'static str, &'static [&'static s
         "help" => &[("help", &["cmds"])],
         "mem" => &[
             ("mem", &["pools", "procs"]),
+            ("ecc", &["errors", "addr", "bit"]),
             ("pool", &["name", "total", "used", "peak"]),
             ("memproc", &["pid", "name", "used"]),
         ],
@@ -546,6 +547,7 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
             "heartbeat beat=7",
             "mem pools=1 procs=1",
             "sched: idle 98%",
+            "ecc errors=3 addr=0x00a80b4c bit=9", // #917: the PSRAM ECC record
             "pool name=dma_a total=61440 used=4096 peak=8192",
             "proc pid=3 name=noise state=run cycles=1", // a ps record: not mem's
             "memproc pid=1 name=init used=512",
@@ -553,7 +555,7 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         ];
         let r = pick_reply("mem", &lines).unwrap();
         let tags: Vec<&str> = r.records.iter().map(|x| x.tag.as_str()).collect();
-        assert_eq!(tags, ["mem", "pool", "memproc"]);
+        assert_eq!(tags, ["mem", "ecc", "pool", "memproc"]);
         assert_eq!(pick_reply("ver", &["noise x=1", "ok"]), None, "an ok without its head record is not ver's");
         assert_eq!(pick_reply("ver", &["ok", "ver kernel=a stage=b build=c", "ok"]).unwrap().records.len(), 1);
         // #659 phase 2e: ipc's idle line per core

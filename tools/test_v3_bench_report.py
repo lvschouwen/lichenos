@@ -53,6 +53,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((r[0][2], [t for t, _ in r[0][1]]), ("ok", ["ipc", "idle", "idle"]))
         self.assertEqual(r[0][1][2][1]["bell"], "64")
 
+    def test_mem_carries_its_ecc_record_917(self):
+        text = "mem pools=1 procs=0\necc errors=3 addr=0x00a80b4c bit=9\npool name=psram total=10 used=4 peak=5\nok\n"
+        r = rep.parse_console(text, ["mem"])
+        self.assertEqual(r[0][2], "ok")
+        self.assertEqual([t for t, _ in r[0][1]], ["mem", "ecc", "pool"])
+        self.assertEqual(r[0][1][1][1], {"errors": "3", "addr": "0x00a80b4c", "bit": "9"})
+
     def test_ok_alone_is_not_a_reply_and_lists_repeat(self):
         text = "ok\nps count=2\nproc pid=1 name=a state=run cycles=5\nproc pid=2 name=b state=ready cycles=0\nok\n"
         r = rep.parse_console(text, ["ps"])

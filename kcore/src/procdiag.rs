@@ -291,18 +291,9 @@ const IDLE_ROW: usize = line(
 const IPC_ROOM: usize = IPC_HEAD + 2 * IDLE_ROW + TERM;
 const PS_ROW: usize =
     line("proc pid=".len() + U8 + " name=".len() + NAME + " state=".len() + "blocked".len() + " cycles=".len() + U64);
-const MEM_HEAD: usize = line(
-    "mem pools=".len()
-        + U8
-        + " procs=".len()
-        + U8
-        + " ecc_errors=".len()
-        + U32
-        + " ecc_addr=0x".len()
-        + 8
-        + " ecc_bit=".len()
-        + U32,
-);
+const MEM_HEAD: usize = line("mem pools=".len() + U8 + " procs=".len() + U8);
+/// The ECC record of `mem` (#917), once per reply.
+const MEM_ECC: usize = line("ecc errors=".len() + U32 + " addr=0x".len() + 8 + " bit=".len() + U32);
 const MEM_POOL: usize =
     line("pool name=".len() + NAME + " total=".len() + U32 + " used=".len() + U32 + " peak=".len() + U32);
 const MEM_PROC: usize = line("memproc pid=".len() + U8 + " name=".len() + NAME + " used=".len() + U32);
@@ -328,7 +319,7 @@ const FAULT_ROW: usize = line(
 pub const fn reply_room(cmd: &Command, procs: usize, pools: usize, faults: usize) -> usize {
     match cmd {
         Command::Ps => PS_HEAD + procs * PS_ROW + TERM,
-        Command::Mem => MEM_HEAD + pools * MEM_POOL + procs * MEM_PROC + TERM,
+        Command::Mem => MEM_HEAD + MEM_ECC + pools * MEM_POOL + procs * MEM_PROC + TERM,
         Command::Faults => FAULT_HEAD + faults * FAULT_ROW + TERM,
         Command::Ipc => IPC_ROOM,
         _ => SIMPLE_ROOM,
