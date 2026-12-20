@@ -76,6 +76,11 @@ fn run(h: &mut Home<Fake>, buf: &mut [u16], keys: &[Key]) {
     for k in keys {
         let out = h.frame(&mut s, Some(*k));
         assert!(!out.overflow);
+        // what the app loop does after a frame: a card app's start was announced, now it is carried out
+        if h.launch_waits() {
+            h.frame(&mut s, None);
+            h.finish_launch();
+        }
     }
 }
 
@@ -726,4 +731,40 @@ fn nine_downs_reach_the_fourth_page() {
     let mut b = buf();
     run(&mut h, &mut b, &[Key::Down; 9]);
     assert_eq!((h.page(), h.focused()), (3, Some(3 * PER_PAGE)));
+}
+
+#[test]
+fn a_card_app_is_announced_before_its_slow_start_and_a_core_app_is_not() {
+    let mut h = Home::new(Fake::new(3));
+    let mut b = buf();
+    let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
+    h.frame(&mut s, None);
+    // "app0" is a card app here: Enter only announces it, nothing started yet, nothing hidden
+    h.frame(&mut s, Some(Key::Enter));
+    assert!(h.launch_waits() && h.platform().launched.is_empty() && h.visible());
+    assert!(h.notice().starts_with("Starting app0"), "{}", h.notice());
+    // the announcement frame is drawn, then the start runs and takes the screen
+    assert!(h.frame(&mut s, None).damage.is_some());
+    h.finish_launch();
+    assert_eq!(
+        (h.platform().launched.clone(), h.visible(), h.launch_waits()),
+        (vec!["app0".to_string()], false, false)
+    );
+    assert_eq!(h.notice(), "");
+    // finishing with nothing announced does nothing
+    h.finish_launch();
+    assert_eq!(h.platform().launched.len(), 1);
+}
+
+#[test]
+fn raising_a_running_card_app_is_not_announced() {
+    let mut h = bg_home(3);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]); // app0 starts
+    h.on_focus(true); // hold-Esc: parked
+    assert_eq!(h.parked(), Some(("app0", 0)));
+    let mut s = Surface::new(&mut b, N, N, N as usize).unwrap();
+    h.frame(&mut s, Some(Key::Enter));
+    assert!(!h.launch_waits(), "it is running: raised at once, no slow start");
+    assert_eq!(h.child(), Some("app0"));
 }

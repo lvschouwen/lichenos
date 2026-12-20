@@ -117,6 +117,10 @@ fn keys_move_the_selection_and_enter_opens_through_the_surface_path() {
     for k in [None, Some(Key::Right), Some(Key::Down), Some(Key::Enter)] {
         render_into(&mut h, &mut surf, N as u16, N as u16, k);
     }
+    // a card app: the press is announced first, and the start follows once that frame was presented
+    assert!(h.launch_waits() && h.platform().1.is_empty());
+    assert!(render_into(&mut h, &mut surf, N as u16, N as u16, None).is_some(), "the announcement is drawn");
+    h.finish_launch();
     assert_eq!(h.platform().1, ["d"]);
     assert!(!h.visible(), "the child has the screen");
     assert_eq!(

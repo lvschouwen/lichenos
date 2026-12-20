@@ -74,6 +74,11 @@ fn main(_: Args) -> Result<()> {
         home.poll_parked();
         for key in keys.iter() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
+            // a card app takes seconds to start: show "Starting" first, then start it
+            if home.launch_waits() {
+                draw(&mut home, &mut gfx, &mut surface, None)?;
+                home.finish_launch();
+            }
         }
         // A launch hands the keyboard to the child; an ended child hands it back.
         home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx });

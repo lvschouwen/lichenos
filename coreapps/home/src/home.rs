@@ -155,6 +155,10 @@ pub struct Home<P: Platform> {
     parked_count: u16,
     /// Timer ticks since the app list was last read (`tick`).
     since_list: u32,
+    /// A card app was chosen: its start reads and checks the package from the card, which takes seconds, during which Home
+    /// reads no key and draws nothing. The frame that chose it only says "Starting" (`starting`); the loop presents that frame
+    /// and then calls `finish_launch`, so the person sees that the press worked.
+    starting: Option<usize>,
 }
 
 /// Ticks between full re-reads of the app list while nothing else asks for one: reading 24 installed apps takes about a
@@ -178,6 +182,7 @@ impl<P: Platform> Home<P> {
             parked: None,
             parked_count: 0,
             since_list: 0,
+            starting: None,
         };
         h.refresh();
         h
@@ -413,12 +418,38 @@ impl<P: Platform> Home<P> {
             parts(ui, line(3), hint_line.as_str(), 8);
         });
         if let Some(slot) = out.activated {
-            self.launch(self.page * PER_PAGE + slot as usize);
+            self.choose(self.page * PER_PAGE + slot as usize);
         }
         if out.back {
             self.stop_child();
         }
         out
+    }
+
+    /// An app was chosen. A slow start (a card app that is not running yet) is announced first and done by `finish_launch`
+    /// after the announcement was presented; everything else (a core app, an app that only needs raising) goes at once.
+    fn choose(&mut self, index: usize) {
+        let Some(name) = self.apps.get(index) else { return };
+        let running = self.child().is_some_and(|n| n == name) || self.parked().is_some_and(|(n, _)| n == name);
+        if running || crate::platform::CORE_APPS.contains(&name) {
+            return self.launch(index);
+        }
+        self.notice = Line::new();
+        let _ = write!(self.notice, "Starting {name}: a card app takes a few seconds.");
+        self.starting = Some(index);
+        self.ui.invalidate();
+    }
+
+    /// The start `choose` announced is waiting: present the announcement, then call `finish_launch`.
+    pub fn launch_waits(&self) -> bool {
+        self.starting.is_some()
+    }
+
+    /// Does the announced start (blocks until the app is up or refused).
+    pub fn finish_launch(&mut self) {
+        if let Some(index) = self.starting.take() {
+            self.launch(index);
+        }
     }
 
     /// The launch request. A failure is shown, never fatal. A success hands the screen and the keys to the child:
