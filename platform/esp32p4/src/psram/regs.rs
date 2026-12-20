@@ -277,7 +277,7 @@ mod tests {
     }
 
     fn field(ops: &[Op], addr: usize, mask: u32) -> u32 {
-        ops.iter().filter(|o| o.0 == addr && o.1 & mask == mask).map(|o| o.2 & mask).last().unwrap()
+        ops.iter().filter(|o| o.0 == addr && o.1 & mask == mask).map(|o| o.2 & mask).next_back().unwrap()
     }
 
     #[test]
