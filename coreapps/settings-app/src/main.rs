@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use lichen_home::keys::Presses;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
@@ -14,17 +15,17 @@ use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
-use lichen_settings::port::SystemPort;
-use lichen_settings::wifiscreen::{press_of, Press, WifiScreen};
+use lichen_settings::port::SystemTime;
+use lichen_settings::timepage::TimeScreen;
 use lichen_settings::{Settings, SettingsScreen, SystemStore};
+use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
     name: "Settings",
     version: "0.1.0",
-    // SETTINGS_WRITE: setting writes, and the Wi-Fi page's scan, join and saved networks
-    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE,
-    // NET: the addresses on the Wi-Fi page (ADDRS needs no capability)
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET]),
+    // SETTINGS_WRITE: setting writes (the zone too); TIME_SET: the date and time page sets the clock
+    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE | lichen_sdk::abi::manifest::cap::TIME_SET,
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,
@@ -43,7 +44,7 @@ const RETRY_US: u64 = 2_000_000;
 #[allow(clippy::large_enum_variant)]
 enum Page {
     List,
-    Wifi(WifiScreen<SystemPort<Sys>>),
+    Time(TimeScreen<SystemTime<Sys>>),
 }
 
 fn main(_: Args) -> Result<()> {
@@ -55,28 +56,21 @@ fn main(_: Args) -> Result<()> {
     let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565Panel)?;
     input.focus()?;
     let (timer, settle) = hub.timer()?;
-    // the Wi-Fi page reads the radio's state while it is open
-    let (wifi_timer, wifi_bit) = hub.timer()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut screen = SettingsScreen::new(Settings::new(SystemStore::connect(Sys)));
     let mut page = Page::List;
-    let mut presses = Wake::new();
     loop {
-        if show(&mut page, &mut screen, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
+        if show(&mut page, &mut screen, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
-        if matches!(page, Page::Wifi(_)) {
-            wifi_timer.set(clock.now()?.as_micros() + WIFI_POLL_US, 0)?;
-        }
-        // Settings changes nothing on its own: wait for a key, the focus or a stepped value to settle; the Wi-Fi page
-        // also wakes on its timer.
+        // Settings changes nothing on its own: wait for a key, the focus or a stepped value to settle.
         let bits = hub.wait_forever()?;
-        presses.clear();
+        let mut keys = Presses::new();
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => presses.push((k.code, k.text)),
+                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
                 Event::FocusGained => match &mut page {
-                    Page::Wifi(w) => w.refocus(),
+                    Page::Time(t) => t.refocus(),
                     Page::List => screen.refocus(),
                 },
                 Event::FocusLost => {
@@ -85,94 +79,49 @@ fn main(_: Args) -> Result<()> {
                 Event::Key(_) => {}
             })?;
         }
-        if let (Page::Wifi(w), true) = (&mut page, fired(bits, wifi_bit)) {
-            w.poll(now_ms(&clock)?);
-        }
         if fired(bits, settle) && !screen.settle() && screen.pending() {
             timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
         }
-        // One loop over the whole burst, whichever page each key lands on (a key that opens or leaves the Wi-Fi page
-        // must not cost the rest of the burst).
-        for (code, text) in presses.iter() {
-            let Some(p) = press_of(code, text) else { continue };
-            if show(&mut page, &mut screen, &mut gfx, &mut surface, Some(p), now_ms(&clock)?)? {
+        for key in keys.iter() {
+            if show(&mut page, &mut screen, &mut gfx, &mut surface, key)? {
                 return Ok(());
             }
         }
         // each key starts the rest over
-        if !presses.is_empty() && screen.pending() {
+        if !keys.is_empty() && screen.pending() {
             timer.set(clock.now()?.as_micros() + SETTLE_US, 0)?;
         }
     }
 }
 
-/// How often the Wi-Fi page reads the radio's state while it is open.
-const WIFI_POLL_US: u64 = 500_000;
-
-fn now_ms(clock: &lichen_sdk::time::Clock<Sys>) -> Result<u32> {
-    Ok((clock.now()?.as_micros() >> 10) as u32)
-}
-
-/// The key presses of one wake, with the character each types (a wake holds at most 64: the input queue is 16).
-struct Wake {
-    keys: [(u16, u32); 64],
-    n: usize,
-}
-
-impl Wake {
-    fn new() -> Self {
-        Wake { keys: [(0, 0); 64], n: 0 }
-    }
-    fn clear(&mut self) {
-        self.n = 0;
-    }
-    fn push(&mut self, k: (u16, u32)) {
-        if let Some(slot) = self.keys.get_mut(self.n) {
-            *slot = k;
-            self.n += 1;
-        }
-    }
-    fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    fn iter(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
-        self.keys[..self.n].iter().copied()
-    }
-}
-
-/// One frame of the current page with `press`; true when the app should end (Back on the settings list). A press moves
-/// between the pages: Enter on the Wi-Fi row opens it, Back on it returns to the list.
+/// One frame of the current page with `key`; true when the app should end (Back on the settings list). Enter on the
+/// date and time row opens its page, Back on it returns to the list.
 fn show(
     page: &mut Page,
     screen: &mut SettingsScreen<SystemStore<Sys>>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
-    press: Option<Press>,
-    now: u32,
+    key: Option<Key>,
 ) -> Result<bool> {
     let mut left = false;
     let ended = present(gfx, surface, &mut |s| match page {
         Page::List => {
-            let key = match press {
-                Some(Press::Key(k)) => Some(k),
-                _ => None,
-            };
             let out = screen.frame(s, key);
             (out.damage, out.back)
         }
-        Page::Wifi(w) => {
-            let f = w.frame(s, press, now);
-            left = f.exit;
-            (f.damage, false)
+        Page::Time(t) => {
+            let (damage, back) = t.frame(s, key);
+            left = back;
+            (damage, false)
         }
     })?;
     if left {
         *page = Page::List;
         screen.refocus();
-    } else if matches!(page, Page::List) && screen.take_page() == Some("radio.wifi") {
+    } else if matches!(page, Page::List) && screen.take_page().is_some() {
         screen.settle();
-        *page = Page::Wifi(WifiScreen::new(SystemPort::connect(Sys), now));
-        return show(page, screen, gfx, surface, None, now);
+        *page = Page::Time(TimeScreen::new(SystemTime::connect(Sys)));
+        return show(page, screen, gfx, surface, None);
     }
     Ok(ended)
 }

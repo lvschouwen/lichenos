@@ -17,7 +17,7 @@ pub enum Kind {
     /// One of these words, stored as text (`ui.theme`: dark or light); the value is the index. Up, Down and Enter
     /// all cycle: there is no ordering to clamp at.
     Choice(&'static [&'static str]),
-    /// Opens a page of its own (Wi-Fi, #863): Enter opens it, the arrows do nothing.
+    /// Opens a page of its own (date and time, #863): Enter opens it, the arrows do nothing.
     Page,
 }
 
@@ -41,9 +41,9 @@ pub const DEFS: [Def; 8] = [
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
     Def { key: "radio.airplane", label: "Airplane mode", kind: Kind::ReadOnlyFlag, default: 0 },
-    Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Page, default: 0 },
     Def { key: "radio.lora", label: "LoRa", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
+    Def { key: "time.zone", label: "Date and time", kind: Kind::Page, default: 0 },
     Def { key: "ui.theme", label: "Theme", kind: Kind::Choice(&THEMES), default: 0 },
 ];
 

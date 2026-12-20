@@ -7,5 +7,6 @@
   {"elf": "sys-lichen-settings-app.elf", "role": "coreapp", "window": "app", "place": 1, "restart": "never"},
   {"elf": "sys-lichen-status-app.elf", "role": "coreapp", "window": "app", "place": 2, "restart": "never"},
   {"elf": "sys-lichen-updater-app.elf", "role": "coreapp", "window": "app", "place": 3, "restart": "never"},
-  {"elf": "sys-lichen-apps-app.elf", "role": "coreapp", "window": "app", "place": 3, "restart": "never"}
+  {"elf": "sys-lichen-apps-app.elf", "role": "coreapp", "window": "app", "place": 3, "restart": "never"},
+  {"elf": "sys-lichen-wifi-app.elf", "role": "coreapp", "window": "app", "place": 3, "restart": "never"}
 ]}

@@ -140,7 +140,7 @@ fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
     p.list_apps(&mut l);
     let names: Vec<_> = (0..l.len()).map(|i| l.get(i).unwrap()).collect();
     // torn ("half"), removed ("gone") and kernel-refused names ("Status", "Hand Made") are not offered; a signed app and a hand-placed one are
-    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], CORE_APPS[3], "doom", "notes", "fine"]);
+    assert_eq!(names, [CORE_APPS[0], CORE_APPS[1], CORE_APPS[2], CORE_APPS[3], CORE_APPS[4], "doom", "notes", "fine"]);
 }
 
 #[test]
