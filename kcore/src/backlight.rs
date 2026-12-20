@@ -6,8 +6,10 @@
 pub const BRIGHTNESS: &str = "display.brightness";
 pub const TIMEOUT: &str = "display.timeout";
 pub const KEYBOARD: &str = "input.kbd_backlight";
+/// The pocket lock (#863, `pocketlock`): `1` locks the badge when a key wakes a screen the timeout put out. Default off.
+pub const POCKET_LOCK: &str = "input.pocket_lock";
 /// Every key this module reads.
-pub const KEYS: [&str; 3] = [BRIGHTNESS, TIMEOUT, KEYBOARD];
+pub const KEYS: [&str; 4] = [BRIGHTNESS, TIMEOUT, KEYBOARD, POCKET_LOCK];
 
 /// The C6 holds a nonzero level to 10..=80 % (`c6/sdio/src/backlight.rs`): below it the boost driver flickers.
 pub const SCREEN_MIN: u8 = 10;
@@ -43,6 +45,7 @@ pub struct Backlight {
     brightness: u8,
     timeout_s: u16,
     keyboard: bool,
+    pocket_lock: bool,
     /// The last activity, in ms (wrapping).
     active_ms: u32,
     /// The timeout has passed since the last activity. Latched, so the ms counter wrapping cannot light the screen.
@@ -55,6 +58,7 @@ impl Backlight {
             brightness: DEFAULT_BRIGHTNESS,
             timeout_s: DEFAULT_TIMEOUT_S,
             keyboard: false,
+            pocket_lock: false,
             active_ms: 0,
             idle: false,
         }
@@ -68,9 +72,15 @@ impl Backlight {
             BRIGHTNESS => self.brightness = number(value, 100).map_or(DEFAULT_BRIGHTNESS, |n| n as u8),
             TIMEOUT => self.timeout_s = number(value, u16::MAX).unwrap_or(DEFAULT_TIMEOUT_S),
             KEYBOARD => self.keyboard = number(value, 1) == Some(1),
+            POCKET_LOCK => self.pocket_lock = number(value, 1) == Some(1),
             _ => return false,
         }
         true
+    }
+
+    /// Whether the pocket lock is switched on.
+    pub const fn pocket_lock(&self) -> bool {
+        self.pocket_lock
     }
 
     /// A key press, or a setting changed. True when the screen was off for the timeout, so the glue can keep the
@@ -260,6 +270,18 @@ mod tests {
         d.lost();
         assert!(!d.dark());
         assert_eq!(d.due(Levels::OFF), Some(Levels::OFF));
+    }
+
+    #[test]
+    fn the_pocket_lock_is_off_until_stored_as_1() {
+        let mut b = Backlight::new();
+        assert!(!b.pocket_lock(), "off by default");
+        assert!(b.set(POCKET_LOCK, b"1") && b.pocket_lock());
+        for off in [&b"0"[..], b"2", b"on", b""] {
+            b.set(POCKET_LOCK, b"1");
+            b.set(POCKET_LOCK, off);
+            assert!(!b.pocket_lock(), "{off:?}");
+        }
     }
 
     #[test]

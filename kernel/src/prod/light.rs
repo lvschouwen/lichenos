@@ -51,10 +51,15 @@ pub(super) fn changed(key: &str, value: &[u8]) {
 pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
     with(|l| {
         let woke = l.model.activity(now_ms);
+        let enabled = l.model.pocket_lock();
+        if !enabled && l.lock.locked() {
+            // switched off while locked: nobody is held in a lock they turned off
+            l.lock.release();
+        }
         let blind = woke && screen_dark();
         // Only a hand wakes into the lock: the bench's injected keys (#844) neither lock nor are held back by it.
         let lock_passes = !key.origin.is_hand() || {
-            if woke && !l.lock.locked() {
+            if enabled && woke && !l.lock.locked() {
                 l.lock.engage();
                 kprintln!("kernel: pocket lock on: hold Esc and Backspace to unlock");
                 // Home draws the cover: the same system raise as hold-Esc
@@ -81,7 +86,12 @@ fn screen_dark() -> bool {
 }
 
 pub(super) fn poll() {
-    if with(|l| l.lock.tick(now_ms())) {
+    if with(|l| {
+        if !l.model.pocket_lock() {
+            l.lock.release();
+        }
+        l.lock.tick(now_ms())
+    }) {
         kprintln!("kernel: pocket lock off");
     }
     if !with(|l| l.loaded) {

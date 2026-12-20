@@ -451,7 +451,7 @@ impl<O: Os> System<O> {
 }
 
 /// The settings keys any app may read (`system::PUBLIC_KEYS`); every other key is secret.
-pub const PUBLIC_KEYS: [&str; 10] = system::PUBLIC_KEYS;
+pub const PUBLIC_KEYS: [&str; 11] = system::PUBLIC_KEYS;
 
 #[cfg(test)]
 mod tests {

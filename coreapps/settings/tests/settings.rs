@@ -295,3 +295,19 @@ fn the_theme_row_is_dark_until_light_is_chosen_and_is_stored_as_text() {
     s.reload();
     assert_eq!(s.value(THEME), 0);
 }
+
+#[test]
+fn the_pocket_lock_row_is_a_toggle_that_is_off_and_stored_as_a_number() {
+    let i = DEFS.iter().position(|d| d.key == "input.pocket_lock").unwrap();
+    assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 0));
+    assert!(lichen_abi_public("input.pocket_lock"), "any app may read it, so it must be in PUBLIC_KEYS");
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.value(i), 0, "off until chosen");
+    assert_eq!(s.change(i, Dir::Up, true), Ok(1));
+    assert_eq!(get(s.store(), "input.pocket_lock").as_deref(), Some("1"));
+    assert_eq!(lichen_settings::screen::value_text(i, 1).as_str(), "On");
+}
+
+fn lichen_abi_public(key: &str) -> bool {
+    lichen_sdk::abi::svc::system::PUBLIC_KEYS.contains(&key)
+}

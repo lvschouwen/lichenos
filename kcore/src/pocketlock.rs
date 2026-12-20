@@ -39,6 +39,12 @@ impl PocketLock {
         self.locked
     }
 
+    /// Opens the lock without the combo (the setting was switched off while it was on).
+    pub fn release(&mut self) {
+        self.locked = false;
+        self.both_since = None;
+    }
+
     /// Locks now. Keys already down count as down (a held Esc then needs a new press only if it is let go first).
     pub fn engage(&mut self) {
         self.locked = true;
@@ -106,6 +112,13 @@ mod tests {
         let mut l = PocketLock::new();
         l.engage();
         l
+    }
+
+    #[test]
+    fn release_opens_the_lock_without_the_combo() {
+        let mut l = locked();
+        l.release();
+        assert!(!l.locked() && l.key(0x20, true, 0));
     }
 
     #[test]
