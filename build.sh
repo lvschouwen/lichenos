@@ -177,7 +177,7 @@ papp_overlay() { # name place k output: a check-row image over places only test 
 # The system places (#782, #789, ADR-001 Q2 amended): eight places of a text and a data size class each, over CACHED_BASE;
 # tools/sysbundle.py holds the numbers (pinned to kcore palloc.rs SYS_TABLE by tools/test_sysbundle.py) and `place N`
 # prints text, data, text length and data length. The linker script is generated per place: the window asserts are the
-# place's own regions, the header's place-len word is its text length. The output is the ELF, debug info stripped;
+# place's own regions, the header's place-len word is its text length. The output is the ELF, symbols and debug info stripped (the staged file is capped at 384 KiB, the symbol table alone was 550 KB);
 # .lichen.manifest (non-alloc) stays in it. Every region is GUARD clear of every other, and each process's PMP view holds
 # its own place only.
 # The loader's stack reserve at the top of a data region (kcore image.rs STACK_RESERVE), taken from the source.
@@ -239,7 +239,7 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
       ${SLINK_SMALL:+--config "profile.release.package.$1.opt-level=\"z\""} --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   fi
-  "$OBJCOPY" --strip-debug "target/app-sys-$n-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$n.elf"
+  "$OBJCOPY" --strip-all --keep-section=.lichen.manifest "target/app-sys-$n-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$n.elf"
   echo "system image $n (${PLACECMD:-place} $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$n.elf") bytes"
 }
 if [ "$PLAT" = qemu-virt ]; then
