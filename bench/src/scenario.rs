@@ -146,6 +146,8 @@ pub fn send_allowed(w: &str) -> bool {
         ["psram", "flips", k, f, w] => [k, f, w].iter().all(|x| hex_word(x)),
         // #764: the clock words of the sys-dev image
         ["time", "get"] => true,
+        // #764 spike: the LP SRAM / LP timer evidence words
+        ["time", "lp"] | ["time", "lp", "arm"] => true,
         ["time", "get", c] => caps_ok(c),
         ["time", "set", s, "manual" | "net" | "netauth"] => num(s, 10),
         ["time", "set", s, "manual" | "net" | "netauth", c] => num(s, 10) && caps_ok(c),
@@ -421,6 +423,8 @@ mod tests {
             "keys left left enter",
             "keys a b c d e f g h",
             "time get",
+            "time lp",
+            "time lp arm",
             "time set 1797000000 manual",
             "time set 1797000000 netauth caps=200",
             "setting get display.brightness",

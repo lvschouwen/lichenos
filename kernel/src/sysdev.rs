@@ -229,6 +229,7 @@ fn power(line: &str) {
 #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn time(line: &str) {
     let (req, caps) = match setcmd::parse_time(line) {
+        Ok(TimeCmd::Lp { arm }) => return time_lp(arm),
         Ok(TimeCmd::Get) => (Request::TimeGet, 0),
         Ok(TimeCmd::Set { utc_s, source, uncertainty_us, caps }) => {
             (Request::TimeSet { utc_us: utc_s.saturating_mul(1_000_000), source, uncertainty_us }, caps)
@@ -259,6 +260,21 @@ fn time(line: &str) {
         SvcOut::Fail(e) => kreplyln!("time err errno={e}"),
         SvcOut::Hold => kreplyln!("time err reason=held"),
     }
+}
+
+/// `time lp [arm]` (#764 spike): whether the LP SRAM words and the LP timer counter carried across the last reset. The bench
+/// arms, resets (`power reboot`, or a watchdog reset) and reads again: `kept=1` and `now_ticks` beyond `armed_ticks`.
+#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+fn time_lp(arm: bool) {
+    let r = if arm { hw::lpret::arm() } else { hw::lpret::read() };
+    kreplyln!(
+        "time lp ok kept={} arms={} armed_ticks={} now_ticks={} mono_us={}",
+        u32::from(r.kept),
+        r.arms,
+        r.armed_ticks,
+        r.now_ticks,
+        crate::timebase::now_us()
+    );
 }
 
 /// One key line (#844): its edges into the injected queue, in order, all or none; the reply says how many.

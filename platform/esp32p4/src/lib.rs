@@ -37,6 +37,8 @@ pub mod sdio;
 pub mod sdmmc;
 // #631: PMU deep sleep, the end of a power-off.
 pub mod sleep;
+// #764 spike: LP SRAM and LP timer evidence for a clock that survives a reset.
+pub mod lpret;
 // #628: SYSTIMER comparator 2, the timer peripheral routed through the interrupt matrix.
 pub mod systimer_alarm;
 pub mod tsens;

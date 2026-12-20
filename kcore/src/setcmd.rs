@@ -35,7 +35,17 @@ pub fn parse_power(line: &str) -> Result<PowerOp, &'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeCmd {
     Get,
-    Set { utc_s: u64, source: TimeSource, uncertainty_us: u64, caps: u32 },
+    /// `time lp` / `time lp arm` (#764 spike): the LP SRAM and LP timer evidence for a clock that survives a reset; `arm`
+    /// writes the store.
+    Lp {
+        arm: bool,
+    },
+    Set {
+        utc_s: u64,
+        source: TimeSource,
+        uncertainty_us: u64,
+        caps: u32,
+    },
 }
 
 /// Whether `line` is a wall clock dev command (well formed or not).
@@ -54,6 +64,13 @@ pub fn parse_time(line: &str) -> Result<TimeCmd, &'static str> {
     }
     let cmd = match t.next().ok_or("missing_arg")? {
         "get" => TimeCmd::Get,
+        "lp" => TimeCmd::Lp {
+            arm: match t.next() {
+                None => false,
+                Some("arm") => true,
+                Some(_) => return Err("bad_arg"),
+            },
+        },
         "set" => {
             let utc_s = t.next().ok_or("missing_arg")?.parse().map_err(|_| "bad_time")?;
             let (source, uncertainty_us) = match t.next().ok_or("missing_arg")? {
@@ -120,6 +137,14 @@ pub fn parse(line: &str) -> Result<SetCmd<'_>, &'static str> {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn the_lp_evidence_words() {
+        assert_eq!(parse_time("time lp"), Ok(TimeCmd::Lp { arm: false }));
+        assert_eq!(parse_time("time lp arm"), Ok(TimeCmd::Lp { arm: true }));
+        assert_eq!(parse_time("time lp disarm"), Err("bad_arg"));
+        assert_eq!(parse_time("time lp arm x"), Err("bad_arg"));
+    }
 
     #[test]
     fn power_lines_parse_and_nothing_else_does() {
