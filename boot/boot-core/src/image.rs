@@ -163,7 +163,7 @@ pub fn verify_into<F: FlashRead>(
     };
     let mut pos = HEADER_LEN; // offset from base, always <= max_len
     let mut xor = CHECKSUM_INIT;
-    for i in 0..n as usize {
+    for (i, seg) in v.segments.iter_mut().enumerate().take(n as usize) {
         if max_len - pos < 8 {
             return Err(ImageError::TooLong);
         }
@@ -180,7 +180,7 @@ pub fn verify_into<F: FlashRead>(
             return Err(ImageError::TooLong);
         }
         loader.segment(i, load_addr, len).map_err(|class| ImageError::NotLoadable { index: i, class })?;
-        v.segments[i] = Segment { load_addr, len, data_off: pos };
+        *seg = Segment { load_addr, len, data_off: pos };
         let mut left = len;
         let mut off = base + pos;
         let mut buf = [0u8; CHUNK];
