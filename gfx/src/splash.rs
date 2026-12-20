@@ -86,6 +86,35 @@ pub enum Draw {
     Label,
 }
 
+/// How one step of the splash's cold entry ended, for the console (`console_line`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Drawn; the splash goes on.
+    Keep,
+    /// gfx took the screen.
+    Over,
+    /// A step failed: the diagnostics frame has the name.
+    Failed,
+    /// The screen cannot be drawn on: the old screens take over.
+    GiveUp,
+    /// The cold entry is not in the install (#851): the splash never started.
+    Missing,
+}
+
+/// The splash's running state after `o`, and the console line to print, if any (#851): said once at the start and once
+/// at the end, never per frame, so a prod boot can be checked from serial without looking at the glass.
+pub const fn console_line(was_on: bool, o: Outcome) -> (bool, Option<&'static str>) {
+    match (was_on, o) {
+        (false, Outcome::Keep) => (true, Some("kernel: boot splash on")),
+        (true, Outcome::Keep) => (true, None),
+        (true, Outcome::Over) => (false, Some("kernel: boot splash over: gfx has the screen")),
+        (_, Outcome::Failed) => (false, Some("kernel: boot splash: a step failed, diagnostics frame")),
+        (true, Outcome::GiveUp) => (false, Some("kernel: boot splash gave up: the screen cannot be drawn on")),
+        (false, Outcome::Missing) => (false, Some("kernel: boot splash: its cold entry is not installed")),
+        (_, _) => (false, None),
+    }
+}
+
 /// The splash's model: what the steps are now and what the glass shows. All zero at rest (`.bss`).
 pub struct Splash {
     n: u8,

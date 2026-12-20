@@ -166,3 +166,31 @@ fn the_failure_line_changes_the_diagnostics_frame_in_its_own_place() {
     }
     assert!(changed > 0);
 }
+
+/// The console says what the splash did (#851): a prod boot with the glass unseen can still be told from serial. The
+/// bench found the splash line absent on a prod trial because the kernel printed only a failure; a splash that never
+/// started (its cold entry missing) said nothing at all.
+#[test]
+fn the_console_line_tells_every_way_the_splash_goes() {
+    use lichen_gfx::{console_line, Outcome};
+    // starting: said once, then silent while it keeps drawing
+    assert_eq!(console_line(false, Outcome::Keep), (true, Some("kernel: boot splash on")));
+    assert_eq!(console_line(true, Outcome::Keep), (true, None));
+    // the end: gfx took the screen, a step failed, the screen could not be drawn on
+    assert_eq!(console_line(true, Outcome::Over), (false, Some("kernel: boot splash over: gfx has the screen")));
+    assert_eq!(
+        console_line(true, Outcome::Failed),
+        (false, Some("kernel: boot splash: a step failed, diagnostics frame"))
+    );
+    assert_eq!(
+        console_line(true, Outcome::GiveUp),
+        (false, Some("kernel: boot splash gave up: the screen cannot be drawn on"))
+    );
+    // the entry the install never reached: the splash silently skipped before; now it says so
+    assert_eq!(
+        console_line(false, Outcome::Missing),
+        (false, Some("kernel: boot splash: its cold entry is not installed"))
+    );
+    // an end seen when it was not running (a poll after it ended) says nothing
+    assert_eq!(console_line(false, Outcome::Over), (false, None));
+}

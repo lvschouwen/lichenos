@@ -23,8 +23,8 @@ pub use compose::{Canvas, Caps, Compositor, Damage, Error, Flip, Layout, Rect, B
 pub use frame::{to_phys, Frame, HEIGHT, WIDTH};
 pub use patterns::{render_bars, render_first_light, render_orientation, BAND, FIRST_LIGHT_PROBES};
 pub use splash::{
-    label_rect, render as render_splash, render_bar, render_failed, render_frame, render_label, render_segment,
-    segment_rect, Draw, Prog, Seg, Splash, Verdict, LABEL_MAX, LIMIT_MS, NAME_MAX, STEPS_MAX,
+    console_line, label_rect, render as render_splash, render_bar, render_failed, render_frame, render_label,
+    render_segment, segment_rect, Draw, Outcome, Prog, Seg, Splash, Verdict, LABEL_MAX, LIMIT_MS, NAME_MAX, STEPS_MAX,
 };
 pub use status::{
     field_rect, fields, render_field, render_screen, Boot, Crash, Field, Refresh, Status, FIELDS, FIELD_MAX, PERIOD_MS,

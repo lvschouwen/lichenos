@@ -12,7 +12,7 @@ mod on {
     use crate::global::Global;
     use crate::prod::{display, status, svc, BUILD_ID};
     use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    use lichen_gfx::{Draw, Splash, Verdict};
+    use lichen_gfx::{console_line, Draw, Outcome, Splash, Verdict};
 
     static SPLASH: Global<Splash> = Global::new(Splash::new());
     /// 0 not started (or given up), 1 running; the cold side is the only writer of `SPLASH`.
@@ -66,13 +66,18 @@ mod on {
     }
 
     fn step(op: u32) {
-        match cold(op) {
-            Ok(KEEP) => STATE.store(1, Relaxed),
-            Ok(FAILED) => {
-                STATE.store(0, Relaxed);
-                crate::kprintln!("kernel: boot splash: a step failed, diagnostics frame");
-            }
-            _ => STATE.store(0, Relaxed),
+        let outcome = match cold(op) {
+            Ok(KEEP) => Outcome::Keep,
+            Ok(OVER) => Outcome::Over,
+            Ok(FAILED) => Outcome::Failed,
+            Ok(_) => Outcome::GiveUp,
+            // the install has no entry 8: the splash cannot run, and says so (#851)
+            Err(_) => Outcome::Missing,
+        };
+        let (on, line) = console_line(STATE.load(Relaxed) == 1, outcome);
+        STATE.store(u8::from(on), Relaxed);
+        if let Some(line) = line {
+            crate::kprintln!("{line}");
         }
     }
 
