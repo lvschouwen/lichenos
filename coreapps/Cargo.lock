@@ -76,6 +76,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-files"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-files-app"
+version = "0.1.0"
+dependencies = [
+ "lichen-files",
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
 name = "lichen-gfx"
 version = "0.1.0"
 dependencies = [

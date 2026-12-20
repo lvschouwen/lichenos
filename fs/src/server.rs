@@ -147,6 +147,10 @@ pub trait Policy {
     fn allows(&self, _p: &Peer, _change: Change<'_>) -> bool {
         true
     }
+    /// Whether `p` may walk or destroy the whole card (CHECK, PROVISION): the holder of the whole card by default.
+    fn maintains(&self, p: &Peer) -> bool {
+        p.system && self.scope(p) == Some(("/", Rights::READ_WRITE))
+    }
 }
 
 /// The whole card, read and write, for a kernel-attested system peer; nothing for anyone else, until #634 inc2 gives an
@@ -165,6 +169,8 @@ impl Policy for SystemOnly {
 ///   (`removal_allows`): the record (tombstone) and its temporary file, and the image or package. It cannot create an
 ///   image or package, nor remove a record or a directory.
 /// - The launcher (`SHELL` or `SPAWN`: Home): reads `/apps`.
+/// - A `FILES` holder (the Files core app): reads the whole card and changes only what is outside the system's own
+///   trees (`user_allows`): never `/sys`, `/apps` or `/data`.
 /// - Every other system process: no path at all (Status only asks about the card).
 ///
 /// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs, format and check are
@@ -176,6 +182,7 @@ impl Policy for CoreRoles {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)> {
         let rights = match p.caps {
             _ if !p.system => return None,
+            c if c & cap::FILES != 0 => return Some(("/", Rights::READ_WRITE)),
             c if c & cap::UPDATE != 0 => Rights::READ_WRITE,
             c if c & (cap::SPAWN | cap::SHELL) != 0 => Rights::READ,
             _ => return None,
@@ -183,8 +190,31 @@ impl Policy for CoreRoles {
         Some(("/apps", rights))
     }
 
+    /// Nobody maintains the card through the core roles, the Files app's whole-card view included: its changes are
+    /// narrowed by name, a format or a check is the kernel's job.
+    fn maintains(&self, _p: &Peer) -> bool {
+        false
+    }
+
     fn allows(&self, p: &Peer, change: Change<'_>) -> bool {
+        if p.caps & cap::FILES != 0 {
+            return user_allows(change);
+        }
         p.caps & cap::UPDATE == 0 || removal_allows(change)
+    }
+}
+
+/// The system's own trees: what a user's file manager never changes (images, records, settings, app data).
+fn system_tree(path: &str) -> bool {
+    ["/sys", "/apps", "/data"].iter().any(|t| path.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+}
+
+/// The changes the Files app may make: anything outside the system's trees.
+fn user_allows(change: Change<'_>) -> bool {
+    match change {
+        Change::Write(p) | Change::Remove(p) => !system_tree(p),
+        Change::Rename(a, b) => !system_tree(a) && !system_tree(b),
+        Change::MkDir => false,
     }
 }
 

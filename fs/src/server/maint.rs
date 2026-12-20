@@ -89,7 +89,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     /// PROVISION and CHECK on the wire: a kernel-attested system peer, whatever the policy would give it.
     pub(super) fn maintain<'s>(&mut self, c: &Peer, req: Request<'_>) -> Result<Reply<'s>, isize> {
         // only a connection that holds the whole card may walk or destroy it: a role with less is refused (#838)
-        if !c.system || self.policy.scope(c) != Some(("/", Rights::READ_WRITE)) {
+        if !self.policy.maintains(c) {
             return Err(err::EACCES);
         }
         match req {
