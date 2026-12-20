@@ -20,7 +20,7 @@ impl Platform for Fake {
         }
     }
     fn status(&mut self) -> Status {
-        Status { sd: Sd::Ready, battery_pct: Some(50) }
+        Status { sd: Sd::Ready, battery_pct: Some(50), clock: None }
     }
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
         self.1.push(name.into());
@@ -74,7 +74,7 @@ impl Platform for Dead {
         out.push("Status");
     }
     fn status(&mut self) -> Status {
-        Status { sd: Sd::Unavailable, battery_pct: None }
+        Status { sd: Sd::Unavailable, battery_pct: None, clock: None }
     }
     fn launch(&mut self, _: &str) -> Result<u32, LaunchError> {
         Err(LaunchError::Other)

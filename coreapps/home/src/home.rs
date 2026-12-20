@@ -64,6 +64,9 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
     if let Some(p) = status.battery_pct {
         let _ = write!(l, " {SEP} Battery {p}%");
     }
+    if let Some(c) = status.clock {
+        let _ = write!(l, " {SEP} {:02}:{:02} {}", c.hour, c.minute, c.abbr.as_str());
+    }
     if pages > 1 {
         let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
     }
@@ -137,7 +140,7 @@ impl<P: Platform> Home<P> {
             platform,
             ui: State::new(),
             apps: AppList::new(),
-            status: Status { sd: Sd::Unavailable, battery_pct: None },
+            status: Status { sd: Sd::Unavailable, battery_pct: None, clock: None },
             page: 0,
             notice: Line::new(),
             child: None,

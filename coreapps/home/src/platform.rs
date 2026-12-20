@@ -9,6 +9,7 @@ use lichen_sdk::apps;
 use lichen_sdk::client::Client;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::system::System;
+use lichen_sdk::utc::zone::{Name, Zone};
 use lichen_sdk::{Error, Os};
 
 /// The apps in flash: always there, whatever the SD card does (storage policy: flash holds the core apps only).
@@ -41,6 +42,24 @@ pub struct Status {
     pub sd: Sd,
     /// None when there is no battery reading.
     pub battery_pct: Option<u8>,
+    /// None while the OS clock has never been set (nothing to show, nothing to guess).
+    pub clock: Option<ClockFace>,
+}
+
+/// The time of day the strip shows: local by the `time.zone` setting, UTC when the setting is empty or unreadable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockFace {
+    pub hour: u8,
+    pub minute: u8,
+    /// The zone's abbreviation ("CEST", "UTC").
+    pub abbr: Name,
+}
+
+/// The clock face of a UTC reading in the zone `tz` names. A zone that does not parse falls back to UTC.
+pub fn clock_face(utc_us: u64, tz: &str) -> ClockFace {
+    let zone = Zone::parse(tz).or_else(|_| Zone::parse("UTC0")).expect("UTC0 is a valid zone");
+    let l = zone.local(utc_us);
+    ClockFace { hour: l.time.hour, minute: l.time.minute, abbr: l.abbr }
 }
 
 /// Why a launch failed, in the words the screen needs.
@@ -127,6 +146,15 @@ impl<O: Os> SdkPlatform<O> {
         }
     }
 
+    /// The OS clock as a face; None until something set it.
+    fn clock_face(&mut self) -> Option<ClockFace> {
+        let sys = self.system.as_mut()?;
+        let utc = sys.time().ok()?.utc_us()?;
+        let mut tz = [0u8; 64];
+        let n = sys.setting_get("time.zone", &mut tz).unwrap_or(0);
+        Some(clock_face(utc, core::str::from_utf8(&tz[..n]).unwrap_or("")))
+    }
+
     fn proc_call(&mut self, req: &proc::Request<'_>) -> Result<proc::Reply, Error> {
         let c = self.proc.as_mut().ok_or(Error::PERM)?;
         let mut buf = [0; MSG_MAX];
@@ -166,7 +194,8 @@ impl<O: Os> Platform for SdkPlatform<O> {
         let sd = self.card_state();
         let battery_pct =
             self.system.as_mut().and_then(|s| s.health().ok()).and_then(|h| battery_percent(h.battery_mv));
-        Status { sd, battery_pct }
+        let clock = self.clock_face();
+        Status { sd, battery_pct, clock }
     }
 
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
