@@ -44,12 +44,12 @@ fn about_names_the_build_the_kernel_the_radio_chip_and_the_apps() {
     };
     let c6 = C6Status { state: LinkState::Up, fw: Label::new("c6-0.9"), resets: 0 };
     let t = text(Kind::About, &Snapshot { info: Some(info), c6: Some(c6), ..Snapshot::default() });
-    assert!(t.contains(&"Build fw-abc1234".to_string()), "{t:?}");
-    assert!(t.contains(&"Kernel: ABI 2, slot B".to_string()), "{t:?}");
-    assert!(t.contains(&"Radio chip firmware: c6-0.9".to_string()), "{t:?}");
-    assert!(t.contains(&format!("Core apps: version {APPS_VERSION}")), "{t:?}");
+    assert!(t.iter().any(|l| l == "Build fw-abc1234"), "{t:?}");
+    assert!(t.iter().any(|l| l == "Kernel: ABI 2, slot B"), "{t:?}");
+    assert!(t.iter().any(|l| l == "Radio chip firmware: c6-0.9"), "{t:?}");
+    assert!(t.iter().any(|l| *l == format!("Core apps: version {APPS_VERSION}")), "{t:?}");
     let none = text(Kind::About, &Snapshot::default());
-    assert!(none.contains(&"Build: unavailable".to_string()) && none.contains(&"Kernel: unavailable".to_string()));
+    assert!(none.iter().any(|l| l == "Build: unavailable") && none.iter().any(|l| l == "Kernel: unavailable"));
 }
 
 #[test]
