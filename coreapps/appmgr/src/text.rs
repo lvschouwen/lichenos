@@ -40,6 +40,7 @@ pub fn may_use(caps: u32) -> Line {
         (cap::NET, "network"),
         (cap::LORA, "LoRa radio"),
         (cap::APP_SECRETS, "stored secrets"),
+        (cap::BACKGROUND, "background"),
         (cap::SPAWN, "other apps"),
     ] {
         if caps & bit != 0 {

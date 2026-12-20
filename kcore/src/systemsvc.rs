@@ -18,6 +18,7 @@
 use crate::clock::{Clock, ClockError};
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use crate::logsafe::{self, Limiter, Verdict};
+use crate::notices::Notices;
 use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
@@ -180,6 +181,8 @@ pub struct SystemSvc<H: Host> {
     clock: Clock,
     /// How the sync process says its last attempt ended (#872), and when (monotonic µs).
     sync: Option<(SyncOutcome, u64)>,
+    /// The counts background apps leave for the shell (#880).
+    notices: Notices,
 }
 
 impl<H: Host> SystemSvc<H> {
@@ -191,6 +194,7 @@ impl<H: Host> SystemSvc<H> {
             sets: Limiter::new(SET_BUDGET, SET_WINDOW_MS),
             clock: Clock::new(),
             sync: None,
+            notices: Notices::new(),
         }
     }
 
@@ -338,6 +342,8 @@ impl<H: Host> SystemSvc<H> {
                 self.host.power(op)?;
                 Reply::PowerAccepted
             }
+            // answered in `call_inner`, which has the connection they are keyed by
+            Request::NotifySet { .. } | Request::NotifyGet { .. } => return Err(err::EINVAL),
             Request::TimeGet => Reply::Time(self.clock.read(self.host.mono_us())),
             Request::TimeSync { report } => {
                 let now = self.host.mono_us();
@@ -469,7 +475,9 @@ impl<H: Host> Services for SystemSvc<H> {
         Moved::NONE
     }
 
-    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
+    fn closed(&mut self, _svc: u16, c: &ConnInfo) {
+        self.notices.conn_closed(c.conn);
+    }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}
 
@@ -515,7 +523,13 @@ impl<H: Host> SystemSvc<H> {
             if let Err(e) = manifest::permits(c.caps, id::SYSTEM, h.op, key) {
                 return SvcOut::Fail(e);
             }
-            match self.serve(c.pid, req, &mut val) {
+            // the notices are keyed by the caller's kernel-attested pid and connection, which `serve` does not take
+            let served = match req {
+                Request::NotifySet { count } => self.notices.set(c.pid, c.conn, count).map(|()| Reply::NotifySet),
+                Request::NotifyGet { index } => self.notices.get(index).map(Reply::Notice).ok_or(err::ENOENT),
+                _ => self.serve(c.pid, req, &mut val),
+            };
+            match served {
                 Ok(r) => (h, r),
                 Err(e) => return SvcOut::Fail(e),
             }

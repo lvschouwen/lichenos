@@ -4,7 +4,7 @@ use crate::apppkg::TrustStore;
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
-use lichen_abi::svc::system::VALUE_MAX;
+use lichen_abi::svc::system::{Notice, VALUE_MAX};
 use lichen_abi::svc::system::{
     ClockState, LinkState, Psk, ScanState, TimeInfo, TimeSource, WifiAuth, WifiFail, WifiSta, WIFI_SSID_MAX,
 };
@@ -835,4 +835,96 @@ fn a_save_that_is_cut_leaves_the_old_or_the_new_set_never_a_mixture() {
     let mut s = svc(&mut ram);
     s.save_publishers(&TrustStore::new(), &old).unwrap();
     assert!(s.load_publishers() == old);
+}
+
+// ---- notices of background apps (#880) ----
+
+/// One call as process `pid` on connection `conn` holding `caps`.
+fn call_as<H: Host>(s: &mut SystemSvc<H>, pid: u32, conn: u8, caps: u32, r: Request) -> Result<Option<Notice>, isize> {
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&r, 9, &mut buf).unwrap();
+    let c = ConnInfo { conn, client: 0, pid, badge: 0, caps };
+    match s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, false) {
+        SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]).unwrap().1.unwrap() {
+            Reply::NotifySet => Ok(None),
+            Reply::Notice(n) => Ok(Some(n)),
+            other => panic!("{other:?}"),
+        },
+        SvcOut::Fail(e) => Err(e),
+        SvcOut::Hold => panic!("held"),
+    }
+}
+
+/// A background app from the card, and the shell (a flash app with SHELL).
+const BG: u32 = effective_caps(cap::BACKGROUND, Origin::Sd);
+const SHELL: u32 = effective_caps(cap::SHELL, Origin::System);
+
+#[test]
+fn a_background_app_leaves_a_count_and_only_the_shell_reads_it() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    assert_eq!(call_as(&mut s, 7, 1, SHELL, Request::NotifyGet { index: 0 }), Err(err::ENOENT));
+    assert_eq!(call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 3 }), Ok(None));
+    assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }), Ok(Some(Notice { pid: 7, count: 3 })));
+    assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 1 }), Err(err::ENOENT));
+    // the count is the app's own, changed and cleared by it
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 12 }).unwrap();
+    assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }).unwrap().unwrap().count, 12);
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 0 }).unwrap();
+    assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }), Err(err::ENOENT));
+}
+
+#[test]
+fn without_the_capability_nobody_sets_and_nobody_but_the_shell_reads() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    // an app that never asked, a core app that is not the shell, an SD app given every cap it can hold
+    for caps in [0, CORE, effective_caps(!cap::BACKGROUND, Origin::Sd)] {
+        assert_eq!(call_as(&mut s, 7, 1, caps, Request::NotifySet { count: 1 }), Err(err::EPERM), "{caps:#x}");
+    }
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 1 }).unwrap();
+    for caps in [0, BG, SD, CORE] {
+        assert_eq!(call_as(&mut s, 8, 2, caps, Request::NotifyGet { index: 0 }), Err(err::EPERM), "{caps:#x}");
+    }
+    assert!(call_as(&mut s, 8, 2, SHELL, Request::NotifyGet { index: 0 }).is_ok());
+}
+
+#[test]
+fn a_process_can_only_set_its_own_count_and_the_table_is_bounded() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    // the pid is the connection's, there is no field to name another app's
+    for p in 0..lichen_abi::svc::system::NOTICES_MAX as u32 {
+        call_as(&mut s, 100 + p, p as u8, BG, Request::NotifySet { count: 1 + p as u16 }).unwrap();
+    }
+    assert_eq!(call_as(&mut s, 200, 20, BG, Request::NotifySet { count: 1 }), Err(err::ENOSPC));
+    // a holder is never locked out of changing its own
+    call_as(&mut s, 101, 1, BG, Request::NotifySet { count: 50 }).unwrap();
+    let got: Vec<_> =
+        (0..4).map(|i| call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: i }).unwrap().unwrap()).collect();
+    assert!(got.contains(&Notice { pid: 101, count: 50 }) && !got.iter().any(|n| n.pid == 200));
+}
+
+#[test]
+fn a_notice_goes_with_the_connection_that_set_it() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 4 }).unwrap();
+    // another connection closing (a log client) leaves it
+    s.closed(id::SYSTEM, &ConnInfo { conn: 2, client: 0, pid: 7, badge: 0, caps: BG });
+    assert!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }).is_ok());
+    // the process ending closes its connection
+    s.closed(id::SYSTEM, &ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps: BG });
+    assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }), Err(err::ENOENT));
+}
+
+#[test]
+fn a_notice_is_never_oneway_and_never_carries_a_handle() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::NotifySet { count: 1 }, 9, &mut buf).unwrap();
+    let c = ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps: BG };
+    assert_eq!(s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
+    assert!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }).is_err());
 }
