@@ -68,7 +68,7 @@ fn main(_: Args) -> Result<()> {
             })?;
         }
         if fired(bits, tick) {
-            home.refresh();
+            home.tick();
         }
         home.poll_child();
         home.poll_parked();

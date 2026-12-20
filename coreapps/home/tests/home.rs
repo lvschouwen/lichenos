@@ -642,3 +642,47 @@ fn the_card_slot_being_held_is_said_in_words() {
     run(&mut h, &mut buf(), &[Key::Enter]);
     assert_eq!(h.notice(), "app0 did not start: a card app is running. Stop it first (Back), then try again.");
 }
+
+#[test]
+fn a_tick_reads_the_strip_but_relists_the_apps_only_when_something_asks() {
+    use lichen_home::home::RELIST_TICKS;
+    let mut h = Home::new(Fake::new(4));
+    assert_eq!(h.platform().list_calls, 1);
+    // nothing changed: ten ticks never read the apps again (each read walks every app's record, about a second)
+    for _ in 0..10 {
+        h.tick();
+    }
+    assert_eq!(h.platform().list_calls, 1, "a tick without a reason does not relist");
+    // the battery moving is the strip's business only
+    h.platform().status.battery_pct = Some(79);
+    h.tick();
+    assert_eq!(h.platform().list_calls, 1);
+    // the card coming or going relists at once
+    h.platform().status.sd = Sd::Missing;
+    h.tick();
+    assert_eq!(h.platform().list_calls, 2);
+    // after a long quiet it relists anyway (an install over the console)
+    for _ in 0..RELIST_TICKS {
+        h.tick();
+    }
+    assert_eq!(h.platform().list_calls, 3);
+    // getting the screen back asks for a fresh list at the next tick
+    h.on_focus(false);
+    h.on_focus(true);
+    h.tick();
+    assert_eq!(h.platform().list_calls, 4);
+}
+
+#[test]
+fn a_new_app_shows_up_after_the_relist_and_the_focus_stays_on_its_app() {
+    let mut h = Home::new(Fake::new(3));
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Down]);
+    assert_eq!(h.focused(), Some(2));
+    h.platform().apps.insert(0, "aaa".into());
+    h.on_focus(false);
+    h.on_focus(true);
+    h.tick();
+    assert_eq!(h.apps().len(), 4);
+    assert_eq!(h.focused(), Some(3), "still on app2, now one later");
+}

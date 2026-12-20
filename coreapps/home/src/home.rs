@@ -153,7 +153,13 @@ pub struct Home<P: Platform> {
     /// count on the strip is `parked_count`.
     parked: Option<(u32, AppName)>,
     parked_count: u16,
+    /// Timer ticks since the app list was last read (`tick`).
+    since_list: u32,
 }
+
+/// Ticks between full re-reads of the app list while nothing else asks for one: reading 24 installed apps takes about a
+/// second, during which Home reads no key (bench 12-20). The timer ticks every 2 s, so this is 30 s.
+pub const RELIST_TICKS: u32 = 15;
 
 impl<P: Platform> Home<P> {
     pub fn new(platform: P) -> Self {
@@ -171,6 +177,7 @@ impl<P: Platform> Home<P> {
             poll_noted: false,
             parked: None,
             parked_count: 0,
+            since_list: 0,
         };
         h.refresh();
         h
@@ -209,6 +216,8 @@ impl<P: Platform> Home<P> {
             return;
         }
         self.ui.invalidate();
+        // back on screen: an install may have finished meanwhile, so the next tick reads the list
+        self.since_list = RELIST_TICKS;
         self.poll_child();
         self.poll_parked();
         if let Some((_, n)) = self.child {
@@ -278,9 +287,25 @@ impl<P: Platform> Home<P> {
         (f != NONE).then(|| self.page * PER_PAGE + f as usize).filter(|&i| i < self.apps.len())
     }
 
+    /// The periodic wake: the strip is read every time (cheap), the app list only when the card's state changed, when Home
+    /// has just got the screen back (an install may have finished) or after `RELIST_TICKS` ticks. A full `refresh` on every
+    /// tick left Home deaf for about a second of each two (reading every app's record), so keys waited that long.
+    pub fn tick(&mut self) {
+        self.since_list = self.since_list.saturating_add(1);
+        let status = self.platform.status();
+        if status.sd != self.status.sd || self.since_list >= RELIST_TICKS {
+            return self.refresh();
+        }
+        if status != self.status {
+            self.status = status;
+            self.ui.invalidate();
+        }
+    }
+
     /// Re-reads the list and the strip (an SD card came or went). Nothing changed: nothing repaints (L1). Focus
     /// follows the app, not the index (R6).
     pub fn refresh(&mut self) {
+        self.since_list = 0;
         let mut apps = AppList::new();
         self.platform.list_apps(&mut apps);
         let status = self.platform.status();
