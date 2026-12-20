@@ -211,7 +211,7 @@ fn cell(i: usize) -> (i32, i32, i32, usize) {
 
 fn colour(i: usize, f: &Field) -> Rgb565 {
     match (i, f.tone) {
-        (ROWS, _) | (_, Tone::Notice) => pal().sun,
+        (ROWS, _) | (_, Tone::Notice) => pal().sun_text,
         (_, Tone::Missing) => pal().dim,
         _ => pal().ink,
     }
@@ -248,8 +248,8 @@ pub fn render_screen(fb: &mut impl Target, s: &Status) {
 /// "lichen" (the logo wordmark is lowercase) in teal, "OS v3" in amber, "First Light" under it, and the
 /// symbiosis mark: amber nodes (the P4) and teal nodes (the C6) woven into one mesh.
 fn wordmark(fb: &mut impl Target) {
-    text(fb, "lichen", LABEL_X, 40, 5, pal().sky, pal().bg);
-    text(fb, "OS v3", LABEL_X + 6 * CH_W * 5 + 20, 100, 2, pal().sun, pal().bg);
+    text(fb, "lichen", LABEL_X, 40, 5, pal().sky_text, pal().bg);
+    text(fb, "OS v3", LABEL_X + 6 * CH_W * 5 + 20, 100, 2, pal().sun_text, pal().bg);
     text(fb, "First Light", LABEL_X, 150, 2, pal().dim, pal().bg);
     // Threads first, nodes over them.
     for &(x, y, w, h, c) in &[

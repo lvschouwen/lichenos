@@ -28,6 +28,11 @@ pub struct Palette {
     pub coral: Rgb565,
     pub sun: Rgb565,
     pub sky: Rgb565,
+    /// The hues as text on the sheet (never `coral`, `sun` or `sky` themselves: yellow on cream is unreadable). Equal
+    /// to the hues in dark, darker variants of the same family in light.
+    pub coral_text: Rgb565,
+    pub sun_text: Rgb565,
+    pub sky_text: Rgb565,
 }
 
 /// The default: a near-black sheet with cream ink. The hues keep their family and are lifted for contrast on dark.
@@ -41,6 +46,9 @@ pub const DARK: Palette = Palette {
     coral: Rgb565::new(31, 28, 14),
     sun: Rgb565::new(30, 45, 0),
     sky: Rgb565::new(7, 48, 22),
+    coral_text: Rgb565::new(31, 28, 14),
+    sun_text: Rgb565::new(30, 45, 0),
+    sky_text: Rgb565::new(7, 48, 22),
 };
 
 /// The poster wall as shipped before dark mode: a cream sheet and near-black ink.
@@ -54,6 +62,9 @@ pub const LIGHT: Palette = Palette {
     coral: Rgb565::new(30, 25, 12),
     sun: Rgb565::new(31, 52, 4),
     sky: Rgb565::new(9, 46, 29),
+    coral_text: Rgb565::new(18, 6, 3),
+    sun_text: Rgb565::new(12, 22, 0),
+    sky_text: Rgb565::new(1, 22, 15),
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -151,14 +162,21 @@ mod tests {
     #[test]
     fn both_palettes_meet_contrast() {
         for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
-            // Light keeps the shipped hues, which the ink outline separates from the cream sheet (yellow on cream
-            // cannot reach 3:1); dark has no outline on a card, so its hues must stand out by themselves.
+            // Hue FILLS (not text: that is the `*_text` pairs above, 4.5:1 in both sets) keep the shipped light look,
+            // where yellow on cream cannot reach 3:1; every card and button carries its label, and the focus ring is
+            // ink. Dark fills must stand out by themselves.
             let hue_on_bg = if name == "dark" { GRAPHIC } else { 1.0 };
             for (what, a, b, min) in [
                 ("ink on bg", p.ink, p.bg, TEXT),
                 ("ink on paper", p.ink, p.paper, TEXT),
                 ("dim on bg", p.dim, p.bg, TEXT),
                 ("dim on paper", p.dim, p.paper, TEXT),
+                ("coral text on bg", p.coral_text, p.bg, TEXT),
+                ("sun text on bg", p.sun_text, p.bg, TEXT),
+                ("sky text on bg", p.sky_text, p.bg, TEXT),
+                ("coral text on paper", p.coral_text, p.paper, TEXT),
+                ("sun text on paper", p.sun_text, p.paper, TEXT),
+                ("sky text on paper", p.sky_text, p.paper, TEXT),
                 ("on_hue on coral", p.on_hue, p.coral, TEXT),
                 ("on_hue on sun", p.on_hue, p.sun, TEXT),
                 ("on_hue on sky", p.on_hue, p.sky, TEXT),

@@ -9,6 +9,7 @@
 //! or a boot that outlasts `LIMIT_MS`, is a `Verdict::Failed` naming the step: the kernel then draws the diagnostics
 //! frame (`render_failed` over the status screen) instead of hanging on the splash.
 use crate::frame::{HEIGHT, WIDTH};
+use crate::palette::{Mode, Palette};
 use crate::status::{fill, text};
 use crate::text::Target;
 use embedded_graphics::{prelude::*, primitives::Rectangle};
@@ -123,6 +124,8 @@ pub struct Splash {
     label: [u8; LABEL_MAX],
     fail: [u8; NAME_MAX],
     since_ms: u64,
+    /// The palette mode at `begin`, kept for the whole splash.
+    mode: Mode,
 }
 
 impl Splash {
@@ -138,6 +141,7 @@ impl Splash {
             label: [0; LABEL_MAX],
             fail: [0; NAME_MAX],
             since_ms: 0,
+            mode: Mode::Dark,
         }
     }
 
@@ -147,6 +151,7 @@ impl Splash {
         *self = Splash::new();
         self.n = (entries.min(STEPS_MAX - 2) + 2) as u8;
         self.since_ms = now_ms;
+        self.mode = crate::palette::mode();
         self.want[0] = Seg::Done;
         self.set_label(&["display up"]);
     }
@@ -313,40 +318,55 @@ pub fn label_rect() -> Rectangle {
 /// The whole splash with every segment empty and the line "display up"; `build` small in the bottom corner.
 #[inline(always)]
 pub fn render_frame(fb: &mut impl Target, build: &str) {
-    fill(fb, rect(0, 0, WIDTH, HEIGHT), pal().bg);
+    render_frame_in(fb, pal(), build);
+}
+
+#[inline(always)]
+fn render_frame_in(fb: &mut impl Target, p: &Palette, build: &str) {
+    fill(fb, rect(0, 0, WIDTH, HEIGHT), p.bg);
     let card_w = WIDTH - 2 * MARGIN as u32;
     // hard shadow, ink border, sun card (ui-standard: no blur)
-    fill(fb, rect(MARGIN + SHADOW, MARGIN + SHADOW, card_w, CARD_H), pal().ink);
-    fill(fb, rect(MARGIN, MARGIN, card_w, CARD_H), pal().ink);
-    fill(fb, rect(MARGIN + BORDER as i32, MARGIN + BORDER as i32, card_w - 2 * BORDER, CARD_H - 2 * BORDER), pal().sun);
+    fill(fb, rect(MARGIN + SHADOW, MARGIN + SHADOW, card_w, CARD_H), p.ink);
+    fill(fb, rect(MARGIN, MARGIN, card_w, CARD_H), p.ink);
+    fill(fb, rect(MARGIN + BORDER as i32, MARGIN + BORDER as i32, card_w - 2 * BORDER, CARD_H - 2 * BORDER), p.sun);
     let w = WORD.len() as i32 * 10 * WORD_SCALE as i32;
     let x = (WIDTH as i32 - w) / 2 / WORD_SCALE as i32 * WORD_SCALE as i32;
     let y = (MARGIN + (CARD_H as i32 - 20 * WORD_SCALE as i32) / 2) / WORD_SCALE as i32 * WORD_SCALE as i32;
-    text(fb, WORD, x, y, WORD_SCALE, pal().on_hue, pal().sun);
+    text(fb, WORD, x, y, WORD_SCALE, p.on_hue, p.sun);
     // the font is 10 px per character, no spacing
     let bw = build.len() as i32 * 10;
-    text(fb, build, WIDTH as i32 - MARGIN - bw, BUILD_Y, 1, pal().dim, pal().bg);
+    text(fb, build, WIDTH as i32 - MARGIN - bw, BUILD_Y, 1, p.dim, p.bg);
 }
 
 /// The bar of `n` segments, empty (called after `render_frame` with the step count).
 #[inline(always)]
 pub fn render_bar(fb: &mut impl Target, n: usize) {
+    render_bar_in(fb, pal(), n);
+}
+
+#[inline(always)]
+fn render_bar_in(fb: &mut impl Target, p: &Palette, n: usize) {
     for i in 0..n {
-        render_segment(fb, n, i, Seg::Todo);
+        render_segment_in(fb, p, n, i, Seg::Todo);
     }
 }
 
 /// Segment `i` of `n` in state `s`: ink border, a fill that says the state.
 #[inline(always)]
 pub fn render_segment(fb: &mut impl Target, n: usize, i: usize, s: Seg) -> Rectangle {
+    render_segment_in(fb, pal(), n, i, s)
+}
+
+#[inline(always)]
+fn render_segment_in(fb: &mut impl Target, p: &Palette, n: usize, i: usize, s: Seg) -> Rectangle {
     let r = segment_rect(n, i);
     let inner = match s {
-        Seg::Todo => pal().paper,
-        Seg::Active => pal().sky,
-        Seg::Done => pal().coral,
+        Seg::Todo => p.paper,
+        Seg::Active => p.sky,
+        Seg::Done => p.coral,
     };
     let b = SEG_BORDER;
-    fill(fb, r, pal().ink);
+    fill(fb, r, p.ink);
     let sz = r.size;
     fill(fb, rect(r.top_left.x + b as i32, r.top_left.y + b as i32, sz.width - 2 * b, sz.height - 2 * b), inner);
     r
@@ -355,25 +375,32 @@ pub fn render_segment(fb: &mut impl Target, n: usize, i: usize, s: Seg) -> Recta
 /// The step line, padded with spaces over its whole cell (every pixel written once, never blanked first).
 #[inline(always)]
 pub fn render_label(fb: &mut impl Target, s: &str) -> Rectangle {
+    render_label_in(fb, pal(), s)
+}
+
+#[inline(always)]
+fn render_label_in(fb: &mut impl Target, p: &Palette, s: &str) -> Rectangle {
     let mut buf = [b' '; LABEL_MAX];
     let n = s.len().min(LABEL_MAX);
     buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-    text(fb, core::str::from_utf8(&buf).unwrap_or(""), MARGIN, LABEL_Y, LABEL_SCALE, pal().ink, pal().bg);
+    text(fb, core::str::from_utf8(&buf).unwrap_or(""), MARGIN, LABEL_Y, LABEL_SCALE, p.ink, p.bg);
     label_rect()
 }
 
 /// Draw `d` for `s` (`render_frame` and the bar as one for `Draw::Frame`); returns the rectangle written.
 #[inline(always)]
 pub fn render(fb: &mut impl Target, s: &Splash, d: Draw, build: &str) -> Rectangle {
+    // the palette latched at `begin`: one splash never mixes the two sets, whenever the stored theme loads (#926)
+    let p = s.mode.palette();
     match d {
         Draw::Frame => {
-            render_frame(fb, build);
-            render_bar(fb, s.steps());
-            render_label(fb, s.label());
+            render_frame_in(fb, p, build);
+            render_bar_in(fb, p, s.steps());
+            render_label_in(fb, p, s.label());
             rect(0, 0, WIDTH, HEIGHT)
         }
-        Draw::Segment(i, g) => render_segment(fb, s.steps(), i, g),
-        Draw::Label => render_label(fb, s.label()),
+        Draw::Segment(i, g) => render_segment_in(fb, p, s.steps(), i, g),
+        Draw::Label => render_label_in(fb, p, s.label()),
     }
 }
 
@@ -387,5 +414,5 @@ pub fn render_failed(fb: &mut impl Target, name: &str) {
         *d = if ch.is_ascii_graphic() { ch } else { b'?' };
     }
     let line = core::str::from_utf8(&buf).unwrap_or("");
-    text(fb, line, FAIL_X, FAIL_Y, 2, pal().sun, pal().bg);
+    text(fb, line, FAIL_X, FAIL_Y, 2, pal().sun_text, pal().bg);
 }
