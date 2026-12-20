@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
 # PreToolUse (Bash) guard for Lichen OS work (#183).
-# Irreversible, workflow-breaking or off-limits on-air commands get a prompt or a refusal instead of running silently:
-#  1. `badge.sh flash-fw ... --wipe-storage` or `--storage-image <bin>` (#300): both replace the MeshCore identity,
-#     contacts and channels.
-#  2. `git checkout -b/-B`, `git switch`, `git reset` issued from the MAIN checkout (a resumed agent once
-#     did this and turned the ff-merge into a silent no-op). Agents work in .claude/worktrees/*.
-# "ask" prompts the user in the main session and stops a subagent, which must then report. It is held until every
-# rule ran, so a deny anywhere in the command wins (#487). Fails open.
+# It never prompts (owner 2026-12-20: nothing already decided waits for a confirmation): a command passes or is
+# refused with a reason. Refused for main: a restore of an older image, an eFuse key, and changes to what or where the
+# badge transmits (they need Lucas's word in the chat). Refused for agents: the badge outside tools/agent-bench.sh, and
+# `git checkout -b/-B`, `git switch`, `git reset` in the MAIN checkout (a resumed agent once turned the ff-merge into
+# a silent no-op). Fails open.
 set -u
 input=$(cat 2>/dev/null || true)
 cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || true)
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)
-# An ask is held until every rule has run (#487): a later deny in the same command still refuses it
-pending_ask=
-ask() {
-  [ -n "$pending_ask" ] || pending_ask=$1
-}
 finish() {
-  [ -z "$pending_ask" ] ||
-    jq -cn --arg r "$pending_ask" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}'
   exit 0
 }
 deny() {
@@ -149,16 +140,13 @@ if [ -n "$agent_id" ]; then
     deny "agents reach the badge only through the main checkout's tools/agent-bench.sh under their bench claim (claim <issue>, then <issue> load-ram|<verb> ...; #726, #807), as one plain command (no ; & | \$ \` ( ) { } < > or newline, no wrapper or variable prefix, not a slot copy) toward the badge; every other badge.sh verb, ssh and esptool is main's (#614)"
   fi
 fi
-if printf '%s' "$cmd" | grep -qE 'badge\.sh[^|;&]*flash-fw[^|;&]*--wipe-storage'; then
-  ask "flash-fw --wipe-storage erases the MeshCore identity, contacts and channels on the badge. First-install only; needs Lucas."
-fi
+# 1. Nothing here asks (owner 2026-12-20: no confirmation prompt for what is already decided). Wiping or replacing the
+#    flash drive is approved on the development badge (owner 2026-12-11), so --wipe-storage and --storage-image pass;
+#    agents never reach badge.sh (rule 0). Restoring an older image is refused (owner 2026-12-07: no backups, no restore).
 # 1b. `badge.sh flash-fw ... --storage-image <bin>` (#300) replaces the whole flash drive with <bin> the same way.
 # Quotes and backslashes go first, as the shell drops them: 'restore' or re\store is the same verb
 if printf '%s' "$cmd" | tr -d "'\"\\\\" | grep -qE 'badge\.sh[^|;&]*[[:space:]]restore([[:space:]]|$)'; then
-  ask "badge.sh restore writes a backup image over the badge's flash drive (MeshCore identity, contacts, channels), also with --yes. Needs Lucas (#450)."
-fi
-if printf '%s' "$cmd" | grep -qE 'badge\.sh[^|;&]*flash-fw[^|;&]*--storage-image'; then
-  ask "flash-fw --storage-image replaces everything on the badge's flash drive (MeshCore identity, contacts, channels) with the given image. The one-time LittleFS move (#300); needs Lucas."
+  deny "badge.sh restore writes an older image over the badge's flash drive; the owner ruled out restores (2026-12-07). Ask Lucas in the chat if one is really needed."
 fi
 # 3. On air only #badgetest and the test node (#287), rules in tools/onair_guard.sh (badge.sh applies the same ones
 #    to every line it sends). Here only lines that reach the badge (badge.sh fw|console, ssh, a tty, curl .../console)
@@ -218,7 +206,11 @@ if printf '%s\n%s' "$cmd_joined" "$cmd" | grep -qE "$reach"; then
     verdict=$(onair_verdict "$hit")
     case "$verdict" in
       deny\ *) deny "${verdict#deny }" ;;
-      ask\ *) ask "${verdict#ask }: confirm to run it (#487)" ;;
+      # erasing the badge's own settings, booting without them and reflashing the C6 are approved on the development
+      # badge (owner 2026-12-07, 2026-12-11); an eFuse key and every change to what or where the badge transmits need
+      # Lucas's word for that change, asked in the chat, never a prompt (owner 2026-12-20)
+      ask\ \'factory-reset*|ask\ \'nvs-down\'*|ask\ \'c6\ reflash\'*) ;;
+      ask\ *) deny "${verdict#ask }: needs Lucas's word for this change (#450); ask him in the chat, he runs it with !" ;;
     esac
   done < <(onair_hits "$cmd_joined"; onair_hits "$cmd")
 fi
@@ -226,6 +218,7 @@ main_dir=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null || true)
 main_checkout=${CLAUDE_PROJECT_DIR:-/home/lucas/coding/why2025-badge}
 if [ "$main_dir" = "$main_checkout" ] && printf '%s' "$cmd" | grep -qE '(^|[;&|]\s*)git\s+(-C\s+\S+\s+)?(checkout\s+-[bB]\b|switch\b|reset\b)'; then
   case "$cmd" in *"/.claude/worktrees/"*) finish ;; esac
-  ask "git checkout -b/-B, switch or reset in the MAIN checkout: agents work in .claude/worktrees/*; main only merges ff-only. Confirm if this is deliberate."
+  # main's own branch moves need no prompt (owner 2026-12-20); an agent's are refused, it works in its slot
+  [ -z "$agent_id" ] || deny "git checkout -b/-B, switch or reset in the MAIN checkout: agents work in .claude/worktrees/*; main only merges ff-only."
 fi
 finish

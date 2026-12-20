@@ -41,7 +41,7 @@ expect deny "$b mesh trace 0123456789ab"
 expect deny "$b mesh discover 0123456789ab"
 expect pass "$b mesh trace"
 expect pass "$b mesh advert"
-expect ask "$b mesh advert interval 6h"
+expect deny "$b mesh advert interval 6h"
 expect pass "$b mesh out"
 # #438: opening a chat is judged like a send; closing one and the bare forms pass
 expect pass "$b mesh chat open '#badgetest'"
@@ -109,22 +109,25 @@ expect deny "echo 'mesh send #badgetest\r#general' > /dev/ttyACM0"
 expect deny "printf 'mesh remote settings\nx' > /dev/ttyACM0"
 expect deny "$b mesh dm abcdef123456\nfoo"
 expect deny "echo 'mesh remote mesh status' > /dev/ttyACM0"
-# #450/#487: lines that change what or where the badge transmits, or erase, prompt (ask); the forms that read pass
+# #450/#487, owner 2026-12-20: nothing prompts. Lines that change what or where the badge transmits, and an eFuse key,
+# are refused (Lucas's word in the chat); erasing the dev badge's own settings and reflashing the C6 pass
 for line in "mesh radio 869.618 62.5 8 8 22" "mesh radio eu-narrow" "mesh name Other" "mesh loc 1.0 2.0" \
   "mesh path abcdef123456 reset" "mesh pathhash 2" "mesh autoadd off" "channel add '#badgetest' AAAAAAAAAAAAAAAAAAAAAA==" \
-  "channel rm '#badgetest'" "channel rename 1 other" "contacts import abc" "factory-reset all YES" \
-  "factory-reset settings YES" "nvs-down YES" "nvs-enc burn YES" "c6 reflash" "meshcore channel add '#x'" \
+  "channel rm '#badgetest'" "channel rename 1 other" "contacts import abc" "nvs-enc burn YES" "meshcore channel add '#x'" \
   "fw meshcore mesh radio eu-narrow"; do
-  expect ask "$b $line"
+  expect deny "$b $line"
+done
+for line in "factory-reset all YES" "factory-reset settings YES" "nvs-down YES" "c6 reflash"; do
+  expect pass "$b $line"
 done
 for line in "mesh radio" "mesh loc" "mesh pathhash" "mesh autoadd" "channel show 1" "channels" "contacts" \
   "contacts export" "factory-reset plan all" "factory-reset" "nvs-enc" "c6" "c6 status"; do
   expect pass "$b $line"
 done
-expect ask "ssh pi 'tools/badge.sh console /dev/ttyACM0 \"fw nvs-enc burn YES\"'"
-expect ask "echo 'channel rm #badgetest' > /dev/badge-console"
-expect ask "printf 'mesh out\nchannel add #badgetest AAAA' > /dev/ttyACM0"
-# an ask never hides a deny later in the same command
+expect deny "ssh pi 'tools/badge.sh console /dev/ttyACM0 \"fw nvs-enc burn YES\"'"
+expect deny "echo 'channel rm #badgetest' > /dev/badge-console"
+expect deny "printf 'mesh out\nchannel add #badgetest AAAA' > /dev/ttyACM0"
+# a passing line never hides a deny later in the same command
 expect deny "$b mesh radio eu-narrow; $b mesh send Public hi"
 expect deny "tools/badge.sh flash-fw /dev/ttyACM0 --wipe-storage; $b mesh send Public hi"
 expect pass "grep -n 'channel add' firmware/components/mesh/mesh_cmd_table.c"
@@ -326,16 +329,17 @@ sent sent fw 192.0.2.1 mesh scope console zz-bench YES
 sent sent fw 192.0.2.1 mesh dm abcdef123456 hi
 printf 'mesh scope console zz-bench YES\nmesh scope\nmesh dm abcdef123456 hi\n' | cmp -s - "$FAKE_LOG" ||
   { echo "FAIL: badge.sh sent $(tr '\n' '|' < "$FAKE_LOG"), expected the set, then the query before the dm" >&2; fail=1; }
-# Both ways of replacing the flash drive ask (#183, #300: Lucas's call); a plain flash-fw keeps the drive and passes
+# Replacing the flash drive is approved on the dev badge (owner 2026-12-11) and passes; a restore of an older image is
+# refused (owner 2026-12-07)
 f="tools/badge.sh flash-fw /dev/ttyUSB1"
-expect ask "$f --wipe-storage"
-expect ask "$f --storage-image /tmp/storage.bin"
-expect ask "BADGE_EXTRA_PORTS=/dev/ttyUSB1 $f --storage-image ./restore.bin /tmp/build"
+expect pass "$f --wipe-storage"
+expect pass "$f --storage-image /tmp/storage.bin"
+expect pass "BADGE_EXTRA_PORTS=/dev/ttyUSB1 $f --storage-image ./restore.bin /tmp/build"
 expect pass "$f"
-expect ask "tools/badge.sh restore /dev/ttyACM0 /tmp/b.bin --yes"
-expect ask "tools/badge.sh 'restore' /dev/ttyACM0 /tmp/b.bin --yes"
-expect ask "tools/badge.sh \"restore\" /dev/ttyACM0 /tmp/b.bin"
-expect ask "tools/badge.sh re\\store /dev/ttyACM0 /tmp/b.bin --yes"
+expect deny "tools/badge.sh restore /dev/ttyACM0 /tmp/b.bin --yes"
+expect deny "tools/badge.sh 'restore' /dev/ttyACM0 /tmp/b.bin --yes"
+expect deny "tools/badge.sh \"restore\" /dev/ttyACM0 /tmp/b.bin"
+expect deny "tools/badge.sh re\\store /dev/ttyACM0 /tmp/b.bin --yes"
 expect pass "tools/badge.sh backup /dev/ttyACM0 /tmp/b.bin"
 # A caller's environment cannot swap the list
 for var in ONAIR_ALLOW_FILE onair_allow_override; do

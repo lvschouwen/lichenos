@@ -327,8 +327,8 @@ expect pass "tools/v3-load-ram.sh k.bin" "" /
 expect pass "tools/agent-bench-install.sh bench/target/release/lichen-bench" "" /
 expect pass "bench/target/release/lichen-bench deploy /dev/ttyACM0 l.txt" "" /
 expect pass "bash tools/v3-load-ram.sh k.bin; ls" "" /
-expect ask "tools/badge.sh flash-fw /dev/ttyACM0 --wipe-storage" "" /
-expect ask "tools/badge.sh restore /dev/ttyACM0 f.bin --yes" "" /
+expect pass "tools/badge.sh flash-fw /dev/ttyACM0 --wipe-storage" "" /
+expect deny "tools/badge.sh restore /dev/ttyACM0 f.bin --yes" "" /
 expect deny "tools/badge.sh fw 192.0.2.1 mesh send Public hi" "" /
 [ "$fail" = 0 ] && echo "guard_agent_test: ok"
 exit "$fail"
