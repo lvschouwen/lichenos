@@ -91,9 +91,28 @@ static BENCH_START: Global<u64> = Global::new(0);
 #[cfg(feature = "health-bench")]
 static BENCH_ON: AtomicBool = AtomicBool::new(false);
 
+/// Start of the oldest bounded forward core 1 waits on (the low 32 bits of ms, never 0; 0 for none; RV32 has no 64-bit atomics): core 1 writes it as calls begin and end.
+static FORWARD_SINCE: AtomicU32 = AtomicU32::new(0);
+
+/// Core 1's forwarded WRITE and SHM_CREATE calls in flight, as `Calls::oldest_bounded` says (#676 L3).
+pub fn forward_pending(oldest: Option<u64>) {
+    FORWARD_SINCE.store(oldest.map_or(0, |t| (t as u32).max(1)), Ordering::Relaxed);
+}
+
+/// A bounded forward has gone unanswered past its limit: the request is lost, and every caller blocked on it stays
+/// blocked. Core 1 must not look alive then (its idle loop would beat on every tick and keep the RWDT fed for ever).
+fn forward_stalled() -> bool {
+    let t = FORWARD_SINCE.load(Ordering::Relaxed);
+    // wrapping: an age below 2^31 ms (24 days) is right across the 32-bit wrap
+    t != 0 && lichen_kcore::forward::stalled(Some(0), u64::from((now_ms() as u32).wrapping_sub(t)))
+}
+
 /// This hart's tick: the healthy path. Wrapping, compared for change only.
 pub fn beat() {
     let h = crate::smp::hartid() & 1;
+    if h == 1 && forward_stalled() {
+        return;
+    }
     #[cfg(feature = "health-bench")]
     if h == 1 && BENCH == "hang" && BENCH_ON.load(Ordering::Relaxed) {
         return;

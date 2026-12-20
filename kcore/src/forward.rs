@@ -47,6 +47,19 @@ pub fn user_buf(s: &crate::image::Slot, heap: Option<(usize, usize)>, ptr: usize
     len == 0 || user_range(s, heap, ptr, len, dir)
 }
 
+/// A bounded forward (WRITE, SHM_CREATE) still unanswered this long is lost: the caller counts as hung and core 1 stops
+/// beating (#676 L3). Past the longest legitimate hold (console back-pressure at the UART's rate: a full ring is about
+/// 1.4 s), and well inside what a user would sit through; the watch then needs `crash::HANG_MS` more to reset.
+pub const FORWARD_STALL_MS: u64 = 10_000;
+
+/// Whether the oldest bounded call (`Calls::oldest_bounded`) has waited past `FORWARD_STALL_MS` at `now_ms`.
+pub const fn stalled(oldest: Option<u64>, now_ms: u64) -> bool {
+    match oldest {
+        Some(t) => now_ms.saturating_sub(t) >= FORWARD_STALL_MS,
+        None => false,
+    }
+}
+
 /// One process's slot in `Calls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
@@ -63,13 +76,15 @@ enum Slot {
 pub struct Calls<const N: usize> {
     seq: u32,
     slots: [Slot; N],
+    /// When each bounded call began (`begin_bounded`, ms + 1; 0 for none): the calls core 0 always answers promptly.
+    since: [u64; N],
     /// Replies that matched no call in flight (a lent slot's reply included).
     pub stale: u32,
 }
 
 impl<const N: usize> Calls<N> {
     pub const fn new() -> Self {
-        Self { seq: 0, slots: [Slot::Free; N], stale: 0 }
+        Self { seq: 0, slots: [Slot::Free; N], since: [0; N], stale: 0 }
     }
 
     /// Start a call for `proc`: its fresh sequence number, or None when `proc`'s slot is not free (a call in flight,
@@ -82,7 +97,28 @@ impl<const N: usize> Calls<N> {
         }
         self.seq = self.seq.wrapping_add(1);
         *w = Slot::Waiting(self.seq);
+        self.since[proc] = 0;
         Some(self.seq)
+    }
+
+    /// `begin` for a call that core 0 always answers within moments (WRITE, SHM_CREATE): its start is kept, so a caller
+    /// still blocked on it after `FORWARD_STALL_MS` counts as a hang (#676 L3). An IPC call is not one: a parent's WAIT
+    /// on its child is allowed to block for good, and the calls that may time out do so on their own.
+    pub fn begin_bounded(&mut self, proc: usize, now_ms: u64) -> Option<u32> {
+        let seq = self.begin(proc)?;
+        self.since[proc] = now_ms.saturating_add(1);
+        Some(seq)
+    }
+
+    /// The start of the oldest bounded call still in flight (ms), if any.
+    pub fn oldest_bounded(&self) -> Option<u64> {
+        let mut oldest = None;
+        for (w, &t) in self.slots.iter().zip(&self.since) {
+            if t != 0 && matches!(w, Slot::Waiting(_)) {
+                oldest = Some(oldest.map_or(t - 1, |o: u64| o.min(t - 1)));
+            }
+        }
+        oldest
     }
 
     /// A reply for `proc` with `seq` arrived: true if it answers that process's call in flight (which is then done).
@@ -148,7 +184,7 @@ impl<const N: usize> Calls<N> {
     /// An empty table for the next stage that goes on from this one's sequence numbers, so a late reply from this
     /// stage can never match a call of the next one.
     pub const fn carry(&self) -> Self {
-        Self { seq: self.seq, slots: [Slot::Free; N], stale: 0 }
+        Self { seq: self.seq, slots: [Slot::Free; N], since: [0; N], stale: 0 }
     }
 
     pub fn in_flight(&self, proc: usize) -> bool {
@@ -646,5 +682,36 @@ mod tests {
         assert!(!fits(101, 1124, 1024));
         assert!(!fits(usize::MAX, usize::MAX, 1));
         assert!(fits(0, 1024, 1024));
+    }
+
+    #[test]
+    fn a_bounded_forward_unanswered_past_the_stall_limit_is_a_hang_and_an_answered_one_never_is() {
+        let mut c = Calls::<4>::new();
+        assert_eq!(c.oldest_bounded(), None);
+        let a = c.begin_bounded(1, 1_000).unwrap();
+        let _b = c.begin_bounded(2, 4_000).unwrap();
+        assert_eq!(c.oldest_bounded(), Some(1_000), "the oldest of the two");
+        assert!(!stalled(c.oldest_bounded(), 1_000 + FORWARD_STALL_MS - 1));
+        assert!(stalled(c.oldest_bounded(), 1_000 + FORWARD_STALL_MS), "lost: the caller has waited too long");
+        // answered: the other one is the oldest now
+        assert!(c.complete(1, a));
+        assert_eq!(c.oldest_bounded(), Some(4_000));
+        // the caller ended (lent), or the request never left: nothing is blocked on it any more
+        c.cancel(2);
+        assert_eq!(c.oldest_bounded(), None);
+        let w = c.begin_bounded(3, 9_000).unwrap();
+        c.withdraw(3);
+        assert_eq!((c.oldest_bounded(), w > 0), (None, true));
+    }
+
+    #[test]
+    fn a_plain_call_is_never_counted_whatever_a_slot_held_before() {
+        // an IPC call (a parent's WAIT) may block for good: it must not look like a lost forward
+        let mut c = Calls::<2>::new();
+        let s = c.begin_bounded(0, 100).unwrap();
+        assert!(c.complete(0, s));
+        let _ = c.begin(0).unwrap();
+        assert_eq!(c.oldest_bounded(), None);
+        assert!(!stalled(c.oldest_bounded(), u64::MAX));
     }
 }

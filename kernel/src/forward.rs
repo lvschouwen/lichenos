@@ -64,7 +64,7 @@ pub unsafe fn perf() -> &'static mut FwdPerf {
 
 /// WRITE from process `cur` on core 1, its range already checked. Returns whether the caller gives up the CPU.
 pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
-    let Some(seq) = k.calls.begin(cur) else {
+    let Some(seq) = k.calls.begin_bounded(cur, now_ms()) else {
         // Cannot happen (a blocked caller does not trap): refuse rather than overwrite a buffer core 0 may be reading.
         k.procs[cur].ctx.regs[10] = err::EAGAIN as usize;
         return false;
@@ -85,6 +85,7 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
         return false;
     }
     k.fwd.sent += 1;
+    note_forwards(k);
     let p = &mut k.procs[cur];
     p.state = State::Blocked;
     p.call_entry = p.ctx.entry_cycle as u32;
@@ -98,7 +99,7 @@ pub fn write(k: &mut Kernel, cur: usize, ptr: usize, len: usize) -> bool {
 /// builds); None: the queue to core 0 is full, nothing was sent.
 #[cfg(shm_palloc)]
 pub fn shm_create(k: &mut Kernel, cur: usize, size: u32) -> Option<bool> {
-    let seq = k.calls.begin(cur)?;
+    let seq = k.calls.begin_bounded(cur, now_ms())?;
     let m = Msg { op: OP_SYS, seq, a: [cur as u32, sys::SHM_CREATE as u32, size, 0, 0, 0] };
     // SAFETY: core 1's trap path during a stage; the mailbox loop holds no borrow meanwhile.
     if unsafe { smp::c1() }.send(m).is_err() {
@@ -107,6 +108,7 @@ pub fn shm_create(k: &mut Kernel, cur: usize, size: u32) -> Option<bool> {
         return None;
     }
     k.fwd.sent += 1;
+    note_forwards(k);
     let p = &mut k.procs[cur];
     p.state = State::Blocked;
     p.call_entry = p.ctx.entry_cycle as u32;
@@ -186,6 +188,23 @@ fn others_ready(k: &Kernel, cur: usize) -> bool {
 /// Take every reply core 0 sent: each wakes its caller with the result in a0. A reply for no call in flight (its
 /// process ended, or a stale seq) is counted and dropped. Core 1's trap path only.
 pub fn drain(k: &mut Kernel) {
+    drain_replies(k);
+    note_forwards(k);
+}
+
+/// Tell the health watch which bounded forward is oldest (#676 L3): a lost one stops core 1's heartbeat.
+pub fn note_forwards(k: &Kernel) {
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    crate::health::forward_pending(k.calls.oldest_bounded());
+    #[cfg(not(all(feature = "esp32p4", not(feature = "check"))))]
+    let _ = k;
+}
+
+fn now_ms() -> u64 {
+    lichen_kcore::timebase::ticks_to_us(crate::platform::hw::clint::mtime(), crate::timebase::hz()) / 1000
+}
+
+fn drain_replies(k: &mut Kernel) {
     loop {
         // SAFETY: core 1's trap path during a stage; the borrow ends with this statement.
         let Some(r) = (unsafe { smp::c1() }).rx.pop() else { return };

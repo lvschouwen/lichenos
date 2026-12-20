@@ -535,6 +535,8 @@ pub fn end_proc(k: &mut Kernel, i: usize, why: End) {
     p.ended_tick = k.ticks;
     // A call in flight is forgotten: its late reply is stale and cannot wake the next process in this slot.
     k.calls.cancel(i);
+    #[cfg(feature = "esp32p4")]
+    crate::forward::note_forwards(k);
     // its waits, its handles (their generation moves on, so copies fail) and the objects they held; its callers wake
     crate::objects::ended(k, i);
     if k.procs[i].psram {
