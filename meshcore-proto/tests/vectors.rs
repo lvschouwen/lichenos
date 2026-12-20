@@ -495,3 +495,18 @@ mod admin_vectors {
         assert_eq!(parse_anon(&[1; 20]), Err(AdminError::Short));
     }
 }
+
+#[test]
+fn a_trace_is_back_by_the_hops_counted_not_by_the_raw_path_length_byte() {
+    let route = [0xA1, 0xB2];
+    let out = trace::build(7, 0, 0, &route).unwrap();
+    // size bits set (hash size 2 above a count of 1): raw 0x41 is 65, but one hop is measured and two are needed
+    let one = Packet::new(out.header, 0x41, &[10, 11], out.payload()).unwrap();
+    assert_eq!(one.path_len, 0x41);
+    assert!(trace::returned(&one).is_none(), "one SNR of two hops is not back");
+    // two hops counted with the size bits set: back, and only the two counted SNRs are read (the path holds 4 bytes)
+    let two = Packet::new(out.header, 0x42, &[10, 11, 12, 13], out.payload()).unwrap();
+    let (t, snr) = trace::returned(&two).unwrap();
+    assert_eq!(t.hops(), 2);
+    assert_eq!(snr.collect::<Vec<_>>(), [10, 11]);
+}

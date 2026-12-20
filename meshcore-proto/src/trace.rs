@@ -81,8 +81,11 @@ pub fn returned(p: &Packet) -> Option<(Trace<'_>, impl Iterator<Item = i8> + '_)
         return None;
     }
     let t = Trace::parse(p.payload()).ok()?;
-    if usize::from(p.path_len) < t.hops() {
+    // the low six bits count the hops measured; the size bits above them describe a flood's hashes and mean nothing here
+    // (the firmware compares `path_len` raw only because it never sets them on a trace)
+    let measured = usize::from(p.path_len & 63);
+    if measured < t.hops() {
         return None;
     }
-    Some((t, p.path().iter().map(|&b| b as i8)))
+    Some((t, p.path().iter().take(measured).map(|&b| b as i8)))
 }
