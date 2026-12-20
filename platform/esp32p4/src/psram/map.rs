@@ -130,6 +130,10 @@ pub unsafe fn chip_read32(off: usize) -> u32 {
             return core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32);
         }
         let a = CACHED_BASE + off;
+        #[cfg(target_arch = "riscv32")]
+        // SAFETY: a fence only orders this hart's accesses: earlier loads and stores before the ROM's invalidate
+        // (review-917b L5), as `sync` does before its SYNC_CTRL store.
+        core::arch::asm!("fence iorw, iorw", options(nostack));
         let dropped = cache_invalidate(a, 4) == 0;
         #[cfg(target_arch = "riscv32")]
         // SAFETY: a fence only orders this hart's accesses: the load below after the ROM's invalidate.

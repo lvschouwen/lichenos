@@ -26,6 +26,11 @@ VIEW_CALLS = {
     "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1, "write_ring": 2},
     # #632: the flip (`point`, the ring in FB0's slack, never a frame pixel) and the two read-only correctness checks
     "kernel/src/prod/compositor.rs": {"write_ring": 1, "read_pixels": 2},
+    # #917: read-only chip reads of one row each, right after `drop_lines` wrote the row back and dropped it, so every
+    # read fills its line from the chip (the uncached alias cannot be read under the MSPI ECC): gfxbench's frame CRC and
+    # the #916 screen capture
+    "kernel/src/prod/gfxbench.rs": {"read_pixels": 1},
+    "kernel/src/prod/shot.rs": {"read_pixels": 1},
 }
 
 # The framebuffers' address constants, and their cached addresses as literals (FB0 0x4801_0000, FB1 0x4812_0000, #748).
