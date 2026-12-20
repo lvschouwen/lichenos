@@ -281,13 +281,13 @@ mod tests {
         }
         let mut a = palloc();
         let mut w = Watch { live: Vec::new(), hits: 0 };
-        a.set_quota(1, 16 * MB).unwrap();
-        let (_, big) = a.alloc_with(1, Kind::Data, 16 * MB, Purpose::AppHeap, Life::Process, &mut w).unwrap();
+        a.set_quota(1, 8 * MB).unwrap();
+        let (_, big) = a.alloc_with(1, Kind::Data, 8 * MB, Purpose::AppHeap, Life::Process, &mut w).unwrap();
         assert_eq!(a.release_owner(1, &Dropped, &mut w), Ok(true));
         assert_eq!(a.scrub_pending(), big.len);
         let s = crate::life::link_slot(8).unwrap();
         a.set_quota(8, 2 * s.len).unwrap();
-        for _ in 0..31 {
+        for _ in 0..15 {
             let (_, t) = a.alloc_at(8, Kind::Exec, s.text - super::super::CACHED_BASE, s.len, &mut w).unwrap();
             let (_, d) = a.alloc_at(8, Kind::Data, s.data - super::super::CACHED_BASE, s.len, &mut w).unwrap();
             w.live = std::vec![(t.off, t.len), (d.off, d.len)];
@@ -298,7 +298,7 @@ mod tests {
             a.scrub_some(SCRUB_CHUNK, &mut w);
         }
         assert_eq!(w.hits, 0, "a scrub pass zeroed a live block");
-        // 62 passes of 256 KB: 512 KB of the 16 MB are left, two more passes
+        // 30 passes of 256 KB: 512 KB of the 8 MB are left, two more passes
         assert_eq!(a.scrub_pending(), 2 * SCRUB_CHUNK);
         a.scrub_some(SCRUB_CHUNK, &mut w);
         a.scrub_some(SCRUB_CHUNK, &mut w);

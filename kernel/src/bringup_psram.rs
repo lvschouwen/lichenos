@@ -142,7 +142,7 @@ pub fn run(t: &mut Tally) -> Option<usize> {
             return None;
         }
     };
-    let size = Some(info.size_bytes as usize);
+    let size = Some(info.usable_bytes as usize);
     let tune = info.tuned.map(|t| (t.phase_id as u32, t.data_dl, t.dqs_dl)).unwrap_or_default();
     let cpu = hw::clock::measure_mhz();
     let mhz = hw::psram::current_mhz();
@@ -158,11 +158,14 @@ pub fn run(t: &mut Tally) -> Option<usize> {
     record(
         t,
         "psram.init",
-        Some(info.size_bytes as usize >= hw::psram::map::MAPPED_BYTES),
+        Some(info.ecc && info.usable_bytes as usize >= hw::psram::map::MAPPED_BYTES),
         format_args!(
-            "{} MB at {} MHz, CPU at {cpu:?} MHz; ldo {} {}, mpll {}, mr0 {:#x} mr4 {:#x} mr8 {:#x}, tune {} {} {}",
+            "{} MB at {} MHz, ECC {} ({} MB usable), CPU at {cpu:?} MHz; ldo {} {}, mpll {}, mr0 {:#x} mr4 {:#x} mr8 {:#x}, \
+             tune {} {} {}",
             info.size_bytes >> 20,
             hw::psram::current_mhz(),
+            if info.ecc { "on" } else { "off" },
+            info.usable_bytes >> 20,
             info.ldo_dref,
             info.ldo_mul,
             info.mpll_mhz,

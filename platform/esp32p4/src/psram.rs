@@ -4,7 +4,7 @@
 //! 0003 runtime select, 0004 4x refresh). The order is `esp_psram_impl_enable()` of `esp_psram_impl_ap_hex.c`:
 //!
 //! 1. `ldo`: the PSRAM rail (LDO channel 2, 1.8 V), then `pll`: MPLL 480 MHz through the analog I2C master.
-//! 2. controller: module clock, reset, MPLL as source, pin drive, DQS, CS timing, bus clock 480 / 4 = 120 MHz, DLL.
+//! 2. controller: module clock, reset, MPLL as source, pin drive, DQS, CS timing, ECC (#917), bus clock 480 / 4 = 120 MHz, DLL.
 //! 3. chip: mode registers over the FIFO path (latency codes, refresh 4x from the first access, burst), connection check.
 //! 4. `regs::CONFIG_FOR_PSRAM` (the cache/AXI path) and `tune`: reference data at 20 MHz, DQS phase and delay-line sweep at 120 MHz.
 //!
@@ -60,6 +60,14 @@ pub enum Upto {
     Tuned,
 }
 
+/// The MSPI ECC of the cache side (#917): `On` for the kernel (16 data bytes stored as 18, so 7/8 of the chip is usable and
+/// a single flipped bit is corrected), `Off` for the probes, which test the raw chip over all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ecc {
+    On,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The MPLL calibration never finished.
@@ -81,6 +89,9 @@ pub struct Info {
     pub modes_before: mspi::ModeRegs,
     pub modes: mspi::ModeRegs,
     pub size_bytes: u32,
+    /// What the cache side can address: `size_bytes`, or 7/8 of it with ECC.
+    pub usable_bytes: u32,
+    pub ecc: bool,
     pub tuned: Option<tune::Tuned>,
 }
 
@@ -118,8 +129,8 @@ pub struct TuneOverride {
 /// # Safety
 /// Owns the PSRAM supply, MPLL, the PSRAM controller and its pins: call once, from the boot hart, with nothing else
 /// using PSRAM or the MSPI IOMUX. Reads two eFuse read registers (`ldo::read_ldo_efuse`) and writes none.
-pub unsafe fn init(upto: Upto, over: TuneOverride, log: Log) -> Result<Info, Error> {
-    unsafe { init_checked(upto, over, SPEED_120, log) }
+pub unsafe fn init(upto: Upto, over: TuneOverride, ecc: Ecc, log: Log) -> Result<Info, Error> {
+    unsafe { init_checked(upto, over, SPEED_120, ecc, log) }
 }
 
 /// `init` at an explicit speed (120 MHz is the default and the floor; `SPEED_160` is an experiment, only reachable with the
@@ -129,13 +140,13 @@ pub unsafe fn init(upto: Upto, over: TuneOverride, log: Log) -> Result<Info, Err
 /// As `init`.
 #[cfg(feature = "bench-experiments")]
 pub unsafe fn init_with(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
-    unsafe { init_checked(upto, over, sp, log) }
+    unsafe { init_checked(upto, over, sp, Ecc::Off, log) }
 }
 
 /// `init_run`, recording the speed in `current_mhz` only when it succeeded.
-unsafe fn init_checked(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
+unsafe fn init_checked(upto: Upto, over: TuneOverride, sp: Speed, ecc: Ecc, log: Log) -> Result<Info, Error> {
     unsafe {
-        let r = init_run(upto, over, sp, log);
+        let r = init_run(upto, over, sp, ecc, log);
         if r.is_ok() {
             CURRENT_MHZ.store(sp.mhz, core::sync::atomic::Ordering::Relaxed);
         }
@@ -143,7 +154,7 @@ unsafe fn init_checked(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> R
     }
 }
 
-unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
+unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, ecc: Ecc, log: Log) -> Result<Info, Error> {
     unsafe {
         let mut info = Info::default();
         // The FIFO-path dummies stay those of the speed the chip is programmed for (the previous init, or the 120 MHz reset
@@ -187,7 +198,10 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Resul
         regs::apply(&regs::CLK_SRC_MPLL);
         regs::pin_drv_set(2);
         regs::apply(&regs::DQS_ON);
-        regs::apply(&regs::CS_AND_ECC);
+        regs::apply(&regs::CS_TIMING);
+        // Both tables write every ECC bit: they survive a software reset, so an earlier image's ECC never lingers.
+        regs::apply(if ecc == Ecc::On { &regs::ECC_ON } else { &regs::ECC_OFF });
+        info.ecc = ecc == Ecc::On;
         regs::set_bus_clock(sp.mpll / sp.mhz);
         regs::apply(&regs::DLL_ON);
         log(format_args!(
@@ -197,6 +211,14 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Resul
             sp.mhz,
             read32(regs::BUS_CLOCK_SPIMEM2),
             read32(regs::BUS_CLOCK_SPIMEM3)
+        ));
+        log(format_args!(
+            "ctrl: ecc {} (ac {:#010x} ecc_ctrl {:#010x} pms0 {:#x} size {:#x})",
+            if info.ecc { "on" } else { "off" },
+            read32(regs::SPIMEM2 + 0x1A0),
+            read32(regs::SPIMEM2 + 0x174),
+            read32(regs::SPIMEM2 + 0x130),
+            read32(regs::SPIMEM2 + 0x150)
         ));
 
         // 3. the chip: mode registers (latency codes, refresh 4x, burst), then the connection check
@@ -238,6 +260,7 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Resul
             return Err(Error::ModeMismatch);
         }
         info.size_bytes = info.modes.size_bytes();
+        info.usable_bytes = if info.ecc { regs::ecc_usable(info.size_bytes as usize) as u32 } else { info.size_bytes };
         log(format_args!(
             "chip: vendor={:#x} density={} ({} MB) good_die={} mr0={:#04x} mr4={:#04x} (refresh={}) mr8={:#04x}",
             info.modes.vendor_id(),

@@ -13,8 +13,11 @@ pub const CACHED_BASE: usize = 0x4800_0000;
 pub(crate) const UNCACHED_OFFSET: usize = 0x4000_0000;
 pub const PAGE_BYTES: usize = 0x1_0000;
 pub const MMU_ENTRIES: usize = 1024;
-/// What v3 maps: the whole 32 MB chip.
-pub const MAPPED_BYTES: usize = 32 << 20;
+/// The chip (MR2 density, 32 MB).
+pub const CHIP_BYTES: usize = 32 << 20;
+/// What the kernel maps: the cache side's address space with ECC on (#917), 7/8 of the chip (28 MB). Logical addresses
+/// past it would convert beyond the chip's end, so their MMU pages stay invalid (`map_pages`).
+pub const MAPPED_BYTES: usize = crate::psram::regs::ecc_usable(CHIP_BYTES);
 
 const MMU_CONTENT: usize = SPIMEM2 + 0x37C;
 const MMU_INDEX: usize = SPIMEM2 + 0x380;
@@ -130,15 +133,15 @@ unsafe fn for_runs(valid: &dyn Fn(usize) -> bool, pages: usize, f: unsafe fn(usi
     }
 }
 
-/// What a remap does to the entry of page `p`: `Some(valid)` = write it (the new word, or 0 to clear it), `None` = leave it. Every
-/// page inside the new map is written; a page outside it is cleared when it was mapped, so hardware and shadow cannot diverge.
-pub const fn entry_update(was_mapped: bool, p: usize, pages: usize, new_valid: bool) -> Option<bool> {
+/// What a remap does to the entry of page `p`: `Some(valid)` = write it (the new word, or 0 to clear it). Every page inside
+/// the new map is written, and every page outside it is cleared, mapped in the shadow or not: the MMU entries survive a
+/// software reset while the shadow starts empty, so an earlier image's 32 MB map would otherwise leave pages past the
+/// ECC-usable 28 MB valid (#917), addresses that convert beyond the chip.
+pub const fn entry_update(_was_mapped: bool, p: usize, pages: usize, new_valid: bool) -> Option<bool> {
     if p < pages {
         Some(new_valid)
-    } else if was_mapped {
-        Some(false)
     } else {
-        None
+        Some(false)
     }
 }
 
@@ -554,9 +557,9 @@ mod tests {
 
     #[test]
     fn remap_clears_what_the_new_map_drops() {
-        // smaller remap: a mapped page past the new end is cleared, an unmapped one is left alone
+        // smaller remap: a page past the new end is cleared, also one the shadow does not know (an earlier image's map)
         assert_eq!(entry_update(true, 300, 200, false), Some(false));
-        assert_eq!(entry_update(false, 300, 200, false), None);
+        assert_eq!(entry_update(false, 300, 200, false), Some(false));
         // inside the new map every page is written, valid or not
         assert_eq!(entry_update(true, 10, 200, true), Some(true));
         assert_eq!(entry_update(true, 10, 200, false), Some(false));

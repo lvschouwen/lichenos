@@ -223,6 +223,11 @@ pub const HEAP_GRANT_MAX: u32 = 8 << 20;
 /// over it is refused (the kernel's `HeapBudget`), never clamped.
 pub const SD_HEAP_MAX: u32 = 8 << 20;
 const _: () = assert!(SD_HEAP_MAX <= HEAP_GRANT_MAX);
+/// The largest heap a system app or service may hold (#917): PSRAM ECC leaves 28 of the 32 MiB, the band keeps one
+/// 8 MiB block for SD apps, and the system half is 8 MiB less a guard page. A start over it is refused (the kernel's
+/// `HeapBudget`), never clamped. The largest system heap today is net's 128 KiB block.
+pub const SYS_HEAP_MAX: u32 = 4 << 20;
+const _: () = assert!(SYS_HEAP_MAX <= HEAP_GRANT_MAX);
 /// The smallest heap block (#750): below it the kernel could not keep blocks out of the link windows' range.
 pub const HEAP_BLOCK_MIN: u32 = 1 << 20;
 

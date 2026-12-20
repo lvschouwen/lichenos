@@ -651,10 +651,10 @@ mod stage {
 
     /// #755: an SD app holding the SD half of the heap band (the rogue, SD_HEAP_MAX, spinning) leaves the next SD heap
     /// grant (worker 0's image started as an SD app) no room: refused `HeapBudget` at start, nothing held. A system
-    /// grant of the largest size then starts in the system half. Worker 0 stops first (its place is the one the refused
+    /// grant of the largest size (`SYS_HEAP_MAX`, #917) then starts in the system half. Worker 0 stops first (its place is the one the refused
     /// and the system starts use) and runs on as before afterwards.
     fn heap_sd_row(t: &mut Tally, d: &mut Driver, m1: Mem) {
-        use lichen_abi::manifest::{Origin, SD_HEAP_MAX};
+        use lichen_abi::manifest::{Origin, SD_HEAP_MAX, SYS_HEAP_MAX};
         begin("life.heap_sd");
         let stop = |d: &mut Driver, i: usize| {
             d.freed &= !(1 << i);
@@ -663,12 +663,13 @@ mod stage {
         let made_room = stop(d, 0);
         let rogue_args = [rogue::HEAP, SD_HEAP_MAX as usize, rogue::HEAP_SPIN, 0];
         let sd = d.start_with(ROGUE, "rogue", rogue_args, heap_grant(SD_HEAP_MAX, Origin::Sd));
-        let refused = reaper::start_with(d.l, 0, NAMES[0], IMAGES[0], [0; 4], heap_grant(2 << 20, Origin::Sd));
+        // 4 MB: the SD half's rest (0x180_0000..0x1C0_0000) holds a 2 MB block next to the 8 MB one, but no 4 MB block
+        let refused = reaper::start_with(d.l, 0, NAMES[0], IMAGES[0], [0; 4], heap_grant(4 << 20, Origin::Sd));
         let budget = refused == Err(reaper::StartError::HeapBudget);
-        let sys = d.start_with(0, NAMES[0], [0; 4], heap_grant(SD_HEAP_MAX, Origin::System));
-        // while both ran: the workers (place 0 restarted), plus the rogue's two blocks and two 8 MB heap blocks
+        let sys = d.start_with(0, NAMES[0], [0; 4], heap_grant(SYS_HEAP_MAX, Origin::System));
+        // while both ran: the workers (place 0 restarted), plus the rogue's two blocks and its 8 MB and the 4 MB heap block
         let during = reaper::mem();
-        let held = Mem { bytes: m1.bytes + QUOTA + 2 * SD_HEAP_MAX as usize, blocks: m1.blocks + 4 };
+        let held = Mem { bytes: m1.bytes + QUOTA + (SD_HEAP_MAX + SYS_HEAP_MAX) as usize, blocks: m1.blocks + 4 };
         let ended = stop(d, 0) && stop(d, ROGUE);
         let back = d.start(0, NAMES[0], [0; 4]);
         let m = reaper::mem();
@@ -681,7 +682,7 @@ mod stage {
                 "SD rogue {} KB started {sd}; a second SD grant: {refused:?}; system {} KB grant started {sys}; mem \
                  while both ran {} KB in {} blocks; ended {ended}; workers back {back}; after {} KB in {}",
                 SD_HEAP_MAX / 1024,
-                SD_HEAP_MAX / 1024,
+                SYS_HEAP_MAX / 1024,
                 during.bytes / 1024,
                 during.blocks,
                 m.bytes / 1024,

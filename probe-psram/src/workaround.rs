@@ -66,15 +66,12 @@ fn word(p: Pat, off: usize) -> u32 {
     }
 }
 
-/// Cached-alias address of an offset: the platform API for the usable range; the hole (a diagnostic control, its pages mapped
-/// by `map_identity_with_hole`) is addressed by the raw window base because `cached_addr` refuses it by design.
+/// Cached-alias address of an offset. This probe runs without ECC (`psram::Ecc::Off`) and maps the whole 32 MB chip, past
+/// the kernel's `MAPPED_BYTES` (7/8 of it with ECC, #917), so it checks the bounds itself; the hole (a diagnostic control,
+/// its pages mapped by `map_identity_with_hole`) is only reached with `hole`.
 fn caddr(off: usize, hole: bool) -> usize {
-    if hole {
-        assert!(overlaps_excluded(off, 4));
-        CACHED_BASE + off
-    } else {
-        cached_addr(off).expect("a usable offset")
-    }
+    assert!(off < TOTAL && overlaps_excluded(off, 4) == hole, "offset {off:#x}");
+    CACHED_BASE + off
 }
 
 struct Tally {
