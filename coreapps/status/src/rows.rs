@@ -7,7 +7,7 @@ use lichen_sdk::system::{
 };
 use lichen_sdk::updater::{Phase, SlotState, UpdaterStatus};
 
-pub const LABELS: [&str; 18] = [
+pub const LABELS: [&str; 19] = [
     "Build",
     "Boot slot",
     "Clock",
@@ -26,9 +26,13 @@ pub const LABELS: [&str; 18] = [
     "SD card",
     "Storage service",
     "Power",
+    "About",
 ];
 /// The row that opens the Power screen (#859).
 pub const POWER_ROW: usize = 17;
+/// The row that opens the About page, and the Battery row that opens the Battery page (#863).
+pub const ABOUT_ROW: usize = 18;
+pub const BATTERY_ROW: usize = 10;
 pub const COUNT: usize = LABELS.len();
 const NA: &str = "unavailable";
 
@@ -190,6 +194,7 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
         },
         // not a reading: the row that opens the Power screen (#859)
         POWER_ROW => l.write_str("Restart or power off"),
+        ABOUT_ROW => l.write_str("Build and versions"),
         _ => Ok(()),
     }
 }

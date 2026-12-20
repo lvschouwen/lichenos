@@ -40,6 +40,10 @@ fn an_empty_snapshot_reads_unavailable_everywhere() {
             assert_eq!(v, "Restart or power off", "the row that opens the Power screen is no reading");
             continue;
         }
+        if label == "About" {
+            assert_eq!(v, "Build and versions", "the row that opens the About page is no reading");
+            continue;
+        }
         assert_eq!(v, "unavailable", "{label}");
     }
 }

@@ -14,7 +14,8 @@ use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
-use lichen_status::{PowerScreen, SdkPlatform, Status, SystemPower};
+use lichen_status::info::{InfoScreen, Kind};
+use lichen_status::{Page, PowerScreen, SdkPlatform, Status, SystemPower};
 use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
@@ -37,6 +38,15 @@ const REFRESH_US: u64 = 1_000_000;
 
 type Power = PowerScreen<SystemPower<Sys>>;
 
+/// The page that replaces the list while it is open; Back returns to the list.
+// One value in main's frame; a Box would pull the allocator's code into a 64 KiB image.
+#[allow(clippy::large_enum_variant)]
+enum Open {
+    None,
+    Power(Power),
+    Info(InfoScreen),
+}
+
 fn main(_: Args) -> Result<()> {
     lichen_home::present::load_theme(Sys);
     let mut hub = Hub::new(Sys)?;
@@ -48,8 +58,7 @@ fn main(_: Args) -> Result<()> {
     input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
     let mut status = Status::new(SdkPlatform::connect(Sys));
-    // the Power screen (#859) replaces the list while it is open; Back returns to the list
-    let mut power: Option<Power> = None;
+    let mut power = Open::None;
     loop {
         if draw(&mut status, &mut power, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
             return Ok(());
@@ -61,15 +70,16 @@ fn main(_: Args) -> Result<()> {
             input.drain(|e| match e {
                 Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
                 Event::FocusGained => match &mut power {
-                    Some(p) => p.invalidate(),
-                    None => status.invalidate(),
+                    Open::Power(p) => p.invalidate(),
+                    Open::Info(i) => i.invalidate(),
+                    Open::None => status.invalidate(),
                 },
                 Event::FocusLost | Event::Key(_) => {}
             })?;
         }
         if fired(bits, tick) {
             status.refresh();
-            if let Some(p) = &mut power {
+            if let Open::Power(p) = &mut power {
                 p.tick(now_ms(&clock)?);
             }
         }
@@ -90,7 +100,7 @@ fn now_ms(clock: &lichen_sdk::time::Clock<Sys>) -> Result<u32> {
 /// followed by a frame of the page that follows, so the screen never shows the old one.
 fn draw(
     status: &mut Status<SdkPlatform<Sys>>,
-    power: &mut Option<Power>,
+    power: &mut Open,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
     key: Option<Key>,
@@ -100,12 +110,17 @@ fn draw(
     let mut map = surface.map()?;
     let (mut back, mut left) = (false, false);
     let damage = render_with(map.as_u16_mut()?, w, h, |s| match power {
-        Some(p) => {
+        Open::Power(p) => {
             let f = p.frame(s, key, now);
             left = f.exit;
             f.damage
         }
-        None => {
+        Open::Info(i) => {
+            let (d, exit) = i.frame(s, key, status.snapshot());
+            left = exit;
+            d
+        }
+        Open::None => {
             let out = status.frame(s, key);
             back = out.back;
             out.damage
@@ -117,12 +132,18 @@ fn draw(
         gfx.present(surface)?;
     }
     if left {
-        *power = None;
+        *power = Open::None;
         status.invalidate();
         return draw(status, power, gfx, surface, None, now);
     }
-    if power.is_none() && status.take_power() {
-        *power = Some(PowerScreen::new(SystemPower::connect(Sys)));
+    if matches!(power, Open::None)
+        && let Some(page) = status.take_page()
+    {
+        *power = match page {
+            Page::Power => Open::Power(PowerScreen::new(SystemPower::connect(Sys))),
+            Page::Battery => Open::Info(InfoScreen::new(Kind::Battery)),
+            Page::About => Open::Info(InfoScreen::new(Kind::About)),
+        };
         return draw(status, power, gfx, surface, None, now);
     }
     Ok(back)

@@ -6,21 +6,29 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
-pub const HINT: &str = "Up and Down: scroll. Enter on Power: open it. Back: close.";
+pub const HINT: &str = "Up and Down: scroll. Enter on Battery, Power or About: open it. Back: close.";
+
+/// The pages a row opens (the app shows them in place of the list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Power,
+    Battery,
+    About,
+}
 
 pub struct Status<P: Platform> {
     platform: P,
     ui: State,
     scroll: Scroll,
     snap: Snapshot,
-    /// Enter was pressed on the Power row (`take_power`).
-    power: bool,
+    /// Enter was pressed on a row that opens a page (`take_page`).
+    page: Option<Page>,
 }
 
 impl<P: Platform> Status<P> {
     pub fn new(mut platform: P) -> Self {
         let snap = platform.snapshot();
-        Status { platform, ui: State::new(), scroll: Scroll::default(), snap, power: false }
+        Status { platform, ui: State::new(), scroll: Scroll::default(), snap, page: None }
     }
 
     /// Reads the system again (the caller's timer); the next frame draws only the rows whose text changed.
@@ -33,9 +41,9 @@ impl<P: Platform> Status<P> {
         self.ui.invalidate();
     }
 
-    /// Whether the Power row was opened since the last call (once; the app shows the Power screen, Back returns here).
-    pub fn take_power(&mut self) -> bool {
-        core::mem::take(&mut self.power)
+    /// The page whose row was opened since the last call (once; the app shows it, Back returns here).
+    pub fn take_page(&mut self) -> Option<Page> {
+        self.page.take()
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -53,9 +61,12 @@ impl<P: Platform> Status<P> {
             });
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
         });
-        if out.activated == Some(rows::POWER_ROW as u16) {
-            self.power = true;
-        }
+        self.page = match out.activated.map(usize::from) {
+            Some(rows::POWER_ROW) => Some(Page::Power),
+            Some(rows::BATTERY_ROW) => Some(Page::Battery),
+            Some(rows::ABOUT_ROW) => Some(Page::About),
+            _ => self.page,
+        };
         out
     }
 }

@@ -3,6 +3,7 @@
 //! a service that is absent or answers nothing shows "unavailable", never an error screen and never a wait.
 #![cfg_attr(not(test), no_std)]
 
+pub mod info;
 pub mod platform;
 pub mod power;
 pub mod rows;
@@ -10,4 +11,4 @@ pub mod screen;
 
 pub use platform::{Platform, SdkPlatform, Snapshot, Storage};
 pub use power::{PowerScreen, SystemPower};
-pub use screen::Status;
+pub use screen::{Page, Status};

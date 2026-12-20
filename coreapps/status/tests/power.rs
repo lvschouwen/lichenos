@@ -157,7 +157,7 @@ fn the_system_port_sends_the_power_op() {
 
 /// Enter on the last row of the Status list opens the Power screen, once (the app then shows it).
 #[test]
-fn the_status_list_opens_the_power_screen_from_its_last_row() {
+fn the_status_list_opens_the_power_screen_from_its_row() {
     use lichen_status::rows::POWER_ROW;
     use lichen_status::{SdkPlatform, Status};
     let os = MockOs::new();
@@ -170,8 +170,8 @@ fn the_status_list_opens_the_power_screen_from_its_last_row() {
     for _ in 0..POWER_ROW {
         frame(Some(Key::Down), &mut status);
     }
-    assert!(!status.take_power(), "nothing opens before Enter");
+    assert_eq!(status.take_page(), None, "nothing opens before Enter");
     frame(Some(Key::Enter), &mut status);
-    assert!(status.take_power());
-    assert!(!status.take_power(), "once");
+    assert_eq!(status.take_page(), Some(lichen_status::Page::Power));
+    assert_eq!(status.take_page(), None, "once");
 }
