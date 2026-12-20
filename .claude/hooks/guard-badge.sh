@@ -78,8 +78,9 @@ if [ -n "$agent_id" ]; then
     powre=' --send "power (off|reboot)" '
     while [[ $wcmd =~ $powre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #764 (main 12-11): the sys-dev clock words `time get` and `time set <unix> manual|net|netauth` (optional caps=<hex>);
+    # 12-20: `time lp` and `time lp arm` read and arm four LP SRAM words and the LP timer (the retention evidence);
     # never on air, compiled out of prod. Whole quoted value only
-    timere=' --send "time (get|set [0-9]{1,10} (manual|net|netauth))( caps=(0x)?[0-9a-fA-F]{1,8})?" '
+    timere=' --send "time (get|lp|lp arm|set [0-9]{1,10} (manual|net|netauth))( caps=(0x)?[0-9a-fA-F]{1,8})?" '
     while [[ $wcmd =~ $timere ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #836 (owner 12-11: the bench owner may format the development badge's card and remove files on it, #634): the sys-dev storage words; never on
     # air, compiled out of prod. Whole quoted value only; capture.py and remote.rs own the path rules

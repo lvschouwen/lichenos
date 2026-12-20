@@ -250,6 +250,9 @@ expect pass "$B 764 load-ram PORT $slot/k.bin --send \"time set 1797000000 netau
 expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time set now manual\""
 expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time get; ver\""
 expect deny "$W $slot/k.bin --send \"time get\""
+expect pass "$B 764 load-ram PORT $slot/k.bin --send \"time lp\" --send \"time lp arm\""
+expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time lp erase\""
+expect deny "$B 764 load-ram PORT $slot/k.bin --send \"time lp; ver\""
 # #836: the sys-dev storage words, whole quoted value only
 expect pass "$B 836 load-ram PORT $slot/k.bin --send \"fs check deep\" --send \"fs format foreign\" --send \"fs abort\""
 expect pass "$B 836 load-ram PORT $slot/k.bin --send \"fs sum /apps/hello/app.elf\" --send \"fs upload /data/x/f_1\""
