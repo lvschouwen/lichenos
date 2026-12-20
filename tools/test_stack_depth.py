@@ -229,6 +229,21 @@ class ColdEntries(unittest.TestCase):
         self.assertEqual(taken("lui\ta0, 0x80001", "addi\ta1, a0, -0x694"), {"__kcold_tramp_1"})
         self.assertEqual(taken("lui\ta0, 0x80001", "sw\ta0, 0x0(sp)"), {"__kcold_tramp_1"})
 
+    def test_a_trampoline_at_the_sum_of_a_page_base_and_its_addi_is_taken(self):
+        # gate review of #917: skipping the overwritten page value must not lose the sum, in every form that builds it
+        def taken(*insns):
+            body = "".join(f"7ffff{0x500 + 4 * i:03x}:      \t{x}\n" for i, x in enumerate(insns))
+            dis = f"7ffff500 <far>:\n{body}\n80000f80 <__kcold_tramp_1>:\n80000f80:      \taddi\tsp, sp, -0x10\n"
+            return sd.taken_trampolines(dis.splitlines())
+
+        self.assertEqual(taken("lui\ta0, 0x80001", "addi\ta0, a0, -0x80"), {"__kcold_tramp_1"})
+        self.assertEqual(taken("lui\ta0, 0x80001", "c.addi\ta0, -0x80"), {"__kcold_tramp_1"})
+        # auipc at 0x7ffff500 + 0x2000 = 0x80001500, then -0x580 = 0x80000f80
+        self.assertEqual(taken("auipc\ta0, 0x2", "addi\ta0, a0, -0x580"), {"__kcold_tramp_1"})
+        self.assertEqual(taken("auipc\ta0, 0x2", "c.addi\ta0, -0x580"), {"__kcold_tramp_1"})
+        # and a sum that misses it is not
+        self.assertEqual(taken("lui\ta0, 0x80001", "c.addi\ta0, -0x7c"), set())
+
     def test_an_entry_charged_once_not_twice_when_its_trampoline_is_on_the_worst_path(self) -> None:
         # entry 1's only trampoline is called directly by kmain: it is on the path, not added again globally
         dis = DIS_COLD.replace("80000004:      \tjalr\ta5", "80000004:      \tjal\t0x80000500 <__kcold_tramp_1>")

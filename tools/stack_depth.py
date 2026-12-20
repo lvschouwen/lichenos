@@ -201,6 +201,10 @@ def materialised(lines):
             elif op in ("addi", "c.addi") and len(args) == 3 and args[1] in regs:
                 regs[args[0]] = (regs[args[1]] + imm(args[2])) & 0xFFFFFFFF
                 vals.add(regs[args[0]])
+            elif op == "c.addi" and len(args) == 2 and args[0] in regs:
+                # the two-operand form `c.addi rd, imm` (rd += imm): its sum is built like addi's (gate review of #917)
+                regs[args[0]] = (regs[args[0]] + imm(args[1])) & 0xFFFFFFFF
+                vals.add(regs[args[0]])
             elif args:
                 regs.pop(args[0], None)
         except ValueError:
