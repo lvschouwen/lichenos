@@ -361,7 +361,7 @@ else
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released, and not a timing reference: the display, hash, signature and kcore code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864)
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
-      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr,dev-p4up kernel-sys-dev-prod kcold
+      kernel sys-dev-prod esp32p4,kcold,blk,sys-dev kernel-sys-dev-prod kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
     SYSTABLE=$empty
