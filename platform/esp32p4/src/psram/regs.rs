@@ -116,9 +116,9 @@ pub unsafe fn set_bus_clock(div: u32) {
 pub const CS_AND_ECC: [Op; 8] = [
     (SPIMEM2 + 0x1A0, 0x0000_007D, 0x0000_000D), // cs_setup 4
     (SPIMEM2 + 0x1A0, 0x0000_0F82, 0x0000_0182), // cs_hold 4
-    (SPIMEM2 + 0x1A0, 0x7E00_0000, 0x0400_0000), // cs_hold_delay 3
+    (SPIMEM2 + 0x1A0, 0x7E00_0000, 11 << 25),    // cs_hold_delay 12 (25 ns at 480 MHz: tCPH 24 ns, #917)
     (SPIMEM2 + 0x1A0, 0x8000_0000, 0x8000_0000), // split transfers on
-    (SPIMEM2 + 0x174, 0x000C_0000, 0x000C_0000), // page size 2048
+    (SPIMEM2 + 0x174, 0x000C_0000, 0x0008_0000), // page size 1024: a spliced burst under tCEM 4 us (#917)
     (SPIMEM2 + 0x1A0, 0x0001_0000, 0),           // 16-to-18 ECC off
     (SPIMEM2 + 0x174, 0x0010_0000, 0),           // ECC address conversion off
     (SPIMEM2 + 0x130, 0x0000_0004, 0),           // PMS region 0 ECC off
