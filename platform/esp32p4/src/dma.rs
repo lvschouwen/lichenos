@@ -305,11 +305,11 @@ impl ScanoutBuf {
             (px, &*self)
         }
     }
-    /// The region's word at byte `off`, read through the uncached alias (what the DMA sees); None past the region or
-    /// unaligned.
+    /// The region's word at byte `off` as the chip holds it (what the DMA sees: `psram::map::uncached_read32`, which with
+    /// the ECC on drops the word's cache line and reads it again, #917); None past the region or unaligned.
     ///
     /// # Safety
-    /// PSRAM is up and the region mapped.
+    /// PSRAM is up and the region mapped; core 0 (the cache sync registers' one caller).
     pub unsafe fn uncached_word(&self, off: u32) -> Option<u32> {
         unsafe {
             let (a, _) = self.range(off, 4)?;

@@ -73,16 +73,40 @@ pub const fn cached_range(off: usize, len: usize) -> Option<usize> {
     }
 }
 
-/// Read one word through the uncached alias (the memory itself, no cache): diagnostics only, and only without ECC. Under the
-/// MSPI ECC (#917) the controller decodes whole 16-byte groups only (IDF's MSPI alignment: 16 B in address and size), so a
-/// word load here does not return the bytes the cache side wrote; drop the lines (`cache_writeback_invalidate`) and read
-/// through the cached alias instead.
+/// Whether the controller runs the MSPI ECC (#917): `psram::init` sets it from the read-back enables.
+static ECC_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Record whether the ECC is on (`psram::init`, from the registers it read back).
+pub fn set_ecc(on: bool) {
+    ECC_ON.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the ECC is on (the last `psram::init`).
+pub fn ecc_on() -> bool {
+    ECC_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// One word as the chip holds it (diagnostics, the framebuffer read-backs). Without ECC a load through the uncached alias,
+/// past every cache. With the MSPI ECC (#917) that load returns wrong bytes: the controller decodes whole 16-byte groups
+/// only (IDF's MSPI alignment, 16 B in address and size), and only a cache line fill is one. So the word's lines are
+/// written back and dropped, and the word read through the cached alias: its line comes from the chip again. The
+/// write-back first means a line the CPU changed reaches the chip before it is read (nothing is lost, and a missing
+/// write-back of the caller's can no longer show here).
 ///
 /// # Safety
-/// The page of `off` must be mapped (`map_identity`, or `map_identity_with_hole` for the excluded range); `off` 4-byte aligned.
+/// The page of `off` must be mapped (`map_identity`, or `map_identity_with_hole` for the excluded range); `off` 4-byte
+/// aligned; with ECC on, the cache sync registers' one caller (core 0).
 pub unsafe fn uncached_read32(off: usize) -> u32 {
     unsafe {
         assert!(off < MAPPED_BYTES && off & 3 == 0);
+        if ecc_on() {
+            let a = CACHED_BASE + off;
+            let synced = cache_writeback_invalidate(a, 4) == 0;
+            let w = core::ptr::read_volatile(a as *const u32);
+            // a timed-out sync leaves the cache's copy in place, not the chip's: return its complement, which differs
+            // from what the caller wrote, so its check fails rather than pass on bytes the chip was never asked for
+            return if synced { w } else { !w };
+        }
         core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32)
     }
 }

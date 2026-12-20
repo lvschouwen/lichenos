@@ -215,6 +215,8 @@ unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, ecc: Ecc, log: Log
         let want = if ecc == Ecc::On { regs::EccState::On } else { regs::EccState::Off };
         let got = regs::ecc_read_back();
         info.ecc = got == regs::EccState::On;
+        // the diagnostic chip reads follow what the controller does, whatever was asked
+        map::set_ecc(info.ecc);
         regs::set_bus_clock(sp.mpll / sp.mhz);
         regs::apply(&regs::DLL_ON);
         log(format_args!(
