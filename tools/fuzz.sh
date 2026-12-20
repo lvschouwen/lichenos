@@ -21,13 +21,13 @@ else
     *) echo "fuzz: unknown target '$want' (${targets[*]})" >&2; exit 2 ;;
   esac
 fi
-cargo +nightly fuzz --version >/dev/null 2>&1 || { echo "fuzz: needs cargo-fuzz and the nightly toolchain" >&2; exit 2; }
+cargo fuzz --version >/dev/null 2>&1 || { echo "fuzz: needs cargo-fuzz and the pinned toolchain" >&2; exit 2; }
 # seeds: the ELF fixtures for the loader; the other targets start from nothing and the signed shapes come from mutation
 mkdir -p "$fz/corpus/elf_install"
 for f in "$top"/kcore/src/elf/*.elf; do cp -n "$f" "$fz/corpus/elf_install/" 2>/dev/null || :; done
 rc=0
 for t in "${run[@]}"; do
   echo "== fuzz $t for ${secs}s"
-  (cd "$fz" && cargo +nightly fuzz run "$t" -- -max_total_time="$secs" -rss_limit_mb=2048) || { echo "fuzz: $t FAILED" >&2; rc=1; }
+  (cd "$fz" && cargo fuzz run "$t" -- -max_total_time="$secs" -rss_limit_mb=2048) || { echo "fuzz: $t FAILED" >&2; rc=1; }
 done
 exit $rc
