@@ -73,8 +73,8 @@ pub mod cap {
     /// messages of a mesh app). Every unfocused app keeps running at the background share whether it holds this or not; this
     /// is the permission to say something to the person from there, and what the shell takes as "leave it running" when
     /// another app is launched. Inside `SD_CEILING`: an ordinary SD app may ask and the user approves at install, as for `LORA`.
-    pub const BACKGROUND: u32 = 1 << 13;
-    pub const ALL: u32 = (1 << 14) - 1;
+    pub const BACKGROUND: u32 = 1 << 14;
+    pub const ALL: u32 = (1 << 15) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | BACKGROUND;
@@ -548,7 +548,7 @@ mod tests {
         for parent_asked in 0..=cap::ALL {
             let parent = effective_caps(parent_asked, Origin::Sd);
             // the child side is bitwise (every cap is one bit): each single bit, none and all stand for every combination
-            for child_asked in (0..14).map(|b| 1u32 << b).chain([0, cap::ALL]) {
+            for child_asked in (0..15).map(|b| 1u32 << b).chain([0, cap::ALL]) {
                 assert_eq!(spawn_caps(parent, child_asked, Origin::Sd) & privileged, 0);
                 // a system image is refused outright; even if a kernel skipped that, the parent mask still holds
                 assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));
