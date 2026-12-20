@@ -8,3 +8,6 @@
 ESP_HAL_CONFIG_ENABLE_PMP = "false"
 ESP_HAL_CONFIG_STACK_GUARD_MONITORING = "false"
 ESP_HAL_CONFIG_INIT_STACK_PTR_RANGE_CHECK = "false"
+# The C6 is a station only (no access point, ESP-NOW or sniffer use, #770): esp-radio 1.0.0-rc.0 replaces the driver's access
+# point parts with stubs, about 33 KB of the packed image (#925).
+ESP_RADIO_CONFIG_WIFI_SOFTAP_SUPPORT = "false"

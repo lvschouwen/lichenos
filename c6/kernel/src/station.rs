@@ -301,9 +301,9 @@ fn apply_tx_power(level: i8) -> i8 {
     if ok { got } else { 0 }
 }
 
-/// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d; esp-radio
-/// applies "CN" in `WifiController::new` and its setter is unstable API). Channels 1..=13, manual policy. The text says
-/// what the driver reads back.
+/// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d that
+/// esp-radio applies in `WifiController::new` since 1.0.0-rc.0 ("CN" before); its setter is unstable API). Channels
+/// 1..=13, manual policy. The text says what the driver reads back.
 fn set_country_nl() -> &'static str {
     use esp_wifi_sys_esp32c6::include::{
         esp_wifi_get_country, esp_wifi_set_country, wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL, wifi_country_t,
