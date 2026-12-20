@@ -101,6 +101,7 @@ fn take(kib: u64, at: u64) -> Option<(Handle, lichen_kcore::palloc::Block)> {
 }
 
 /// `psram flips <kib> <fill> <wait ms> [<at> [<flags>]]`, every number hex.
+#[inline(never)]
 pub(crate) fn word(line: &str) {
     let [kib, fill, wait, at, flags, _] = numbers(line);
     // SAFETY: core 0's console, one reference at a time.
@@ -127,6 +128,7 @@ pub(crate) fn word(line: &str) {
 }
 
 /// One serve pass: hold, then scan a slice past the caches.
+#[inline(never)]
 pub(crate) fn tick() {
     // SAFETY: core 0's serve pass, one reference at a time.
     let r = unsafe { RUN.get() };
