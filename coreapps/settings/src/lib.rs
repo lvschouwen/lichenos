@@ -4,6 +4,8 @@
 //! blocks and never crashes.
 #![cfg_attr(not(test), no_std)]
 
+pub mod analyser;
+pub mod analyserscreen;
 pub mod model;
 pub mod port;
 pub mod screen;

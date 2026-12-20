@@ -1,6 +1,8 @@
-//! Wi-Fi as an app image (#863): the networks the radio sees, joining one with a password, the saved networks. The logic
-//! is in `lichen_settings::wifi` and `wifiscreen` (host-tested); this is only the event loop over the SDK's gfx and input
-//! services. Back on the list ends the app, which hands the screen back to Home.
+//! Wi-Fi as an app image (#863): the networks the radio sees, joining one with a password, the saved networks, and the
+//! channels page (#705, C on the list: access points and signal per channel). The logic is in `lichen_settings::wifi`,
+//! `wifiscreen`, `analyser` and `analyserscreen` (host-tested); this is only the event loop over the SDK's gfx and input
+//! services. Back on the list ends the app, which hands the screen back to Home; Back on the channels page returns to the
+//! list.
 #![no_std]
 #![no_main]
 
@@ -14,8 +16,10 @@ use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
+use lichen_settings::analyserscreen::{opens, AnalyserScreen};
 use lichen_settings::port::SystemPort;
-use lichen_settings::wifiscreen::{press_of, WifiScreen};
+use lichen_settings::wifi::Mode;
+use lichen_settings::wifiscreen::{press_of, Press, WifiScreen};
 
 const SPEC: Spec = Spec {
     name: "WiFi",
@@ -44,10 +48,14 @@ fn main(_: Args) -> Result<()> {
     input.focus()?;
     let (timer, tick) = hub.timer()?;
     let clock = lichen_sdk::time::Clock(Sys);
-    let mut page = WifiScreen::new(SystemPort::connect(Sys), now_ms(&clock)?);
+    let mut pages = Pages {
+        list: WifiScreen::new(SystemPort::connect(Sys), now_ms(&clock)?),
+        chan: AnalyserScreen::new(),
+        on_chan: false,
+    };
     let mut presses = Wake::new();
     loop {
-        if show(&mut page, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
+        if step(&mut pages, &mut gfx, &mut surface, None, now_ms(&clock)?)? {
             return Ok(());
         }
         timer.set(clock.now()?.as_micros() + POLL_US, 0)?;
@@ -56,16 +64,16 @@ fn main(_: Args) -> Result<()> {
         if input.ready(bits) {
             input.drain(|e| match e {
                 Event::Key(k) if k.action == KeyAction::Down => presses.push((k.code, k.text)),
-                Event::FocusGained => page.refocus(),
+                Event::FocusGained => pages.refocus(),
                 Event::FocusLost | Event::Key(_) => {}
             })?;
         }
         if fired(bits, tick) {
-            page.poll(now_ms(&clock)?);
+            pages.poll(now_ms(&clock)?);
         }
         for (code, text) in presses.iter() {
             let Some(p) = press_of(code, text) else { continue };
-            if show(&mut page, &mut gfx, &mut surface, Some(p), now_ms(&clock)?)? {
+            if step(&mut pages, &mut gfx, &mut surface, Some(p), now_ms(&clock)?)? {
                 return Ok(());
             }
         }
@@ -100,12 +108,69 @@ impl Wake {
     }
 }
 
+/// The list page and the channels page over one port (the list's).
+struct Pages {
+    list: WifiScreen<SystemPort<Sys>>,
+    chan: AnalyserScreen,
+    on_chan: bool,
+}
+
+impl Pages {
+    fn refocus(&mut self) {
+        if self.on_chan {
+            self.chan.refocus()
+        } else {
+            self.list.refocus()
+        }
+    }
+    fn poll(&mut self, now: u32) {
+        if self.on_chan {
+            self.chan.poll(self.list.wifi().port(), now);
+        } else {
+            self.list.poll(now);
+        }
+    }
+}
+
+/// One frame of the page shown, with `press`: C on the list opens the channels page, Back there returns to the list.
+/// True when Back left the list (the app ends).
+fn step(
+    p: &mut Pages,
+    gfx: &mut Gfx,
+    surface: &mut lichen_sdk::gfx::Surface,
+    press: Option<Press>,
+    now: u32,
+) -> Result<bool> {
+    if !p.on_chan {
+        match press {
+            Some(k) if opens(k) && p.list.wifi().mode() == Mode::List => {
+                p.on_chan = true;
+                p.chan.open(p.list.wifi().port(), now);
+            }
+            _ => return show(&mut p.list, gfx, surface, press, now),
+        }
+    }
+    let mut back = false;
+    let (chan, list) = (&mut p.chan, &mut p.list);
+    present(gfx, surface, &mut |s| {
+        let f = chan.frame(s, press, list.wifi().port(), now);
+        back = f.exit;
+        (f.damage, false)
+    })?;
+    if back {
+        p.on_chan = false;
+        p.list.refocus();
+        return show(&mut p.list, gfx, surface, None, now);
+    }
+    Ok(false)
+}
+
 /// One frame with `press`; true when Back left the list (the app ends).
 fn show(
     page: &mut WifiScreen<SystemPort<Sys>>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
-    press: Option<lichen_settings::wifiscreen::Press>,
+    press: Option<Press>,
     now: u32,
 ) -> Result<bool> {
     let mut left = false;

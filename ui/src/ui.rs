@@ -357,6 +357,29 @@ impl<'a, 'b> Ui<'a, 'b> {
         });
     }
 
+    /// A meter row: `label` in the first `cols.0` px, then a bar `cols.1` px wide filled `permille`/1000 in `hue`, then
+    /// `value` dim (ui-standard 8: the value says in words what the bar shows in colour). Not focusable.
+    pub fn meter(&mut self, r: Rect, cols: (i32, i32), label: &str, permille: u16, hue: Hue, value: &str) {
+        let p = permille.min(1000);
+        let sig = sig(8, NONE, &[cols.0 as u32, cols.1 as u32, p as u32, hue as u32], label) ^ sig(9, NONE, &[], value);
+        self.widget(NONE, r, sig, |s, r, _| {
+            let t = TextSize::Body;
+            let y = r.y.saturating_add(r.h.saturating_sub(t.height()) / 2);
+            let (lw, bw) = (cols.0.clamp(0, r.w), cols.1.clamp(0, r.w.saturating_sub(cols.0.max(0))));
+            s.set_clip(Rect::new(r.x, r.y, lw, r.h));
+            s.text(r.x, y, label, t, ink());
+            s.set_clip(r);
+            let bar = Rect::new(r.x.saturating_add(lw), y, bw, t.height());
+            s.stroke_rect(bar, BORDER, ink());
+            let inner = bar.inset(BORDER);
+            let fill = (inner.w as i64 * p as i64 / 1000) as i32;
+            s.fill_rect(Rect::new(inner.x, inner.y, fill, inner.h), hue.colour());
+            let vx = bar.right().saturating_add(PAD);
+            s.set_clip(Rect::new(vx, r.y, r.right().saturating_sub(vx).max(0), r.h));
+            s.text(vx, y, value, t, dim());
+        });
+    }
+
     /// An icon with its top-left at `(x, y)`. Not focusable. `tag` says which picture it is: change it when the sprite
     /// changes, or the unchanged-widget skip keeps the old pixels.
     pub fn icon(&mut self, x: i32, y: i32, sp: &Sprite, tag: u32) {

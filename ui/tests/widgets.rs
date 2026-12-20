@@ -399,3 +399,50 @@ fn invalidate_forgets_the_old_list() {
     Ui::frame(&mut s, &mut st, Some(Key::Down), cards);
     assert_eq!(st.focus(), 101);
 }
+
+/// #705: a meter's bar is filled to its share in its hue, the rest of the bar is the sheet, and a new share repaints it.
+#[test]
+fn meter_fills_its_share_and_repaints_when_it_changes() {
+    let mut buf = vec![0u16; 400 * 60];
+    let mut st = State::new();
+    let r = Rect::new(10, 10, 380, 40);
+    let frame = |buf: &mut [u16], st: &mut State, p: u16| {
+        let mut s = Surface::new(buf, 400, 60, 400).unwrap();
+        Ui::frame(&mut s, st, None, |ui| ui.meter(r, (60, 202), "Ch 6", p, Hue::Sky, "2, -48 dBm"))
+    };
+    frame(&mut buf, &mut st, 500);
+    let y = 10 + 20; // the bar's middle row
+    let px = |buf: &[u16], x: usize| buf[y * 400 + x];
+    // the bar runs from x 70 to 272, its border 2 px: the inner 198 px are half sky, half sheet
+    let sky = raw(Hue::Sky.colour());
+    assert_eq!(px(&buf, 70), raw(ink()), "border");
+    assert_eq!(px(&buf, 72), sky);
+    assert_eq!(px(&buf, 72 + 98), sky);
+    assert_eq!(px(&buf, 72 + 100), raw(bg()));
+    assert_eq!(px(&buf, 269), raw(bg()));
+    assert_eq!(px(&buf, 270), raw(ink()), "border");
+    assert_eq!(frame(&mut buf, &mut st, 500).damage, None, "unchanged: nothing repainted");
+    let o = frame(&mut buf, &mut st, 1000);
+    assert_eq!(o.damage, Some(r));
+    assert_eq!(px(&buf, 72 + 150), sky, "full now");
+    // past 1000 is full, never past the bar
+    frame(&mut buf, &mut st, 5000);
+    assert_eq!((px(&buf, 269), px(&buf, 270)), (sky, raw(ink())));
+}
+
+/// #705: a meter in a rect narrower than its columns draws nothing outside the rect.
+#[test]
+fn narrow_meter_stays_inside_its_rect() {
+    let mut buf = vec![BASE16; 200 * 100];
+    let mut st = State::new();
+    let r = Rect::new(20, 20, 50, 30);
+    let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
+    Ui::frame(&mut s, &mut st, None, |ui| ui.meter(r, (40, 300), "Channel 11", 1000, Hue::Sun, "a long value"));
+    for y in 0..100 {
+        for x in 0..200 {
+            if !(r.x..r.x + r.w).contains(&x) || !(r.y..r.y + r.h).contains(&y) {
+                assert_eq!(px(&buf, x as usize, y as usize), raw(bg()), "({x},{y})");
+            }
+        }
+    }
+}

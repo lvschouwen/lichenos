@@ -10,7 +10,7 @@ use lichen_ui::{Key, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
-pub const LIST_HINT: &str = "Up and Down: choose. Enter: select. Back: settings.";
+pub const LIST_HINT: &str = "Up and Down: choose. Enter: select. C: channels. Back: settings.";
 pub const SAVED_HINT: &str = "Enter: join. Delete: forget. Back: settings.";
 pub const ENTRY_HINT: &str = "Type it. Enter: join. Up/Down: show. Back: clear, then cancel.";
 /// The password row shows this many of the last characters typed.
