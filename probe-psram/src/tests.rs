@@ -260,7 +260,9 @@ pub fn eye() {
         map::map_identity_with_hole(PSRAM_BYTES / PAGE_BYTES);
     }
     let (off, len) = (0x50_0000, 0x20_0000);
-    pl!("psram: eye: stress bad-word counts over {len:#x} bytes at {off:#x}; rows = DQS phase 0..3, columns = delay line id 0..30");
+    pl!(
+        "psram: eye: stress bad-word counts over {len:#x} bytes at {off:#x}; rows = DQS phase 0..3, columns = delay line id 0..30"
+    );
     for phase in 0..4u32 {
         let mut row = [0u32; tune::DELAYLINES];
         for (i, cell) in row.iter_mut().enumerate() {
@@ -402,7 +404,9 @@ fn cache_proof() {
     // SAFETY: ROM cache maintenance.
     unsafe { map::cache_writeback_invalidate(CACHED_BASE + at, 64) };
     let after = r(UNC + at);
-    pl!("psram: diag cache proof: PSRAM holds {before:#010x} before write-back (expect 0x11111111), {after:#010x} after (expect 0x22222222)");
+    pl!(
+        "psram: diag cache proof: PSRAM holds {before:#010x} before write-back (expect 0x11111111), {after:#010x} after (expect 0x22222222)"
+    );
 }
 
 /// Case F: the same address pattern, but each single-word write is followed by a pause, so writes never queue up.
@@ -421,7 +425,10 @@ fn diag_spaced() {
 
 /// Case G: single words at addresses that failed in case A, written alone (long pause after each), 20 times each.
 fn diag_isolated(known: &BadSet) {
-    pl!("psram: diag G isolated writes at the {} addresses that failed in case A, 20 tries each (write value = address)", known.count.min(32));
+    pl!(
+        "psram: diag G isolated writes at the {} addresses that failed in case A, 20 tries each (write value = address)",
+        known.count.min(32)
+    );
     let mut total_fail = 0;
     for &a in known.addrs.iter().take(known.count.min(32) as usize) {
         let mut fails = 0;
@@ -469,9 +476,11 @@ static PERF_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 static PERF_ERRORS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 unsafe fn mcycle() -> u32 {
-    let v: u32;
-    core::arch::asm!("csrr {}, mcycle", out(reg) v);
-    v
+    unsafe {
+        let v: u32;
+        core::arch::asm!("csrr {}, mcycle", out(reg) v);
+        v
+    }
 }
 
 /// Sequential throughput through the cached alias, 4 MB: read (line fills), write plus write-back, as MB/s from the cycle

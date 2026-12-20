@@ -126,9 +126,9 @@ fn dhcp_dns_tcp_and_udp_through_the_kernel_frame_service() {
     assert!(call(&mut p, &mut srv, &wire_net::Request::ConnectHost { sock: h, port: 7, host: "dual.test" })
         .unwrap()
         .contains("Connecting"));
-    assert!(p.until(15_000, |p| call(p, &mut srv, &wire_net::Request::Status { sock: h })
-        .unwrap()
-        .contains("phase: Established")));
+    assert!(p.until(15_000, |p| {
+        call(p, &mut srv, &wire_net::Request::Status { sock: h }).unwrap().contains("phase: Established")
+    }));
     let big = [0x5Au8; 190];
     assert!(call(&mut p, &mut srv, &wire_net::Request::Send { sock: h, data: &big }).unwrap().contains("Sent(190)"));
     let mut got = 0usize;
@@ -151,9 +151,9 @@ fn dhcp_dns_tcp_and_udp_through_the_kernel_frame_service() {
     let u: u32 = r.trim_start_matches("Ok(Sock(").trim_end_matches("))").parse().unwrap();
     let to = IpAddr::V4(ROUTER4);
     call(&mut p, &mut srv, &wire_net::Request::SendTo { sock: u, addr: to, port: 7, data: b"ping" }).unwrap();
-    assert!(p.until(3000, |p| call(p, &mut srv, &wire_net::Request::RecvFrom { sock: u, max: 16 })
-        .unwrap()
-        .contains("From")));
+    assert!(p.until(3000, |p| {
+        call(p, &mut srv, &wire_net::Request::RecvFrom { sock: u, max: 16 }).unwrap().contains("From")
+    }));
     // the kernel service saw traffic both ways and dropped nothing
     let st = std::format!("{:?}", p.svc.borrow_mut().take_tx().is_none());
     assert_eq!(st, "true");

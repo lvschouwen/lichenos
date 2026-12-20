@@ -151,10 +151,10 @@ impl TimeSync {
     ) -> Option<Event> {
         let now_us = now_ms * 1000;
         let n = self.list.len();
-        if self.idx < n {
-            if let Some(server) = self.list.get((self.base + self.idx) % n) {
-                return self.ask(net, now_ms, nonce, server);
-            }
+        if self.idx < n
+            && let Some(server) = self.list.get((self.base + self.idx) % n)
+        {
+            return self.ask(net, now_ms, nonce, server);
         }
         if self.offered {
             self.offered = false;

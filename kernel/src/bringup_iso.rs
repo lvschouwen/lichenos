@@ -27,7 +27,7 @@ static TALLY: Global<Tally> = Global::new(Tally::new());
 /// # Safety
 /// As `Global::get`: no other live reference from `tally()`; every caller's borrow ends within its statement.
 unsafe fn tally() -> &'static mut Tally {
-    TALLY.get()
+    unsafe { TALLY.get() }
 }
 
 pub fn run(t: Tally) -> ! {

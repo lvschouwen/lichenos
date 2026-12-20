@@ -258,10 +258,11 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
         // the helper framed exactly the reply line; an `err` token in it ends it as an err
         let l = lines.first()?;
         // a sys-dev word's reply must carry its prefix (or be the bare `err reason=`): anything else does not parse
-        if let Some(prefix) = sysdev_prefix(word) {
-            if !l.starts_with(prefix) && !l.starts_with("err reason=") {
-                return None;
-            }
+        if let Some(prefix) = sysdev_prefix(word)
+            && !l.starts_with(prefix)
+            && !l.starts_with("err reason=")
+        {
+            return None;
         }
         let err = line_err(l).then(|| (*l).to_string());
         return Some(Reply { records: Vec::new(), err });

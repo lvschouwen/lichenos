@@ -204,12 +204,12 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
     /// disconnects mid-create cannot exhaust the handle table or the surface slots.
     pub fn undelivered(&mut self, who: Caller, reply: &Reply, handle: Option<u32>) {
         let mut closed = false;
-        if let Reply::Surface(info) = reply {
-            if let Some(i) = self.find(who.conn, info.surface) {
-                // `drop_slot` closes the slot's client handle
-                closed = self.slots[i].is_some_and(|s| s.client == handle);
-                self.drop_slot(i);
-            }
+        if let Reply::Surface(info) = reply
+            && let Some(i) = self.find(who.conn, info.surface)
+        {
+            // `drop_slot` closes the slot's client handle
+            closed = self.slots[i].is_some_and(|s| s.client == handle);
+            self.drop_slot(i);
         }
         if let (Some(h), false) = (handle, closed) {
             self.mem.close_handle(h);
@@ -219,10 +219,10 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
     /// The reply with a surface's client handle reached the client (the handle left this process): the handle is no
     /// longer the service's to close. Until this is called, ending the surface closes it.
     pub fn delivered(&mut self, who: Caller, reply: &Reply) {
-        if let Reply::Surface(info) = reply {
-            if let Some(s) = self.find(who.conn, info.surface).and_then(|i| self.slots[i].as_mut()) {
-                s.client = None;
-            }
+        if let Reply::Surface(info) = reply
+            && let Some(s) = self.find(who.conn, info.surface).and_then(|i| self.slots[i].as_mut())
+        {
+            s.client = None;
         }
     }
 
@@ -332,10 +332,10 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         use crate::compose::Caps;
         let Some(pid) = self.want_focus else { return };
         let target = self.comp.shown_top(|owner| self.slots.iter().flatten().any(|s| s.conn == owner && s.pid == pid));
-        if let Some(id) = target {
-            if self.comp.focus_to(id, Caps::SHELL).is_ok() {
-                self.want_focus = None;
-            }
+        if let Some(id) = target
+            && self.comp.focus_to(id, Caps::SHELL).is_ok()
+        {
+            self.want_focus = None;
         }
     }
 

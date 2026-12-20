@@ -43,7 +43,7 @@ const fn pattern() -> [u32; WORDS] {
 /// What the ROM loads (link.ld puts `.lowpat` at exactly 0x4FF00000..0x4FF10000).
 #[cfg(low_load)]
 #[used]
-#[link_section = ".lowpat"]
+#[unsafe(link_section = ".lowpat")]
 static LOWPAT: [u32; WORDS] = pattern();
 
 struct Con;
@@ -133,7 +133,7 @@ fn verdict(bad: usize) -> &'static str {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn pmain() -> ! {
     pl!("probe-low #740 mode={MODE} range={LOW:#x}..{:#x}", LOW as usize + 4 * WORDS);
     match MODE {
@@ -171,7 +171,7 @@ fn panic(i: &core::panic::PanicInfo) -> ! {
     park()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn ptrap() -> ! {
     let (c, e, t): (usize, usize, usize);
     // SAFETY: reads of M-mode trap CSRs.

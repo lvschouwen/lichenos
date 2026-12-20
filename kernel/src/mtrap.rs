@@ -90,8 +90,10 @@ static STATE: [Global<State>; 2] = [const {
 /// # Safety
 /// As `Global::get`, for this hart's instance: no other live reference to it.
 unsafe fn state() -> &'static mut State {
-    // mhartid is 0 or 1 on the P4 (_start and _start1 park anything else before Rust runs).
-    STATE[crate::smp::hartid() & 1].get()
+    unsafe {
+        // mhartid is 0 or 1 on the P4 (_start and _start1 park anything else before Rust runs).
+        STATE[crate::smp::hartid() & 1].get()
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -250,7 +252,7 @@ fn disarm_or_deadline(deadline: Option<u64>) {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn run_user(entry: usize, sp: usize, a0: usize, a1: usize);
 }
 
@@ -347,7 +349,7 @@ fn trap_past(deadline: Option<u64>) -> bool {
     lichen_kcore::sched::past_deadline(hw::clint::mtime(), deadline)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn m_trap(frame: *mut Frame) -> usize {
     let _trap = crate::global::trap_scope();
     let mcause = hw::trap::mcause();
@@ -358,13 +360,13 @@ extern "C" fn m_trap(frame: *mut Frame) -> usize {
     if c.interrupt {
         if c.code == trap::IRQ_MTIMER {
             on_timer(s);
-            if c.mpp == 0 {
-                if let Some(u) = s.user.as_mut() {
-                    u.preempts += 1;
-                    if trap_past(s.user_deadline) {
-                        u.timed_out = true;
-                        return 1;
-                    }
+            if c.mpp == 0
+                && let Some(u) = s.user.as_mut()
+            {
+                u.preempts += 1;
+                if trap_past(s.user_deadline) {
+                    u.timed_out = true;
+                    return 1;
                 }
             }
         } else {
@@ -396,7 +398,7 @@ extern "C" fn m_trap(frame: *mut Frame) -> usize {
 }
 
 /// A trap while a trap was being handled: mscratch was 0. Report on the fault stack and stop.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nested_fault() -> ! {
     let mcause = hw::trap::mcause();
     platform::enter_fatal();

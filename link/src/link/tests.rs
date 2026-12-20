@@ -881,7 +881,7 @@ fn minor_one_messages_are_never_sent_to_a_minor_zero_peer() {
 fn time_messages_need_a_minor_two_peer_both_ways() {
     let mut buf = [0u8; 128];
     let req = Control::TimeReq { t1: 5 };
-    let ans = Control::Time { t1: 5, t2: 9, gen: 1 };
+    let ans = Control::Time { t1: 5, t2: 9, r#gen: 1 };
     for old in [0u8, 1] {
         // sending: never to a peer below minor 2
         let (mut h, mut d) = up_pair(ALL);
@@ -1072,11 +1072,11 @@ fn silence_declares_the_peer_lost_on_either_end() {
         assert!(l.tick(1999, &mut buf).unwrap().is_none() || l.state() == State::Up);
         let mut lost = None;
         for t in [2000u32, 2001] {
-            if let Some(rx) = l.tick(t, &mut buf).unwrap() {
-                if rx.event == Event::PeerLost {
-                    lost = Some(t);
-                    break;
-                }
+            if let Some(rx) = l.tick(t, &mut buf).unwrap()
+                && rx.event == Event::PeerLost
+            {
+                lost = Some(t);
+                break;
             }
         }
         assert_eq!(lost, Some(2000));
@@ -1111,10 +1111,10 @@ fn device_reset_recovers_by_heartbeat_loss_and_a_new_handshake() {
     let lost = loop {
         t += 25;
         assert!(t < 4000, "never lost");
-        if let Some(rx) = h.tick(t, &mut buf).unwrap() {
-            if rx.event == Event::PeerLost {
-                break t;
-            }
+        if let Some(rx) = h.tick(t, &mut buf).unwrap()
+            && rx.event == Event::PeerLost
+        {
+            break t;
         }
     };
     assert!(lost >= 2000);

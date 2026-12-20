@@ -695,10 +695,13 @@ impl Manager {
         let same_len = self.rescue.is_none_or(|x| x.kernel.len == t.kernel.len);
         let target = !rescue_pass && m == t.kernel.md5;
         let rescue = self.rescue.is_some_and(|x| m == x.kernel.md5 && (rescue_pass || same_len));
-        if !target && !rescue && !rescue_pass && !same_len {
-            if let Some(x) = self.rescue {
-                return self.go(Phase::Md5KernelRescue, Action::Md5(x.kernel));
-            }
+        if !target
+            && !rescue
+            && !rescue_pass
+            && !same_len
+            && let Some(x) = self.rescue
+        {
+            return self.go(Phase::Md5KernelRescue, Action::Md5(x.kernel));
         }
         self.rescue_in_slot = rescue;
         self.mark(KERNEL, target || rescue);

@@ -155,10 +155,10 @@ impl<O: Os> Platform for SdkPlatform<O> {
         for name in CORE_APPS {
             out.push(name);
         }
-        if self.card_state() == Sd::Ready {
-            if let Some(fs) = self.fs.as_mut() {
-                Self::list_installed(fs, out);
-            }
+        if self.card_state() == Sd::Ready
+            && let Some(fs) = self.fs.as_mut()
+        {
+            Self::list_installed(fs, out);
         }
     }
 

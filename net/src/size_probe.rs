@@ -32,7 +32,7 @@ static mut ARENA: [u8; Class::STANDARD.arena_bytes()] = [0; Class::STANDARD.aren
 static mut AUX: Aux = Aux::new();
 static mut SLOTS: Slots<'static> = empty_slots();
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     // SAFETY: single-threaded probe, each static is borrowed once.
     let (arena, aux, slots) = unsafe {

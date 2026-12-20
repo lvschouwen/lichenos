@@ -18,7 +18,7 @@ use lichen_kcore::palloc::{Block, Error, Handle, Kind, CACHED_BASE, HOLE_START, 
 use lichen_kcore::pmp::{Region, R, X};
 use lichen_kcore::view::View;
 
-extern "C" {
+unsafe extern "C" {
     static _utext: u8;
     fn u_load();
     fn u_store();

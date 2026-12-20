@@ -37,7 +37,7 @@ fn block() -> Option<&'static mut [u8]> {
 }
 
 /// Allocate the staging block if there is none: false while the heap's pages wait for the scrub.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn stage_ready() -> bool {
     if !staging().is_empty() {
         return true;
@@ -54,7 +54,7 @@ pub(crate) fn stage_ready() -> bool {
 
 /// The queue with the memory it guards, for the callers that pass both to it (`blksvc::Host::jobs`, the console's
 /// pushes, the install's `Stager`): the memory is written only as the queue's phase allows.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn slot() -> (&'static mut Ingress, &'static mut [u8]) {
     (queue(), block().unwrap_or(&mut []))
 }
@@ -105,7 +105,7 @@ struct Stash {
 static STASH: Global<Stash> = Global::new(Stash { read: Read::Idle, exists: false, len: 0, buf: [0; apprec::MAX_LEN] });
 
 /// Ask fs for `/apps/<id>/app.rec`; the answer comes through `record_done` in a later serve pass.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn read_record(id: &str, why: Why) -> Result<(), lichen_kcore::ingress::Refusal> {
     use lichen_kcore::ingress::Refusal;
     let mut path = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
@@ -115,7 +115,7 @@ pub(crate) fn read_record(id: &str, why: Why) -> Result<(), lichen_kcore::ingres
 }
 
 /// Ask fs for the small file at `path` (read whole into the staging memory); the answer comes through `record_done`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn read_file(path: &str, why: Why) -> Result<(), lichen_kcore::ingress::Refusal> {
     queue().request_record(path)?;
     // SAFETY: core 0 only, as `queue`; the reference ends with this call.
@@ -125,7 +125,7 @@ pub(crate) fn read_file(path: &str, why: Why) -> Result<(), lichen_kcore::ingres
 }
 
 /// The record read finished (fs said `status`, 0 or a negative errno).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn record_report(status: i32) {
     // SAFETY: as `read_record`.
     let st = unsafe { STASH.get() };
@@ -136,7 +136,7 @@ fn record_report(status: i32) {
 
 /// A finished record read, once: why it was asked and fs's status. A record that arrived is now `record()` and the job
 /// slot is free again.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn record_done() -> Option<(Why, i32)> {
     // SAFETY: as `read_record`.
     let st = unsafe { STASH.get() };
@@ -173,7 +173,7 @@ pub(crate) fn record() -> Option<&'static [u8]> {
 }
 
 /// fs finished `job`. A load that worked is picked up by the serve pass (`sdapps`); one that did not answers its launch.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn report(job: Job, status: i32, _text: &str) {
     match job {
         Job::Load if queue().is_record() => record_report(status),
@@ -195,7 +195,7 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
 }
 
 /// The fs life that had taken `job` ended.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn lost(job: Job) {
     if job == Job::Load && queue().is_record() {
         record_report(lichen_abi::err::EIO as i32);

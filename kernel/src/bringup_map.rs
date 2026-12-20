@@ -73,7 +73,7 @@ map_mstore_at:
 "#
 );
 
-extern "C" {
+unsafe extern "C" {
     static _load_start: u8;
     static _load_end: u8;
     static _noload_start: u8;

@@ -82,7 +82,7 @@ bs_flw:
 "#
 );
 
-extern "C" {
+unsafe extern "C" {
     fn bs_lb();
     fn bs_lbu();
     fn bs_lh();

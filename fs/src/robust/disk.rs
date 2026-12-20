@@ -111,11 +111,12 @@ impl BlockDevice for Disk {
             .checked_mul(SECTOR)
             .ok_or(BlockError::OutOfRange)?;
         buf.copy_from_slice(s.data.get(at..at + buf.len()).ok_or(BlockError::OutOfRange)?);
-        if let Some((c, byte, mask)) = s.flip_at {
-            if c == call && !buf.is_empty() {
-                let i = byte % buf.len();
-                buf[i] ^= mask;
-            }
+        if let Some((c, byte, mask)) = s.flip_at
+            && c == call
+            && !buf.is_empty()
+        {
+            let i = byte % buf.len();
+            buf[i] ^= mask;
         }
         Ok(())
     }

@@ -41,9 +41,9 @@ pub struct Offsets {
 /// 128-byte aligned (the larger L2 line) internal-RAM buffers for the CPU tests and the DMA engine.
 #[repr(C, align(128))]
 pub struct Buf(pub [u8; BUF]);
-#[link_section = ".bss.dma_buf.a"]
+#[unsafe(link_section = ".bss.dma_buf.a")]
 pub static mut BUF_A: Buf = Buf([0; BUF]);
-#[link_section = ".bss.dma_buf.b"]
+#[unsafe(link_section = ".bss.dma_buf.b")]
 pub static mut BUF_B: Buf = Buf([0; BUF]);
 
 pub fn buf_a() -> usize {

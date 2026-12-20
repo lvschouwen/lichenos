@@ -38,7 +38,7 @@ k_alu_end:
 .option pop
 "#
 );
-extern "C" {
+unsafe extern "C" {
     fn k_alu(n: u32) -> u32;
     static k_alu_end: u8;
 }

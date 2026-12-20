@@ -162,7 +162,7 @@ impl Thermal {
         Self { hist, head: 0, len: 0, hot: 0, crit: 0, cool: 0, missing: 0, warned: false, latched: false }
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn update(&mut self, l: &Limits, temp_mc: i32) -> Event {
         if self.latched {
             return Event::None;
@@ -179,7 +179,7 @@ impl Thermal {
         }
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn judge(&mut self, l: &Limits, temp_mc: i32) -> Event {
         let rise = temp_mc - self.push(temp_mc);
         let crit = temp_mc >= l.off || (temp_mc >= l.rise_floor && rise >= l.rise);
@@ -309,7 +309,7 @@ impl Sequencer {
 
     /// The caller finished `step`. Ignored unless it is the step handed out last and still running: a late answer for
     /// a step that was skipped at its deadline must not complete the one that replaced it.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn done(&mut self, step: Step) {
         if self.phase == Phase::Running && self.issued && self.index + 1 < STEPS.len() && STEPS[self.index].0 == step {
             self.advance();

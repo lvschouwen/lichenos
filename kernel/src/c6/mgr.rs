@@ -93,7 +93,7 @@ static WORK: AtomicUsize = AtomicUsize::new(0);
 const FAILED: usize = usize::MAX;
 
 /// One serve pass (through `c6::mgr_poll`, the resident entry: this module is cold as a whole).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn step() {
     let w = match WORK.load(Relaxed) {
         // the first pass only sets up: the boot check's first action starts on the next, so `start`'s frame (the
@@ -138,7 +138,7 @@ pub(super) fn step() {
 
 /// The GOOD gate's verdict, once: the first verdict at rest stands for the boot (the GOOD step after it moves the
 /// manager again).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn publish(g: Gate) {
     match g {
         Gate::Wait => {}
@@ -157,7 +157,7 @@ enum NoWork {
 use NoWork::{Later, Never};
 
 /// The block and the boot check's inputs; the first action waits in `Work::first` for the next pass.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn start() -> Result<&'static mut Work, NoWork> {
     // the Work, then c6rec's bundle header (read once here; PSRAM, not the core 0 stack)
@@ -218,7 +218,7 @@ fn start() -> Result<&'static mut Work, NoWork> {
 
 /// What the boot check starts from (the c6rec line after `Manager::start`, which refuses a rescue that claims the
 /// target's identity).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn report_inputs(w: &Work, why: Option<&'static str>, trial: bool) {
     match (w.s.mgr.target(), why) {
         (Some(t), _) => kprintln!("c6mgr: target fw={:08x} link={} slot={}", t.fw_id, t.link_major, slot_name(t.slot)),
@@ -232,7 +232,7 @@ fn report_inputs(w: &Work, why: Option<&'static str>, trial: bool) {
 }
 
 /// This slot's C6 target from the manifest the kernel image carries (`crate::c6::MANIFEST`).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn target() -> Result<Target, &'static str> {
     // only an empty one is "no manifest": anything else that gives no target closes a trial's GOOD gate
     if super::MANIFEST.is_empty() {
@@ -246,7 +246,7 @@ fn target() -> Result<Target, &'static str> {
 }
 
 /// The recovery image in `c6rec`, its kernel placed at the booted slot; `at` gets where each part's data is.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn rescue(hdr: &mut [u8], at: &mut [u32; 2]) -> Option<Rescue> {
     let slot = crate::bootstate::booted_slot()? & 1;
     ops::read_header(hdr)?;
@@ -259,14 +259,14 @@ fn rescue(hdr: &mut [u8], at: &mut [u32; 2]) -> Option<Rescue> {
 }
 
 /// The install record in force (sysdata `C6_INSTALL`, two sectors).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn install_record() -> Option<(u8, record::Record)> {
     let read = |s: u8| ops::read_record(s).and_then(|b| record::Record::parse(&b));
     record::current(read(0), read(1))
 }
 
 /// Carry out `a`, and whatever follows at once.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn begin(w: &mut Work, mut a: Action, now: u64) {
     for _ in 0..CHAIN {
         if REPORT_ONLY && a.mutates() {
@@ -286,7 +286,7 @@ fn begin(w: &mut Work, mut a: Action, now: u64) {
 }
 
 /// At rest: a C6 that went away (re-handshake), a held-back re-handshake, the GOOD record once the P4 pair is GOOD.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn runtime(w: &mut Work, now: u64) {
     let up = prodlink::state() == LinkState::Up;
     let now_ms = now / 1000;
@@ -309,7 +309,7 @@ fn runtime(w: &mut Work, now: u64) {
 }
 
 /// The bootstate record in force says the booted slot is GOOD for this very image.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn p4_pair_good() -> bool {
     let Some(i) = crate::bootstate::booted() else { return false };
     let mut sha8 = [0u8; 8];
@@ -321,7 +321,7 @@ fn p4_pair_good() -> bool {
 }
 
 /// The diag line when the manager comes to rest with something new to say.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn show(w: &mut Work) {
     let d = w.s.mgr.diag();
     if !matches!(w.s.op, Op::Idle) || w.s.shown == Some(d) {
@@ -336,7 +336,7 @@ fn show(w: &mut Work) {
 }
 
 /// The action's token in the `c6mgr: > ...` trace (short: these strings are resident .rodata).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn name(a: &Action) -> &'static str {
     match a {
         Action::Release => "release",
@@ -367,7 +367,7 @@ fn slot_name(s: u8) -> &'static str {
 
 /// The event a HELLO wait ends with: the link came up after the C6's last reset (the major is the link's own: a
 /// frame of another major is refused before HELLO), or nothing in time.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn hello(w: &Work) -> Option<(u32, u8)> {
     let (ups, peer) = prodlink::peer();
     (ups > w.s.ups_floor && prodlink::state() == LinkState::Up).then_some((peer, lichen_link::VERSION_MAJOR))
@@ -379,7 +379,7 @@ fn ident(l: &c6::IdLine) -> Ident {
 }
 
 /// The answer to a HELLO wait, now or at its end.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn hello_event(w: &Work, now: u64, until: u64) -> Option<Event> {
     match hello(w) {
         Some(h) => Some(Event::Hello(Some(h))),

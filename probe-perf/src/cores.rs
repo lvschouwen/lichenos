@@ -11,7 +11,7 @@ use lichen_perflab::line::Val;
 use lichen_perflab::rate::mb_s_x100;
 use lichen_platform_esp32p4::core1;
 
-extern "C" {
+unsafe extern "C" {
     fn _start1();
 }
 
@@ -55,7 +55,7 @@ const CHUNK: usize = 256 << 10;
 const C0_PASSES: usize = 3;
 
 /// Core 1's main loop (from `_start1`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn core1_main() -> ! {
     loop {
         while GO.load(SeqCst) == 0 {

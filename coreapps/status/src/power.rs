@@ -166,10 +166,10 @@ impl<P: PowerPort> PowerScreen<P> {
 
     /// The question ends by itself (the app's timer calls this with the uptime in ms).
     pub fn tick(&mut self, now: u32) {
-        if let Phase::Confirm { until, .. } = self.phase {
-            if now.wrapping_sub(until) < u32::MAX / 2 {
-                self.phase = Phase::Choose;
-            }
+        if let Phase::Confirm { until, .. } = self.phase
+            && now.wrapping_sub(until) < u32::MAX / 2
+        {
+            self.phase = Phase::Choose;
         }
     }
 

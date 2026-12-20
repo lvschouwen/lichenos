@@ -88,13 +88,13 @@ fn now_ms() -> u64 {
 }
 
 /// The saved publishers, once at boot (the system service reads them).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn restore(store: TrustStore) {
     // SAFETY: core 0 only, at boot, before any install.
     unsafe { JOB.get() }.restore(store);
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn publishers() -> TrustStore {
     // SAFETY: core 0 only (the system service's cold entry); the copy ends the borrow.
     persistent(unsafe { JOB.get() }.store())
@@ -102,7 +102,7 @@ pub(super) fn publishers() -> TrustStore {
 
 /// `store` without the keys the dev console added this boot: what is shown, revoked and saved. A key the owner typed at
 /// the console is trusted until reboot, never kept (#864: only a key press at the badge makes trust that lasts).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn persistent(store: &TrustStore) -> TrustStore {
     #[cfg(feature = "sys-dev")]
     {
@@ -121,14 +121,14 @@ pub(super) fn persistent(store: &TrustStore) -> TrustStore {
     *store
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn set_publishers(store: TrustStore) {
     // SAFETY: as `publishers`.
     unsafe { JOB.get() }.restore(with_dev(store));
 }
 
 /// `store` plus this boot's console-added keys.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn with_dev(store: TrustStore) -> TrustStore {
     #[cfg(feature = "sys-dev")]
     {
@@ -144,7 +144,7 @@ fn with_dev(store: TrustStore) -> TrustStore {
 }
 
 /// PKG_STATUS.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn status<'v>(
     pid: u32,
     val: &'v mut [u8; lichen_abi::svc::system::VALUE_MAX],
@@ -157,13 +157,13 @@ pub(super) fn status<'v>(
 
 /// The install's one log line (`pkg install <kind> reason=<why> id=<id>`, the console words' wording): one print site,
 /// since cold code is KCOLD's scarcest resource.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn log(kind: &str, why: &str, id: &str) {
     log_code(kind, why, id, 0);
 }
 
 /// `log` with the refusal code of the check that said no, when there is one (` code=<n>` after the id; #915).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn log_code(kind: &str, why: &str, id: &str, code: i32) {
     struct Code(i32);
     impl core::fmt::Display for Code {
@@ -177,7 +177,7 @@ fn log_code(kind: &str, why: &str, id: &str, code: i32) {
     kprintln!("pkg install {kind} reason={why} id={id}{}", Code(code));
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
     job.cancel(reason);
     run.stage = Stage::Idle;
@@ -186,7 +186,7 @@ fn fail(job: &mut InstallJob, run: &mut Run, reason: &'static str) {
 }
 
 /// PKG_INSTALL: start reading app `id`'s record, then its package.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
     // SAFETY: core 0 only (the system service's cold entry and the serve pass).
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
@@ -207,7 +207,7 @@ pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
 }
 
 /// A record or package read this install asked for ended (`status` fs's).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn read_done(why: Why, status: i32) {
     // SAFETY: as `begin`.
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
@@ -218,7 +218,7 @@ pub(super) fn read_done(why: Why, status: i32) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     let missing = status as isize == err::ENOENT;
     if status != 0 && !missing {
@@ -237,7 +237,7 @@ fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
     if !run.has_old {
         return Ok(None);
@@ -245,7 +245,7 @@ fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
     AppRecord::decode(&run.old[..usize::from(run.old_len)]).map(Some).map_err(|_| ())
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);
@@ -258,7 +258,7 @@ fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
 }
 
 /// What the job asked for next.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
     match step {
         // the question is told once: every serve pass and key edge that finds it open comes here too (#911)
@@ -285,7 +285,7 @@ fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
 }
 
 /// The publisher is trusted: plan again over the very bytes held, admit the ELF as a launch will, and start the writes.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> {
     let (q, mem) = super::jobs::slot();
@@ -317,7 +317,7 @@ fn start_write(job: &mut InstallJob, run: &mut Run) -> Result<(), &'static str> 
 }
 
 /// Begin the install's next write: `put`'s bytes were laid out in the reserved staging memory `s`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn submit_put(s: Stager<'_>, id: &str, put: Put) -> Result<(), &'static str> {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = match put.part {
@@ -329,7 +329,7 @@ fn submit_put(s: Stager<'_>, id: &str, put: Put) -> Result<(), &'static str> {
 }
 
 /// A put finished: if it is this install's step, take it and say so. False for anyone else's job.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> bool {
     // SAFETY: as `begin`.
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
@@ -380,7 +380,7 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
 /// already (writing): a question never outlives the app that showed it, so it can never be answered, shown or carried
 /// over to whatever runs at that place next (the Updater shares it with Apps, #864). A read in flight ends the install
 /// when it returns (`read_done`): the staging memory is held until then.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn process_ended_cold(index: usize) {
     // SAFETY: as `begin`.
@@ -400,7 +400,7 @@ pub(super) fn process_ended(index: usize) {
 }
 
 /// The serve pass: silence ends a question.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn tick() {
     // SAFETY: as `begin`.
     let (job, run) = unsafe { (JOB.get(), RUN.get()) };
@@ -436,7 +436,7 @@ crate::kcold_fn!(18, __kcold_entry_18, cold(op: u32, a: usize, p: *mut ()) -> ()
     }
 });
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn answer(edge: &KeyEvent, focus: bool) {
     // SAFETY: as `on_key`.
@@ -476,7 +476,7 @@ const RETURN_USAGE: u16 = 0x0028;
 /// answered by the same key scan, and a dev image's injected keys count as the matrix; there is no pid that holds the
 /// focus, so any focus will do, and the question is read at once (nobody draws it, the console says it).
 #[cfg(feature = "sys-dev")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn begin_dev(id: &str) {
     // SAFETY: as `begin`.
     let run = unsafe { RUN.get() };
@@ -488,7 +488,7 @@ pub(super) fn begin_dev(id: &str) {
 
 /// `pkg list|add|remove|clear` of the dev console: this boot's trust, on the job's own store.
 #[cfg(feature = "sys-dev")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
     use crate::kreplyln;
     use lichen_kcore::pkgcmd::PkgCmd;

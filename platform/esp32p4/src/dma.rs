@@ -292,7 +292,7 @@ impl ScanoutBuf {
     /// PSRAM is up and the region mapped (its cached alias); nothing reads the region through the DMA yet, or the
     /// caller writes back before it does. The `&mut` makes it the only view.
     pub unsafe fn region_words(&mut self) -> &mut [u32] {
-        core::slice::from_raw_parts_mut(self.addr as *mut u32, self.len as usize / 4)
+        unsafe { core::slice::from_raw_parts_mut(self.addr as *mut u32, self.len as usize / 4) }
     }
     /// The frame's pixels and the buffer itself (for the write-back after drawing): the only way to draw into it.
     ///
@@ -300,8 +300,10 @@ impl ScanoutBuf {
     /// As `region_words`; what is drawn reaches the DMA only after a write-back of its rows (the kernel's
     /// `dma::frame_mut` guard does it).
     pub unsafe fn draw_parts(&mut self) -> (&mut [u16], &Self) {
-        let px = core::slice::from_raw_parts_mut(self.addr as *mut u16, FRAME_BYTES as usize / 2);
-        (px, &*self)
+        unsafe {
+            let px = core::slice::from_raw_parts_mut(self.addr as *mut u16, FRAME_BYTES as usize / 2);
+            (px, &*self)
+        }
     }
     /// The region's word at byte `off`, read through the uncached alias (what the DMA sees); None past the region or
     /// unaligned.
@@ -309,11 +311,13 @@ impl ScanoutBuf {
     /// # Safety
     /// PSRAM is up and the region mapped.
     pub unsafe fn uncached_word(&self, off: u32) -> Option<u32> {
-        let (a, _) = self.range(off, 4)?;
-        if off & 3 != 0 {
-            return None;
+        unsafe {
+            let (a, _) = self.range(off, 4)?;
+            if off & 3 != 0 {
+                return None;
+            }
+            Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
         }
-        Some(crate::psram::map::uncached_read32(a as usize - crate::psram::map::CACHED_BASE))
     }
     /// The frame's pixels from `off` (a pixel index), `out.len()` of them, read through the cached alias (#632's
     /// correctness rows). After a write-back the cache and PSRAM agree on every clean line, and a CPU write into the
@@ -323,13 +327,15 @@ impl ScanoutBuf {
     /// # Safety
     /// PSRAM is up and the region mapped.
     pub unsafe fn read_pixels(&self, off: u32, out: &mut [u16]) -> usize {
-        let frame = FRAME_BYTES / 2;
-        let n = (frame.saturating_sub(off) as usize).min(out.len());
-        let p = (self.addr as usize + off as usize * 2) as *const u16;
-        for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = core::ptr::read_volatile(p.add(i));
+        unsafe {
+            let frame = FRAME_BYTES / 2;
+            let n = (frame.saturating_sub(off) as usize).min(out.len());
+            let p = (self.addr as usize + off as usize * 2) as *const u16;
+            for (i, o) in out[..n].iter_mut().enumerate() {
+                *o = core::ptr::read_volatile(p.add(i));
+            }
+            n
         }
-        n
     }
     /// Write the double-buffer ring (#632) into this buffer's slack: `RING` items, each a frame from the buffer at `src`
     /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle. Through the cached alias: the caller writes
@@ -339,12 +345,14 @@ impl ScanoutBuf {
     /// # Safety
     /// PSRAM is up and the region mapped; the slack holds only the ring.
     pub unsafe fn write_ring(&mut self, src: FbAddr) {
-        let item = crate::dsi::video::LLI_BYTES;
-        for k in 0..RING {
-            let w = ring_item(self.addr + LLI_OFF, k, src.0);
-            let p = (self.addr + LLI_OFF + k * item) as *mut u32;
-            for (i, v) in w.iter().enumerate() {
-                core::ptr::write_volatile(p.add(i), *v);
+        unsafe {
+            let item = crate::dsi::video::LLI_BYTES;
+            for k in 0..RING {
+                let w = ring_item(self.addr + LLI_OFF, k, src.0);
+                let p = (self.addr + LLI_OFF + k * item) as *mut u32;
+                for (i, v) in w.iter().enumerate() {
+                    core::ptr::write_volatile(p.add(i), *v);
+                }
             }
         }
     }

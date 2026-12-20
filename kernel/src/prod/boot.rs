@@ -142,8 +142,8 @@ fn clock() -> Option<u32> {
         "kernel: CPU {} MHz, mtime {} Hz (clock generation {} -> {}, switch {} us by SYSTIMER)",
         mhz.unwrap_or(0),
         crate::timebase::hz(),
-        sw.old.gen,
-        sw.new.gen,
+        sw.old.gen_no,
+        sw.new.gen_no,
         sw.sys_ticks / 16
     );
     super::status::note_epoch(&sw.old);
@@ -155,10 +155,10 @@ fn clock() -> Option<u32> {
 /// time before the jump (ROM, stage) is not in it: mtime's origin there is not known to be the reset.
 fn ready_perf() {
     // Load-ram has no stage, so no number (and no note line: the image is small, #663).
-    if let Some((jump, mtime0, hz)) = super::status::boot_stamp() {
-        if let Some(us) = lichen_kcore::perf::jump_to_ready_us(jump, mtime0, hz, crate::timebase::now_us()) {
-            kprintln!("PERF boot.kernel_ready ms={}", lichen_kcore::perf::Ms3(us));
-        }
+    if let Some((jump, mtime0, hz)) = super::status::boot_stamp()
+        && let Some(us) = lichen_kcore::perf::jump_to_ready_us(jump, mtime0, hz, crate::timebase::now_us())
+    {
+        kprintln!("PERF boot.kernel_ready ms={}", lichen_kcore::perf::Ms3(us));
     }
 }
 

@@ -53,7 +53,7 @@ pub enum Error {
 
 pub struct Rng<S: Source> {
     src: S,
-    gen: Option<ChaCha20Rng>,
+    gen_no: Option<ChaCha20Rng>,
     /// Bytes handed out since the last seed, and when it was seeded.
     bytes: u64,
     seeded_at: u64,
@@ -65,7 +65,7 @@ pub struct Rng<S: Source> {
 
 impl<S: Source> Rng<S> {
     pub const fn new(src: S) -> Self {
-        Rng { src, gen: None, bytes: 0, seeded_at: 0, retry_at: 0, started: false }
+        Rng { src, gen_no: None, bytes: 0, seeded_at: 0, retry_at: 0, started: false }
     }
 
     pub fn source(&mut self) -> &mut S {
@@ -74,12 +74,12 @@ impl<S: Source> Rng<S> {
 
     /// Whether the generator holds a seeded state (it may still be due for a reseed).
     pub fn is_seeded(&self) -> bool {
-        self.gen.is_some()
+        self.gen_no.is_some()
     }
 
     /// Drop the state (it wipes itself): the next request seeds anew, as after a restart.
     pub fn reset(&mut self) {
-        self.gen = None;
+        self.gen_no = None;
         self.bytes = 0;
         self.retry_at = 0;
         self.started = false;
@@ -92,16 +92,14 @@ impl<S: Source> Rng<S> {
             wipe(out);
             return Err(Error::TooLarge);
         }
-        let due = self.gen.is_none()
+        let due = self.gen_no.is_none()
             || self.bytes.saturating_add(out.len() as u64) > RESEED_BYTES
             || now.saturating_sub(self.seeded_at) >= RESEED_MS;
-        if due {
-            if let Err(e) = self.seed(now) {
-                wipe(out);
-                return Err(e);
-            }
+        if due && let Err(e) = self.seed(now) {
+            wipe(out);
+            return Err(e);
         }
-        let Some(g) = self.gen.as_mut() else { return Err(Error::Backoff) };
+        let Some(g) = self.gen_no.as_mut() else { return Err(Error::Backoff) };
         g.fill_bytes(out);
         // key erasure: the next key is this generator's own output, the old one is gone before the call returns
         let mut next = [0u8; 32];
@@ -127,7 +125,7 @@ impl<S: Source> Rng<S> {
             }
         };
         let mut old = [0u8; 32];
-        let have_old = if let Some(g) = self.gen.as_mut() {
+        let have_old = if let Some(g) = self.gen_no.as_mut() {
             g.fill_bytes(&mut old);
             true
         } else {
@@ -141,7 +139,7 @@ impl<S: Source> Rng<S> {
         }
         h.update(digest);
         let mut key: [u8; 32] = h.finalize().into();
-        self.gen = Some(ChaCha20Rng::from_seed(key));
+        self.gen_no = Some(ChaCha20Rng::from_seed(key));
         self.bytes = 0;
         self.seeded_at = now;
         wipe(&mut key);

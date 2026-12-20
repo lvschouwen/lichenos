@@ -56,7 +56,7 @@ bu_badcall:
 "#
 );
 
-extern "C" {
+unsafe extern "C" {
     static _utext: u8;
     static _udata: u8;
     fn u_load();

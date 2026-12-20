@@ -22,7 +22,7 @@ core::arch::global_asm!(include_str!("boot.S"));
 
 /// Entry contract: a0 = hart id, a1 = junk under load-ram (the ROM leaves 0x14) and not used by this stage. The kernel
 /// gets the same a0 and the BootInfo in a1. a2/a3 = RST_EN0 and core 1's boot word as `stage_core1_hold` found them.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn stage_main(hart: u32, a1: u32, c1_rst_en0: u32, c1_boot: u32) -> ! {
     if VERBOSE {
         hw::stack_paint(); // first, so the high water covers everything the stage runs
@@ -322,7 +322,7 @@ fn park() -> ! {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
     let mut con = Uart;
     con.puts("\nLBOOT TRAP mcause ");

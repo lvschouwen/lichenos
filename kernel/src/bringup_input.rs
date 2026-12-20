@@ -99,7 +99,16 @@ fn probe(t: &mut Tally) {
     record(
         t,
         "kbd.probe",
-        Some(s.online && s.resets == 0 && s.failures == 0 && s.dropped == 0 && s.i2c_wakes > 0 && s.readbacks >= 1 && cfg_ok && idle_ok),
+        Some(
+            s.online
+                && s.resets == 0
+                && s.failures == 0
+                && s.dropped == 0
+                && s.i2c_wakes > 0
+                && s.readbacks >= 1
+                && cfg_ok
+                && idle_ok,
+        ),
         format_args!(
             "online {} after {PROBE_MS} ms; resets {}, failed transactions {}, dropped {}, non-matrix {}, readbacks {}; I2C0 line \
              deliveries {} (the #628 path); KP_GPIO1..3 / INT_STAT / KEY_LCK_EC {:02x?}; slowest poll pass {worst} cycles",

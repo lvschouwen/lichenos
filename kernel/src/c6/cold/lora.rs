@@ -49,7 +49,7 @@ struct Block {
 }
 
 /// The block, taking it on the first call. None: PSRAM is not ready, or has no room (the caller sees EAGAIN).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn block() -> Option<*mut Block> {
     let mut p = PTR.load(Relaxed);
     if p == 0 {
@@ -71,7 +71,7 @@ fn block() -> Option<*mut Block> {
 }
 
 /// The service in the block.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn svc() -> Option<&'static mut LoraSvc> {
     // SAFETY: the block is at least `size_of::<Block>()` bytes, zeroed by the allocator and held by nothing else; an all-zero
     // `LoraSvc` is a fresh one (kcore lorasvc test `an_all_zero_service_is_a_fresh_one`; no field has an invalid zero
@@ -81,7 +81,7 @@ fn svc() -> Option<&'static mut LoraSvc> {
 }
 
 /// Give the session its slots, once.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn attach(s: &mut Session) {
     if s.lora_attached() {
         return;
@@ -93,7 +93,7 @@ fn attach(s: &mut Session) {
 }
 
 /// The service's side of `ColdBlk::call` for id `LORA`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
     match svc() {
         Some(s) => s.call(id::LORA, c, buf, len, Moved::NONE, false),
@@ -102,17 +102,17 @@ pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
 }
 
 /// A connection to the service ended.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn closed(c: &ConnInfo) {
-    if PTR.load(Relaxed) != 0 {
-        if let Some(s) = svc() {
-            s.closed(id::LORA, c);
-        }
+    if PTR.load(Relaxed) != 0
+        && let Some(s) = svc()
+    {
+        s.closed(id::LORA, c);
     }
 }
 
 /// Whether the link should be polled at full speed now.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn hot(now_ms: u32) -> bool {
     HOT_UNTIL.load(Relaxed).wrapping_sub(now_ms) < (1 << 31)
 }
@@ -145,7 +145,7 @@ fn state(s: link::RadioState) -> abi::RadioState {
 }
 
 /// What the C6 reported (the session's events): the answer to a frame, what went on air, and the meter.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn on_event(e: HostEvent) {
     if PTR.load(Relaxed) == 0 {
         return;
@@ -172,7 +172,7 @@ pub fn on_event(e: HostEvent) {
 }
 
 /// One serve pass after the session's poll: the link state to the service, then one frame each way.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn pump(s: &mut Session, now_ms: u32) {
     // The block is taken once the C6 offers the channel (or an app calls first); an older C6 image never costs the memory.
     if PTR.load(Relaxed) == 0 && !(s.is_up() && s.lora_on()) {

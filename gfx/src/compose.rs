@@ -361,10 +361,10 @@ impl Compositor {
     }
 
     fn remove(&mut self, slot: usize) {
-        if let Some(s) = self.slots[slot].take() {
-            if s.shown {
-                self.book(s.at);
-            }
+        if let Some(s) = self.slots[slot].take()
+            && s.shown
+        {
+            self.book(s.at);
         }
         let pos = self.order[..self.n].iter().position(|&o| o as usize == slot);
         if let Some(p) = pos {

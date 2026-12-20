@@ -238,19 +238,28 @@ fn wifi_creds(out_dir: &std::path::Path) {
     let file = std::env::var("LICHEN_WIFI_FILE").ok().filter(|p| !p.is_empty());
     let (ssid, psk) = match (bench, file) {
         (false, None) => (Vec::new(), Vec::new()),
-        (false, Some(_)) => panic!("LICHEN_WIFI_FILE is set for an image without `wifi-bench`: only the wifi-bench image may carry credentials"),
+        (false, Some(_)) => panic!(
+            "LICHEN_WIFI_FILE is set for an image without `wifi-bench`: only the wifi-bench image may carry credentials"
+        ),
         (true, None) => panic!("the wifi-bench image needs LICHEN_WIFI_FILE (ssid= and psk= lines)"),
         (true, Some(p)) => {
             println!("cargo:rerun-if-changed={p}");
             let text = std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("LICHEN_WIFI_FILE: cannot read the file"));
             let field = |k: &str| {
-                text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(|v| v.as_bytes().to_vec())
+                text.lines()
+                    .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+                    .map(|v| v.as_bytes().to_vec())
             };
             let ssid = field("ssid").unwrap_or_else(|| panic!("LICHEN_WIFI_FILE: no ssid= line"));
             let psk = field("psk").unwrap_or_default();
             // the bounds lichen_link::wifi::Creds checks; a file it would refuse fails here, not on the badge
-            let psk_ok = psk.is_empty() || (8..64).contains(&psk.len()) || (psk.len() == 64 && psk.iter().all(u8::is_ascii_hexdigit));
-            assert!((1..=32).contains(&ssid.len()) && psk_ok, "LICHEN_WIFI_FILE: ssid 1..=32 bytes, psk empty, 8..=63 or 64 hex");
+            let psk_ok = psk.is_empty()
+                || (8..64).contains(&psk.len())
+                || (psk.len() == 64 && psk.iter().all(u8::is_ascii_hexdigit));
+            assert!(
+                (1..=32).contains(&ssid.len()) && psk_ok,
+                "LICHEN_WIFI_FILE: ssid 1..=32 bytes, psk empty, 8..=63 or 64 hex"
+            );
             (ssid, psk)
         }
     };

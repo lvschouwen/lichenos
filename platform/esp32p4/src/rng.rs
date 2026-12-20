@@ -185,10 +185,12 @@ impl Default for Adc {
 /// # Safety
 /// Core 0; a read-modify-write of one bit of RNG_CFG.
 pub unsafe fn set_sar_enable(on: bool) {
-    if on {
-        modify32(RNG_CFG, 0, RNG_SAR_ENABLE);
-    } else {
-        modify32(RNG_CFG, RNG_SAR_ENABLE, 0);
+    unsafe {
+        if on {
+            modify32(RNG_CFG, 0, RNG_SAR_ENABLE);
+        } else {
+            modify32(RNG_CFG, RNG_SAR_ENABLE, 0);
+        }
     }
 }
 
@@ -225,16 +227,20 @@ const PROBE_INITIAL_CODE: u32 = 1000;
 const PROBE_PATTERN_0DB: u32 = 10 << 2;
 
 unsafe fn set_initial_code(code: u32) {
-    i2c_write_mask(BLK_SAR, 1, 3, 0, (code >> 8) as u8);
-    i2c_write_mask(BLK_SAR, 0, 7, 0, (code & 0xFF) as u8);
+    unsafe {
+        i2c_write_mask(BLK_SAR, 1, 3, 0, (code >> 8) as u8);
+        i2c_write_mask(BLK_SAR, 0, 7, 0, (code & 0xFF) as u8);
+    }
 }
 
 unsafe fn set_pattern(val: u32) {
-    let mut tab = read32(ADC_SAR1_PATT_TAB1);
-    for item in 0..4 {
-        tab = patt_tab_set(tab, item, val);
+    unsafe {
+        let mut tab = read32(ADC_SAR1_PATT_TAB1);
+        for item in 0..4 {
+            tab = patt_tab_set(tab, item, val);
+        }
+        write32(ADC_SAR1_PATT_TAB1, tab);
     }
-    write32(ADC_SAR1_PATT_TAB1, tab);
 }
 
 /// Bench only: does the analog configuration land? Step 1 initial code 1000, 2 attenuation 0 dB (code back), 3 ENT 0
@@ -243,17 +249,19 @@ unsafe fn set_pattern(val: u32) {
 /// # Safety
 /// Core 0, after `enable_source`; `perturb_undo` puts IDF's values back.
 pub unsafe fn perturb(step: u8) {
-    match step {
-        1 => set_initial_code(PROBE_INITIAL_CODE),
-        2 => {
-            set_initial_code(SAR_INITIAL_CODE);
-            set_pattern(PROBE_PATTERN_0DB);
+    unsafe {
+        match step {
+            1 => set_initial_code(PROBE_INITIAL_CODE),
+            2 => {
+                set_initial_code(SAR_INITIAL_CODE);
+                set_pattern(PROBE_PATTERN_0DB);
+            }
+            3 => {
+                set_pattern(PATTERN);
+                i2c_write_mask(BLK_SAR, 9, 4, 4, 0);
+            }
+            _ => {}
         }
-        3 => {
-            set_pattern(PATTERN);
-            i2c_write_mask(BLK_SAR, 9, 4, 4, 0);
-        }
-        _ => {}
     }
 }
 
@@ -262,9 +270,11 @@ pub unsafe fn perturb(step: u8) {
 /// # Safety
 /// As `perturb`.
 pub unsafe fn perturb_undo() {
-    set_initial_code(SAR_INITIAL_CODE);
-    set_pattern(PATTERN);
-    i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
+    unsafe {
+        set_initial_code(SAR_INITIAL_CODE);
+        set_pattern(PATTERN);
+        i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
+    }
 }
 
 /// `isolate` mask bits: the RNG's timer (RNG_CFG bit 0), RC_FAST's gate to the RNG (LPPERI_CK_EN_RNG, bit 16), the ADC1
@@ -290,11 +300,13 @@ pub const fn isolate_bits(mask: u8) -> [(usize, u32, bool); 3] {
 /// # Safety
 /// Core 0, after `enable_source`; single bits of RNG_CFG, LPPERI_CLK_EN and ADC CTRL2.
 pub unsafe fn isolate(mask: u8) {
-    for (addr, bit, on) in isolate_bits(mask) {
-        if on {
-            modify32(addr, 0, bit);
-        } else {
-            modify32(addr, bit, 0);
+    unsafe {
+        for (addr, bit, on) in isolate_bits(mask) {
+            if on {
+                modify32(addr, 0, bit);
+            } else {
+                modify32(addr, bit, 0);
+            }
         }
     }
 }
@@ -306,39 +318,41 @@ pub unsafe fn isolate(mask: u8) {
 /// Core 0, outside any trap, once per boot, on a chip for which `supported(chip_major())` holds: it writes the HP clock/reset
 /// block's ADC fields, the ADC and LP ADC controllers, the PMU's analog-I2C power bits and the SAR ADC's analog registers.
 pub unsafe fn enable_source() {
-    // reset the ADC block, then clock it: the bus clock and the controller clock
-    modify32(HP_RST_EN2, 0, 1 << 10);
-    modify32(HP_RST_EN2, 1 << 10, 0);
-    modify32(SOC_CLK_CTRL2, 0, 1 << 5);
-    modify32(PERI_CLK_CTRL23, 0, 1);
-    // the controller's clock from XTAL (source 0), gated on, and its divider 0 / 0 / 0 (`adc_ll_digi_controller_clk_div`)
-    modify32(PERI_CLK_CTRL22, 0x3 << 30, 0);
-    modify32(ADC_CTRL, 0, 1 << 5);
-    modify32(PERI_CLK_CTRL23, (0xFF << 1) | (0xFF << 9) | (0xFF << 17), 0);
-    // IDF parity with the app path (`sar_ctrl_ll_set_power_mode(ON)` after `regi2c_saradc_enable`): the LP side's force-power-up of
-    // both SARs; and RC_FAST, the RNG's secondary source and (per rtc_clk_init) a clock the RNG needs, explicitly on.
-    modify32(LP_ADC_FORCE_WPD_SAR, 0xF, 0xF);
-    modify32(PMU_HP_SLEEP_LP_CK_POWER, 0, 1 << 30);
-    modify32(LP_CLKRST_CLK_TO_HP, 0, 1 << 31);
-    // the analog I2C bus to the SAR ADC (`regi2c_ctrl_ll_i2c_sar_periph_enable`): once per boot, shared with the temperature sensor
-    crate::sarbus::enable();
-    // the analog I2C master's clock (ANALOG_CLOCK_ENABLE)
-    modify32(LPPERI_CLK_EN, 0, 1 << 27);
-    // SAR ADC analog side: DTEST 0, ENT 1 (adc_ll_regi2c_init), then the initial code (high nibble, low byte)
-    i2c_write_mask(BLK_SAR, 9, 3, 0, 0);
-    i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
-    set_initial_code(SAR_INITIAL_CODE);
-    // pattern table: items 0..3 of ADC1's first register all channel 10 at 12 dB, one item long
-    set_pattern(PATTERN);
-    modify32(ADC_CTRL, 0xF << 14, 0); // sar1_patt_len = 1 - 1
-                                      // the digital controller drives ADC1 (`adc_ll_set_controller(DIG)`), powered on by software
-    modify32(LP_ADC_MEAS1_MUX, 0, 1 << 31);
-    modify32(LP_ADC_MEAS1_CTRL2, 0, (1 << 18) | (1 << 31));
-    modify32(ADC_CTRL, 0x3 << 26, (1 << 5) | (0x3 << 26));
-    modify32(ADC_CTRL, 0xFF << 6, SAR_CLK_DIV << 6);
-    // free-running trigger: a conversion every `TRIGGER_INTERVAL` clocks
-    modify32(ADC_CTRL2, 0xFFF << 12, TRIGGER_INTERVAL << 12);
-    modify32(ADC_CTRL2, 0, (1 << 11) | (1 << 24));
+    unsafe {
+        // reset the ADC block, then clock it: the bus clock and the controller clock
+        modify32(HP_RST_EN2, 0, 1 << 10);
+        modify32(HP_RST_EN2, 1 << 10, 0);
+        modify32(SOC_CLK_CTRL2, 0, 1 << 5);
+        modify32(PERI_CLK_CTRL23, 0, 1);
+        // the controller's clock from XTAL (source 0), gated on, and its divider 0 / 0 / 0 (`adc_ll_digi_controller_clk_div`)
+        modify32(PERI_CLK_CTRL22, 0x3 << 30, 0);
+        modify32(ADC_CTRL, 0, 1 << 5);
+        modify32(PERI_CLK_CTRL23, (0xFF << 1) | (0xFF << 9) | (0xFF << 17), 0);
+        // IDF parity with the app path (`sar_ctrl_ll_set_power_mode(ON)` after `regi2c_saradc_enable`): the LP side's force-power-up of
+        // both SARs; and RC_FAST, the RNG's secondary source and (per rtc_clk_init) a clock the RNG needs, explicitly on.
+        modify32(LP_ADC_FORCE_WPD_SAR, 0xF, 0xF);
+        modify32(PMU_HP_SLEEP_LP_CK_POWER, 0, 1 << 30);
+        modify32(LP_CLKRST_CLK_TO_HP, 0, 1 << 31);
+        // the analog I2C bus to the SAR ADC (`regi2c_ctrl_ll_i2c_sar_periph_enable`): once per boot, shared with the temperature sensor
+        crate::sarbus::enable();
+        // the analog I2C master's clock (ANALOG_CLOCK_ENABLE)
+        modify32(LPPERI_CLK_EN, 0, 1 << 27);
+        // SAR ADC analog side: DTEST 0, ENT 1 (adc_ll_regi2c_init), then the initial code (high nibble, low byte)
+        i2c_write_mask(BLK_SAR, 9, 3, 0, 0);
+        i2c_write_mask(BLK_SAR, 9, 4, 4, 1);
+        set_initial_code(SAR_INITIAL_CODE);
+        // pattern table: items 0..3 of ADC1's first register all channel 10 at 12 dB, one item long
+        set_pattern(PATTERN);
+        modify32(ADC_CTRL, 0xF << 14, 0); // sar1_patt_len = 1 - 1
+                                          // the digital controller drives ADC1 (`adc_ll_set_controller(DIG)`), powered on by software
+        modify32(LP_ADC_MEAS1_MUX, 0, 1 << 31);
+        modify32(LP_ADC_MEAS1_CTRL2, 0, (1 << 18) | (1 << 31));
+        modify32(ADC_CTRL, 0x3 << 26, (1 << 5) | (0x3 << 26));
+        modify32(ADC_CTRL, 0xFF << 6, SAR_CLK_DIV << 6);
+        // free-running trigger: a conversion every `TRIGGER_INTERVAL` clocks
+        modify32(ADC_CTRL2, 0xFFF << 12, TRIGGER_INTERVAL << 12);
+        modify32(ADC_CTRL2, 0, (1 << 11) | (1 << 24));
+    }
 }
 
 /// One raw word of the RNG data register. The caller keeps `MIN_READ_INTERVAL_US` between reads.
@@ -346,7 +360,7 @@ pub unsafe fn enable_source() {
 /// # Safety
 /// A read of an LP system register, valid in M-mode.
 pub unsafe fn read_word() -> u32 {
-    read32(RNG_DATA)
+    unsafe { read32(RNG_DATA) }
 }
 
 #[cfg(test)]

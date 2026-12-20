@@ -90,15 +90,19 @@ pub type Log<'a> = &'a mut dyn FnMut(core::fmt::Arguments);
 /// `psram_ctrlr_ll_set_core_clock_div(1)` + `enable_core_clock` + both bus clocks for `mhz`
 /// (`mspi_timing_config_set_psram_clock`: divider = MPLL / core divider 1 / mhz).
 unsafe fn set_psram_clock(mpll: u32, mhz: u32) {
-    modify32(regs::PERI_CLK_CTRL00, regs::CORE_CLOCK_DIV_MASK, 0);
-    modify32(regs::PERI_CLK_CTRL00, 0, regs::CORE_CLOCK_EN);
-    regs::set_bus_clock(mpll / mhz);
+    unsafe {
+        modify32(regs::PERI_CLK_CTRL00, regs::CORE_CLOCK_DIV_MASK, 0);
+        modify32(regs::PERI_CLK_CTRL00, 0, regs::CORE_CLOCK_EN);
+        regs::set_bus_clock(mpll / mhz);
+    }
 }
 
 /// `mspi_timing_psram_config_clear_tuning_regs`
 unsafe fn clear_tuning() {
-    regs::set_dqs_phase(0);
-    regs::set_delaylines(0, 0);
+    unsafe {
+        regs::set_dqs_phase(0);
+        regs::set_delaylines(0, 0);
+    }
 }
 
 /// Bench override of the tuning choice (the probe's way to compare tuning points at 120 MHz): `None` keeps IDF's pick.
@@ -115,7 +119,7 @@ pub struct TuneOverride {
 /// Owns the PSRAM supply, MPLL, the PSRAM controller and its pins: call once, from the boot hart, with nothing else
 /// using PSRAM or the MSPI IOMUX. Reads two eFuse read registers (`ldo::read_ldo_efuse`) and writes none.
 pub unsafe fn init(upto: Upto, over: TuneOverride, log: Log) -> Result<Info, Error> {
-    init_checked(upto, over, SPEED_120, log)
+    unsafe { init_checked(upto, over, SPEED_120, log) }
 }
 
 /// `init` at an explicit speed (120 MHz is the default and the floor; `SPEED_160` is an experiment, only reachable with the
@@ -125,176 +129,180 @@ pub unsafe fn init(upto: Upto, over: TuneOverride, log: Log) -> Result<Info, Err
 /// As `init`.
 #[cfg(feature = "bench-experiments")]
 pub unsafe fn init_with(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
-    init_checked(upto, over, sp, log)
+    unsafe { init_checked(upto, over, sp, log) }
 }
 
 /// `init_run`, recording the speed in `current_mhz` only when it succeeded.
 unsafe fn init_checked(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
-    let r = init_run(upto, over, sp, log);
-    if r.is_ok() {
-        CURRENT_MHZ.store(sp.mhz, core::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let r = init_run(upto, over, sp, log);
+        if r.is_ok() {
+            CURRENT_MHZ.store(sp.mhz, core::sync::atomic::Ordering::Relaxed);
+        }
+        r
     }
-    r
 }
 
 unsafe fn init_run(upto: Upto, over: TuneOverride, sp: Speed, log: Log) -> Result<Info, Error> {
-    let mut info = Info::default();
-    // The FIFO-path dummies stay those of the speed the chip is programmed for (the previous init, or the 120 MHz reset
-    // default) until the mode registers are written below: mode registers are read with the chip's current read latency.
+    unsafe {
+        let mut info = Info::default();
+        // The FIFO-path dummies stay those of the speed the chip is programmed for (the previous init, or the 120 MHz reset
+        // default) until the mode registers are written below: mode registers are read with the chip's current read latency.
 
-    // 1. LDO, then MPLL (esp_clk_tree_mpll_acquire, esp_clk_tree_mpll_freq_set)
-    let e = ldo::read_ldo_efuse();
-    let (dref, mul) = ldo::ldo_unit1_dref_mul(ldo::LDO_PSRAM_MV, &e);
-    (info.ldo_dref, info.ldo_mul) = (dref, mul);
-    log(format_args!(
-        "ldo: efuse blk_version={} vo2_dref={} vo2_mul={}; programming dref={dref} mul={mul} for {} mV on channel {}",
-        e.blk_version,
-        e.vo2_dref,
-        e.vo2_mul,
-        ldo::LDO_PSRAM_MV,
-        ldo::LDO_PSRAM_CHANNEL
-    ));
-    ldo::ldo_psram_enable(dref, mul, mspi::delay_us);
-    let (l, a) = ldo::ldo_psram_state();
-    let f = ldo::ldo_fields(l, a);
-    log(format_args!("ldo: now xpd={} sw_owner={} tieh={} dref={} mul={}", f[0], f[1], f[3], f[4], f[5]));
-    if upto == Upto::Ldo {
-        return Ok(info);
-    }
-    // The PSRAM core clock comes from the MPLL: stop it before the MPLL is reprogrammed (a re-init after another speed).
-    modify32(regs::PERI_CLK_CTRL00, regs::CORE_CLOCK_EN, 0);
-    pll::mpll_enable();
-    let mpll = pll::mpll_configure(sp.mpll, 2_000_000).ok_or(Error::MpllCalibration)?;
-    info.mpll_mhz = mpll;
-    log(format_args!("mpll: configured {} MHz, analog registers read back {mpll} MHz", sp.mpll));
-    if upto == Upto::Mpll {
-        return Ok(info);
-    }
-
-    // 2. controller (esp_psram_impl_enable, after the MPLL)
-    regs::apply(&regs::MODULE_CLOCK_ON);
-    write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) | regs::RST_AXI);
-    write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) | regs::RST_APB);
-    write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) & !regs::RST_APB);
-    write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) & !regs::RST_AXI);
-    regs::apply(&regs::CLK_SRC_MPLL);
-    regs::pin_drv_set(2);
-    regs::apply(&regs::DQS_ON);
-    regs::apply(&regs::CS_AND_ECC);
-    regs::set_bus_clock(sp.mpll / sp.mhz);
-    regs::apply(&regs::DLL_ON);
-    log(format_args!(
-        "ctrl: module clock on, reset, MPLL source, bus clock {} / {} = {} MHz (words {:#010x} / {:#010x} read back), DLL on",
-        sp.mpll,
-        sp.mpll / sp.mhz,
-        sp.mhz,
-        read32(regs::BUS_CLOCK_SPIMEM2),
-        read32(regs::BUS_CLOCK_SPIMEM3)
-    ));
-
-    // 3. the chip: mode registers (latency codes, refresh 4x, burst), then the connection check
-    // A failed earlier speed change can leave the chip at another latency than the dummies say: read MR0 with the dummy that
-    // matches the chip before trusting any mode-register read (a no-op in the default build, and on the first init of a boot, when the
-    // chip still has its power-on MR0 and the dummies are right by construction).
-    if speed::KNOWN_REG_DUMMIES.len() > 1 && mspi::mode_programmed() {
-        let picked =
-            mspi::pick_reg_dummy(speed::KNOWN_REG_DUMMIES, mspi::reg_dummy(), &mut |d| mspi::read_regs_with(d));
-        if picked != mspi::reg_dummy() {
-            log(format_args!(
-                "chip: mode registers answer to read dummy {picked}, not {}: using it",
-                mspi::reg_dummy()
-            ));
-            mspi::set_reg_dummy(picked);
-        }
-    }
-    info.modes_before = mspi::read_mode_regs();
-    log(format_args!(
-        "chip: modes before: mr0={:#04x} mr1={:#04x} mr2={:#04x} mr3={:#04x} mr4={:#04x} mr8={:#04x}",
-        info.modes_before.mr0,
-        info.modes_before.mr1,
-        info.modes_before.mr2,
-        info.modes_before.mr3,
-        info.modes_before.mr4,
-        info.modes_before.mr8
-    ));
-    mspi::init_mode_regs(sp.rd_lat, sp.wr_lat);
-    mspi::set_timing(sp.rd_dummy, sp.rd_reg_dummy, sp.wr_dummy);
-    if !mspi::check_connected() {
-        return Err(Error::NotConnected);
-    }
-    info.modes = mspi::read_mode_regs();
-    if !info.modes.matches_init(sp.rd_lat, sp.wr_lat) {
+        // 1. LDO, then MPLL (esp_clk_tree_mpll_acquire, esp_clk_tree_mpll_freq_set)
+        let e = ldo::read_ldo_efuse();
+        let (dref, mul) = ldo::ldo_unit1_dref_mul(ldo::LDO_PSRAM_MV, &e);
+        (info.ldo_dref, info.ldo_mul) = (dref, mul);
         log(format_args!(
-            "chip: mode registers do not read back as written (rl {} wl {}): mr0={:#04x} mr1={:#04x} mr2={:#04x} mr4={:#04x} mr8={:#04x}",
-            sp.rd_lat, sp.wr_lat, info.modes.mr0, info.modes.mr1, info.modes.mr2, info.modes.mr4, info.modes.mr8
+            "ldo: efuse blk_version={} vo2_dref={} vo2_mul={}; programming dref={dref} mul={mul} for {} mV on channel {}",
+            e.blk_version,
+            e.vo2_dref,
+            e.vo2_mul,
+            ldo::LDO_PSRAM_MV,
+            ldo::LDO_PSRAM_CHANNEL
         ));
-        return Err(Error::ModeMismatch);
-    }
-    info.size_bytes = info.modes.size_bytes();
-    log(format_args!(
-        "chip: vendor={:#x} density={} ({} MB) good_die={} mr0={:#04x} mr4={:#04x} (refresh={}) mr8={:#04x}",
-        info.modes.vendor_id(),
-        info.modes.density(),
-        info.size_bytes >> 20,
-        info.modes.known_good_die(),
-        info.modes.mr0,
-        info.modes.mr4,
-        info.modes.refresh(),
-        info.modes.mr8
-    ));
-    if upto == Upto::Chip {
-        return Ok(info);
-    }
+        ldo::ldo_psram_enable(dref, mul, mspi::delay_us);
+        let (l, a) = ldo::ldo_psram_state();
+        let f = ldo::ldo_fields(l, a);
+        log(format_args!("ldo: now xpd={} sw_owner={} tieh={} dref={} mul={}", f[0], f[1], f[3], f[4], f[5]));
+        if upto == Upto::Ldo {
+            return Ok(info);
+        }
+        // The PSRAM core clock comes from the MPLL: stop it before the MPLL is reprogrammed (a re-init after another speed).
+        modify32(regs::PERI_CLK_CTRL00, regs::CORE_CLOCK_EN, 0);
+        pll::mpll_enable();
+        let mpll = pll::mpll_configure(sp.mpll, 2_000_000).ok_or(Error::MpllCalibration)?;
+        info.mpll_mhz = mpll;
+        log(format_args!("mpll: configured {} MHz, analog registers read back {mpll} MHz", sp.mpll));
+        if upto == Upto::Mpll {
+            return Ok(info);
+        }
 
-    // 4. AXI configuration and tuning (mspi_timing_psram_tuning)
-    regs::apply(&regs::CONFIG_FOR_PSRAM);
-    // AXI-side dummy cycles for this speed, always derived from `sp` (the table holds the 120 MHz values)
-    let (rd_f, wr_f) = speed::axi_dummy_fields(&sp);
-    modify32(regs::SPIMEM2 + 0x40, 0x0000_0FC0, rd_f);
-    modify32(regs::SPIMEM2 + 0x40, 0x0FC0_0000, wr_f);
-    log(format_args!(
-        "ctrl: AXI dummies rd {} wr {} bits, SPIMEM2+0x40 = {:#010x} read back",
-        sp.rd_dummy,
-        sp.wr_dummy,
-        read32(regs::SPIMEM2 + 0x40)
-    ));
-    set_psram_clock(sp.mpll, LOW_SPEED_MHZ);
-    clear_tuning();
-    mspi::write_data(&tune::REFERENCE, tune::TEST_ADDR);
-    regs::apply(&[regs::VAR_DUMMY_FIFO_OFF]);
-    set_psram_clock(sp.mpll, sp.mhz);
-    let mut matches = || {
-        let mut got = [0u32; tune::TEST_WORDS];
-        mspi::read_data(&mut got, tune::TEST_ADDR);
-        got == tune::REFERENCE
-    };
-    let t = tune::sweep(&mut matches);
-    log(format_args!(
-        "tune: phase eye {:?}; phase id {} (run {}{}), delay line id {} data {} dqs {} (run {}{}); good reads of 100 per delay line: {:?}",
-        t.phase_good,
-        t.phase_id,
-        t.phase_run,
-        if t.phase_ok { "" } else { ", FALLBACK" },
-        t.delayline_id,
-        t.data_dl,
-        t.dqs_dl,
-        t.delayline_run,
-        if t.delayline_ok { "" } else { ", FALLBACK" },
-        t.dl_good
-    ));
-    let mut t = t;
-    if over.phase.is_some() || over.data_dl.is_some() || over.dqs_dl.is_some() {
-        let phase = over.phase.unwrap_or(tune::PHASES[t.phase_id]);
-        (t.data_dl, t.dqs_dl) = (over.data_dl.unwrap_or(t.data_dl), over.dqs_dl.unwrap_or(t.dqs_dl));
-        regs::set_dqs_phase(phase);
-        regs::set_delaylines(t.data_dl, t.dqs_dl);
-        log(format_args!("tune: OVERRIDE phase {phase} data {} dqs {}", t.data_dl, t.dqs_dl));
+        // 2. controller (esp_psram_impl_enable, after the MPLL)
+        regs::apply(&regs::MODULE_CLOCK_ON);
+        write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) | regs::RST_AXI);
+        write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) | regs::RST_APB);
+        write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) & !regs::RST_APB);
+        write32(regs::HP_RST_EN0, read32(regs::HP_RST_EN0) & !regs::RST_AXI);
+        regs::apply(&regs::CLK_SRC_MPLL);
+        regs::pin_drv_set(2);
+        regs::apply(&regs::DQS_ON);
+        regs::apply(&regs::CS_AND_ECC);
+        regs::set_bus_clock(sp.mpll / sp.mhz);
+        regs::apply(&regs::DLL_ON);
+        log(format_args!(
+            "ctrl: module clock on, reset, MPLL source, bus clock {} / {} = {} MHz (words {:#010x} / {:#010x} read back), DLL on",
+            sp.mpll,
+            sp.mpll / sp.mhz,
+            sp.mhz,
+            read32(regs::BUS_CLOCK_SPIMEM2),
+            read32(regs::BUS_CLOCK_SPIMEM3)
+        ));
+
+        // 3. the chip: mode registers (latency codes, refresh 4x, burst), then the connection check
+        // A failed earlier speed change can leave the chip at another latency than the dummies say: read MR0 with the dummy that
+        // matches the chip before trusting any mode-register read (a no-op in the default build, and on the first init of a boot, when the
+        // chip still has its power-on MR0 and the dummies are right by construction).
+        if speed::KNOWN_REG_DUMMIES.len() > 1 && mspi::mode_programmed() {
+            let picked =
+                mspi::pick_reg_dummy(speed::KNOWN_REG_DUMMIES, mspi::reg_dummy(), &mut |d| mspi::read_regs_with(d));
+            if picked != mspi::reg_dummy() {
+                log(format_args!(
+                    "chip: mode registers answer to read dummy {picked}, not {}: using it",
+                    mspi::reg_dummy()
+                ));
+                mspi::set_reg_dummy(picked);
+            }
+        }
+        info.modes_before = mspi::read_mode_regs();
+        log(format_args!(
+            "chip: modes before: mr0={:#04x} mr1={:#04x} mr2={:#04x} mr3={:#04x} mr4={:#04x} mr8={:#04x}",
+            info.modes_before.mr0,
+            info.modes_before.mr1,
+            info.modes_before.mr2,
+            info.modes_before.mr3,
+            info.modes_before.mr4,
+            info.modes_before.mr8
+        ));
+        mspi::init_mode_regs(sp.rd_lat, sp.wr_lat);
+        mspi::set_timing(sp.rd_dummy, sp.rd_reg_dummy, sp.wr_dummy);
+        if !mspi::check_connected() {
+            return Err(Error::NotConnected);
+        }
+        info.modes = mspi::read_mode_regs();
+        if !info.modes.matches_init(sp.rd_lat, sp.wr_lat) {
+            log(format_args!(
+                "chip: mode registers do not read back as written (rl {} wl {}): mr0={:#04x} mr1={:#04x} mr2={:#04x} mr4={:#04x} mr8={:#04x}",
+                sp.rd_lat, sp.wr_lat, info.modes.mr0, info.modes.mr1, info.modes.mr2, info.modes.mr4, info.modes.mr8
+            ));
+            return Err(Error::ModeMismatch);
+        }
+        info.size_bytes = info.modes.size_bytes();
+        log(format_args!(
+            "chip: vendor={:#x} density={} ({} MB) good_die={} mr0={:#04x} mr4={:#04x} (refresh={}) mr8={:#04x}",
+            info.modes.vendor_id(),
+            info.modes.density(),
+            info.size_bytes >> 20,
+            info.modes.known_good_die(),
+            info.modes.mr0,
+            info.modes.mr4,
+            info.modes.refresh(),
+            info.modes.mr8
+        ));
+        if upto == Upto::Chip {
+            return Ok(info);
+        }
+
+        // 4. AXI configuration and tuning (mspi_timing_psram_tuning)
+        regs::apply(&regs::CONFIG_FOR_PSRAM);
+        // AXI-side dummy cycles for this speed, always derived from `sp` (the table holds the 120 MHz values)
+        let (rd_f, wr_f) = speed::axi_dummy_fields(&sp);
+        modify32(regs::SPIMEM2 + 0x40, 0x0000_0FC0, rd_f);
+        modify32(regs::SPIMEM2 + 0x40, 0x0FC0_0000, wr_f);
+        log(format_args!(
+            "ctrl: AXI dummies rd {} wr {} bits, SPIMEM2+0x40 = {:#010x} read back",
+            sp.rd_dummy,
+            sp.wr_dummy,
+            read32(regs::SPIMEM2 + 0x40)
+        ));
+        set_psram_clock(sp.mpll, LOW_SPEED_MHZ);
+        clear_tuning();
+        mspi::write_data(&tune::REFERENCE, tune::TEST_ADDR);
+        regs::apply(&[regs::VAR_DUMMY_FIFO_OFF]);
+        set_psram_clock(sp.mpll, sp.mhz);
+        let mut matches = || {
+            let mut got = [0u32; tune::TEST_WORDS];
+            mspi::read_data(&mut got, tune::TEST_ADDR);
+            got == tune::REFERENCE
+        };
+        let t = tune::sweep(&mut matches);
+        log(format_args!(
+            "tune: phase eye {:?}; phase id {} (run {}{}), delay line id {} data {} dqs {} (run {}{}); good reads of 100 per delay line: {:?}",
+            t.phase_good,
+            t.phase_id,
+            t.phase_run,
+            if t.phase_ok { "" } else { ", FALLBACK" },
+            t.delayline_id,
+            t.data_dl,
+            t.dqs_dl,
+            t.delayline_run,
+            if t.delayline_ok { "" } else { ", FALLBACK" },
+            t.dl_good
+        ));
+        let mut t = t;
+        if over.phase.is_some() || over.data_dl.is_some() || over.dqs_dl.is_some() {
+            let phase = over.phase.unwrap_or(tune::PHASES[t.phase_id]);
+            (t.data_dl, t.dqs_dl) = (over.data_dl.unwrap_or(t.data_dl), over.dqs_dl.unwrap_or(t.dqs_dl));
+            regs::set_dqs_phase(phase);
+            regs::set_delaylines(t.data_dl, t.dqs_dl);
+            log(format_args!("tune: OVERRIDE phase {phase} data {} dqs {}", t.data_dl, t.dqs_dl));
+        }
+        set_psram_clock(sp.mpll, sp.mhz);
+        regs::apply(&regs::VAR_DUMMY_ON);
+        info.tuned = Some(t);
+        if !t.phase_ok || !t.delayline_ok {
+            return Err(Error::TuningFallback);
+        }
+        Ok(info)
     }
-    set_psram_clock(sp.mpll, sp.mhz);
-    regs::apply(&regs::VAR_DUMMY_ON);
-    info.tuned = Some(t);
-    if !t.phase_ok || !t.delayline_ok {
-        return Err(Error::TuningFallback);
-    }
-    Ok(info)
 }

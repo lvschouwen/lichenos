@@ -29,32 +29,101 @@ const EXPECTED_FAIL_FULL_ONLY: &[(&str, &str)] = &[(
 
 /// (case, why FAT fails it).
 const EXPECTED_FAIL: &[(&str, &str)] = &[
-    ("create-small/power-cut/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-small/torn-sector/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-small/read-error/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-multi-cluster/power-cut/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-multi-cluster/torn-sector/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-multi-cluster/read-error/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-in-subdir/power-cut/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-in-subdir/torn-sector/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-in-subdir/read-error/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("create-in-subdir/bit-flip/data", "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content"),
-    ("dir-grows-past-a-sector/power-cut/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("dir-grows-past-a-sector/torn-sector/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("dir-grows-past-a-sector/read-error/data", "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete"),
-    ("dir-grows-past-a-sector/bit-flip/data", "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content"),
+    (
+        "create-small/power-cut/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-small/torn-sector/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-small/read-error/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-multi-cluster/power-cut/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-multi-cluster/torn-sector/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-multi-cluster/read-error/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-in-subdir/power-cut/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-in-subdir/torn-sector/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-in-subdir/read-error/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "create-in-subdir/bit-flip/data",
+        "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content",
+    ),
+    (
+        "dir-grows-past-a-sector/power-cut/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "dir-grows-past-a-sector/torn-sector/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "dir-grows-past-a-sector/read-error/data",
+        "the entry is created (size 0) before its data lands: after a cut or a failed request an empty file is visible, neither absent nor complete",
+    ),
+    (
+        "dir-grows-past-a-sector/bit-flip/data",
+        "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content",
+    ),
     ("overwrite-in-place/power-cut/data", "an in-place overwrite is not atomic: sectors of old and new data mix"),
     ("overwrite-in-place/torn-sector/data", "an in-place overwrite is not atomic: sectors of old and new data mix"),
     ("overwrite-in-place/read-error/data", "an in-place overwrite is not atomic: sectors of old and new data mix"),
-    ("overwrite-in-place/bit-flip/data", "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content"),
-    ("replace-file/power-cut/data", "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file"),
-    ("replace-file/torn-sector/data", "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file"),
-    ("replace-file/read-error/data", "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file"),
-    ("replace-file/bit-flip/data", "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content"),
-    ("append/read-error/data", "a failed request leaves the size grown by the tail written so far: partial, neither old nor new"),
-    ("append/bit-flip/data", "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content"),
-    ("rename-over-existing/power-cut/data", "rename over an existing file is not atomic: the entry's size and chain disagree after a cut (listed size differs from the readable bytes)"),
-    ("rename-over-existing/torn-sector/data", "rename over an existing file is not atomic: the entry's size and chain disagree after a cut (listed size differs from the readable bytes)"),
+    (
+        "overwrite-in-place/bit-flip/data",
+        "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content",
+    ),
+    (
+        "replace-file/power-cut/data",
+        "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file",
+    ),
+    (
+        "replace-file/torn-sector/data",
+        "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file",
+    ),
+    (
+        "replace-file/read-error/data",
+        "Create truncates (frees the chain, size 0) before the new data lands: a cut shows an empty or partial file",
+    ),
+    (
+        "replace-file/bit-flip/data",
+        "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content",
+    ),
+    (
+        "append/read-error/data",
+        "a failed request leaves the size grown by the tail written so far: partial, neither old nor new",
+    ),
+    (
+        "append/bit-flip/data",
+        "no checksums: a flipped bit in a read directory/FAT sector is trusted and the file ends up with the wrong size or content",
+    ),
+    (
+        "rename-over-existing/power-cut/data",
+        "rename over an existing file is not atomic: the entry's size and chain disagree after a cut (listed size differs from the readable bytes)",
+    ),
+    (
+        "rename-over-existing/torn-sector/data",
+        "rename over an existing file is not atomic: the entry's size and chain disagree after a cut (listed size differs from the readable bytes)",
+    ),
 ];
 
 pub fn run_all<K: Kind>() -> Vec<Result1> {

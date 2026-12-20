@@ -58,7 +58,7 @@ pub struct Quota {
 pub struct Sock {
     pub(crate) udp: bool,
     pub(crate) idx: u8,
-    pub(crate) gen: u8,
+    pub(crate) gen_no: u8,
 }
 
 impl Sock {
@@ -66,10 +66,10 @@ impl Sock {
         self.udp
     }
     pub const fn to_raw(self) -> u32 {
-        (self.udp as u32) << 16 | (self.idx as u32) << 8 | self.gen as u32
+        (self.udp as u32) << 16 | (self.idx as u32) << 8 | self.gen_no as u32
     }
     pub const fn from_raw(r: u32) -> Sock {
-        Sock { udp: (r >> 16) & 1 == 1, idx: (r >> 8) as u8, gen: r as u8 }
+        Sock { udp: (r >> 16) & 1 == 1, idx: (r >> 8) as u8, gen_no: r as u8 }
     }
 }
 
@@ -77,15 +77,15 @@ impl Sock {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DnsId {
     pub(crate) idx: u8,
-    pub(crate) gen: u8,
+    pub(crate) gen_no: u8,
 }
 
 impl DnsId {
     pub const fn to_raw(self) -> u16 {
-        (self.idx as u16) << 8 | self.gen as u16
+        (self.idx as u16) << 8 | self.gen_no as u16
     }
     pub const fn from_raw(r: u16) -> DnsId {
-        DnsId { idx: (r >> 8) as u8, gen: r as u8 }
+        DnsId { idx: (r >> 8) as u8, gen_no: r as u8 }
     }
 }
 

@@ -394,7 +394,7 @@ proptest! {
             match op {
                 0 => { let v = w.create(p, 4096 << k, 1 << 20); if v > 0 { hs.push((p, v)); } }
                 1 => if let Some(&(q, v)) = hs.get(k) { let _ = w.map(q, v, prot::ALL); },
-                2 => if let Some(&(q, v)) = hs.get(k) { if let Some(o) = w.h.get(q, v as usize) { w.o.shm.revoke(o); } },
+                2 => if let Some(&(q, v)) = hs.get(k) && let Some(o) = w.h.get(q, v as usize) { w.o.shm.revoke(o); },
                 3 => if let Some(&(q, v)) = hs.get(k) { let _ = w.close(q, v); },
                 4 => { w.o.release_proc(p, &mut w.h); w.h.set_limit(p, PER_APP); }
                 _ => { w.reap(); }

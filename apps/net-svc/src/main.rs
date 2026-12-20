@@ -30,7 +30,7 @@ use lichen_net::{
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
@@ -125,16 +125,13 @@ fn seed() -> u64 {
     for _ in 0..20 {
         let mut b = [0u8; MSG_MAX];
         let mut req = [0u8; MSG_MAX];
-        if let Ok(n) = msg::encode(&rng::Request::Bytes { len: 8 }, 1, &mut req) {
-            if let Ok(got) = w.call(&req[..n], &mut b, 500_000) {
-                if let Some((_, Ok(rng::Reply::Bytes { data }))) =
-                    b.get(..got).and_then(|m| msg::decode::<rng::Reply>(m).ok())
-                {
-                    if let Ok(a) = <[u8; 8]>::try_from(data) {
-                        return u64::from_le_bytes(a);
-                    }
-                }
-            }
+        if let Ok(n) = msg::encode(&rng::Request::Bytes { len: 8 }, 1, &mut req)
+            && let Ok(got) = w.call(&req[..n], &mut b, 500_000)
+            && let Some((_, Ok(rng::Reply::Bytes { data }))) =
+                b.get(..got).and_then(|m| msg::decode::<rng::Reply>(m).ok())
+            && let Ok(a) = <[u8; 8]>::try_from(data)
+        {
+            return u64::from_le_bytes(a);
         }
         abi::yield_now();
     }
@@ -210,7 +207,7 @@ fn reply(r: &mut IpcDesc) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("net-svc: up\n");
     // the whole block: the kernel hands out exactly BLOCK bytes (SBRK runs to its end), at its base

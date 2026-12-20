@@ -197,11 +197,11 @@ pub fn evaluate(
             _ => None,
         };
         let mut status = status_of(t, got).to_string();
-        if let (Some(g), true, Some((b, _))) = (got, t.ratchet, best.get(name)) {
-            if beyond_tolerance(t.lower_better, g, *b, t.tol) {
-                status = "REGRESS".into();
-                regress.push(format!("{name}: {} is worse than best {} (tolerance {}%)", g, b, t.tol));
-            }
+        if let (Some(g), true, Some((b, _))) = (got, t.ratchet, best.get(name))
+            && beyond_tolerance(t.lower_better, g, *b, t.tol)
+        {
+            status = "REGRESS".into();
+            regress.push(format!("{name}: {} is worse than best {} (tolerance {}%)", g, b, t.tol));
         }
         rows.push(Row {
             metric: name.clone(),

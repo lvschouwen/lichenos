@@ -18,8 +18,8 @@ pub struct NotReady;
 macro_rules! kcold_fn {
     ($id:literal, $sym:ident, $tramp:ident($($a:ident: $t:ty),*) -> $r:ty $body:block) => {
         #[cfg(feature = "kcold")]
-        #[no_mangle]
-        #[link_section = ".kcold.entry"]
+        #[unsafe(no_mangle)]
+        #[unsafe(link_section = ".kcold.entry")]
         #[inline(never)]
         extern "C" fn $sym($($a: $t),*) -> $r $body
         // A binary crate exports nothing, so LTO would drop an entry nothing names; this `#[used]` pointer keeps it (and its
@@ -33,7 +33,7 @@ macro_rules! kcold_fn {
         // that call this trampoline (not the deepest entry on every path).
         #[cfg(feature = "kcold")]
         #[inline(never)]
-        #[export_name = concat!("__kcold_tramp_", stringify!($id))]
+        #[unsafe(export_name = concat!("__kcold_tramp_", stringify!($id)))]
         pub fn $tramp($($a: $t),*) -> Result<$r, $crate::kcold::NotReady> {
             let at = $crate::kcold::entry($id)?;
             // SAFETY: `entry` only returns an address from an installed, hash-verified and locked blob, whose entry

@@ -20,7 +20,7 @@ use lichen_gfx::service::{Caller, Scanout, Service, Step, SurfMem, MAPPED};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
@@ -246,7 +246,7 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("gfx-svc: up\n");
     let ep = abi::syscall(abi::sys::SVC_CONNECT, id::DISPLAY as usize, 0, 0);
@@ -278,10 +278,10 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             Step::Flipped { .. } | Step::Retry(_) => 0,
         };
         // the input focus moved (a present, the shell's FOCUS, a process gone): the kernel routes keys by it (rev-790 M2)
-        if let Some(pid) = svc.take_focus_change() {
-            if svc.out.focus(pid).is_err() {
-                svc.refocus();
-            }
+        if let Some(pid) = svc.take_focus_change()
+            && svc.out.focus(pid).is_err()
+        {
+            svc.refocus();
         }
         // hold-Esc is the OS's: put the shell's surface on top and give it the keys, whatever the focused app does
         passes = passes.wrapping_add(1);

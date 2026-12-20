@@ -561,7 +561,7 @@ fn block_lookup_refuses_stale_and_foreign_handles() {
 fn a_slot_whose_generation_runs_out_is_retired() {
     let mut a = fresh(1 << 20);
     let mut mem = Mem::new();
-    a.slots[0].gen = GEN_MAX - 1;
+    a.slots[0].gen_no = GEN_MAX - 1;
     let (h, _) = a.alloc(0, Kind::Data, PAGE, &mut mem).unwrap();
     assert_eq!(h.0 & 0xFF, 0);
     a.free(0, h, &NONE, &mut mem).unwrap();

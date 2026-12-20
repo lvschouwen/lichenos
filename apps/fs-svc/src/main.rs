@@ -31,7 +31,7 @@ use lichen_fs::{HybridBackend, HybridToken};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
@@ -129,7 +129,7 @@ fn token() -> &'static mut Tok {
 /// Free room between the data region's static part and the stack: painted at start, so its use shows later.
 mod stack {
     use super::PAINT;
-    extern "C" {
+    unsafe extern "C" {
         /// The linker's end of .bss (16-aligned), where the free part of the data region starts.
         static _heap_start: u8;
     }
@@ -235,7 +235,7 @@ fn say(args: core::fmt::Arguments<'_>) {
     abi::write(l.as_str());
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     stack::paint();
     abi::write("fs-svc: up\n");

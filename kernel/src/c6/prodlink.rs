@@ -91,7 +91,7 @@ fn net() -> &'static mut Net {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn step(want: Levels) {
     let n = net();
     let asking = n.session.is_up() && n.light.due(want).is_some();
@@ -128,7 +128,7 @@ fn step(want: Levels) {
     DARK.store(n.light.dark(), Relaxed);
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn on_event(n: &mut Net, e: HostEvent) {
     match e {
         HostEvent::Up { peer_build } => {
@@ -173,7 +173,7 @@ fn on_event(n: &mut Net, e: HostEvent) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn reason(w: DownWhy) -> &'static str {
     match w {
         DownWhy::Bus => "bus",
@@ -187,7 +187,7 @@ fn reason(w: DownWhy) -> &'static str {
 
 /// Runs `f` on the session (the Wi-Fi bench words and the system service's Wi-Fi ops, #863); None before the link's first
 /// pass has set it up.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     if !NET_SET.load(Relaxed) {
         return None;

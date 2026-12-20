@@ -97,26 +97,28 @@ pub enum DmaError {
 /// # Safety
 /// Owns the AXI-DMA block and channel 0; one caller.
 pub unsafe fn init() {
-    modify32(SOC_CLK_CTRL1, 0, 1 << 4);
-    modify32(HP_RST_EN1, 0, 1 << 2);
-    modify32(HP_RST_EN1, 1 << 2, 0);
-    modify32(MISC_CONF, 0, 1 << 4);
-    for (off, v) in MEM_RANGE {
-        write32(AXI_DMA + off, v);
+    unsafe {
+        modify32(SOC_CLK_CTRL1, 0, 1 << 4);
+        modify32(HP_RST_EN1, 0, 1 << 2);
+        modify32(HP_RST_EN1, 1 << 2, 0);
+        modify32(MISC_CONF, 0, 1 << 4);
+        for (off, v) in MEM_RANGE {
+            write32(AXI_DMA + off, v);
+        }
+        // channel resets, M2M connect, burst size 32 B, owner check off, no write-back, eof mode 0
+        modify32(RX_CONF0, 0, 1);
+        modify32(RX_CONF0, 1, 0);
+        modify32(TX_CONF0, 0, 1);
+        modify32(TX_CONF0, 1, 0);
+        modify32(RX_CONF0, 0x4, 0x4);
+        modify32(RX_PERI_SEL, 0x3F, M2M_ID);
+        modify32(TX_PERI_SEL, 0x3F, M2M_ID);
+        modify32(RX_CONF0, 0x70, 0x20);
+        modify32(TX_CONF0, 0xE0, 0x40);
+        modify32(RX_CONF1, 1 << 12, 0);
+        modify32(TX_CONF1, 1 << 12, 0);
+        modify32(TX_CONF0, 0xC, 0);
     }
-    // channel resets, M2M connect, burst size 32 B, owner check off, no write-back, eof mode 0
-    modify32(RX_CONF0, 0, 1);
-    modify32(RX_CONF0, 1, 0);
-    modify32(TX_CONF0, 0, 1);
-    modify32(TX_CONF0, 1, 0);
-    modify32(RX_CONF0, 0x4, 0x4);
-    modify32(RX_PERI_SEL, 0x3F, M2M_ID);
-    modify32(TX_PERI_SEL, 0x3F, M2M_ID);
-    modify32(RX_CONF0, 0x70, 0x20);
-    modify32(TX_CONF0, 0xE0, 0x40);
-    modify32(RX_CONF1, 1 << 12, 0);
-    modify32(TX_CONF1, 1 << 12, 0);
-    modify32(TX_CONF0, 0xC, 0);
 }
 
 /// Stop both channels, reset them (in and out) and clear the interrupt flags: the state after an error or a timeout, so no link
@@ -125,14 +127,16 @@ pub unsafe fn init() {
 /// # Safety
 /// AXI-DMA registers; after `init`.
 pub unsafe fn quiesce() {
-    modify32(RX_LINK, RX_STOP_BIT, RX_STOP_BIT);
-    modify32(TX_LINK, TX_STOP_BIT, TX_STOP_BIT);
-    modify32(RX_CONF0, 1, 1);
-    modify32(RX_CONF0, 1, 0);
-    modify32(TX_CONF0, 1, 1);
-    modify32(TX_CONF0, 1, 0);
-    write32(RX_INT_CLR, 0xFFFF_FFFF);
-    write32(TX_INT_CLR, 0xFFFF_FFFF);
+    unsafe {
+        modify32(RX_LINK, RX_STOP_BIT, RX_STOP_BIT);
+        modify32(TX_LINK, TX_STOP_BIT, TX_STOP_BIT);
+        modify32(RX_CONF0, 1, 1);
+        modify32(RX_CONF0, 1, 0);
+        modify32(TX_CONF0, 1, 1);
+        modify32(TX_CONF0, 1, 0);
+        write32(RX_INT_CLR, 0xFFFF_FFFF);
+        write32(TX_INT_CLR, 0xFFFF_FFFF);
+    }
 }
 
 /// Run one prepared pair of chains (`tx` reads, `rx` writes) and wait for the RX end of frame. On an error (RX or TX descriptor
@@ -145,30 +149,35 @@ pub unsafe fn quiesce() {
 /// shorter TX leaves it waiting, a longer one overruns the destination): `build_chain` of both with the same length. Call after
 /// `init`.
 pub unsafe fn run(tx: *mut Desc, rx: *mut Desc, spins: u32) -> Result<(), DmaError> {
-    assert!(is_desc_addr(tx as u32) && is_desc_addr(rx as u32), "descriptors must be in internal RAM, 8-byte aligned");
-    write32(RX_INT_CLR, 0xFFFF_FFFF);
-    write32(TX_INT_CLR, 0xFFFF_FFFF);
-    write32(RX_DESC, rx as u32);
-    write32(TX_DESC, tx as u32);
-    modify32(RX_LINK, 0x4, 0x4);
-    modify32(TX_LINK, 0x2, 0x2);
-    let mut n = 0;
-    loop {
-        let (raw, traw) = (read32(RX_INT_RAW), read32(TX_INT_RAW));
-        // IN_SUC_EOF is success unless an error bit rides along; IN_DSCR_EMPTY next to it is not an error (the last descriptor
-        // was used up as planned)
-        let err = raw & 0xC != 0 || traw & 0x4 != 0;
-        if err || (raw & 0x2 == 0 && raw & 0x10 != 0) {
-            quiesce();
-            return Err(DmaError::Fault(raw, traw));
-        }
-        if raw & 0x2 != 0 {
-            return Ok(());
-        }
-        n += 1;
-        if n > spins {
-            quiesce();
-            return Err(DmaError::Timeout(raw, traw));
+    unsafe {
+        assert!(
+            is_desc_addr(tx as u32) && is_desc_addr(rx as u32),
+            "descriptors must be in internal RAM, 8-byte aligned"
+        );
+        write32(RX_INT_CLR, 0xFFFF_FFFF);
+        write32(TX_INT_CLR, 0xFFFF_FFFF);
+        write32(RX_DESC, rx as u32);
+        write32(TX_DESC, tx as u32);
+        modify32(RX_LINK, 0x4, 0x4);
+        modify32(TX_LINK, 0x2, 0x2);
+        let mut n = 0;
+        loop {
+            let (raw, traw) = (read32(RX_INT_RAW), read32(TX_INT_RAW));
+            // IN_SUC_EOF is success unless an error bit rides along; IN_DSCR_EMPTY next to it is not an error (the last descriptor
+            // was used up as planned)
+            let err = raw & 0xC != 0 || traw & 0x4 != 0;
+            if err || (raw & 0x2 == 0 && raw & 0x10 != 0) {
+                quiesce();
+                return Err(DmaError::Fault(raw, traw));
+            }
+            if raw & 0x2 != 0 {
+                return Ok(());
+            }
+            n += 1;
+            if n > spins {
+                quiesce();
+                return Err(DmaError::Timeout(raw, traw));
+            }
         }
     }
 }

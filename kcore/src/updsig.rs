@@ -324,10 +324,10 @@ impl VersionScan {
         }
         // records wholly inside the chunk
         for i in 0..chunk.len() {
-            if chunk[i] == VERSION_TAG[0] {
-                if let Some(v) = record_at(&chunk[i..]) {
-                    self.hit(v);
-                }
+            if chunk[i] == VERSION_TAG[0]
+                && let Some(v) = record_at(&chunk[i..])
+            {
+                self.hit(v);
             }
         }
         // the new tail: the last 23 bytes seen

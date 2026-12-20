@@ -140,7 +140,7 @@ impl Server {
                     link_up: status.link_up,
                     has_v4: status.ipv4.is_some(),
                     has_v6: status.global6.is_some() || status.link_local.is_some(),
-                })
+                });
             }
             Request::Addrs => return Ok(Reply::Addrs(addr_info(&status))),
             Request::NtpServers => return Ok(Reply::NtpServers(ntp_list(&status))),

@@ -104,7 +104,7 @@ struct Ep {
     /// Handles holding RECV: with none, nobody can ever take a message.
     recv_refs: u16,
     /// Moves on at every free, never 0: the router's id is gen << 8 | index.
-    gen: u16,
+    gen_no: u16,
     /// The router's connection id for a service connection; 0 for an app endpoint.
     conn: u32,
     /// The notification the service signals (index + 1; 0 for none) and its bit.
@@ -124,7 +124,8 @@ const OWE_BIND: u8 = 8;
 const HELD: u8 = 4;
 const NOTIFY0: Notify = Notify { refs: 0, creator: NOBODY, bits: 0 };
 const TIMER0: Timer = Timer { refs: 0, creator: NOBODY, notify: 0, bits: 0, armed: false, deadline: 0, period: 0 };
-const EP0: Ep = Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen: 1, conn: 0, notify: 0, bit: 0, rsv: (0, 0), owe: 0 };
+const EP0: Ep =
+    Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen_no: 1, conn: 0, notify: 0, bit: 0, rsv: (0, 0), owe: 0 };
 
 /// Objects a process created and that still exist: the counter hook #626's quotas read. No quota here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -337,8 +338,8 @@ impl<const P: usize> Objects<P> {
     }
 
     fn free_ep(&mut self, i: usize) {
-        let gen = self.ep[i].gen.wrapping_add(1).max(1);
-        self.ep[i] = Ep { gen, ..EP0 };
+        let gen_no = self.ep[i].gen_no.wrapping_add(1).max(1);
+        self.ep[i] = Ep { gen_no, ..EP0 };
     }
 
     fn unref_notify(&mut self, i: usize) {
@@ -548,7 +549,7 @@ impl<const P: usize> Objects<P> {
 
     /// The router's id of endpoint entry `i`: generation << 8 | index.
     pub fn ep_id(&self, i: u16) -> u32 {
-        (self.ep[i as usize].gen as u32) << 8 | i as u32
+        (self.ep[i as usize].gen_no as u32) << 8 | i as u32
     }
     /// Endpoint entry `i`'s connection id (0: an app endpoint) and whether anyone can still receive on it.
     pub fn ep_route(&self, i: u16) -> (u32, bool) {
@@ -633,7 +634,7 @@ impl<const P: usize> Objects<P> {
             let i = (conn & 0xFF) as usize;
             self.ep
                 .get(i)
-                .filter(|e| e.refs != 0 && e.notify != 0 && e.conn == 0 && (e.gen as u32) << 8 | i as u32 == conn)
+                .filter(|e| e.refs != 0 && e.notify != 0 && e.conn == 0 && (e.gen_no as u32) << 8 | i as u32 == conn)
         } else {
             self.ep.iter().find(|e| e.refs != 0 && e.notify != 0 && e.conn == conn)
         };
@@ -647,11 +648,11 @@ impl<const P: usize> Objects<P> {
     pub fn peek_notice(&self) -> Option<Notice> {
         self.ep.iter().enumerate().find_map(|(i, e)| {
             if e.owe & OWE_CLOSED != 0 {
-                Some(Notice::EpClosed((e.gen as u32) << 8 | i as u32))
+                Some(Notice::EpClosed((e.gen_no as u32) << 8 | i as u32))
             } else if e.owe & OWE_DISC != 0 {
                 Some(Notice::Disconnect(e.conn))
             } else if e.owe & OWE_BIND != 0 {
-                Some(Notice::EpBind((e.gen as u32) << 8 | i as u32, e.notify != 0))
+                Some(Notice::EpBind((e.gen_no as u32) << 8 | i as u32, e.notify != 0))
             } else {
                 None
             }
@@ -662,11 +663,11 @@ impl<const P: usize> Objects<P> {
         for i in 0..EP_MAX {
             let e = &mut self.ep[i];
             match n {
-                Notice::EpClosed(id) if e.owe & OWE_CLOSED != 0 && (e.gen as u32) << 8 | i as u32 == id => {
+                Notice::EpClosed(id) if e.owe & OWE_CLOSED != 0 && (e.gen_no as u32) << 8 | i as u32 == id => {
                     e.owe &= !OWE_CLOSED
                 }
                 Notice::Disconnect(c) if e.owe & OWE_DISC != 0 && e.conn == c => e.owe &= !OWE_DISC,
-                Notice::EpBind(id, _) if e.owe & OWE_BIND != 0 && (e.gen as u32) << 8 | i as u32 == id => {
+                Notice::EpBind(id, _) if e.owe & OWE_BIND != 0 && (e.gen_no as u32) << 8 | i as u32 == id => {
                     e.owe &= !OWE_BIND
                 }
                 _ => continue,

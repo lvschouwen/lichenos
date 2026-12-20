@@ -493,7 +493,7 @@ struct Slot {
     retired: bool,
     /// No further grant or code load: the block waits for its harts' acknowledgements (#664).
     revoked: bool,
-    gen: u32,
+    gen_no: u32,
     /// Per hart: the tag of the newest view built with this block for it (`view`, #670), 0 = in no view there. A
     /// grant that never went into a view exposes nothing.
     exposed: [u32; HARTS],
@@ -551,7 +551,7 @@ impl Palloc {
             live: false,
             retired: false,
             revoked: false,
-            gen: 0,
+            gen_no: 0,
             exposed: [0; HARTS],
         }; BLOCKS],
         quota: [0; OWNERS],
@@ -591,7 +591,7 @@ impl Palloc {
             (a.base, a.pages, a.used, a.clean) = (b, l / PAGE, Bits::ZERO, Bits::ZERO);
         }
         for s in self.slots.iter_mut() {
-            (s.live, s.retired, s.gen) = (false, false, 0);
+            (s.live, s.retired, s.gen_no) = (false, false, 0);
         }
         (self.quota, self.usage) = ([0; OWNERS], [0; OWNERS + 1]);
         self.pending = [scrub::Pending::NONE; DEFERRED];
@@ -685,7 +685,7 @@ impl Palloc {
     fn kernel_slot(&self, h: Handle) -> Option<usize> {
         let i = (h.0 & 0xFF) as usize;
         let s = self.slots.get(i)?;
-        (i >= APP_BLOCKS && s.gen == h.0 >> 8 && s.get().is_some()).then_some(i)
+        (i >= APP_BLOCKS && s.gen_no == h.0 >> 8 && s.get().is_some()).then_some(i)
     }
 
     /// `owner` must be a process: the kernel's blocks come from `alloc_kernel` and `reserve` only.
@@ -806,7 +806,7 @@ impl Palloc {
         self.note_peaks(owner);
         let slot = &mut self.slots[i];
         (slot.block, slot.live, slot.revoked, slot.exposed) = (b, true, false, [0; HARTS]);
-        Ok((Handle(self.slots[i].gen << 8 | i as u32), b))
+        Ok((Handle(self.slots[i].gen_no << 8 | i as u32), b))
     }
 
     /// Raise the peaks after `owner` took memory.
@@ -828,7 +828,7 @@ impl Palloc {
     fn lookup(&self, owner: usize, h: Handle) -> Option<usize> {
         let i = (h.0 & 0xFF) as usize;
         let s = self.slots.get(i)?;
-        (owner < OWNERS && s.gen == h.0 >> 8 && s.get().is_some_and(|b| b.owner == owner)).then_some(i)
+        (owner < OWNERS && s.gen_no == h.0 >> 8 && s.get().is_some_and(|b| b.owner == owner)).then_some(i)
     }
 
     /// `owner`'s live, unrevoked block `h`, or None for a stale, never issued, revoked or another owner's handle. The
@@ -890,8 +890,8 @@ impl Palloc {
     fn drop_slot(&mut self, i: usize, s: &mut dyn Scrub) -> bool {
         let Some(b) = self.slots[i].get() else { return true };
         self.slots[i].live = false;
-        self.slots[i].gen += 1;
-        self.slots[i].retired = self.slots[i].gen >= GEN_MAX;
+        self.slots[i].gen_no += 1;
+        self.slots[i].retired = self.slots[i].gen_no >= GEN_MAX;
         self.usage[b.owner] -= b.len;
         // A large block is never zeroed here (#750 L3, rev-750 L4: up to 134 ms of core 0): it waits for `scrub_some`,
         // or with the queue full stays dirty (a fallback, counted) until a start queues it or `take` zeroes it.

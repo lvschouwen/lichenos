@@ -270,10 +270,10 @@ impl Sim {
                 st.too_big += (a.a0 == err::E2BIG) as u32;
                 let applied = self.c.apply(p, a, &mut self.h, &mut self.o);
                 self.stats.orphaned += applied.is_none() as u32;
-                if let Some(x) = applied {
-                    if let Some((_, len)) = x.copy {
-                        self.rx[p] = self.wire.bounce[p][..len as usize].to_vec();
-                    }
+                if let Some(x) = applied
+                    && let Some((_, len)) = x.copy
+                {
+                    self.rx[p] = self.wire.bounce[p][..len as usize].to_vec();
                 }
                 self.got[p] = applied;
                 self.notices();
@@ -754,12 +754,12 @@ fn run(ops: Vec<Op>) -> Result<Stats, TestCaseError> {
             }
             Op::Client => {
                 s.client_step();
-                if let Some(x) = s.got[0] {
-                    if let Some(out) = x.out {
-                        let t = u32::from_le_bytes(out[16..20].try_into().unwrap());
-                        if x.a0 == 0 && t != 0 {
-                            token = t;
-                        }
+                if let Some(x) = s.got[0]
+                    && let Some(out) = x.out
+                {
+                    let t = u32::from_le_bytes(out[16..20].try_into().unwrap());
+                    if x.a0 == 0 && t != 0 {
+                        token = t;
                     }
                 }
             }

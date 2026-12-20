@@ -353,7 +353,7 @@ struct Waiter {
 #[derive(Clone, Copy, Debug)]
 struct Conn {
     used: bool,
-    gen: u16,
+    gen_no: u16,
     service: u16,
     client: u8,
     pid: u32,
@@ -369,7 +369,7 @@ struct Conn {
 }
 const CONN0: Conn = Conn {
     used: false,
-    gen: 0,
+    gen_no: 0,
     service: 0,
     client: 0,
     pid: 0,
@@ -557,11 +557,12 @@ impl<const P: usize> Router<P> {
         let left = self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id))
             || self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)).is_some();
         let waiting = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)).is_some();
-        if let (true, false, Some(g)) = (left, waiting, self.sig.get_mut(ep_index(id))) {
-            if g.id == id && g.bound {
-                g.want = true;
-                self.flush_signals(port);
-            }
+        if let (true, false, Some(g)) = (left, waiting, self.sig.get_mut(ep_index(id)))
+            && g.id == id
+            && g.bound
+        {
+            g.want = true;
+            self.flush_signals(port);
         }
     }
 
@@ -644,9 +645,9 @@ impl<const P: usize> Router<P> {
 
     fn token(&mut self, c: usize) -> u32 {
         let w = &mut self.waits[c];
-        let gen = w.token_gen.max(1);
-        w.token_gen = if gen >= (1 << 24) - 1 { 1 } else { gen + 1 };
-        gen << 8 | c as u32
+        let gen_no = w.token_gen.max(1);
+        w.token_gen = if gen_no >= (1 << 24) - 1 { 1 } else { gen_no + 1 };
+        gen_no << 8 | c as u32
     }
 
     /// IPC_REPLY by `p`: EBADF unless `token` names a caller waiting for `p`'s reply with exactly it. A reply the
@@ -701,10 +702,10 @@ impl<const P: usize> Router<P> {
         let Some(i) = self.conns.iter().position(|c| !c.used) else {
             return port.answer(p, Answer::err(err::ENOSPC));
         };
-        let gen = self.conns[i].gen.wrapping_add(1).max(1);
+        let gen_no = self.conns[i].gen_no.wrapping_add(1).max(1);
         self.conns[i] = Conn {
             used: true,
-            gen,
+            gen_no,
             service,
             client: p as u8,
             pid: who.pid,
@@ -715,7 +716,7 @@ impl<const P: usize> Router<P> {
             dead: false,
             ep,
         };
-        port.answer(p, Answer::err((CONN_BIT | (gen as u32) << 8 | i as u32) as isize));
+        port.answer(p, Answer::err((CONN_BIT | (gen_no as u32) << 8 | i as u32) as isize));
     }
 
     fn is_closed(&self, ep: u32) -> bool {
@@ -781,7 +782,7 @@ impl<const P: usize> Router<P> {
     fn conn_of(&self, id: u32) -> Option<usize> {
         let i = (id & 0xFF) as usize;
         let c = self.conns.get(i)?;
-        (id & CONN_BIT != 0 && c.used && (id >> 8) & 0xFFFF == c.gen as u32).then_some(i)
+        (id & CONN_BIT != 0 && c.used && (id >> 8) & 0xFFFF == c.gen_no as u32).then_some(i)
     }
 
     fn info(&self, i: usize, who: Caller) -> ConnInfo {
@@ -914,7 +915,10 @@ impl<const P: usize> Router<P> {
         }
         for (i, conn) in self.conns.iter_mut().enumerate().take(CONN_MAX) {
             let c = *conn;
-            if c.used && c.want && !c.sent && port.signal(c.client as usize, CONN_BIT | (c.gen as u32) << 8 | i as u32)
+            if c.used
+                && c.want
+                && !c.sent
+                && port.signal(c.client as usize, CONN_BIT | (c.gen_no as u32) << 8 | i as u32)
             {
                 (conn.want, conn.sent) = (false, true);
             }
@@ -1001,10 +1005,10 @@ impl<const P: usize> Router<P> {
             *g = EpSig::default();
         }
         for p in 0..P {
-            if let W::Send { id: i, moved, .. } = self.waits[p].w {
-                if i == id {
-                    self.done(p, Answer::back(err::EPIPE, moved), port);
-                }
+            if let W::Send { id: i, moved, .. } = self.waits[p].w
+                && i == id
+            {
+                self.done(p, Answer::back(err::EPIPE, moved), port);
             }
         }
     }
@@ -1015,10 +1019,10 @@ impl<const P: usize> Router<P> {
     /// it without a call.
     pub fn service_ended(&mut self, service: u16, svc: &mut impl Services, port: &mut impl Port) {
         for p in 0..P {
-            if let W::Held { conn, .. } = self.waits[p].w {
-                if self.conns[conn as usize].service == service {
-                    self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
-                }
+            if let W::Held { conn, .. } = self.waits[p].w
+                && self.conns[conn as usize].service == service
+            {
+                self.cancel(p, self.waits[p].tag, err::EPIPE, svc, port);
             }
         }
         for c in self.conns.iter_mut().filter(|c| c.used && c.service == service) {
@@ -1042,7 +1046,7 @@ impl<const P: usize> Router<P> {
             if !c.dead && c.ep == 0 {
                 svc.closed(c.service, &info);
             }
-            self.conns[i] = Conn { gen: c.gen, ..CONN0 };
+            self.conns[i] = Conn { gen_no: c.gen_no, ..CONN0 };
             if !c.dead && c.ep != 0 {
                 let again = |o: &Conn| o.used && !o.dead && o.ep == c.ep && o.client == c.client && o.badge == c.badge;
                 if !self.conns.iter().any(again) {
@@ -1063,7 +1067,7 @@ impl<const P: usize> Router<P> {
         }
         for i in 0..CONN_MAX {
             if self.conns[i].used {
-                self.disconnect(CONN_BIT | (self.conns[i].gen as u32) << 8 | i as u32, svc, port);
+                self.disconnect(CONN_BIT | (self.conns[i].gen_no as u32) << 8 | i as u32, svc, port);
             }
         }
         self.closed = [0; EP_MAX];

@@ -170,7 +170,7 @@ fn describe_control(p: &[u8]) -> String {
             format!("ERROR code={code} channel={channel} detail={detail:#010x}")
         }
         Some(Control::TimeReq { t1 }) => format!("TIME_REQ t1={t1}"),
-        Some(Control::Time { t1, t2, gen }) => format!("TIME t1={t1} t2={t2} gen={gen}"),
+        Some(Control::Time { t1, t2, r#gen: gen_no }) => format!("TIME t1={t1} t2={t2} gen={gen_no}"),
         Some(Control::Ident(i)) => format!(
             "IDENT chip={} major={} minor={} build_id={:#010x} md5={} free_heap={} min_heap={}",
             i.chip,
@@ -248,9 +248,9 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
         ("error-unknown-code", enc(Control::Error { code: 0xBEEF, channel: 0, detail: 0 })),
         ("time-req", enc(Control::TimeReq { t1: 0x0001_0203_0405_0607 })),
         ("time-req-max", enc(Control::TimeReq { t1: u64::MAX })),
-        ("time", enc(Control::Time { t1: 0x0001_0203_0405_0607, t2: 3_210_004, gen: 0x0A0B_0C0D })),
+        ("time", enc(Control::Time { t1: 0x0001_0203_0405_0607, t2: 3_210_004, r#gen: 0x0A0B_0C0D })),
         ("time-gen-zero", {
-            let mut b = enc(Control::Time { t1: 1, t2: 2, gen: 1 });
+            let mut b = enc(Control::Time { t1: 1, t2: 2, r#gen: 1 });
             let n = b.len();
             b[n - 4..].fill(0);
             b
@@ -507,7 +507,7 @@ fn transcripts() -> Vec<String> {
         let n = r.host.send_control(&Control::TimeReq { t1: 1_000_000 }, &mut b).unwrap();
         r.h2d(&b[..n]);
         let mut d = [0u8; 2048];
-        let t = Control::Time { t1: 1_000_000, t2: 3_210_004, gen: 5 };
+        let t = Control::Time { t1: 1_000_000, t2: 3_210_004, r#gen: 5 };
         let n = r.dev.send_control(&t, &mut d).unwrap();
         r.d2h(&d[..n]);
         // the device may not ask the host the time, nor the host answer: refused, advancing nothing

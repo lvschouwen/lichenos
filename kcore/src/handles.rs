@@ -28,14 +28,14 @@ pub struct Obj {
 /// 12 bytes: two harts carry MAX_PROCS * PER_APP of these.
 #[derive(Clone, Copy)]
 struct Entry {
-    gen: u16,
+    gen_no: u16,
     /// `Kind` as its wire number; 0 = free.
     kind: u8,
     rights: u16,
     object: u16,
     badge: u32,
 }
-const FREE: Entry = Entry { gen: 1, kind: 0, rights: 0, object: 0, badge: 0 };
+const FREE: Entry = Entry { gen_no: 1, kind: 0, rights: 0, object: 0, badge: 0 };
 
 /// The handle tables of `N` processes (one hart's).
 pub struct Handles<const N: usize> {
@@ -56,13 +56,15 @@ impl<const N: usize> Handles<N> {
     /// `p` is valid for writes and aligned, and nothing holds a reference into it. What it held is overwritten, not
     /// dropped (nothing here needs a drop).
     pub unsafe fn init_at(p: *mut Self) {
-        let t = core::ptr::addr_of_mut!((*p).t).cast::<[Entry; PER_APP]>();
-        for o in 0..N {
-            // SAFETY: o < N rows of the array `t` points at (caller's contract for `p`).
-            unsafe { t.add(o).write([FREE; PER_APP]) };
+        unsafe {
+            let t = core::ptr::addr_of_mut!((*p).t).cast::<[Entry; PER_APP]>();
+            for o in 0..N {
+                // SAFETY: o < N rows of the array `t` points at (caller's contract for `p`).
+                t.add(o).write([FREE; PER_APP]);
+            }
+            // SAFETY: as above.
+            core::ptr::addr_of_mut!((*p).limit).write([0; N]);
         }
-        // SAFETY: as above.
-        unsafe { core::ptr::addr_of_mut!((*p).limit).write([0; N]) };
     }
 
     /// `owner` may hold at most `n` handles (cut to PER_APP). Set at load, before the process runs.
@@ -74,7 +76,7 @@ impl<const N: usize> Handles<N> {
 
     #[cfg(test)]
     fn gen_of(&self, owner: usize, i: u8) -> usize {
-        self.t[owner][i as usize].gen as usize
+        self.t[owner][i as usize].gen_no as usize
     }
 
     pub fn count(&self, owner: usize) -> usize {
@@ -97,7 +99,7 @@ impl<const N: usize> Handles<N> {
             Some(i) => {
                 let e = &mut t[i];
                 (e.kind, e.rights, e.object, e.badge) = (kind as u8, (rights & kind.valid()) as u16, object, badge);
-                ((e.gen as usize) << 8 | i) as isize
+                ((e.gen_no as usize) << 8 | i) as isize
             }
             None => err::EMFILE,
         }
@@ -109,9 +111,9 @@ impl<const N: usize> Handles<N> {
     }
 
     fn index(&self, owner: usize, h: usize) -> Option<usize> {
-        let (i, gen) = (h & 0xFF, h >> 8);
+        let (i, gen_no) = (h & 0xFF, h >> 8);
         let e = self.t.get(owner)?.get(i)?;
-        (e.kind != 0 && gen == e.gen as usize).then_some(i)
+        (e.kind != 0 && gen_no == e.gen_no as usize).then_some(i)
     }
 
     /// What `owner`'s handle `h` names; None for a value that is not one of its live handles.
@@ -168,7 +170,7 @@ impl<const N: usize> Handles<N> {
 
     pub fn first_of(&self, owner: usize) -> Option<usize> {
         let t = self.t.get(owner)?;
-        t.iter().position(|e| e.kind != 0 && e.kind != RESERVED).map(|i| (t[i].gen as usize) << 8 | i)
+        t.iter().position(|e| e.kind != 0 && e.kind != RESERVED).map(|i| (t[i].gen_no as usize) << 8 | i)
     }
 
     /// What every live handle of `owner` names (leak checks: each is one reference).
@@ -209,15 +211,15 @@ impl<const N: usize> Handles<N> {
             return err::EBADF;
         }
         (e.kind, e.rights, e.object, e.badge) = (kind as u8, (rights & kind.valid()) as u16, object, badge);
-        ((e.gen as usize) << 8 | i as usize) as isize
+        ((e.gen_no as usize) << 8 | i as usize) as isize
     }
 
     /// Give `owner`'s reservation `i` back (nothing came for it).
     pub fn unreserve(&mut self, owner: usize, i: u8) {
-        if let Some(e) = self.t.get_mut(owner).and_then(|t| t.get_mut(i as usize)) {
-            if e.kind == RESERVED {
-                retire(e);
-            }
+        if let Some(e) = self.t.get_mut(owner).and_then(|t| t.get_mut(i as usize))
+            && e.kind == RESERVED
+        {
+            retire(e);
         }
     }
 
@@ -231,7 +233,7 @@ const RESERVED: u8 = u8::MAX;
 
 /// Free the entry and move its generation on (never 0), so every copy of the old value fails.
 fn retire(e: &mut Entry) {
-    *e = Entry { gen: e.gen.wrapping_add(1).max(1), ..FREE };
+    *e = Entry { gen_no: e.gen_no.wrapping_add(1).max(1), ..FREE };
 }
 
 impl<const N: usize> Default for Handles<N> {

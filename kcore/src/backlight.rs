@@ -29,7 +29,7 @@ impl Levels {
     pub const OFF: Levels = Levels { screen: 0, keyboard: 0 };
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn number(value: &[u8], max: u16) -> Option<u16> {
     core::str::from_utf8(value).ok()?.trim().parse().ok().filter(|&n| n <= max)
 }
@@ -58,7 +58,7 @@ impl Backlight {
 
     /// A key was stored with `value` (empty: deleted, so the default again). False for a key that is not ours.
     /// Cold: only the system service (and its boot load) stores.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn set(&mut self, key: &str, value: &[u8]) -> bool {
         match key {
             BRIGHTNESS => self.brightness = number(value, 100).map_or(DEFAULT_BRIGHTNESS, |n| n as u8),

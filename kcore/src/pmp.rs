@@ -409,10 +409,11 @@ pub fn grants_any(entries: &[Entry; ENTRIES], lo: u64, hi: u64) -> bool {
 pub fn u_perms(entries: &[Entry; ENTRIES], a: u32) -> u8 {
     let a = a as u64;
     for (i, e) in entries.iter().enumerate() {
-        if let Some((lo, hi)) = entry_range(entries, i) {
-            if a >= lo && a < hi {
-                return e.cfg & PERM_MASK;
-            }
+        if let Some((lo, hi)) = entry_range(entries, i)
+            && a >= lo
+            && a < hi
+        {
+            return e.cfg & PERM_MASK;
         }
     }
     0

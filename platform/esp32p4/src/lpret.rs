@@ -29,7 +29,7 @@ pub fn ticks() -> u64 {
 }
 
 /// The store and the counter now.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn read() -> Reading {
     // SAFETY: four aligned words inside the LP SRAM, readable in M-mode.
     let (m, lo, hi, n) = unsafe { (read32(STORE), read32(STORE + 4), read32(STORE + 8), read32(STORE + 12)) };
@@ -39,7 +39,7 @@ pub fn read() -> Reading {
 }
 
 /// Writes the magic and the counter now (the arm count goes up by one when the magic was already there).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn arm() -> Reading {
     let before = read();
     let t = before.now_ticks;

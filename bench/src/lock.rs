@@ -133,10 +133,11 @@ impl Drop for BenchGuard {
     fn drop(&mut self) {
         if let Some((path, dev, ino)) = &self.created {
             // only the file this run made: never a bench.lock main put there afterwards
-            if let Ok(m) = std::fs::metadata(path) {
-                if m.dev() == *dev && m.ino() == *ino {
-                    let _ = std::fs::remove_file(path);
-                }
+            if let Ok(m) = std::fs::metadata(path)
+                && m.dev() == *dev
+                && m.ino() == *ino
+            {
+                let _ = std::fs::remove_file(path);
             }
         }
     }

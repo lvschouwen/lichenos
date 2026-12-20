@@ -51,7 +51,7 @@ pub fn estimate(t1: u64, t2: u64, t3: u64) -> Option<(i64, u64)> {
 /// Probe scheduling, the answers and the best-sample choice for one link.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeSync {
-    gen: u32,
+    gen_no: u32,
     samples: [Option<Sample>; KEEP],
     next: usize,
     /// The `t1` of the request awaiting an answer, and when it was sent.
@@ -68,7 +68,7 @@ impl Default for TimeSync {
 
 impl TimeSync {
     pub const fn new() -> Self {
-        Self { gen: 0, samples: [None; KEEP], next: 0, pending: None, last_probe: None }
+        Self { gen_no: 0, samples: [None; KEEP], next: 0, pending: None, last_probe: None }
     }
 
     /// The link came up (or came back): forget everything, probe at once.
@@ -78,7 +78,7 @@ impl TimeSync {
 
     /// The C6 generation the held samples belong to (0 before the first answer).
     pub const fn generation(&self) -> u32 {
-        self.gen
+        self.gen_no
     }
 
     /// Whether a request should go out at `now_us` (the P4's clock). A probe that got no answer is repeated after
@@ -99,8 +99,8 @@ impl TimeSync {
 
     /// The answer arrived at `t3`. A generation that differs from the held one starts over: the old samples are
     /// dropped before this one is kept.
-    pub fn on_time(&mut self, t1: u64, t2: u64, gen: u32, t3: u64) -> Result<Sample, Reject> {
-        if gen == 0 {
+    pub fn on_time(&mut self, t1: u64, t2: u64, gen_no: u32, t3: u64) -> Result<Sample, Reject> {
+        if gen_no == 0 {
             return Err(Reject::BadGeneration);
         }
         if self.pending != Some(t1) {
@@ -108,10 +108,10 @@ impl TimeSync {
         }
         let (offset_us, uncertainty_us) = estimate(t1, t2, t3).ok_or(Reject::BadTimes)?;
         self.pending = None;
-        if gen != self.gen {
+        if gen_no != self.gen_no {
             self.samples = [None; KEEP];
             self.next = 0;
-            self.gen = gen;
+            self.gen_no = gen_no;
         }
         let s = Sample { offset_us, uncertainty_us, at_us: t3 };
         if let Some(slot) = self.samples.get_mut(self.next) {
@@ -140,8 +140,8 @@ impl TimeSync {
 
     /// A C6 timestamp of generation `gen` as P4 time, with the uncertainty; `None` when not synchronised (no sample
     /// yet, a different generation, or a time before the P4's own zero).
-    pub fn to_p4(&self, c6_us: u64, gen: u32) -> Option<(u64, u64)> {
-        if gen != self.gen {
+    pub fn to_p4(&self, c6_us: u64, gen_no: u32) -> Option<(u64, u64)> {
+        if gen_no != self.gen_no {
             return None;
         }
         let s = self.best()?;
@@ -188,10 +188,10 @@ mod tests {
         assert_eq!(estimate(0, 0, 0), Some((0, 0)));
     }
 
-    fn probe(ts: &mut TimeSync, t1: u64, skew: i64, fwd: u64, back: u64, gen: u32) -> Result<Sample, Reject> {
+    fn probe(ts: &mut TimeSync, t1: u64, skew: i64, fwd: u64, back: u64, gen_no: u32) -> Result<Sample, Reject> {
         ts.sent(t1);
         let (t1, t2, t3) = exchange(t1, skew, fwd, back);
-        ts.on_time(t1, t2, gen, t3)
+        ts.on_time(t1, t2, gen_no, t3)
     }
 
     #[test]

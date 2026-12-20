@@ -59,7 +59,7 @@ static PERF: Global<FwdPerf> = Global::new(FwdPerf { fast: Samples::new(), slow:
 /// reply); no other live reference.
 #[cfg(feature = "perf")]
 pub unsafe fn perf() -> &'static mut FwdPerf {
-    PERF.get()
+    unsafe { PERF.get() }
 }
 
 /// WRITE from process `cur` on core 1, its range already checked. Returns whether the caller gives up the CPU.

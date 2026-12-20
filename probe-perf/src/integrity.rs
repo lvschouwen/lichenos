@@ -212,7 +212,10 @@ fn dma_pass(p: Pattern) -> bool {
 /// Returns false at the first flip or fault: the experiment stops there and records a failed point.
 pub fn run(budget_s: u32, after_pass: &mut dyn FnMut() -> bool) -> bool {
     crate::con::begin("integrity");
-    pl!("integrity: whole chip {} MB, hole 0x540000-0x5C0000 included, watch class 0x400 mod 0x800 in {WATCH_START:#x}-{WATCH_END:#x}", CHIP >> 20);
+    pl!(
+        "integrity: whole chip {} MB, hole 0x540000-0x5C0000 included, watch class 0x400 mod 0x800 in {WATCH_START:#x}-{WATCH_END:#x}",
+        CHIP >> 20
+    );
     let (t0, budget) = (ticks(), budget_s as u64 * TICK_HZ);
     let mut passes = 0u32;
     'rounds: loop {

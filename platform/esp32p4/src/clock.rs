@@ -74,42 +74,52 @@ const BLK_CPLL: (u8, u32) = (0x67, 1 << 11);
 pub(crate) const BLK_SAR: (u8, u32) = (0x69, 1 << 7);
 
 unsafe fn i2c_wait() {
-    while read32(I2C0_CTRL) & (1 << 25) != 0 {}
+    unsafe { while read32(I2C0_CTRL) & (1 << 25) != 0 {} }
 }
 unsafe fn i2c_select(blk: (u8, u32)) {
-    modify32(ANA_CONF2, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF1, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF2, 0, blk.1);
+    unsafe {
+        modify32(ANA_CONF2, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF1, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF2, 0, blk.1);
+    }
 }
 unsafe fn i2c_read(blk: (u8, u32), reg: u8) -> u8 {
-    i2c_select(blk);
-    i2c_wait();
-    write32(I2C0_CTRL, blk.0 as u32 | ((reg as u32) << 8));
-    i2c_wait();
-    ((read32(I2C0_CTRL) >> 16) & 0xFF) as u8
+    unsafe {
+        i2c_select(blk);
+        i2c_wait();
+        write32(I2C0_CTRL, blk.0 as u32 | ((reg as u32) << 8));
+        i2c_wait();
+        ((read32(I2C0_CTRL) >> 16) & 0xFF) as u8
+    }
 }
 unsafe fn i2c_write(blk: (u8, u32), reg: u8, data: u8) {
-    i2c_select(blk);
-    i2c_wait();
-    write32(I2C0_CTRL, blk.0 as u32 | ((reg as u32) << 8) | (1 << 24) | ((data as u32) << 16));
-    i2c_wait();
+    unsafe {
+        i2c_select(blk);
+        i2c_wait();
+        write32(I2C0_CTRL, blk.0 as u32 | ((reg as u32) << 8) | (1 << 24) | ((data as u32) << 16));
+        i2c_wait();
+    }
 }
 /// `REGI2C_WRITE_MASK(block, reg, msb, lsb, data)`
 pub(crate) unsafe fn i2c_write_mask(blk: (u8, u32), reg: u8, msb: u32, lsb: u32, data: u8) {
-    let cur = i2c_read(blk, reg) as u32;
-    let width = msb - lsb + 1;
-    let mask = ((1u32 << width) - 1) << lsb;
-    let v = (cur & !mask) | (((data as u32) << lsb) & mask);
-    i2c_write(blk, reg, v as u8);
+    unsafe {
+        let cur = i2c_read(blk, reg) as u32;
+        let width = msb - lsb + 1;
+        let mask = ((1u32 << width) - 1) << lsb;
+        let v = (cur & !mask) | (((data as u32) << lsb) & mask);
+        i2c_write(blk, reg, v as u8);
+    }
 }
 
 unsafe fn put(log: Log, what: &str, addr: usize, mask: u32, val: u32) {
-    let before = read32(addr);
-    log(format_args!(
-        "clk: {what}: {addr:#010x} mask {mask:#010x} val {val:#010x} (IDF writes the same; was {before:#010x})"
-    ));
-    uart::drain();
-    modify32(addr, mask, val);
+    unsafe {
+        let before = read32(addr);
+        log(format_args!(
+            "clk: {what}: {addr:#010x} mask {mask:#010x} val {val:#010x} (IDF writes the same; was {before:#010x})"
+        ));
+        uart::drain();
+        modify32(addr, mask, val);
+    }
 }
 
 /// CPU MHz measured with mcycle against the SYSTIMER (16 MHz, XTAL-derived) over about 1 ms; `None` if the timer does not answer
@@ -137,9 +147,11 @@ pub fn measure_mhz() -> Option<u32> {
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 unsafe fn read_mcycle() -> u32 {
-    let v: u32;
-    core::arch::asm!("csrr {}, mcycle", out(reg) v);
-    v
+    unsafe {
+        let v: u32;
+        core::arch::asm!("csrr {}, mcycle", out(reg) v);
+        v
+    }
 }
 /// Host builds (the platform crate's unit tests) have no mcycle.
 #[cfg(not(target_arch = "riscv32"))]
@@ -148,13 +160,15 @@ unsafe fn read_mcycle() -> u32 {
 }
 
 unsafe fn run_op(log: Log, op: &Op) {
-    match *op {
-        Op::Bits(a, m, v) => put(log, "pvt", a, m, v),
-        Op::Set(a, m) => put(log, "pvt set", a, m, m),
-        Op::Clear(a, m) => put(log, "pvt clear", a, m, 0),
-        Op::DelayUs(us) => {
-            log(format_args!("clk: delay {us} us"));
-            delay_us(us);
+    unsafe {
+        match *op {
+            Op::Bits(a, m, v) => put(log, "pvt", a, m, v),
+            Op::Set(a, m) => put(log, "pvt set", a, m, m),
+            Op::Clear(a, m) => put(log, "pvt clear", a, m, 0),
+            Op::DelayUs(us) => {
+                log(format_args!("clk: delay {us} us"));
+                delay_us(us);
+            }
         }
     }
 }
@@ -186,7 +200,7 @@ pub fn state(log: Log) {
 /// Changes the core supply (HP/LP regulator bias, DCDC) and the CPU clock tree; RAM-only bring-up on the boot hart with
 /// nothing else running. Stop and report on a hang or brownout; do not retry blindly.
 pub unsafe fn cpu_to_360(log: Log) -> Result<(Option<u32>, Option<u32>), Error> {
-    cpu_to(log, CpuClock::Mhz360)
+    unsafe { cpu_to(log, CpuClock::Mhz360) }
 }
 
 /// CPU clock targets. 400 MHz exists only with the `bench-experiments` feature (rev 1.0 maximum is 360).
@@ -222,132 +236,139 @@ impl CpuClock {
 /// As `cpu_to_360`.
 #[cfg(feature = "bench-experiments")]
 pub unsafe fn cpu_to_mhz(log: Log, target: CpuClock) -> Result<(Option<u32>, Option<u32>), Error> {
-    cpu_to(log, target)
+    unsafe { cpu_to(log, target) }
 }
 
 unsafe fn cpu_to(log: Log, target: CpuClock) -> Result<(Option<u32>, Option<u32>), Error> {
-    let mhz = target.mhz();
-    let cpll_div = target.cpll_div();
-    state(log);
-    let before = measure_mhz();
-    log(format_args!("clk: before: measured {before:?} MHz"));
-
-    // bootloader_hardware_init(): analog I2C master clock, 160 MHz source, 1.1 V bias
-    modify32(LPPERI_CLK_EN, 0, 1 << 27);
-    modify32(CLK160M, 0, 1);
-    log(format_args!("clk: regi2c BIAS DREG_1P1 [7:4] = 10, DREG_1P1_PVT [3:0] = 10 (bootloader_hardware_init)"));
-    i2c_write_mask(BLK_BIAS, 0, 7, 4, 10);
-    i2c_write_mask(BLK_BIAS, 1, 3, 0, 10);
-
-    // rtc_clk_init(): digital regulators handed to the PMU, bias forces released
-    log(format_args!("clk: regi2c DIG_REG force RTC/DIG dreg = 1, xpd RTC/DIG reg = 0; BIAS or_force_xpd_* = 0"));
-    i2c_write_mask(BLK_DIG, 10, 0, 0, 1);
-    i2c_write_mask(BLK_DIG, 10, 1, 1, 1);
-    i2c_write_mask(BLK_DIG, 13, 2, 2, 0);
-    i2c_write_mask(BLK_DIG, 13, 3, 3, 0);
-    i2c_write_mask(BLK_BIAS, 4, 0, 0, 0);
-    i2c_write_mask(BLK_BIAS, 4, 1, 1, 0);
-    i2c_write_mask(BLK_BIAS, 4, 2, 2, 0);
-    i2c_write_mask(BLK_BIAS, 4, 3, 3, 0);
-
-    // dbias from the eFuse calibration (read registers only)
-    let rd2 = read32(EFUSE_RD_MAC_SYS_2);
-    let blk = ((rd2 >> 11) & 3) * 100 + ((rd2 >> 8) & 7);
-    let rd4 = read32(EFUSE_RD_MAC_SYS_4);
-    let (hp_ef, lp_ef) = if dbias_calibrated(blk) { ((rd4 >> 16) & 0xF, (rd4 >> 20) & 0xF) } else { (0, 0) };
-    let hp = dbias(hp_ef, 16, HP_DBIAS_DEFAULT);
-    let lp = dbias(lp_ef, 20, LP_DBIAS_DEFAULT);
-    log(format_args!("clk: efuse blk_version={blk} active_hp_dbias={hp_ef} active_lp_dbias={lp_ef} -> hp dbias {hp}, lp dbias {lp} (defaults {HP_DBIAS_DEFAULT}/{LP_DBIAS_DEFAULT})"));
-
-    put(log, "hp active regulator xpd on", PMU_HP_ACTIVE_REG0, 1 << 18, 1 << 18);
-    put(log, "hp active dbias", PMU_HP_ACTIVE_REG0, 0xF800_0000, hp << 27);
-    put(log, "lp active dbias", PMU_LP_ACTIVE_REG0, 0xF800_0000, lp << 27);
-    let pvt = (read32(PMU_HP_ACTIVE_REG0) >> 9) & 0x1F;
-    let vset = if pvt > DCM_VSET_DEFAULT { pvt } else { DCM_VSET_DEFAULT };
-    log(format_args!("clk: hp_dbias_vol read back {pvt} -> dcm_vset {vset}"));
-    // DCDC on: pmu_ll_set_dcdc_en(true) = done_force 0, on_req 1; switch not forced down
-    put(log, "dcdc enable (done_force 0, on_req 1)", PMU_DCM_CTRL, 0x81, 0x01);
-    put(log, "dcdc switch not forced (force_pu 0, force_pd 0)", PMU_DCDC_SWITCH, 3, 0);
-    put(log, "hp dcm_vset", PMU_HP_ACTIVE_BIAS, 0x007C_0000, vset << 18);
-    put(log, "hand dbias control to the PMU (dbias_sel)", PMU_HP_ACTIVE_REG0, 1 << 14, 1 << 14);
-    delay_us(1000);
-    put(log, "hp active regulator xpd off", PMU_HP_ACTIVE_REG0, 1 << 18, 0);
-    state(log);
-
-    // pmu_init(): HP-active and LP-active analog, regulator, clock and power fields, then the PVT automatic dbias (v2: CONFIG_ESP_ENABLE_PVT)
-    for &(addr, mask, val) in pmutab::PMU_HP_ACTIVE.iter() {
-        put(log, "pmu_init HP active", addr, mask, val);
-    }
-    for &(addr, mask, val) in pmutab::PMU_LP_ACTIVE.iter() {
-        put(log, "pmu_init LP active", addr, mask, val);
-    }
-    if dbias_calibrated(blk) {
-        let gap_field = (read32(EFUSE_RD_MAC_SYS_5) >> 5) & 0x1F; // rd_mac_sys_5.lp_dcdc_dbias_vol_gap [9:5]
-        let Some(gap) = pmutab::pvt_gap_value(gap_field) else {
-            log(format_args!(
-                "clk: eFuse lp_dcdc_dbias_vol_gap {gap_field} out of IDF's range; PVT not enabled, CPU stays on XTAL"
-            ));
-            return Err(Error::PvtGap);
-        };
-        log(format_args!("clk: eFuse lp_dcdc_dbias_vol_gap field {gap_field} -> PVT offset byte {gap:#x}"));
-        for op in pmutab::PVT_INIT.iter().chain(pmutab::pvt_offset_ops(gap).iter()).chain(pmutab::PVT_ENABLE.iter()) {
-            run_op(log, op);
-        }
+    unsafe {
+        let mhz = target.mhz();
+        let cpll_div = target.cpll_div();
         state(log);
-    } else {
-        log(format_args!("clk: eFuse block version {blk} < 2: no PVT, as IDF"));
-    }
+        let before = measure_mhz();
+        log(format_args!("clk: before: measured {before:?} MHz"));
 
-    // CPU: CPLL on, CPU to XTAL with all dividers 1, calibrate CPLL to 360, dividers, then the source
-    put(log, "cpll power (xpd cpll + i2c)", PMU_IMM_HP_CK_POWER, 0x0880_0000, 0x0880_0000);
-    put(log, "cpll clock gate open", PMU_IMM_HP_CK_POWER, 0x0002_0000, 0x0002_0000);
-    put(log, "cpu source XTAL", LP_CLKRST_HP_CLK_CTRL, 3, 0);
-    put(log, "cpu div 1", ROOT0, 0x1FFF_FFE0, 0);
-    put(log, "mem div 1", ROOT1, 0xFF, 0);
-    put(log, "sys div 1", ROOT1, 0xFF00_0000, 0);
-    put(log, "apb div 1", ROOT2, 0x00FF_0000, 0);
-    bus_update();
-    put(log, "cpll calibration start", ANA_PLL_CTRL0, 1 << 3, 0);
-    log(format_args!("clk: regi2c CPLL ref_div reg2 = 0x50, div reg3 = {cpll_div:#x} ({mhz} MHz), dcur reg6 = 0x73 (IDF clk_ll_cpll_set_config, rev >= 1)"));
-    uart::drain();
-    i2c_write(BLK_CPLL, 2, 0x50);
-    i2c_write(BLK_CPLL, 3, cpll_div);
-    i2c_write(BLK_CPLL, 6, 0x73);
-    let mut n = 0u32;
-    while read32(ANA_PLL_CTRL0) & (1 << 2) == 0 {
-        n += 1;
-        if n > 5_000_000 {
-            modify32(ANA_PLL_CTRL0, 1 << 3, 1 << 3); // calibration stop, as on success
-            log(format_args!("clk: CPLL calibration did not finish; stopped, CPU left on XTAL"));
-            return Err(Error::CpllCalibration);
+        // bootloader_hardware_init(): analog I2C master clock, 160 MHz source, 1.1 V bias
+        modify32(LPPERI_CLK_EN, 0, 1 << 27);
+        modify32(CLK160M, 0, 1);
+        log(format_args!("clk: regi2c BIAS DREG_1P1 [7:4] = 10, DREG_1P1_PVT [3:0] = 10 (bootloader_hardware_init)"));
+        i2c_write_mask(BLK_BIAS, 0, 7, 4, 10);
+        i2c_write_mask(BLK_BIAS, 1, 3, 0, 10);
+
+        // rtc_clk_init(): digital regulators handed to the PMU, bias forces released
+        log(format_args!("clk: regi2c DIG_REG force RTC/DIG dreg = 1, xpd RTC/DIG reg = 0; BIAS or_force_xpd_* = 0"));
+        i2c_write_mask(BLK_DIG, 10, 0, 0, 1);
+        i2c_write_mask(BLK_DIG, 10, 1, 1, 1);
+        i2c_write_mask(BLK_DIG, 13, 2, 2, 0);
+        i2c_write_mask(BLK_DIG, 13, 3, 3, 0);
+        i2c_write_mask(BLK_BIAS, 4, 0, 0, 0);
+        i2c_write_mask(BLK_BIAS, 4, 1, 1, 0);
+        i2c_write_mask(BLK_BIAS, 4, 2, 2, 0);
+        i2c_write_mask(BLK_BIAS, 4, 3, 3, 0);
+
+        // dbias from the eFuse calibration (read registers only)
+        let rd2 = read32(EFUSE_RD_MAC_SYS_2);
+        let blk = ((rd2 >> 11) & 3) * 100 + ((rd2 >> 8) & 7);
+        let rd4 = read32(EFUSE_RD_MAC_SYS_4);
+        let (hp_ef, lp_ef) = if dbias_calibrated(blk) { ((rd4 >> 16) & 0xF, (rd4 >> 20) & 0xF) } else { (0, 0) };
+        let hp = dbias(hp_ef, 16, HP_DBIAS_DEFAULT);
+        let lp = dbias(lp_ef, 20, LP_DBIAS_DEFAULT);
+        log(format_args!(
+            "clk: efuse blk_version={blk} active_hp_dbias={hp_ef} active_lp_dbias={lp_ef} -> hp dbias {hp}, lp dbias {lp} (defaults {HP_DBIAS_DEFAULT}/{LP_DBIAS_DEFAULT})"
+        ));
+
+        put(log, "hp active regulator xpd on", PMU_HP_ACTIVE_REG0, 1 << 18, 1 << 18);
+        put(log, "hp active dbias", PMU_HP_ACTIVE_REG0, 0xF800_0000, hp << 27);
+        put(log, "lp active dbias", PMU_LP_ACTIVE_REG0, 0xF800_0000, lp << 27);
+        let pvt = (read32(PMU_HP_ACTIVE_REG0) >> 9) & 0x1F;
+        let vset = if pvt > DCM_VSET_DEFAULT { pvt } else { DCM_VSET_DEFAULT };
+        log(format_args!("clk: hp_dbias_vol read back {pvt} -> dcm_vset {vset}"));
+        // DCDC on: pmu_ll_set_dcdc_en(true) = done_force 0, on_req 1; switch not forced down
+        put(log, "dcdc enable (done_force 0, on_req 1)", PMU_DCM_CTRL, 0x81, 0x01);
+        put(log, "dcdc switch not forced (force_pu 0, force_pd 0)", PMU_DCDC_SWITCH, 3, 0);
+        put(log, "hp dcm_vset", PMU_HP_ACTIVE_BIAS, 0x007C_0000, vset << 18);
+        put(log, "hand dbias control to the PMU (dbias_sel)", PMU_HP_ACTIVE_REG0, 1 << 14, 1 << 14);
+        delay_us(1000);
+        put(log, "hp active regulator xpd off", PMU_HP_ACTIVE_REG0, 1 << 18, 0);
+        state(log);
+
+        // pmu_init(): HP-active and LP-active analog, regulator, clock and power fields, then the PVT automatic dbias (v2: CONFIG_ESP_ENABLE_PVT)
+        for &(addr, mask, val) in pmutab::PMU_HP_ACTIVE.iter() {
+            put(log, "pmu_init HP active", addr, mask, val);
         }
+        for &(addr, mask, val) in pmutab::PMU_LP_ACTIVE.iter() {
+            put(log, "pmu_init LP active", addr, mask, val);
+        }
+        if dbias_calibrated(blk) {
+            let gap_field = (read32(EFUSE_RD_MAC_SYS_5) >> 5) & 0x1F; // rd_mac_sys_5.lp_dcdc_dbias_vol_gap [9:5]
+            let Some(gap) = pmutab::pvt_gap_value(gap_field) else {
+                log(format_args!(
+                    "clk: eFuse lp_dcdc_dbias_vol_gap {gap_field} out of IDF's range; PVT not enabled, CPU stays on XTAL"
+                ));
+                return Err(Error::PvtGap);
+            };
+            log(format_args!("clk: eFuse lp_dcdc_dbias_vol_gap field {gap_field} -> PVT offset byte {gap:#x}"));
+            for op in pmutab::PVT_INIT.iter().chain(pmutab::pvt_offset_ops(gap).iter()).chain(pmutab::PVT_ENABLE.iter())
+            {
+                run_op(log, op);
+            }
+            state(log);
+        } else {
+            log(format_args!("clk: eFuse block version {blk} < 2: no PVT, as IDF"));
+        }
+
+        // CPU: CPLL on, CPU to XTAL with all dividers 1, calibrate CPLL to 360, dividers, then the source
+        put(log, "cpll power (xpd cpll + i2c)", PMU_IMM_HP_CK_POWER, 0x0880_0000, 0x0880_0000);
+        put(log, "cpll clock gate open", PMU_IMM_HP_CK_POWER, 0x0002_0000, 0x0002_0000);
+        put(log, "cpu source XTAL", LP_CLKRST_HP_CLK_CTRL, 3, 0);
+        put(log, "cpu div 1", ROOT0, 0x1FFF_FFE0, 0);
+        put(log, "mem div 1", ROOT1, 0xFF, 0);
+        put(log, "sys div 1", ROOT1, 0xFF00_0000, 0);
+        put(log, "apb div 1", ROOT2, 0x00FF_0000, 0);
+        bus_update();
+        put(log, "cpll calibration start", ANA_PLL_CTRL0, 1 << 3, 0);
+        log(format_args!(
+            "clk: regi2c CPLL ref_div reg2 = 0x50, div reg3 = {cpll_div:#x} ({mhz} MHz), dcur reg6 = 0x73 (IDF clk_ll_cpll_set_config, rev >= 1)"
+        ));
+        uart::drain();
+        i2c_write(BLK_CPLL, 2, 0x50);
+        i2c_write(BLK_CPLL, 3, cpll_div);
+        i2c_write(BLK_CPLL, 6, 0x73);
+        let mut n = 0u32;
+        while read32(ANA_PLL_CTRL0) & (1 << 2) == 0 {
+            n += 1;
+            if n > 5_000_000 {
+                modify32(ANA_PLL_CTRL0, 1 << 3, 1 << 3); // calibration stop, as on success
+                log(format_args!("clk: CPLL calibration did not finish; stopped, CPU left on XTAL"));
+                return Err(Error::CpllCalibration);
+            }
+        }
+        delay_us(10);
+        put(log, "cpll calibration stop", ANA_PLL_CTRL0, 1 << 3, 1 << 3);
+        // upscaling order of rtc_clk_cpu_freq_to_cpll_mhz(360): apb, sys, mem, cpu, each followed by a bus update
+        put(log, "apb div 2", ROOT2, 0x00FF_0000, 1 << 16);
+        bus_update();
+        put(log, "sys div 1", ROOT1, 0xFF00_0000, 0);
+        bus_update();
+        put(log, "mem div 2", ROOT1, 0xFF, 1);
+        bus_update();
+        put(log, "cpu div 1", ROOT0, 0x1FFF_FFE0, 0);
+        bus_update();
+        put(log, "cpu source CPLL", LP_CLKRST_HP_CLK_CTRL, 3, 1);
+        // SAFETY (transmute): ROM ets_update_cpu_frequency(mhz) so the ROM delay loops keep their scale
+        let upd: extern "C" fn(u32) = core::mem::transmute(ROM_UPDATE_CPU_FREQ);
+        upd(mhz);
+        uart::spin(100_000);
+        state(log);
+        let after = measure_mhz();
+        log(format_args!("clk: after: measured {after:?} MHz"));
+        // #653: the ROM delay loops are only as right as the MHz they were told; check it against the SYSTIMER measurement.
+        let agrees = after.is_some_and(|m| within_pct(m, mhz, ROM_SCALE_TOL_PCT));
+        log(format_args!(
+            "clk: ROM delay scale {mhz} MHz (ets_update_cpu_frequency), measured {after:?} MHz against SYSTIMER: {}",
+            if agrees { "agree" } else { "WARN: differ by more than 5%, ROM delays are off by as much" }
+        ));
+        Ok((before, after))
     }
-    delay_us(10);
-    put(log, "cpll calibration stop", ANA_PLL_CTRL0, 1 << 3, 1 << 3);
-    // upscaling order of rtc_clk_cpu_freq_to_cpll_mhz(360): apb, sys, mem, cpu, each followed by a bus update
-    put(log, "apb div 2", ROOT2, 0x00FF_0000, 1 << 16);
-    bus_update();
-    put(log, "sys div 1", ROOT1, 0xFF00_0000, 0);
-    bus_update();
-    put(log, "mem div 2", ROOT1, 0xFF, 1);
-    bus_update();
-    put(log, "cpu div 1", ROOT0, 0x1FFF_FFE0, 0);
-    bus_update();
-    put(log, "cpu source CPLL", LP_CLKRST_HP_CLK_CTRL, 3, 1);
-    // SAFETY (transmute): ROM ets_update_cpu_frequency(mhz) so the ROM delay loops keep their scale
-    let upd: extern "C" fn(u32) = core::mem::transmute(ROM_UPDATE_CPU_FREQ);
-    upd(mhz);
-    uart::spin(100_000);
-    state(log);
-    let after = measure_mhz();
-    log(format_args!("clk: after: measured {after:?} MHz"));
-    // #653: the ROM delay loops are only as right as the MHz they were told; check it against the SYSTIMER measurement.
-    let agrees = after.is_some_and(|m| within_pct(m, mhz, ROM_SCALE_TOL_PCT));
-    log(format_args!(
-        "clk: ROM delay scale {mhz} MHz (ets_update_cpu_frequency), measured {after:?} MHz against SYSTIMER: {}",
-        if agrees { "agree" } else { "WARN: differ by more than 5%, ROM delays are off by as much" }
-    ));
-    Ok((before, after))
 }
 
 /// How far the measured clock may be from the MHz the ROM was given before `cpu_to` warns.
@@ -375,12 +396,14 @@ pub fn tree() -> [u32; 4] {
 /// # Safety
 /// Right before a system reset, running from RAM: the CPU (and core 1, if it still runs) drops to 40 MHz.
 pub unsafe fn cpu_to_default_for_reset() {
-    let [src, r0, r1, r2] = default_tree(tree());
-    write32(LP_CLKRST_HP_CLK_CTRL, src);
-    write32(ROOT0, r0);
-    write32(ROOT1, r1);
-    write32(ROOT2, r2);
-    bus_update();
+    unsafe {
+        let [src, r0, r1, r2] = default_tree(tree());
+        write32(LP_CLKRST_HP_CLK_CTRL, src);
+        write32(ROOT0, r0);
+        write32(ROOT1, r1);
+        write32(ROOT2, r2);
+        bus_update();
+    }
 }
 
 /// The `tree` words with IDF's to-default values in place (pure, host-tested): source XTAL (0), cpu div 1 (fields 0),
@@ -390,8 +413,10 @@ pub const fn default_tree(t: [u32; 4]) -> [u32; 4] {
 }
 
 unsafe fn bus_update() {
-    modify32(ROOT0, 0, 1 << 4);
-    while read32(ROOT0) & (1 << 4) != 0 {}
+    unsafe {
+        modify32(ROOT0, 0, 1 << 4);
+        while read32(ROOT0) & (1 << 4) != 0 {}
+    }
 }
 
 #[cfg(test)]

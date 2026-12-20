@@ -203,10 +203,10 @@ impl<const N: usize> Procs<N> {
 
     /// The place is free again: its entry goes.
     fn freed(&mut self, i: usize) {
-        if self.book.phase(i) == Some(Phase::Free) {
-            if let Some(e) = self.entries.get_mut(i) {
-                *e = None;
-            }
+        if self.book.phase(i) == Some(Phase::Free)
+            && let Some(e) = self.entries.get_mut(i)
+        {
+            *e = None;
         }
     }
 

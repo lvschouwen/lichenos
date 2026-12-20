@@ -19,5 +19,5 @@ pub const UNCACHED_OFFSET: usize = 0x4000_0000;
 /// # Safety
 /// `cached` must be a 4-byte aligned address in L2MEM (0x4FF0_0000..0x4FFC_0000).
 pub unsafe fn read_uncached(cached: usize) -> u32 {
-    read32(cached + UNCACHED_OFFSET)
+    unsafe { read32(cached + UNCACHED_OFFSET) }
 }

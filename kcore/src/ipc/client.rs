@@ -255,10 +255,10 @@ impl<const P: usize> Client<P> {
 
     fn begin_connect(&mut self, p: usize, c: &Call, h: &mut Handles<P>, o: &mut Objects<P>) -> Result<Req, isize> {
         let notify = c.notify.map(|(n, bit)| (n.object, bit));
-        if let Some((n, bit)) = notify {
-            if !o.bit_free(n, bit) {
-                return Err(err::EBUSY);
-            }
+        if let Some((n, bit)) = notify
+            && !o.bit_free(n, bit)
+        {
+            return Err(err::EBUSY);
         }
         let take = h.reserve(p).ok_or(err::EMFILE)?;
         let held = match o.conn_hold(p, notify) {

@@ -30,7 +30,7 @@ fn with<T>(f: impl FnOnce(&mut Light) -> T) -> T {
 }
 
 /// A settings key now holds `value`. A change of ours is activity too, so it shows at once. Cold, as its callers are.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn changed(key: &str, value: &[u8]) {
     with(|l| {
         if l.model.set(key, value) {

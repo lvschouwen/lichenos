@@ -141,24 +141,26 @@ pub struct Found {
 /// # Safety
 /// Core 0 only, and core 1 not started in this boot (`start` not yet called): this resets whatever core 1 runs.
 pub unsafe fn reclaim() -> Found {
-    // LP_SYSTEM's boot word, LP_CLKRST's reset control and cause, and the HP clock/reset registers of the whole chip
-    // (not core 1's own windows, which are never touched). Clearing the word only makes a restarting core 1 wait in
-    // the ROM; resetting core 1 is what IDF does before every restart.
-    let found = Found {
-        regs: regs(),
-        boot_addr: read32(BOOT_ADDR_HP_CORE1),
-        reset_cause: read32(HPCPU_RESET_CAUSE),
-        reset: false,
-        clock: crate::clock::tree(),
-    };
-    write32(BOOT_ADDR_HP_CORE1, 0);
-    if !must_reclaim(found.regs.rst_en0) {
-        return found;
+    unsafe {
+        // LP_SYSTEM's boot word, LP_CLKRST's reset control and cause, and the HP clock/reset registers of the whole chip
+        // (not core 1's own windows, which are never touched). Clearing the word only makes a restarting core 1 wait in
+        // the ROM; resetting core 1 is what IDF does before every restart.
+        let found = Found {
+            regs: regs(),
+            boot_addr: read32(BOOT_ADDR_HP_CORE1),
+            reset_cause: read32(HPCPU_RESET_CAUSE),
+            reset: false,
+            clock: crate::clock::tree(),
+        };
+        write32(BOOT_ADDR_HP_CORE1, 0);
+        if !must_reclaim(found.regs.rst_en0) {
+            return found;
+        }
+        let v = read32(HPCPU_RESET_CTRL0);
+        write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+        write32(RST_EN0, rst_en0_held(read32(RST_EN0)));
+        Found { reset: true, ..found }
     }
-    let v = read32(HPCPU_RESET_CTRL0);
-    write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
-    write32(RST_EN0, rst_en0_held(read32(RST_EN0)));
-    Found { reset: true, ..found }
 }
 
 /// Unstall, clock on, out of reset, then hand `entry` to the ROM, in IDF's `start_other_core` order. The stalled-status
@@ -171,29 +173,31 @@ pub unsafe fn reclaim() -> Found {
 /// must still be in its ROM state (call this once per boot). It calls `reclaim` first, so a software system reset's
 /// leftovers (#692) are cleared even when nothing else did.
 pub unsafe fn start(entry: usize, poll_limit: u32) -> Started {
-    // The caller's contract (core 1 still in its ROM state, not started this boot) is reclaim's.
-    reclaim();
-    let stall_found = read32(PMU_SW_STALL);
-    let plan = start_plan(read32(CLK_CTRL0), read32(RST_EN0), stall_found);
-    // esp_cpu_unstall(1): stall code 0xFF (written always: it is idempotent).
-    write32(PMU_SW_STALL, (read32(PMU_SW_STALL) & !STALL_CODE_MASK) | STALL_CODE_RUN);
-    let mut polls = 0;
-    while read32(CORESTALLED_ST) & 2 != 0 && polls < poll_limit {
-        polls += 1;
+    unsafe {
+        // The caller's contract (core 1 still in its ROM state, not started this boot) is reclaim's.
+        reclaim();
+        let stall_found = read32(PMU_SW_STALL);
+        let plan = start_plan(read32(CLK_CTRL0), read32(RST_EN0), stall_found);
+        // esp_cpu_unstall(1): stall code 0xFF (written always: it is idempotent).
+        write32(PMU_SW_STALL, (read32(PMU_SW_STALL) & !STALL_CODE_MASK) | STALL_CODE_RUN);
+        let mut polls = 0;
+        while read32(CORESTALLED_ST) & 2 != 0 && polls < poll_limit {
+            polls += 1;
+        }
+        let st = read32(CORESTALLED_ST);
+        let still_stalled = if st & 2 != 0 { st } else { 0 };
+        // cpu_utility_ll_enable_clock_and_reset_app_cpu(): clock on, then out of reset.
+        if plan.clock_on {
+            write32(CLK_CTRL0, read32(CLK_CTRL0) | CORE1_CPU_CLK_EN);
+        }
+        if plan.release {
+            write32(RST_EN0, read32(RST_EN0) & !RST_EN_CORE1);
+        }
+        // SAFETY (caller + ROM ABI): the documented ROM entry point at its esp32p4.rom.ld address, a C function of one u32.
+        let set_boot: extern "C" fn(u32) = core::mem::transmute(ETS_SET_APPCPU_BOOT_ADDR);
+        set_boot(entry as u32);
+        Started { plan, stall_found, polls, still_stalled }
     }
-    let st = read32(CORESTALLED_ST);
-    let still_stalled = if st & 2 != 0 { st } else { 0 };
-    // cpu_utility_ll_enable_clock_and_reset_app_cpu(): clock on, then out of reset.
-    if plan.clock_on {
-        write32(CLK_CTRL0, read32(CLK_CTRL0) | CORE1_CPU_CLK_EN);
-    }
-    if plan.release {
-        write32(RST_EN0, read32(RST_EN0) & !RST_EN_CORE1);
-    }
-    // SAFETY (caller + ROM ABI): the documented ROM entry point at its esp32p4.rom.ld address, a C function of one u32.
-    let set_boot: extern "C" fn(u32) = core::mem::transmute(ETS_SET_APPCPU_BOOT_ADDR);
-    set_boot(entry as u32);
-    Started { plan, stall_found, polls, still_stalled }
 }
 
 /// PMU stall code for HP core 1 that stops it (IDF `esp_cpu_stall`, `pmu_ll_hp_set_sw_stall_code` 0x86).
@@ -208,9 +212,11 @@ const STALL_CODE_STALL: u32 = 0x0086_0000;
 /// Core 1 must have been started (`start`); whatever it was doing stops mid-instruction stream, so nothing may wait on
 /// it afterwards.
 pub unsafe fn stall(poll_limit: u32) -> bool {
-    let v = read32(PMU_SW_STALL);
-    write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
-    (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
+    unsafe {
+        let v = read32(PMU_SW_STALL);
+        write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
+        (0..poll_limit).any(|_| read32(CORESTALLED_ST) & 2 != 0)
+    }
 }
 
 /// What `prepare_system_reset` may do on `hart` (pure, host-tested): on core 0, IDF `esp_restart_noos`'s other-core
@@ -240,21 +246,23 @@ pub const fn reset_prep(hart: usize) -> ResetPrep {
 /// # Safety
 /// Either hart, with nothing to come back to: the reset must follow at once.
 pub unsafe fn prepare_system_reset() {
-    write32(BOOT_ADDR_HP_CORE1, 0);
-    // The host build (tests) has no mhartid and never runs this; the badge reads the hart, never takes it from a caller.
-    #[cfg(target_arch = "riscv32")]
-    let hart = crate::trap::mhartid() as usize;
-    #[cfg(not(target_arch = "riscv32"))]
-    let hart = 0;
-    let p = reset_prep(hart);
-    if p.quiesce_core1 {
-        let v = read32(HPCPU_RESET_CTRL0);
-        write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
-        let v = read32(PMU_SW_STALL);
-        write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
-    }
-    if p.clock_default {
-        crate::clock::cpu_to_default_for_reset();
+    unsafe {
+        write32(BOOT_ADDR_HP_CORE1, 0);
+        // The host build (tests) has no mhartid and never runs this; the badge reads the hart, never takes it from a caller.
+        #[cfg(target_arch = "riscv32")]
+        let hart = crate::trap::mhartid() as usize;
+        #[cfg(not(target_arch = "riscv32"))]
+        let hart = 0;
+        let p = reset_prep(hart);
+        if p.quiesce_core1 {
+            let v = read32(HPCPU_RESET_CTRL0);
+            write32(HPCPU_RESET_CTRL0, v | HPCORE1_SW_RESET);
+            let v = read32(PMU_SW_STALL);
+            write32(PMU_SW_STALL, (v & !STALL_CODE_MASK) | STALL_CODE_STALL);
+        }
+        if p.clock_default {
+            crate::clock::cpu_to_default_for_reset();
+        }
     }
 }
 

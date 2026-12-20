@@ -448,14 +448,11 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
     };
     let (mut running, mut other, mut preferred) = (S::Unknown, S::Unknown, NO_SLOT);
     let slot = crate::bootstate::booted_slot();
-    if let (Some(slot), Some(mut f)) = (slot, SpiFlash::take()) {
-        if let Some(r) = bw::read_current(&mut f).ok().and_then(|c| c.rec) {
-            (running, other, preferred) = (
-                state(r.slots[usize::from(slot & 1)].state),
-                state(r.slots[usize::from(!slot & 1)].state),
-                r.preferred,
-            );
-        }
+    if let (Some(slot), Some(mut f)) = (slot, SpiFlash::take())
+        && let Some(r) = bw::read_current(&mut f).ok().and_then(|c| c.rec)
+    {
+        (running, other, preferred) =
+            (state(r.slots[usize::from(slot & 1)].state), state(r.slots[usize::from(!slot & 1)].state), r.preferred);
     }
     let (phase, progress, reason, c6_fw) = match up() {
         None => (P::Idle, 0, "", 0),
@@ -576,10 +573,10 @@ fn write_pass(u: &mut Up, now: u64) {
 
 /// A window that went away without arriving, or a source that stopped bringing bytes; else the asked one's arrival.
 fn arrival(u: &mut Up, now: u64) -> Result<(), &'static str> {
-    if let (Some(at), Some((held, _))) = (u.s.asked, queue().window()) {
-        if held == at {
-            u.s.asked = None;
-        }
+    if let (Some(at), Some((held, _))) = (u.s.asked, queue().window())
+        && held == at
+    {
+        u.s.asked = None;
     }
     if u.s.asked.is_some() && !queue().window_open() {
         if u.s.lost >= WINDOW_TRIES {

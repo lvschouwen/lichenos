@@ -99,10 +99,10 @@ impl<I: Installer> InstallScreen<I> {
     /// An install already running for this app (the page was left and opened again, or Start met EBUSY): follow it, so
     /// the question it may be asking is shown here and never goes unseen.
     fn adopt(&mut self) {
-        if let Ok(st) = self.items.inst.status() {
-            if matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing) {
-                self.run = Some(Running { id: Line::new(), update: false, status: Some(st) });
-            }
+        if let Ok(st) = self.items.inst.status()
+            && matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing)
+        {
+            self.run = Some(Running { id: Line::new(), update: false, status: Some(st) });
         }
     }
 

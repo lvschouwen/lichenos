@@ -295,10 +295,10 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
                     return false;
                 }
                 // A name that is not UTF-8 or does not fit the wire is not listed.
-                if let Ok(name) = core::str::from_utf8(info.name_bytes()) {
-                    if out[count].set(name.chars(), kind_of(info), u64::from(info.size())).is_some() {
-                        count += 1;
-                    }
+                if let Ok(name) = core::str::from_utf8(info.name_bytes())
+                    && out[count].set(name.chars(), kind_of(info), u64::from(info.size())).is_some()
+                {
+                    count += 1;
                 }
                 true
             })

@@ -17,7 +17,7 @@ struct State {
 static STATE: Global<State> = Global::new(State { sensor: None, logged: false });
 
 /// The die temperature in milli-degrees C, or 0 (the protocol's "no reading") when the sensor cannot say.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn millicelsius() -> i32 {
     // SAFETY: core 0's serve pass is the only caller (the system service's health and the watch); no borrow outlives
     // the call.
@@ -86,7 +86,7 @@ mod thermal {
 
     struct I2c0;
     impl Bus for I2c0 {
-        #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+        #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
         fn transfer(&mut self, t: &Txn, rx: &mut [u8]) -> bool {
             crate::input::shared_transact(t, rx).is_ok()
         }
@@ -121,7 +121,7 @@ mod thermal {
         act("board", mc, w.board.update(&BOARD, mc));
     });
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn act(sensor: &str, mc: i32, event: Event) {
         let what = match event {
             Event::None => return,

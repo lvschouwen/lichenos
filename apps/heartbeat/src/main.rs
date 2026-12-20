@@ -13,7 +13,7 @@ fn pattern(i: usize) -> u32 {
     (i as u32).wrapping_mul(0x0101_0101) ^ 0xA5A5_A5A5
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(_a0: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     let canary = core::ptr::addr_of_mut!(CANARY) as *mut u32;
     for i in 0..WORDS {

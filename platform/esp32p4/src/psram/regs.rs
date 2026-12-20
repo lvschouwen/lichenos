@@ -16,8 +16,10 @@ pub type Op = (usize, u32, u32);
 /// Each address must be a register of this chip that may be written at this point of the bring-up (the callers pass
 /// the tables below, from the PSRAM controller, its IOMUX pins and the HP clock/reset block).
 pub unsafe fn apply(ops: &[Op]) {
-    for &(addr, mask, val) in ops {
-        modify32(addr, mask, val);
+    unsafe {
+        for &(addr, mask, val) in ops {
+            modify32(addr, mask, val);
+        }
     }
 }
 
@@ -60,9 +62,11 @@ pub const DQS_DLC_MASK: u32 = 0x001E_0780;
 /// # Safety
 /// MSPI pin registers, PSRAM bring-up only.
 pub unsafe fn pin_drv_set(drv: u32) {
-    for p in 0..PIN_COUNT {
-        let (mask, shift) = if p == PIN_DQS0 || p == PIN_DQS1 { (0x0001_8000, 15) } else { (0x0000_3000, 12) };
-        modify32(PIN_REG0 + 4 * p, mask, (drv << shift) & mask);
+    unsafe {
+        for p in 0..PIN_COUNT {
+            let (mask, shift) = if p == PIN_DQS0 || p == PIN_DQS1 { (0x0001_8000, 15) } else { (0x0000_3000, 12) };
+            modify32(PIN_REG0 + 4 * p, mask, (drv << shift) & mask);
+        }
     }
 }
 
@@ -71,9 +75,11 @@ pub unsafe fn pin_drv_set(drv: u32) {
 /// # Safety
 /// MSPI pin registers, PSRAM bring-up only.
 pub unsafe fn set_dqs_phase(phase: u32) {
-    let v = (phase << 1) & DQS_PHASE_MASK;
-    modify32(DQS0_PHASE_REG, DQS_PHASE_MASK, v);
-    modify32(DQS1_PHASE_REG, DQS_PHASE_MASK, v);
+    unsafe {
+        let v = (phase << 1) & DQS_PHASE_MASK;
+        modify32(DQS0_PHASE_REG, DQS_PHASE_MASK, v);
+        modify32(DQS1_PHASE_REG, DQS_PHASE_MASK, v);
+    }
 }
 
 /// `mspi_timing_ll_set_delayline` for all 20 pins: the two DQS pins get `dqs`, every other pin `data`.
@@ -81,13 +87,15 @@ pub unsafe fn set_dqs_phase(phase: u32) {
 /// # Safety
 /// MSPI pin registers, PSRAM bring-up only.
 pub unsafe fn set_delaylines(data: u32, dqs: u32) {
-    for p in 0..PIN_COUNT {
-        let a = PIN_REG0 + 4 * p;
-        if p == PIN_DQS0 || p == PIN_DQS1 {
-            // dqs_delay_90 [10:7] and dqs_delay_270 [20:17] take the same value
-            modify32(a, DQS_DLC_MASK, ((dqs & 0xF) << 7) | ((dqs & 0xF) << 17));
-        } else {
-            modify32(a, PIN_DLC_MASK, (data & 0xF) << 4);
+    unsafe {
+        for p in 0..PIN_COUNT {
+            let a = PIN_REG0 + 4 * p;
+            if p == PIN_DQS0 || p == PIN_DQS1 {
+                // dqs_delay_90 [10:7] and dqs_delay_270 [20:17] take the same value
+                modify32(a, DQS_DLC_MASK, ((dqs & 0xF) << 7) | ((dqs & 0xF) << 17));
+            } else {
+                modify32(a, PIN_DLC_MASK, (data & 0xF) << 4);
+            }
         }
     }
 }
@@ -107,8 +115,10 @@ pub const BUS_CLOCK_SPIMEM3: usize = SPIMEM3 + 0x14;
 /// # Safety
 /// PSRAM controller clock registers, PSRAM bring-up only.
 pub unsafe fn set_bus_clock(div: u32) {
-    write32(BUS_CLOCK_SPIMEM2, bus_clock_word(div));
-    write32(BUS_CLOCK_SPIMEM3, bus_clock_word(div));
+    unsafe {
+        write32(BUS_CLOCK_SPIMEM2, bus_clock_word(div));
+        write32(BUS_CLOCK_SPIMEM3, bus_clock_word(div));
+    }
 }
 
 // CS timing, split transfers, page size and "ECC off" (s_set_psram_cs_timing, split_trans, page_size 2048,
@@ -160,7 +170,7 @@ pub const VAR_DUMMY_FIFO_OFF: Op = (SPIMEM3 + 0xD4, 0x0000_0002, 0);
 /// # Safety
 /// As `read32`.
 pub unsafe fn rd(addr: usize) -> u32 {
-    read32(addr)
+    unsafe { read32(addr) }
 }
 
 #[cfg(test)]

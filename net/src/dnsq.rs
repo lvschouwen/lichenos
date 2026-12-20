@@ -23,7 +23,7 @@ pub(crate) enum Q {
 #[derive(Clone, Copy)]
 pub(crate) struct DnsJob {
     pub owner: Option<OwnerId>,
-    pub gen: u8,
+    pub gen_no: u8,
     pub a: (Q, Option<QueryHandle>),
     pub aaaa: (Q, Option<QueryHandle>),
     pub res: AddrList,
@@ -35,7 +35,7 @@ pub(crate) struct DnsJob {
 impl DnsJob {
     pub const FREE: DnsJob = DnsJob {
         owner: None,
-        gen: 0,
+        gen_no: 0,
         a: (Q::Off, None),
         aaaa: (Q::Off, None),
         res: AddrList::new(),
@@ -77,7 +77,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
         self.owner(owner)?.dns += 1;
         self.dnsq[i] = job;
-        Ok(DnsId { idx: i as u8, gen: job.gen })
+        Ok(DnsId { idx: i as u8, gen_no: job.gen_no })
     }
 
     fn dns_applied_empty(&self) -> bool {
@@ -97,7 +97,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub fn dns_poll(&mut self, owner: OwnerId, id: DnsId) -> Result<DnsState, Error> {
         let i = usize::from(id.idx);
         match self.dnsq.get(i) {
-            Some(j) if j.owner == Some(owner) && j.gen == id.gen => {}
+            Some(j) if j.owner == Some(owner) && j.gen_no == id.gen_no => {}
             _ => return Err(Error::Stale),
         }
         match self.dnsq[i].fin {
@@ -112,7 +112,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub fn dns_cancel(&mut self, owner: OwnerId, id: DnsId) -> Result<(), Error> {
         let i = usize::from(id.idx);
         match self.dnsq.get(i) {
-            Some(j) if j.owner == Some(owner) && j.gen == id.gen => {
+            Some(j) if j.owner == Some(owner) && j.gen_no == id.gen_no => {
                 self.free_dns(i);
                 Ok(())
             }
@@ -130,7 +130,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         if let Ok(o) = self.owner(owner) {
             o.dns = o.dns.saturating_sub(1);
         }
-        self.dnsq[i] = DnsJob { gen: j.gen.wrapping_add(1), ..DnsJob::FREE };
+        self.dnsq[i] = DnsJob { gen_no: j.gen_no.wrapping_add(1), ..DnsJob::FREE };
     }
 
     /// Collects answers; a lookup ends when every family answered, when the first answer's grace passed, or at
@@ -260,10 +260,10 @@ impl<'a, L: Link> NetStack<'a, L> {
     }
 
     fn attempt_failed_final(&mut self, i: usize, err: Error) {
-        if let Some(j) = self.tcp[i].job.take() {
-            if !j.resolved {
-                self.free_dns(usize::from(j.dns.idx));
-            }
+        if let Some(j) = self.tcp[i].job.take()
+            && !j.resolved
+        {
+            self.free_dns(usize::from(j.dns.idx));
         }
         self.attempt_failed(i, err);
     }

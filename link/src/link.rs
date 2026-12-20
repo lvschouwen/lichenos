@@ -499,10 +499,10 @@ impl Link {
     /// Feeds one received frame (exactly the frame's bytes). Refusals are counted and change nothing else.
     pub fn on_frame<'a>(&mut self, bytes: &'a [u8], reply: &mut [u8]) -> Result<Rx<'a>, Refusal> {
         let r = self.process(bytes, reply);
-        if let Err(e) = r {
-            if let Some(c) = self.counters.refused.get_mut(e as usize) {
-                Counters::bump(c);
-            }
+        if let Err(e) = r
+            && let Some(c) = self.counters.refused.get_mut(e as usize)
+        {
+            Counters::bump(c);
         }
         r
     }

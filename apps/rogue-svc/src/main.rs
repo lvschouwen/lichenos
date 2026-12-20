@@ -8,11 +8,11 @@ use lichen_abi as abi;
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(_a0: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("rogue-svc: up, crashing\n");
     // SAFETY: the store is the point: address 0x10 is outside every view of a U process, so it must fault and the kernel

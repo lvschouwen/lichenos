@@ -159,10 +159,10 @@ pub fn poll() {
     b.step_job();
     b.step_work();
     b.log.poll();
-    if b.log.until.is_none() {
-        if let Some(f) = b.fin.take() {
-            b.report(f);
-        }
+    if b.log.until.is_none()
+        && let Some(f) = b.fin.take()
+    {
+        b.report(f);
     }
     b.progress();
 }

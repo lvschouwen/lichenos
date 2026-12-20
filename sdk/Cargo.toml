@@ -2,10 +2,10 @@
 # against (host-tested with a mock kernel), `lichen-pack` the host packer. sdk/examples is the template: its own
 # workspace again, so it builds exactly as an app outside the repo does. Run ./check.sh.
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["lichen-sdk", "lichen-pack"]
 exclude = ["examples"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"

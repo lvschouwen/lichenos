@@ -223,14 +223,15 @@ impl Supervisor {
     pub fn ended(&mut self, index: usize, now: u64) -> Ended {
         let found = self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| e.service);
         let Some(s) = found else { return Ended::Unknown };
-        if is_core_key(s) && self.service_pending() {
-            if let Some(e) = self.by_service(s).filter(|e| e.dep_waits < MAX_DEP_WAITS && !e.r.is_failed()) {
-                e.dep_waits += 1;
-                e.defers = 0;
-                e.bound = false;
-                e.r.wait_until(now.saturating_add(DEP_WAIT_MS));
-                return Ended::Restarting(s);
-            }
+        if is_core_key(s)
+            && self.service_pending()
+            && let Some(e) = self.by_service(s).filter(|e| e.dep_waits < MAX_DEP_WAITS && !e.r.is_failed())
+        {
+            e.dep_waits += 1;
+            e.defers = 0;
+            e.bound = false;
+            e.r.wait_until(now.saturating_add(DEP_WAIT_MS));
+            return Ended::Restarting(s);
         }
         self.end_of(s, now)
     }

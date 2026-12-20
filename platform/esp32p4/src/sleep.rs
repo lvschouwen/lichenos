@@ -51,7 +51,7 @@ const fn power_wait(supply_us: u32, up_us: u32) -> u32 {
 }
 
 /// The deep sleep configuration: domains, power, clocks, regulators, then the wake's wait times (`PMU_SLEEP_MC_DEFAULT`).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text.sleepcfg")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text.sleepcfg"))]
 pub static CONFIG: [Field; 29] = [
     // power domains TOP, CNNT, HP memory, LP peripherals: no forcing, the PMU's state machine decides
     f(0x0F4, FORCE, 0),
@@ -131,17 +131,19 @@ const LDO_TAKEOVER_US: u32 = 185;
 /// # Safety
 /// Right before the sleep request: the core supply moves to the internal regulator.
 unsafe fn rail_to_ldo() {
-    modify32(HP_ACTIVE_REG0, 0, 1 << 14); // the PMU sets the regulator's voltage, not the PVT monitor
-    modify32(HP_ACTIVE_REG0, 0x1F << 27, 30 << 27 | 1 << 18);
-    modify32(HP_ACTIVE_BIAS, 0x1F << 18, 24 << 18);
-    modify32(HP_ACTIVE_BIAS, 0x3 << 23, 0); // dcm_mode 0, as IDF's pmu_sleep_analog_init for a deep sleep
-    clock::delay_us(LDO_TAKEOVER_US);
-    modify32(DCM_CTRL, 0, 1 << 1 | 1 << 7);
-    modify32(HP_ACTIVE_REG0, 0x1F << 27, 24 << 27);
+    unsafe {
+        modify32(HP_ACTIVE_REG0, 0, 1 << 14); // the PMU sets the regulator's voltage, not the PVT monitor
+        modify32(HP_ACTIVE_REG0, 0x1F << 27, 30 << 27 | 1 << 18);
+        modify32(HP_ACTIVE_BIAS, 0x1F << 18, 24 << 18);
+        modify32(HP_ACTIVE_BIAS, 0x3 << 23, 0); // dcm_mode 0, as IDF's pmu_sleep_analog_init for a deep sleep
+        clock::delay_us(LDO_TAKEOVER_US);
+        modify32(DCM_CTRL, 0, 1 << 1 | 1 << 7);
+        modify32(HP_ACTIVE_REG0, 0x1F << 27, 24 << 27);
+    }
 }
 
 /// Arm the LP timer `secs` from now.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn arm_timer(secs: u32) {
     // SAFETY: LP timer registers of this chip; nothing else in the kernel uses the timer.
     unsafe {
@@ -161,7 +163,7 @@ pub fn pad_held(pin: u32) -> bool {
 }
 
 /// Write the sleep state and the wake: after `wake_secs` (as a reset), or never. Nothing happens until `enter`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn prepare(wake_secs: Option<u32>) {
     if let Some(s) = wake_secs {
         arm_timer(s);

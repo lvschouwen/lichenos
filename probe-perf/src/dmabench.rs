@@ -39,20 +39,22 @@ pub enum Poll {
 /// `dma::init` has run; `src` and `dst` are 128-aligned, `len` a multiple of 128 and at most `BUF`; the caches follow the contract
 /// of the platform's `dma.rs` (the caller's job); nothing else uses the channel.
 unsafe fn start(src: usize, dst: usize, len: usize) -> u32 {
-    let c0 = mcycle();
-    let (txd, rxd) = (addr_of_mut!(TXD), addr_of_mut!(RXD));
-    dma::build_chain(&mut *txd, src as u32, len, true);
-    dma::build_chain(&mut *rxd, dst as u32, len, false);
-    // the engine reads the descriptors from memory, not from the CPU's cache (a descriptor error without this)
-    wb_inv(txd as usize, NSEG * 16);
-    wb_inv(rxd as usize, NSEG * 16);
-    write32(RX_INT_CLR, 0xFFFF_FFFF);
-    write32(TX_INT_CLR, 0xFFFF_FFFF);
-    write32(RX_DESC, rxd as u32);
-    write32(TX_DESC, txd as u32);
-    modify32(RX_LINK, 0x4, 0x4);
-    modify32(TX_LINK, 0x2, 0x2);
-    mcycle().wrapping_sub(c0)
+    unsafe {
+        let c0 = mcycle();
+        let (txd, rxd) = (addr_of_mut!(TXD), addr_of_mut!(RXD));
+        dma::build_chain(&mut *txd, src as u32, len, true);
+        dma::build_chain(&mut *rxd, dst as u32, len, false);
+        // the engine reads the descriptors from memory, not from the CPU's cache (a descriptor error without this)
+        wb_inv(txd as usize, NSEG * 16);
+        wb_inv(rxd as usize, NSEG * 16);
+        write32(RX_INT_CLR, 0xFFFF_FFFF);
+        write32(TX_INT_CLR, 0xFFFF_FFFF);
+        write32(RX_DESC, rxd as u32);
+        write32(TX_DESC, txd as u32);
+        modify32(RX_LINK, 0x4, 0x4);
+        modify32(TX_LINK, 0x2, 0x2);
+        mcycle().wrapping_sub(c0)
+    }
 }
 
 fn poll() -> Poll {

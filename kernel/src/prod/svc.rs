@@ -128,7 +128,7 @@ pub(super) fn boot(k: &mut Kernel) {
 /// The boot splash's view (#846): supervised table entry `i` in table order, with its name and state; `None` past the
 /// last or without a table. Cold with the splash, its only caller.
 #[cfg(feature = "blk")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn progress(i: usize) -> Option<(&'static str, lichen_gfx::Prog)> {
     use lichen_gfx::Prog;
     let v = svc()?;
@@ -577,7 +577,7 @@ pub(super) struct Card {
 /// Checks and flattens the app image `file`, installed as `id`, with the same cold code as a table image. `Err`:
 /// `Ok(None)` no staging block yet (try again), else why it is refused (`svcsup::COLD_*`).
 #[cfg(feature = "blk")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn load_card(file: &[u8], id: &str) -> Result<Card, Option<i32>> {
     let v = svc().ok_or(None)?;
     stage_block(v).map_err(|_| None)?;

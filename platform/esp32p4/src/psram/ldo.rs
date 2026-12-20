@@ -45,7 +45,7 @@ const EFUSE_RD_MAC_SYS_3: usize = EFUSE + 0x50;
 /// registers that the hardware fills at reset). No write, no read trigger, no timing or clock change: nothing here
 /// touches CMD, CONF, PGM_DATA or PGM_CHECK_VALUE. The owner allowed exactly this read (#620, 2026-11-27).
 pub unsafe fn read_ldo_efuse() -> LdoEfuse {
-    decode_ldo_efuse(read32(EFUSE_RD_MAC_SYS_2), read32(EFUSE_RD_MAC_SYS_3))
+    unsafe { decode_ldo_efuse(read32(EFUSE_RD_MAC_SYS_2), read32(EFUSE_RD_MAC_SYS_3)) }
 }
 
 /// What `ldo_ll_voltage_to_dref_mul` returns: (dref, mul). For unit 1 IDF uses K = 1, Vos = 0, C = 1 (the eFuse
@@ -105,19 +105,21 @@ pub fn ldo_fields(ldo: u32, ana: u32) -> [u32; 8] {
 /// # Safety
 /// Reconfigures the PSRAM supply: only call once, with (dref, mul) from `ldo_unit1_dref_mul` for 1800 mV.
 pub unsafe fn ldo_psram_enable(dref: u8, mul: u8, delay_us: fn(u32)) {
-    let a = PMU_EXT_LDO + LDO_INDEX_VO2 * 8;
-    let (ldo, ana) = (a, a + 4);
-    const EN_CUR_LIM: u32 = 1 << 27;
-    const EN_VDET: u32 = 1 << 26;
-    crate::mmio::modify32(ana, 0, EN_CUR_LIM); // ldo_ll_enable_current_limit(true)
-    crate::mmio::modify32(ldo, 1 << 14, 0); // tieh = 0: Vref * Mul, not the 3.3 V rail
-    crate::mmio::modify32(ana, (0xF << 28) | (7 << 23), ((dref as u32) << 28) | ((mul as u32) << 23));
-    crate::mmio::modify32(ldo, 1 << 7, 1 << 7); // force_tieh_sel = 1: owned by software
-    crate::mmio::modify32(ldo, 7 << 9, 0); // tieh_sel = 0
-    crate::mmio::modify32(ana, 0, EN_VDET); // ripple suppression
-    crate::mmio::modify32(ldo, 0, 1 << 8); // xpd
-    crate::mmio::modify32(ana, EN_CUR_LIM, 0); // current limit off
-    delay_us(LDO_STABLE_DELAY_US);
+    unsafe {
+        let a = PMU_EXT_LDO + LDO_INDEX_VO2 * 8;
+        let (ldo, ana) = (a, a + 4);
+        const EN_CUR_LIM: u32 = 1 << 27;
+        const EN_VDET: u32 = 1 << 26;
+        crate::mmio::modify32(ana, 0, EN_CUR_LIM); // ldo_ll_enable_current_limit(true)
+        crate::mmio::modify32(ldo, 1 << 14, 0); // tieh = 0: Vref * Mul, not the 3.3 V rail
+        crate::mmio::modify32(ana, (0xF << 28) | (7 << 23), ((dref as u32) << 28) | ((mul as u32) << 23));
+        crate::mmio::modify32(ldo, 1 << 7, 1 << 7); // force_tieh_sel = 1: owned by software
+        crate::mmio::modify32(ldo, 7 << 9, 0); // tieh_sel = 0
+        crate::mmio::modify32(ana, 0, EN_VDET); // ripple suppression
+        crate::mmio::modify32(ldo, 0, 1 << 8); // xpd
+        crate::mmio::modify32(ana, EN_CUR_LIM, 0); // current limit off
+        delay_us(LDO_STABLE_DELAY_US);
+    }
 }
 
 #[cfg(test)]

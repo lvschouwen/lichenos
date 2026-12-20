@@ -45,10 +45,10 @@ fn kernel(os: &MockOs) -> Rc<RefCell<Radio>> {
                 reply(&h, &Reply::WifiScanAsked)
             }
             Request::WifiStatus => {
-                if let Some((n, _)) = r.joined.clone() {
-                    if !r.saved.contains(&n) {
-                        r.saved.push(n);
-                    }
+                if let Some((n, _)) = r.joined.clone()
+                    && !r.saved.contains(&n)
+                {
+                    r.saved.push(n);
                 }
                 reply(
                     &h,

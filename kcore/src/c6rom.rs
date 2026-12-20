@@ -465,10 +465,10 @@ impl Session {
                 return self.finish(Err(RomError::Timeout(op)));
             }
         }
-        if !self.issued {
-            if let Err(e) = self.issue(now, io) {
-                return self.finish(Err(e));
-            }
+        if !self.issued
+            && let Err(e) = self.issue(now, io)
+        {
+            return self.finish(Err(e));
         }
         let (done, total) = self.progress();
         Poll::Progress { done, total }

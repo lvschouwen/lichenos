@@ -286,8 +286,8 @@ proptest! {
                     if v > 0 { live.push((p, v as usize)); }
                 }
                 Op::Timer(p, k) => {
-                    if let Some(v) = pick(&live, p, k) {
-                        if let Ok(no) = w.h.check(p, v, Some(Kind::Notify), SIGNAL) {
+                    if let Some(v) = pick(&live, p, k)
+                        && let Ok(no) = w.h.check(p, v, Some(Kind::Notify), SIGNAL) {
                             let t = w.o.timer_create(p, no, 1, &mut w.h);
                             if t > 0 {
                                 live.push((p, t as usize));
@@ -295,11 +295,10 @@ proptest! {
                                 w.o.timer_set(to, now + 5, 3, now, &mut w.m);
                             }
                         }
-                    }
                 }
                 Op::Dup(p, k, want) => {
-                    if let Some(v) = pick(&live, p, k) {
-                        if let Ok(src) = w.h.check(p, v, None, DUP) {
+                    if let Some(v) = pick(&live, p, k)
+                        && let Ok(src) = w.h.check(p, v, None, DUP) {
                             let d = w.o.dup(p, src, want, &mut w.h);
                             if d > 0 {
                                 let got = w.h.get(p, d as usize).unwrap();
@@ -307,7 +306,6 @@ proptest! {
                                 live.push((p, d as usize));
                             }
                         }
-                    }
                 }
                 Op::Close(p, k) => {
                     if let Some(v) = pick(&live, p, k) {

@@ -124,48 +124,50 @@ pub struct Tuned {
 /// PSRAM bring-up only: writes the MSPI IOMUX tuning registers; the clock must already be at the target speed and the
 /// reference data written at low speed.
 pub unsafe fn sweep(read_matches: &mut dyn FnMut() -> bool) -> Tuned {
-    use crate::psram::regs::{set_delaylines, set_dqs_phase};
-    let mut phase_good = [false; 4];
-    for (i, &p) in PHASES.iter().enumerate() {
-        set_dqs_phase(p);
-        phase_good[i] = read_matches();
-    }
-    let (plen, pend) = longest_run(&phase_good);
-    let phase_id = best_phase(plen, pend);
-    let phase = PHASES[phase_id];
-
-    let mut dl_good = [0u8; DELAYLINES];
-    let mut dl_all = [false; DELAYLINES];
-    for i in 0..DELAYLINES {
-        let (data, dqs) = delayline(i);
-        set_dqs_phase(phase);
-        set_delaylines(data, dqs);
-        let mut ok = 0u8;
-        for _ in 0..DELAYLINE_TESTS {
-            if read_matches() {
-                ok += 1;
-            }
+    unsafe {
+        use crate::psram::regs::{set_delaylines, set_dqs_phase};
+        let mut phase_good = [false; 4];
+        for (i, &p) in PHASES.iter().enumerate() {
+            set_dqs_phase(p);
+            phase_good[i] = read_matches();
         }
-        dl_good[i] = ok;
-        dl_all[i] = ok as u32 == DELAYLINE_TESTS;
-    }
-    let (dlen, dend) = longest_run(&dl_all);
-    let delayline_id = best_delayline(dlen, dend);
-    let (data_dl, dqs_dl) = delayline(delayline_id);
-    // leave the best point set (mspi_timing_psram_config_set_tuning_regs)
-    set_dqs_phase(phase);
-    set_delaylines(data_dl, dqs_dl);
-    Tuned {
-        phase_id,
-        phase_ok: plen > 0,
-        phase_good,
-        phase_run: plen,
-        delayline_id,
-        delayline_ok: dlen > 1,
-        delayline_run: dlen,
-        data_dl,
-        dqs_dl,
-        dl_good,
+        let (plen, pend) = longest_run(&phase_good);
+        let phase_id = best_phase(plen, pend);
+        let phase = PHASES[phase_id];
+
+        let mut dl_good = [0u8; DELAYLINES];
+        let mut dl_all = [false; DELAYLINES];
+        for i in 0..DELAYLINES {
+            let (data, dqs) = delayline(i);
+            set_dqs_phase(phase);
+            set_delaylines(data, dqs);
+            let mut ok = 0u8;
+            for _ in 0..DELAYLINE_TESTS {
+                if read_matches() {
+                    ok += 1;
+                }
+            }
+            dl_good[i] = ok;
+            dl_all[i] = ok as u32 == DELAYLINE_TESTS;
+        }
+        let (dlen, dend) = longest_run(&dl_all);
+        let delayline_id = best_delayline(dlen, dend);
+        let (data_dl, dqs_dl) = delayline(delayline_id);
+        // leave the best point set (mspi_timing_psram_config_set_tuning_regs)
+        set_dqs_phase(phase);
+        set_delaylines(data_dl, dqs_dl);
+        Tuned {
+            phase_id,
+            phase_ok: plen > 0,
+            phase_good,
+            phase_run: plen,
+            delayline_id,
+            delayline_ok: dlen > 1,
+            delayline_run: dlen,
+            data_dl,
+            dqs_dl,
+            dl_good,
+        }
     }
 }
 

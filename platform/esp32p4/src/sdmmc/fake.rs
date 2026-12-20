@@ -201,12 +201,12 @@ impl<C: Card> FakeBus<C> {
 
 impl<C: Card> Bus for FakeBus<C> {
     fn read(&mut self, off: usize) -> u32 {
-        if let Some((due, rint, id)) = self.pending {
-            if self.now >= due {
-                self.regs[RINTSTS / 4] |= rint;
-                self.regs[IDSTS / 4] |= id;
-                self.pending = None;
-            }
+        if let Some((due, rint, id)) = self.pending
+            && self.now >= due
+        {
+            self.regs[RINTSTS / 4] |= rint;
+            self.regs[IDSTS / 4] |= id;
+            self.pending = None;
         }
         self.regs[off / 4]
     }

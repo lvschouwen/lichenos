@@ -74,10 +74,10 @@ impl C6 {
             if reg == CCCR_HIGHSPEED {
                 data = if self.hs { HS_SUPPORT | (data & HS_ENABLE) } else { 0 };
             }
-            if let Some(b) = self.stuck_block {
-                if reg == FBR1 + CCCR_BLKSIZEL || reg == FBR1 + CCCR_BLKSIZEL + 1 {
-                    data = b.to_le_bytes()[(reg & 1) as usize];
-                }
+            if let Some(b) = self.stuck_block
+                && (reg == FBR1 + CCCR_BLKSIZEL || reg == FBR1 + CCCR_BLKSIZEL + 1)
+            {
+                data = b.to_le_bytes()[(reg & 1) as usize];
             }
             self.f0.insert(reg, data);
             return R5_OK | if raw { data as u32 } else { arg & 0xFF };

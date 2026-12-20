@@ -52,11 +52,11 @@ fn reboot_cycles(t: &mut dyn Transport, port: &str, o: &LoopOpts, out: &mut Vec<
         let line = cycle_line(i, o.cycles, &e, &boot);
         eprintln!("loop: {line}");
         benchlog::log(t, &line);
-        if !e.pass() {
-            if let Some((img, slot)) = &o.recover {
-                deploy::recover_image(t, port, img, slot)?;
-                e.problems.push(format!("recovered {slot} to the known-good image"));
-            }
+        if !e.pass()
+            && let Some((img, slot)) = &o.recover
+        {
+            deploy::recover_image(t, port, img, slot)?;
+            e.problems.push(format!("recovered {slot} to the known-good image"));
         }
         // after a recovery the slot holds the known-good image: further cycles would test that, not the image under test
         let stop = !e.pass() && (o.stop_on_fail || o.recover.is_some());

@@ -22,7 +22,7 @@ use lichen_rng::{Fail, Service, Source, SourceError};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
@@ -116,7 +116,7 @@ impl Wire {
             0 => {}
             // the kernel answered with an error (the source is down or failed): the connection is fine
             e if abi::err::is_code(e) && e != abi::err::EPIPE && e != abi::err::EBADF && e != abi::err::EREVOKED => {
-                return Err(SourceError::Unavailable)
+                return Err(SourceError::Unavailable);
             }
             // the connection is dead: drop it, connect again next time
             _ => {
@@ -180,7 +180,7 @@ fn reply(r: &mut IpcDesc) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("rng-svc: up\n");
     // SAFETY: one thread; this is the only reference to the service for the rest of the process's life.

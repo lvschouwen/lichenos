@@ -160,19 +160,19 @@ impl<const N: usize> Calls<N> {
     /// `proc` ended: its call answers nobody now, but core 0 may still be reading its bounce buffer, so the slot is
     /// lent (not free) until that call's reply or the stage end.
     pub fn cancel(&mut self, proc: usize) {
-        if let Some(w) = self.slots.get_mut(proc) {
-            if let Slot::Waiting(s) = *w {
-                *w = Slot::Lent(s);
-            }
+        if let Some(w) = self.slots.get_mut(proc)
+            && let Slot::Waiting(s) = *w
+        {
+            *w = Slot::Lent(s);
         }
     }
 
     /// The request never left (the mailbox was full): nobody reads the buffer, the slot is free again at once.
     pub fn withdraw(&mut self, proc: usize) {
-        if let Some(w) = self.slots.get_mut(proc) {
-            if matches!(*w, Slot::Waiting(_)) {
-                *w = Slot::Free;
-            }
+        if let Some(w) = self.slots.get_mut(proc)
+            && matches!(*w, Slot::Waiting(_))
+        {
+            *w = Slot::Free;
         }
     }
 

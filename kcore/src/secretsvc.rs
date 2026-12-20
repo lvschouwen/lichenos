@@ -46,7 +46,7 @@ fn granted(caps: u32) -> Result<(), Errno> {
 /// wipe once sent. `persisted` is `None` for a caller that may not keep secrets across reboots (a persistent put is then
 /// `ENOTSUP`), except that a system app's `Purge` needs it. A key has one value: putting it in one place removes it from
 /// the other. Generic, not `dyn`: a vtable would be resident data naming cold code.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn handle<'o, P: Persisted>(
     store: &mut Store,
     persisted: Option<&mut P>,

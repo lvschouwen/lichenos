@@ -38,13 +38,13 @@ const fn desc() -> [u8; 256] {
 
 #[cfg(probe_app)]
 #[used]
-#[link_section = ".app_desc"]
+#[unsafe(link_section = ".app_desc")]
 static APP_DESC: AppDesc = AppDesc(desc());
 
 /// The second flash segment the bootloader wants (link-app.ld); never read.
 #[cfg(probe_app)]
 #[used]
-#[link_section = ".app_rom2"]
+#[unsafe(link_section = ".app_rom2")]
 static APP_ROM2: [u8; 16] = *b"lichen-probe-p4\0";
 
 /// The ROM's software_reset (esp32p4.rom.ld: 0x4fc00094): a system reset, so the bootloader runs again. The

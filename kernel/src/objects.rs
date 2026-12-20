@@ -110,11 +110,11 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
         sys::EVENT_WAIT => {
             let step = ob.event_wait(cur, o, a[1] as u32, now_us());
             // a timed wait that found its event pending is a wait for the runaway watchdog (#708, review M2)
-            if let Step::Done(bits) = step {
-                if event_wait_restarts(a[1] as u32, bits) {
-                    let p = &mut k.procs[cur];
-                    p.cycle_budget = after_trap(true, false, p.grant.origin, true, p.meter.cycles(), p.cycle_budget).0;
-                }
+            if let Step::Done(bits) = step
+                && event_wait_restarts(a[1] as u32, bits)
+            {
+                let p = &mut k.procs[cur];
+                p.cycle_budget = after_trap(true, false, p.grant.origin, true, p.meter.cycles(), p.cycle_budget).0;
             }
             step
         }

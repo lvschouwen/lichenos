@@ -18,7 +18,7 @@ impl<T> Global<T> {
     /// The caller must not hold another reference obtained from this Global (see the type invariant).
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn get(&self) -> &mut T {
-        &mut *self.0.get()
+        unsafe { &mut *self.0.get() }
     }
     /// The raw pointer, for a read that takes no reference (`pmp::any_shadow_grants`).
     #[cfg_attr(not(feature = "esp32p4"), allow(dead_code))]

@@ -103,7 +103,7 @@ pub const fn rescale(ticks: u64, from_hz: u64, to_hz: u64) -> u64 {
 pub struct Epoch {
     pub hz: u64,
     /// Starts at 1 for the boot measurement; 0 is never a live generation.
-    pub gen: u32,
+    pub gen_no: u32,
     pub mtime0: u64,
     pub us0: u64,
 }
@@ -111,7 +111,7 @@ pub struct Epoch {
 impl Epoch {
     /// The first epoch, from the boot measurement: microsecond 0 at `mtime`.
     pub const fn boot(hz: u64, mtime: u64) -> Self {
-        Epoch { hz, gen: 1, mtime0: mtime, us0: 0 }
+        Epoch { hz, gen_no: 1, mtime0: mtime, us0: 0 }
     }
 
     /// The monotonic time at `mtime`, in microseconds, rounded down. An mtime before the epoch's start reads as the
@@ -130,11 +130,11 @@ impl Epoch {
     /// where this one stood at `pre_mtime` plus the SYSTIMER time of the switch, so the clock never goes back and does
     /// not count the switch at the wrong rate.
     pub const fn next(&self, pre_mtime: u64, elapsed_sys: u64, mtime: u64, hz: u64) -> Self {
-        let gen = match self.gen.wrapping_add(1) {
+        let gen_no = match self.gen_no.wrapping_add(1) {
             0 => 1,
             g => g,
         };
-        Epoch { hz, gen, mtime0: mtime, us0: self.us_at(pre_mtime) + ticks_to_us(elapsed_sys, SYSTIMER_HZ) }
+        Epoch { hz, gen_no, mtime0: mtime, us0: self.us_at(pre_mtime) + ticks_to_us(elapsed_sys, SYSTIMER_HZ) }
     }
 
     /// An mtime deadline of this epoch as the mtime of `next` at the same monotonic time. One that passed during the
@@ -158,13 +158,13 @@ pub const fn cpu_at(measured_mhz: Option<u32>, want_mhz: u32, tol_pct: u32) -> b
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
     pub hz: u64,
-    pub gen: u32,
+    pub gen_no: u32,
 }
 
 impl Rate {
     /// The rate if the clock is still in its generation, else 0: the conversions then give 0, never a wrong number.
-    pub const fn at(&self, gen: u32) -> u64 {
-        if self.gen == gen {
+    pub const fn at(&self, gen_no: u32) -> u64 {
+        if self.gen_no == gen_no {
             self.hz
         } else {
             0
@@ -189,7 +189,7 @@ pub fn log_us(epoch: &Epoch, base_us: u64, mtime: u64, switching: bool, systimer
     // During a clock switch mtime already ticks at the new rate while the epoch still holds the old one, so the epoch
     // would read far ahead (bench #779: stamps jumped back by 60 ms once the new epoch was stored). SYSTIMER does not
     // move with the CPU clock and is the same timeline.
-    if epoch.gen == 0 || switching {
+    if epoch.gen_no == 0 || switching {
         systimer_us(systimer())
     } else {
         base_us.saturating_add(epoch.us_at(mtime))
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn epoch_maps_both_ways() {
         let e = Epoch::boot(MHZ40, 1_000);
-        assert_eq!(e.gen, 1);
+        assert_eq!(e.gen_no, 1);
         assert_eq!(e.us_at(1_000 + 40_000), 1_000);
         assert_eq!(e.mtime_at(1_000), 1_000 + 40_000);
         assert_eq!(e.us_at(0), 0); // before the start reads as the start
@@ -317,7 +317,7 @@ mod tests {
         let pre = MHZ40; // 1 s
         let post = pre + 50_000_000; // whatever mtime counted during the switch
         let n = e.next(pre, 4_000_000, post, MHZ360);
-        assert_eq!(n.gen, 2);
+        assert_eq!(n.gen_no, 2);
         assert_eq!(n.hz, MHZ360);
         assert_eq!(n.us0, 1_250_000);
         assert_eq!(n.us_at(post + 360), 1_250_001);
@@ -327,8 +327,8 @@ mod tests {
 
     #[test]
     fn generation_skips_zero_on_wrap() {
-        let e = Epoch { hz: MHZ40, gen: u32::MAX, mtime0: 0, us0: 0 };
-        assert_eq!(e.next(0, 0, 0, MHZ360).gen, 1);
+        let e = Epoch { hz: MHZ40, gen_no: u32::MAX, mtime0: 0, us0: 0 };
+        assert_eq!(e.next(0, 0, 0, MHZ360).gen_no, 1);
     }
 
     #[test]
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn rate_is_void_in_another_generation() {
-        let r = Rate { hz: MHZ40, gen: 1 };
+        let r = Rate { hz: MHZ40, gen_no: 1 };
         assert_eq!(r.at(1), MHZ40);
         // After the switch the boot calibration gives 0, not a number 9 times off.
         assert_eq!(r.at(2), 0);
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn log_time_before_the_boot_measurement_is_systimer_and_ignores_mtime() {
         // generation 0: the rate is the unmeasured guess, so the epoch must not be consulted at all
-        let unmeasured = Epoch { hz: 40_000_000, gen: 0, mtime0: 0, us0: 0 };
+        let unmeasured = Epoch { hz: 40_000_000, gen_no: 0, mtime0: 0, us0: 0 };
         assert_eq!(log_us(&unmeasured, 0, 999_999_999_999, false, || Some(16_000_000 * 3 + 160)), 3_000_010);
         assert_eq!(log_us(&unmeasured, 0, 5, false, || None), 0, "a stuck SYSTIMER stamps 0, never garbage");
         // a hart that never measured the rate keeps reading SYSTIMER however far mtime has run
@@ -446,7 +446,8 @@ mod tests {
     #[test]
     fn log_time_is_continuous_across_the_boot_hand_over() {
         // SYSTIMER at the last early stamp, then boot() reads SYSTIMER and mtime together
-        let before = log_us(&Epoch { hz: 40_000_000, gen: 0, mtime0: 0, us0: 0 }, 0, 0, false, || Some(16 * 1_500_000));
+        let before =
+            log_us(&Epoch { hz: 40_000_000, gen_no: 0, mtime0: 0, us0: 0 }, 0, 0, false, || Some(16 * 1_500_000));
         let sys_at_boot = Some(16 * 1_500_040);
         let base = systimer_us(sys_at_boot);
         let e = Epoch::boot(40_000_000, 77_000);

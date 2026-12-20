@@ -204,10 +204,10 @@ pub fn record_bytes(rec: &Record, prev: u32) -> (Record, [u8; RECORD_LEN]) {
 
 /// Apply `change` and write the result to the older sector, the CRC's unit last. `Ok(None)` when nothing had to change.
 pub fn update<F: FlashWrite>(f: &mut F, change: Change) -> Result<Option<Record>, WriteError> {
-    if let Change::Bad { reason, .. } = change {
-        if !reason.marks_bad() {
-            return Err(WriteError::NotBad);
-        }
+    if let Change::Bad { reason, .. } = change
+        && !reason.marks_bad()
+    {
+        return Err(WriteError::NotBad);
     }
     let cur = read_current(f)?;
     let Some(next) = apply(cur.rec.as_ref(), change) else { return Ok(None) };

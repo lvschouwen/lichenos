@@ -33,7 +33,9 @@ csr_read!(mhartid, "mhartid");
 /// The caller's trap vector must handle an interrupt taken at this point, and no `&mut` into state the handler
 /// uses may be live across it.
 pub unsafe fn irq_enable() {
-    core::arch::asm!("csrsi mstatus, 8", options(nostack));
+    unsafe {
+        core::arch::asm!("csrsi mstatus, 8", options(nostack));
+    }
 }
 /// Clear mstatus.MIE. Also a compiler memory barrier, so what the handler wrote is read fresh after it.
 pub fn irq_disable() {

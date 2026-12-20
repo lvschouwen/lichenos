@@ -243,7 +243,7 @@ const CONN0: Conn = Conn { used: false, badge: 0, mount: 0, cap: None, assets: N
 #[derive(Clone, Copy)]
 struct DirSlot {
     conn: u8,
-    gen: u8,
+    gen_no: u8,
     path: [u8; PATH_MAX],
     len: u8,
     cursor: Option<u64>,
@@ -382,10 +382,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             if !card.present {
                 return Err(err::ENODEV);
             }
-            if let Some((g, e)) = self.refused {
-                if g == card.generation {
-                    return Err(errno(e.into()));
-                }
+            if let Some((g, e)) = self.refused
+                && g == card.generation
+            {
+                return Err(errno(e.into()));
             }
             let (dev, token) = self.medium.attach().ok_or(err::ENODEV)?;
             match FsService::<B, FILES>::mount(dev, token) {
@@ -778,19 +778,19 @@ fn handle(file: u32) -> Result<FileHandle, Fail> {
     FileHandle::from_raw(file).ok_or(Fail::Errno(err::EBADF))
 }
 
-fn dir_open(dirs: &mut [Option<DirSlot>; DIRS], gen: &mut u8, conn: u8, path: &str) -> Result<u32, Fail> {
+fn dir_open(dirs: &mut [Option<DirSlot>; DIRS], gen_no: &mut u8, conn: u8, path: &str) -> Result<u32, Fail> {
     let d = dirs.iter().position(|s| s.is_none()).ok_or(Fail::Errno(err::EMFILE))?;
-    *gen = gen.wrapping_add(1);
-    let mut slot = DirSlot { conn, gen: *gen, path: [0; PATH_MAX], len: path.len() as u8, cursor: Some(0) };
+    *gen_no = gen_no.wrapping_add(1);
+    let mut slot = DirSlot { conn, gen_no: *gen_no, path: [0; PATH_MAX], len: path.len() as u8, cursor: Some(0) };
     slot.path.get_mut(..path.len()).ok_or(Fail::Errno(err::ENAMETOOLONG))?.copy_from_slice(path.as_bytes());
     dirs[d] = Some(slot);
-    Ok(DIR_BIT | (*gen as u32) << 8 | d as u32)
+    Ok(DIR_BIT | (*gen_no as u32) << 8 | d as u32)
 }
 
 fn dir_slot(dirs: &[Option<DirSlot>; DIRS], conn: usize, id: u32) -> Result<usize, Fail> {
     let d = (id & 0xFF) as usize;
     match dirs.get(d) {
-        Some(Some(s)) if id & DIR_BIT != 0 && id >> 8 & 0xFF == s.gen as u32 && s.conn as usize == conn => Ok(d),
+        Some(Some(s)) if id & DIR_BIT != 0 && id >> 8 & 0xFF == s.gen_no as u32 && s.conn as usize == conn => Ok(d),
         _ => Err(Fail::Errno(err::EBADF)),
     }
 }

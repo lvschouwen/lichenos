@@ -74,7 +74,7 @@ fn panic(i: &core::panic::PanicInfo) -> ! {
 
 /// A trap or interrupt, called from the vector in boot.S. Returns only for the CLINT timer interrupt of the irq suite; any other cause
 /// is a result: the rail back first, report it once, end. The probe takes no other trap on purpose.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn ptrap(mcause: usize) {
     // CLIC mode: bit 31 interrupt, [11:0] the code (the machine timer is 7); the middle bits are mpp/mpie/mpil.
     if mcause >> 31 == 1 && mcause & 0xFFF == 7 {
@@ -191,12 +191,14 @@ fn l2_step() -> bool {
 /// # Safety
 /// As `psram::init`: boot hart, nothing else using PSRAM.
 unsafe fn psram_init(mhz: u32, log: &mut dyn FnMut(core::fmt::Arguments)) -> Result<psram::Info, psram::Error> {
-    let speed = match mhz {
-        160 => psram::SPEED_160,
-        200 => psram::SPEED_200,
-        _ => return psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), log),
-    };
-    psram::init_with(psram::Upto::Tuned, psram::TuneOverride::default(), speed, log)
+    unsafe {
+        let speed = match mhz {
+            160 => psram::SPEED_160,
+            200 => psram::SPEED_200,
+            _ => return psram::init(psram::Upto::Tuned, psram::TuneOverride::default(), log),
+        };
+        psram::init_with(psram::Upto::Tuned, psram::TuneOverride::default(), speed, log)
+    }
 }
 
 fn calibrated(r: &Result<psram::Info, psram::Error>) -> bool {
@@ -370,7 +372,7 @@ fn banner() {
     pl!("lichen-v3 {} platform esp32p4 perflab {CFG} (#648, RAM only)", env!("LICHEN_PERF_ID"));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn pmain() -> ! {
     START_TICKS.store(hw::ticks() as u32, core::sync::atomic::Ordering::Relaxed);
     // the first bytes after the ROM hand-over can be lost on the host side, so the banner comes twice

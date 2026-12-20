@@ -203,7 +203,7 @@ impl<H: Host> SystemSvc<H> {
         &mut self.clock
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn time_set(&mut self, utc_us: u64, source: TimeSource, uncertainty_us: u64) -> Result<TimeInfo, Errno> {
         let now = self.host.mono_us();
         self.clock.set(now, utc_us, source, uncertainty_us).map_err(|e| match e {
@@ -213,7 +213,7 @@ impl<H: Host> SystemSvc<H> {
         Ok(self.clock.read(now))
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn store(&mut self) -> Result<&mut Settings, Errno> {
         if self.store.is_none() {
             self.store = Some(Settings::open(self.host.flash()).map_err(store_errno)?);
@@ -221,14 +221,14 @@ impl<H: Host> SystemSvc<H> {
         self.store.as_mut().ok_or(err::EIO)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn setting_get(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Result<usize, Errno> {
         self.store()?;
         let (Some(s), h) = (self.store.as_ref(), &mut self.host) else { return Err(err::EIO) };
         s.get(h.flash(), key, out).map_err(store_errno)?.ok_or(err::ENOENT)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn setting_set(&mut self, pid: u32, key: &str, value: &[u8]) -> Result<(), Errno> {
         if read_only(key) {
             return Err(err::EROFS);
@@ -253,7 +253,7 @@ impl<H: Host> SystemSvc<H> {
     /// store (an empty slot is a deleted entry), and only the entries whose slot changed are written. An add or a remove
     /// changes one slot, so a flash that gives out part way leaves the saved set either as it was or as it will be, never
     /// a mixture of the two. Err when the log refused.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn save_publishers(
         &mut self,
         old: &crate::apppkg::TrustStore,
@@ -274,7 +274,7 @@ impl<H: Host> SystemSvc<H> {
     }
 
     /// The saved trusted publishers at boot; an unreadable or invalid entry is no publisher.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn load_publishers(&mut self) -> crate::apppkg::TrustStore {
         let mut st = crate::apppkg::TrustStore::new();
         for i in 0..crate::apppkg::MAX_PUBLISHERS {
@@ -290,14 +290,14 @@ impl<H: Host> SystemSvc<H> {
     }
 
     /// A stored value for the kernel's own use at boot (no caller, no caps): None when unset or unreadable.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn stored(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Option<usize> {
         self.setting_get(key, out).ok()
     }
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets
     /// `Logged`: the app has no use for the refusal and the notice reports the count.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn log(&mut self, pid: u32, level: Level, text: &str) {
         let drops = match self.limit.check(pid, self.host.now_ms()) {
             Verdict::Drop => return,
@@ -313,7 +313,7 @@ impl<H: Host> SystemSvc<H> {
     }
 
     /// One decoded request, already permitted, into its reply (`val` holds a setting's value).
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn serve<'v>(&mut self, pid: u32, req: Request<'_>, val: &'v mut [u8; VALUE_MAX]) -> Result<Reply<'v>, Errno> {
         Ok(match req {
             Request::Log { level, text } => {
@@ -442,7 +442,7 @@ impl<H: Host> Services for SystemSvc<H> {
         service == id::SYSTEM
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn call(
         &mut self,
         _svc: u16,
@@ -477,7 +477,7 @@ impl<H: Host> Services for SystemSvc<H> {
 }
 
 impl<H: Host> SystemSvc<H> {
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn call_inner(
         &mut self,
         c: &ConnInfo,

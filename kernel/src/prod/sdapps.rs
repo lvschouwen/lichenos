@@ -43,7 +43,7 @@ pub(super) fn name(i: usize) -> Option<&'static str> {
 
 /// Whether card app `id` has a process that is not reaped yet (a remove never pulls an image from under it).
 #[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn running(id: &str) -> bool {
     (FIRST..FIRST + PLACES).any(|i| name(i) == Some(id) && !reaper::place_free(i))
 }
@@ -59,13 +59,13 @@ pub(super) fn poll(l: &mut Link) {
     let _ = step_cold(l);
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn now() -> u32 {
     (crate::timebase::now_us() / 1000) as u32
 }
 
 /// Start the image that arrived, else ask for the one a SPAWN wants.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn step(l: &mut Link) {
     super::pkginstall::tick();
@@ -89,7 +89,7 @@ fn step(l: &mut Link) {
 }
 
 /// Ask fs for the image of `id`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn request(id: &str) {
     if super::blk::FS_PID.load(Acquire) == 0 {
         return super::plaunch::load_refused(err::ENODEV);
@@ -107,7 +107,7 @@ fn request(id: &str) {
 }
 
 /// The record read finished: go on to the image, or hand the record to the dev console's word that asked.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn recorded(why: Why, status: i32) {
     match why {
@@ -127,7 +127,7 @@ fn recorded(why: Why, status: i32) {
 }
 
 /// Ask fs for the image of `id`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn request_image(id: &str) {
     let mut path = [0u8; 6 + ID_MAX + 8];
     let mut n = 0;
@@ -145,7 +145,7 @@ fn request_image(id: &str) {
 }
 
 /// Check the image `file` and start it.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn start(l: &mut Link, file: &[u8]) {
     // SAFETY: as in `step`.
     let (id, n) = unsafe { *WANT.get() };
@@ -189,7 +189,7 @@ fn start(l: &mut Link, file: &[u8]) {
 }
 
 /// "Not yet", as for a table image (`svc::fail_of`).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn later(e: &StartError) -> bool {
     matches!(
         e,
@@ -199,7 +199,7 @@ fn later(e: &StartError) -> bool {
 }
 
 /// Keep `id` as place `i`'s name.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn remember(i: usize, id: &str) -> &'static str {
     if let Some(p) = i.checked_sub(FIRST).filter(|&p| p < PLACES) {
         // SAFETY: as `name`: this place is free, so no process points at it.

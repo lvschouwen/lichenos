@@ -148,29 +148,35 @@ static TEMP_OK: AtomicBool = AtomicBool::new(false);
 static TEMP_RANGE: AtomicUsize = AtomicUsize::new(temp::FIRST_RANGE);
 
 unsafe fn i2c_wait() {
-    for _ in 0..100_000 {
-        if read32(ANA_MST) & (1 << 25) == 0 {
-            return;
+    unsafe {
+        for _ in 0..100_000 {
+            if read32(ANA_MST) & (1 << 25) == 0 {
+                return;
+            }
         }
+        I2C_FAULT.store(true, Relaxed);
     }
-    I2C_FAULT.store(true, Relaxed);
 }
 unsafe fn i2c_write(reg: u32, data: u32) {
-    modify32(ANA_CONF2, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF1, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF2, 0, SAR_ADC.1);
-    i2c_wait();
-    write32(ANA_MST, SAR_ADC.0 | reg << 8 | 1 << 24 | data << 16);
-    i2c_wait();
+    unsafe {
+        modify32(ANA_CONF2, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF1, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF2, 0, SAR_ADC.1);
+        i2c_wait();
+        write32(ANA_MST, SAR_ADC.0 | reg << 8 | 1 << 24 | data << 16);
+        i2c_wait();
+    }
 }
 unsafe fn i2c_read(reg: u32) -> u32 {
-    modify32(ANA_CONF2, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF1, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF2, 0, SAR_ADC.1);
-    i2c_wait();
-    write32(ANA_MST, SAR_ADC.0 | reg << 8);
-    i2c_wait();
-    (read32(ANA_MST) >> 16) & 0xFF
+    unsafe {
+        modify32(ANA_CONF2, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF1, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF2, 0, SAR_ADC.1);
+        i2c_wait();
+        write32(ANA_MST, SAR_ADC.0 | reg << 8);
+        i2c_wait();
+        (read32(ANA_MST) >> 16) & 0xFF
+    }
 }
 fn set_range(i: usize) {
     // SAFETY: the TSENS_DAC field [3:0] of the SAR ADC analog block, read-modify-write as REGI2C_WRITE_MASK does.
@@ -279,8 +285,10 @@ const TX_CONF0: usize = AXI_DMA + 0x148;
 /// # Safety
 /// The AXI-DMA block after `dma::init`, no transfer running.
 pub unsafe fn dma_set_burst(b: Burst) {
-    modify32(RX_CONF0, RX_MASK, b.rx());
-    modify32(TX_CONF0, TX_MASK, b.tx());
+    unsafe {
+        modify32(RX_CONF0, RX_MASK, b.rx());
+        modify32(TX_CONF0, TX_MASK, b.tx());
+    }
 }
 pub fn dma_burst_readback() -> u32 {
     // SAFETY: AXI-DMA channel configuration, a read.

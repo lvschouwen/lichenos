@@ -82,8 +82,15 @@ pub fn timers() {
         return;
     }
     let mtime_hz = dm * ST_HZ / ds;
-    check("B6.mtime", None, format_args!("over 2M spin loops: systimer +{ds}, mtime +{dm}: mtime = {} if systimer is 16 MHz (ratio mtime/systimer x1000 = {})",
-        Khz(mtime_hz), dm * 1000 / ds));
+    check(
+        "B6.mtime",
+        None,
+        format_args!(
+            "over 2M spin loops: systimer +{ds}, mtime +{dm}: mtime = {} if systimer is 16 MHz (ratio mtime/systimer x1000 = {})",
+            Khz(mtime_hz),
+            dm * 1000 / ds
+        ),
+    );
 
     // UART as the third clock: 12 lines of 96 bytes = 1152 bytes = 100.000 ms at 115200 8N1, from an empty FIFO to an
     // empty FIFO (the last byte's own 87 us in the shift register is not counted, so expect ~99.9 ms).

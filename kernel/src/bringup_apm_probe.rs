@@ -105,7 +105,7 @@ ba_hwlp:
 "#
 );
 
-extern "C" {
+unsafe extern "C" {
     static _utext: u8;
     static _udata: u8;
     static apm_mload_at: u8;

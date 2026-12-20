@@ -152,14 +152,15 @@ impl MockOs {
         let now = s.now_us;
         let mut fire = Vec::new();
         for o in s.objs.values_mut() {
-            if let Data::Timer { notify, bits, deadline, period, armed } = &mut o.data {
-                if *armed && *deadline <= now {
-                    fire.push((*notify, *bits));
-                    if *period > 0 {
-                        *deadline = now + *period as u64;
-                    } else {
-                        *armed = false;
-                    }
+            if let Data::Timer { notify, bits, deadline, period, armed } = &mut o.data
+                && *armed
+                && *deadline <= now
+            {
+                fire.push((*notify, *bits));
+                if *period > 0 {
+                    *deadline = now + *period as u64;
+                } else {
+                    *armed = false;
                 }
             }
         }
@@ -207,12 +208,11 @@ impl MockOs {
     pub fn inject(&self, ep: u32, msg: &[u8]) {
         let mut s = self.st.borrow_mut();
         s.queued.entry(ep).or_default().push_back(msg.to_vec());
-        if let Some(&(n, bit)) = s.ep_bound.get(&ep) {
-            if s.ep_sent.insert(ep) {
-                if let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&n) {
-                    bits.set(bits.get() | 1 << bit);
-                }
-            }
+        if let Some(&(n, bit)) = s.ep_bound.get(&ep)
+            && s.ep_sent.insert(ep)
+            && let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&n)
+        {
+            bits.set(bits.get() | 1 << bit);
         }
     }
     /// An endpoint to `service` without going through SVC_CONNECT, for handle-move tests.

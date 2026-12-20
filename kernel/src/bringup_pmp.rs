@@ -56,7 +56,7 @@ bp_write_counteren:
 "#
 );
 
-extern "C" {
+unsafe extern "C" {
     static _utext: u8;
     static _udata: u8;
     fn u_load();
@@ -287,13 +287,13 @@ fn now() -> u32 {
 /// the wrong rate).
 fn hz() -> u64 {
     let r =
-        lichen_kcore::timebase::Rate { hz: HZ.load(Ordering::Relaxed) as u64, gen: CAL_GEN.load(Ordering::Relaxed) };
-    r.at(crate::timebase::gen())
+        lichen_kcore::timebase::Rate { hz: HZ.load(Ordering::Relaxed) as u64, gen_no: CAL_GEN.load(Ordering::Relaxed) };
+    r.at(crate::timebase::gen_no())
 }
 
 fn set_hz(f: u64) {
     HZ.store(f as u32, Ordering::Relaxed);
-    CAL_GEN.store(crate::timebase::gen(), Ordering::Relaxed);
+    CAL_GEN.store(crate::timebase::gen_no(), Ordering::Relaxed);
 }
 
 /// mcycle against mtime over 100 us at the current mtime rate.

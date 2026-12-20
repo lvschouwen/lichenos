@@ -124,7 +124,7 @@ crate::kcold_fn!(7, __kcold_entry_7, command_cold(line: *const u8, n: usize) -> 
 
 /// One setting line, answered.
 #[inline(never)]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn command(line: &str) {
     if setcmd::is_power(line) {
         return power(line);
@@ -191,7 +191,7 @@ fn command(line: &str) {
 }
 
 /// One storage line (#836): `prod::jobcmd`, in an image that has the card.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn fs(line: &str) {
     #[cfg(feature = "blk")]
     crate::prod::jobcmd::command(line);
@@ -204,7 +204,7 @@ fn fs(line: &str) {
 
 /// One power line: a POWER request through the system service as the owner's console (caps POWER), so the capability
 /// gate and the wire are the app path's; the sequence itself runs from the serve pass once the reply is out.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn power(line: &str) {
     let Ok(op) = setcmd::parse_power(line) else {
         kreplyln!("power err reason=bad_power");
@@ -226,7 +226,7 @@ fn power(line: &str) {
 
 /// One wall clock line (#764): TIME_GET or TIME_SET through the system service from a connection holding `caps`, so
 /// the bench sees both a refused setter and a permitted one. The reply names the monotonic clock beside it.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn time(line: &str) {
     let (req, caps) = match setcmd::parse_time(line) {
         Ok(TimeCmd::Lp { arm }) => return time_lp(arm),
@@ -264,7 +264,7 @@ fn time(line: &str) {
 
 /// `time lp [arm]` (#764 spike): whether the LP SRAM words and the LP timer counter carried across the last reset. The bench
 /// arms, resets (`power reboot`, or a watchdog reset) and reads again: `kept=1` and `now_ticks` beyond `armed_ticks`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn time_lp(arm: bool) {
     let r = if arm { hw::lpret::arm() } else { hw::lpret::read() };
     kreplyln!(
@@ -278,7 +278,7 @@ fn time_lp(arm: bool) {
 }
 
 /// One key line (#844): its edges into the injected queue, in order, all or none; the reply says how many.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn key(line: &str) {
     let edges = match keycmd::parse(line) {
         Ok(e) => e,

@@ -35,15 +35,17 @@ const MAP_L1_ICACHE: u32 = 0b11;
 /// executing from.
 #[cfg(target_arch = "riscv32")]
 pub unsafe fn sync_icache(addr: usize, len: usize) -> i32 {
-    // The loader's stores (memory) must be ordered before the SYNC_CTRL store that starts the write-back (I/O):
-    // `rw, rw` would not order them against the device write.
-    core::arch::asm!("fence iorw, iorw", options(nostack));
-    let wb = crate::psram::map::cache_writeback(addr, len);
-    if wb != 0 {
-        return wb;
+    unsafe {
+        // The loader's stores (memory) must be ordered before the SYNC_CTRL store that starts the write-back (I/O):
+        // `rw, rw` would not order them against the device write.
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+        let wb = crate::psram::map::cache_writeback(addr, len);
+        if wb != 0 {
+            return wb;
+        }
+        let inv: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
+        let rc = inv(MAP_L1_ICACHE, addr as u32, len as u32);
+        core::arch::asm!("fence", "fence.i", options(nostack));
+        rc
     }
-    let inv: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
-    let rc = inv(MAP_L1_ICACHE, addr as u32, len as u32);
-    core::arch::asm!("fence", "fence.i", options(nostack));
-    rc
 }

@@ -84,9 +84,11 @@ pub fn run(t: &mut Tally, l: &mut Link) {
             c.wakes.masked,
             w.masked,
             c.idle_kcycles.wrapping_sub(i1.idle_kcycles),
-            c.wakes.tick.wrapping_add(c.wakes.bell).wrapping_add(c.wakes.other).wrapping_sub(
-                i1.wakes.tick.wrapping_add(i1.wakes.bell).wrapping_add(i1.wakes.other)
-            ),
+            c.wakes
+                .tick
+                .wrapping_add(c.wakes.bell)
+                .wrapping_add(c.wakes.other)
+                .wrapping_sub(i1.wakes.tick.wrapping_add(i1.wakes.bell).wrapping_add(i1.wakes.other)),
             c.wakes.tick.wrapping_sub(i1.wakes.tick),
             c.wakes.other.wrapping_sub(i1.wakes.other),
             c0.cycles >> 10,

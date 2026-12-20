@@ -224,10 +224,10 @@ impl<P: Platform> Home<P> {
     /// back (the child ended, or hold-Esc) is FOCUS_GAINED. A `focus` that fails is tried again on the next call.
     pub fn sync_focus(&mut self, f: &mut impl Focus) {
         // a failed raise is tried again on the next call: the child's keys depend on it
-        if let Some(pid) = self.raise {
-            if f.raise(pid).is_ok() {
-                self.raise = None;
-            }
+        if let Some(pid) = self.raise
+            && f.raise(pid).is_ok()
+        {
+            self.raise = None;
         }
         if self.regain {
             // Ok(false) is "not granted yet": FocusGained follows

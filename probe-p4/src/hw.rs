@@ -99,7 +99,7 @@ macro_rules! csr_read {
     }};
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn trap_rust(frame: *mut [usize; 32]) -> usize {
     // SAFETY: frame points at the 128-byte register save area trap_entry just filled.
     let regs = unsafe { &*frame };
@@ -258,7 +258,7 @@ pub fn pmp_off(i: usize) {
     pmp_cfg_set(i, 0);
 }
 
-extern "C" {
+unsafe extern "C" {
     fn run_user(entry: usize, usp: usize, a0: usize, a1: usize, mpie: usize);
     static _ustack_top: u8;
 }

@@ -443,8 +443,8 @@ impl Edges for Sim {
             self.stage = Cell::Torn;
             return Err("write");
         }
-        let gen = u32::from_le_bytes([p.md5[0], p.md5[1], p.md5[2], p.md5[3]]);
-        self.stage = Cell::Whole(if rescue { u32::from(STAGE_REC) } else { gen });
+        let gen_no = u32::from_le_bytes([p.md5[0], p.md5[1], p.md5[2], p.md5[3]]);
+        self.stage = Cell::Whole(if rescue { u32::from(STAGE_REC) } else { gen_no });
         self.verified[0] = true;
         Ok(())
     }

@@ -202,13 +202,15 @@ pub mod u1 {
     /// # Safety
     /// UART1's clocks must be on (`init` does that first), or the strobe never clears and this returns false.
     unsafe fn update() -> bool {
-        write32(REG_UPDATE, 1);
-        for _ in 0..UPDATE_POLLS {
-            if read32(REG_UPDATE) & 1 == 0 {
-                return true;
+        unsafe {
+            write32(REG_UPDATE, 1);
+            for _ in 0..UPDATE_POLLS {
+                if read32(REG_UPDATE) & 1 == 0 {
+                    return true;
+                }
             }
+            false
         }
-        false
     }
     /// Clock gates, reset, core clock, baud rate, 8N1, empty FIFOs and the two pins routed through the matrix. Safe to
     /// call again to change the baud rate; the FIFOs are emptied each time.

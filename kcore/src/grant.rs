@@ -81,7 +81,7 @@ impl Grant {
 #[derive(Clone, Copy, Debug)]
 pub struct Pids<const N: usize> {
     base: u8,
-    gen: [u32; N],
+    gen_no: [u32; N],
 }
 
 impl<const N: usize> Pids<N> {
@@ -90,7 +90,7 @@ impl<const N: usize> Pids<N> {
         if base + N > 256 {
             return None;
         }
-        Some(Self { base: base as u8, gen: [0; N] })
+        Some(Self { base: base as u8, gen_no: [0; N] })
     }
     /// Hart `hart`'s table: places hart * N onwards.
     pub const fn of_hart(hart: usize) -> Option<Self> {
@@ -98,13 +98,13 @@ impl<const N: usize> Pids<N> {
     }
     /// A process starts at `place`: its pid (PID_NONE for a place past the table).
     pub fn start(&mut self, place: usize) -> u32 {
-        let Some(g) = self.gen.get_mut(place) else { return PID_NONE };
+        let Some(g) = self.gen_no.get_mut(place) else { return PID_NONE };
         *g = kobj::next_generation(*g);
         self.pid(place)
     }
     /// The pid of the process that started last at `place`; PID_NONE before the first.
     pub fn pid(&self, place: usize) -> u32 {
-        match self.gen.get(place) {
+        match self.gen_no.get(place) {
             // base + place < 256 (`at`)
             Some(&g) => kobj::pid(g, self.base + place as u8).unwrap_or(PID_NONE),
             None => PID_NONE,

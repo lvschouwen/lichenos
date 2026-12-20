@@ -74,7 +74,7 @@ const SYSTIMER: usize = 0x500E_2000;
 /// Into the victim's canary block (apps/worker: round counter at 0, then the canary).
 const VICTIM_OFF: usize = 64;
 
-extern "C" {
+unsafe extern "C" {
     static _stack1_top: u8;
     static _trap_stack1_top: u8;
 }

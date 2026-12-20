@@ -22,7 +22,7 @@ use abi::rogue::{
 
 /// WRITEs that came back complete, the first word of the data region (`.data.first`, apps/app.ld.in): core 0 reads it
 /// after the stage.
-#[link_section = ".data.first"]
+#[unsafe(link_section = ".data.first")]
 static mut WRITES: u32 = 0;
 
 fn count() {
@@ -144,7 +144,7 @@ fn heap(grant: usize, then: usize) -> isize {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(mode: usize, other: usize, a2: usize, _a3: usize) -> isize {
     if abi::is_err(abi::handle_open(1)) {
         return 4;

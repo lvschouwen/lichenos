@@ -375,7 +375,11 @@ mod cold {
                 l.before.1,
                 l.after.1
             ),
-            Event::Spll => kcheck!("disp.spll", Info, "imm_hp_ck_power <- 0x11000000, 0x00040000 (write-trigger; lock is the proof)"),
+            Event::Spll => kcheck!(
+                "disp.spll",
+                Info,
+                "imm_hp_ck_power <- 0x11000000, 0x00040000 (write-trigger; lock is the proof)"
+            ),
             Event::Clk(c) => kcheck!(
                 "disp.clk",
                 Pass,
@@ -405,7 +409,13 @@ mod cold {
             ),
             Event::Reset { released, took_us } => {
                 let v = if released { Pass } else { Fail };
-                kcheck!("disp.rst", v, "gpio17 pulse 5/10/120 ms, reads {} after, {} us", if released { 0 } else { 1 }, took_us)
+                kcheck!(
+                    "disp.rst",
+                    v,
+                    "gpio17 pulse 5/10/120 ms, reads {} after, {} us",
+                    if released { 0 } else { 1 },
+                    took_us
+                )
             }
             Event::Host(w) => kcheck!(
                 "disp.host",
@@ -425,7 +435,16 @@ mod cold {
             Event::Read(cmd, ref r) => read_row(cmd, r),
             Event::Write(cmd, n, s) => {
                 let v = if s.errs.st0 == 0 && s.errs.st1 == 0 { Pass } else { Info };
-                kcheck!(cmd_id(cmd, true), v, "{:#04x} {} params in {} us st0={:#x} st1={:#x}", cmd, n, s.us, s.errs.st0, s.errs.st1)
+                kcheck!(
+                    cmd_id(cmd, true),
+                    v,
+                    "{:#04x} {} params in {} us st0={:#x} st1={:#x}",
+                    cmd,
+                    n,
+                    s.us,
+                    s.errs.st0,
+                    s.errs.st1
+                )
             }
             Event::Init(r) => {
                 let v = if r.errs.st0 == 0 && r.errs.st1 == 0 { Pass } else { Info };
@@ -444,9 +463,18 @@ mod cold {
                 Ok(r) => {
                     let pm = r.bytes[..r.n].first().copied();
                     let v = if pm == Some(hw::dsi::panel::PM_AFTER_INIT) { Pass } else { Info };
-                    kcheck!("disp.pm.init", v, "rddpm {:02x?} (want 98) in {} us stale={}", &r.bytes[..r.n], r.us, r.stale)
+                    kcheck!(
+                        "disp.pm.init",
+                        v,
+                        "rddpm {:02x?} (want 98) in {} us stale={}",
+                        &r.bytes[..r.n],
+                        r.us,
+                        r.stale
+                    )
                 }
-                Err(f) => kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout),
+                Err(f) => {
+                    kcheck!("disp.pm.init", Info, "rddpm no answer in {} us lp_rx_timeout={}", f.us, f.lp_rx_timeout)
+                }
             },
             Event::Video(v) => kcheck!(
                 "disp.dma",
@@ -495,7 +523,9 @@ mod cold {
             }
             Event::Unwound(s, stop) => match stop {
                 Some(st) if !st.stopped() => kcheck!("disp.unwind", Fail, "{}: {}", s.name(), StopText(&st)),
-                Some(st) => kcheck!("disp.unwind", Info, "{} and everything before it undone, {}", s.name(), StopText(&st)),
+                Some(st) => {
+                    kcheck!("disp.unwind", Info, "{} and everything before it undone, {}", s.name(), StopText(&st))
+                }
                 None => kcheck!("disp.unwind", Info, "{} and everything before it undone", s.name()),
             },
         }

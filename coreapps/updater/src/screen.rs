@@ -138,11 +138,11 @@ impl<P: Platform> Updater<P> {
 
     pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
         // a refusal and a pending cancel end with the next key that is not the one that made them (R5, R3)
-        if let Some(k) = key {
-            if k != Key::Enter {
-                self.refusal = None;
-                self.confirming = false;
-            }
+        if let Some(k) = key
+            && k != Key::Enter
+        {
+            self.refusal = None;
+            self.confirming = false;
         }
         let b = s.bounds();
         let rows = Self::rows(self.status.as_ref());

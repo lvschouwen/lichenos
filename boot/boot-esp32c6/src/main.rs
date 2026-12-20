@@ -36,7 +36,7 @@ const STAGE_BUILD: u32 = c6::parse_build_id(match option_env!("LICHEN_STAGE_BUIL
 /// The BootInfo bytes the kernel reads (a1): in the stage's RAM, which the kernel window never covers.
 static mut BOOTINFO: [u8; c6::BOOTINFO_LEN] = [0; c6::BOOTINFO_LEN];
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn stage_main() -> ! {
     if VERBOSE {
         hw::stack_paint(); // first, so the high water covers everything the stage runs
@@ -324,10 +324,10 @@ fn boot(con: &mut Uart, info: &mut BootInfo) -> &'static str {
             return "kernel not loadable";
         }
     };
-    if pages > 0 {
-        if let Err(why) = xip_on(con, &v, slot, &table, pages, &crcs, info) {
-            return why;
-        }
+    if pages > 0
+        && let Err(why) = xip_on(con, &v, slot, &table, pages, &crcs, info)
+    {
+        return why;
     }
     info.kernel_len = v.image_len;
     info.load_us = load_us;
@@ -520,7 +520,7 @@ fn park() -> ! {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn stage_trap(mcause: u32, mepc: u32, mtval: u32) -> ! {
     let mut con = Uart;
     con.puts("\nLC6 TRAP mcause ");

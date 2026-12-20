@@ -100,11 +100,11 @@ impl Session {
 
     /// The heard frame is taken: the slot and the channel's credit are free again.
     pub fn lora_release(&mut self) {
-        if let Some(l) = self.lora.as_deref_mut() {
-            if l.rx_len != 0 {
-                l.rx_len = 0;
-                let _ = self.link.grant(Channel::Lora, 1);
-            }
+        if let Some(l) = self.lora.as_deref_mut()
+            && l.rx_len != 0
+        {
+            l.rx_len = 0;
+            let _ = self.link.grant(Channel::Lora, 1);
         }
     }
 
@@ -126,10 +126,10 @@ impl Session {
 
     /// A request kept for a device that did not agree to the channel goes, so nothing waits on a bus no one polls for.
     pub(super) fn lora_drop_unoffered(&mut self) {
-        if !self.lora_on() {
-            if let Some(l) = self.lora.as_deref_mut() {
-                l.tx_len = 0;
-            }
+        if !self.lora_on()
+            && let Some(l) = self.lora.as_deref_mut()
+        {
+            l.tx_len = 0;
         }
     }
 

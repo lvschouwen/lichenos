@@ -68,17 +68,17 @@ pub trait Inbox {
 pub fn recv<I: Inbox>(i: &mut I) -> (Option<I::Msg>, bool) {
     let mut exited = i.exited();
     let mut m = i.pop();
-    if m.is_none() {
-        if let Some(mut d) = i.door() {
-            let t = take(&mut d);
-            if t.bell {
-                m = i.pop();
-                i.rung(t, m.is_none());
-            }
-            if m.is_none() && !exited && i.exited() {
-                exited = true;
-                m = i.pop();
-            }
+    if m.is_none()
+        && let Some(mut d) = i.door()
+    {
+        let t = take(&mut d);
+        if t.bell {
+            m = i.pop();
+            i.rung(t, m.is_none());
+        }
+        if m.is_none() && !exited && i.exited() {
+            exited = true;
+            m = i.pop();
         }
     }
     let ended = m.is_none() && exited;
@@ -520,12 +520,11 @@ mod tests {
         fn recv_pre_l6(i: &mut Core0) -> (Option<()>, bool) {
             let exited = i.exited();
             let mut m = i.pop();
-            if m.is_none() {
-                if let Some(mut d) = i.door() {
-                    if take(&mut d).bell {
-                        m = i.pop();
-                    }
-                }
+            if m.is_none()
+                && let Some(mut d) = i.door()
+                && take(&mut d).bell
+            {
+                m = i.pop();
             }
             (m, m.is_none() && exited)
         }

@@ -155,7 +155,7 @@ pub enum Control {
     Time {
         t1: u64,
         t2: u64,
-        gen: u32,
+        r#gen: u32,
     },
 }
 
@@ -283,11 +283,11 @@ impl Control {
                 w.put(&[T_TIME_REQ])?;
                 w.put(&t1.to_le_bytes())?;
             }
-            Control::Time { t1, t2, gen } => {
+            Control::Time { t1, t2, r#gen: gen_no } => {
                 w.put(&[T_TIME])?;
                 w.put(&t1.to_le_bytes())?;
                 w.put(&t2.to_le_bytes())?;
-                w.put(&gen.to_le_bytes())?;
+                w.put(&gen_no.to_le_bytes())?;
             }
         }
         Some(w.n)
@@ -325,11 +325,11 @@ impl Control {
             }
             T_TIME_REQ => Control::TimeReq { t1: r.u64()? },
             T_TIME => {
-                let (t1, t2, gen) = (r.u64()?, r.u64()?, r.u32()?);
-                if gen == 0 {
+                let (t1, t2, gen_no) = (r.u64()?, r.u64()?, r.u32()?);
+                if gen_no == 0 {
                     return None;
                 }
-                Control::Time { t1, t2, gen }
+                Control::Time { t1, t2, r#gen: gen_no }
             }
             _ => return None,
         };
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(Control::QuiesceAck { token: 1 }.encode(&mut b), Some(5));
         assert_eq!(Control::Error { code: 1, channel: NO_CHANNEL, detail: 2 }.encode(&mut b), Some(8));
         assert_eq!(Control::TimeReq { t1: 1 }.encode(&mut b), Some(9));
-        assert_eq!(Control::Time { t1: 1, t2: 2, gen: 3 }.encode(&mut b), Some(21));
+        assert_eq!(Control::Time { t1: 1, t2: 2, r#gen: 3 }.encode(&mut b), Some(21));
         assert_eq!(Control::Hello(hello()).encode(&mut b[..10]), None);
     }
 
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn time_messages_refuse_bad_fields() {
         let mut b = [0u8; MAX_CONTROL];
-        let n = Control::Time { t1: 1, t2: 2, gen: 3 }.encode(&mut b).unwrap();
+        let n = Control::Time { t1: 1, t2: 2, r#gen: 3 }.encode(&mut b).unwrap();
         assert!(Control::decode(&b[..n]).is_some());
         assert!(Control::decode(&b[..n - 1]).is_none(), "truncated");
         assert!(Control::decode(&[&b[..n], &[0]].concat()).is_none(), "trailing");
@@ -427,8 +427,8 @@ mod tests {
 
     proptest! {
         #[test]
-        fn time_messages_round_trip(t1 in any::<u64>(), t2 in any::<u64>(), gen in 1u32..) {
-            for m in [Control::TimeReq { t1 }, Control::Time { t1, t2, gen }] {
+        fn time_messages_round_trip(t1 in any::<u64>(), t2 in any::<u64>(), gen_no in 1u32..) {
+            for m in [Control::TimeReq { t1 }, Control::Time { t1, t2, r#gen: gen_no }] {
                 let mut b = [0u8; MAX_CONTROL];
                 let n = m.encode(&mut b).unwrap();
                 prop_assert_eq!(Control::decode(&b[..n]), Some(m));

@@ -20,7 +20,7 @@ use hw::{L, NAPOT, R, TOR, W, X};
 
 global_asm!(include_str!("asm.S"));
 
-extern "C" {
+unsafe extern "C" {
     fn u_ecall();
     fn u_csr810();
     fn u_csr803();
@@ -144,7 +144,7 @@ fn unlocked(i: usize) -> bool {
     pmp_cfg_byte(i) & L == 0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn pmain() -> ! {
     hw::spin(2_000_000); // let esptool finish reading the MEM_END reply
     pl!("");
@@ -172,7 +172,9 @@ extern "C" fn pmain() -> ! {
         app_desc::reset(); // the bootloader then finds ota_1 still pending-verify, marks it aborted, boots ota_0
     }
     if const { run_is("b6") } {
-        pl!("lichen-probe-p4 {PROBE_ID} (#608 run 9), core 0, ROM download-mode state: B6 mtime clock and violation record");
+        pl!(
+            "lichen-probe-p4 {PROBE_ID} (#608 run 9), core 0, ROM download-mode state: B6 mtime clock and violation record"
+        );
         setup_pmp();
         b6x::timers();
         b6x::violation_record();
@@ -264,7 +266,7 @@ pub(crate) fn b5_dump() {
 /// PMP entries 16-63 (pmpcfg4-15, pmpaddr16-63), guarded: which exist, and what the ROM left in them.
 fn b5_upper() {
     begin("B5.upper");
-    extern "C" {
+    unsafe extern "C" {
         fn csr_upper_tab();
     }
     let read = |k: usize| {
@@ -294,7 +296,14 @@ fn b5_upper() {
             }
         }
     }
-    check("B5.pmp-count", None, format_args!("pmpcfg4-15: {cfgs} of 12 readable; pmpaddr16-63: {addrs} of 48 readable, so {} PMP entries (nonzero ones printed above)", 16 + addrs));
+    check(
+        "B5.pmp-count",
+        None,
+        format_args!(
+            "pmpcfg4-15: {cfgs} of 12 readable; pmpaddr16-63: {addrs} of 48 readable, so {} PMP entries (nonzero ones printed above)",
+            16 + addrs
+        ),
+    );
 }
 struct ShowU(Result<usize, Trap>);
 impl core::fmt::Display for ShowU {
@@ -780,7 +789,9 @@ fn b2_locks() {
     );
     // e) last: an M write the locked R entry forbids. Runs 4 and 5 stopped here with no trap delivered.
     begin("B2.m-write");
-    pl!("CHECK B2.m-write INFO an M store to the locked R entry follows; no CHECK line after this means the core hung (no trap)");
+    pl!(
+        "CHECK B2.m-write INFO an M store to the locked R entry follows; no CHECK line after this means the core hung (no trap)"
+    );
     hw::drain();
     let m_w = m_sw(LOCK_A, 0xdead_beef);
     check(

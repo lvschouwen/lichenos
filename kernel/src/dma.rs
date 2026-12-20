@@ -15,7 +15,7 @@ use lichen_kcore::palloc;
 #[cfg(feature = "check")]
 use lichen_kcore::slots;
 
-extern "C" {
+unsafe extern "C" {
     static _load_start: u8;
     static _noload_end: u8;
     static _utext: u8;

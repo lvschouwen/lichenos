@@ -88,7 +88,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         (scratch.len() >= SLOT).then_some(SecretStore { flash, buf: scratch, domain })
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn header(&mut self, sector: u32) -> Result<Option<Active>, Error> {
         let mut h = [0u8; HEADER];
         self.flash.read(sector * SECTOR, &mut h)?;
@@ -97,7 +97,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// The sector in force: the valid header with the higher seq, none for an empty store.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn active(&mut self) -> Result<Option<Active>, Error> {
         let (a, b) = (self.header(0)?, self.header(1)?);
         Ok(match (a, b) {
@@ -107,7 +107,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Reads slot `i` of `sector` into the scratch; true when it holds an entry whose CRC is right.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn read_slot(&mut self, sector: u32, i: usize) -> Result<bool, Error> {
         self.flash.read(slot_at(sector, i), &mut self.buf[..SLOT])?;
         let s = &self.buf[..SLOT];
@@ -115,7 +115,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Opens the slot in the scratch in place (plaintext at `AAD..AAD + PLAIN`). False: the tag does not check.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn open(&mut self, key: &DeviceKey) -> Result<bool, Error> {
         let cipher = key.cipher()?;
         let mut aad = [0u8; AAD];
@@ -151,7 +151,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// The slot holding `owner`'s `k` (left opened in the scratch), and how many `owner` holds.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn find(&mut self, key: &DeviceKey, a: Active, owner: &AppId, k: &[u8]) -> Result<(Option<usize>, usize), Error> {
         let (mut at, mut held) = (None, 0);
         for i in 0..SLOTS {
@@ -162,16 +162,16 @@ impl<'a, F: Flash> SecretStore<'a, F> {
                 }
             }
         }
-        if let Some(i) = at {
-            if !(self.read_slot(a.sector, i)? && self.open(key)?) {
-                return Err(Error::Corrupt);
-            }
+        if let Some(i) = at
+            && !(self.read_slot(a.sector, i)? && self.open(key)?)
+        {
+            return Err(Error::Corrupt);
         }
         Ok((at, held))
     }
 
     /// The value of `owner`'s `k` into `out`; its length, `None` when there is none (or `out` is too small: `Full`).
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn get(&mut self, key: &DeviceKey, owner: &AppId, k: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
         key.cipher()?;
         let Some(a) = self.active()? else { return Ok(None) };
@@ -189,7 +189,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// How many secrets `owner` holds.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn count_of(&mut self, key: &DeviceKey, owner: &AppId) -> Result<usize, Error> {
         key.cipher()?;
         let Some(a) = self.active()? else { return Ok(0) };
@@ -199,7 +199,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Keeps `value` under `k` for `owner`, replacing an older one.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn put(&mut self, key: &DeviceKey, owner: &AppId, k: &[u8], value: &[u8]) -> Result<(), Error> {
         if k.is_empty() || k.len() > KEY_MAX || value.len() > VALUE_MAX {
             return Err(Error::BadCreds);
@@ -225,7 +225,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Forgets `owner`'s `k`; false when there was none.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn delete(&mut self, key: &DeviceKey, owner: &AppId, k: &[u8]) -> Result<bool, Error> {
         key.cipher()?;
         let Some(a) = self.active()? else { return Ok(false) };
@@ -235,7 +235,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Everything whose owner `gone` names goes (an app is removed or cleared); how many.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn purge_where(&mut self, key: &DeviceKey, gone: impl Fn(&AppId) -> bool) -> Result<usize, Error> {
         key.cipher()?;
         let Some(a) = self.active()? else { return Ok(0) };
@@ -254,7 +254,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
 
     /// One past every counter the flash still shows, so a nonce is never used twice: the header's, and those of the slots of
     /// both sectors (a write that was cut before its header left slots sealed with a counter no header records).
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn next_counter(&mut self, a: Option<Active>) -> Result<u32, Error> {
         let mut max = a.map_or(0, |a| a.counter);
         for sector in 0..2 {
@@ -277,7 +277,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
     }
 
     /// Writes `counter` into the first free mark of `sector`. No room (dozens of cut writes) stops the store.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn mark(&mut self, sector: u32, counter: u32) -> Result<(), Error> {
         for at in (MARKS..=SECTOR - MARK).step_by(MARK as usize) {
             let mut m = [0u8; MARK as usize];
@@ -291,7 +291,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         Err(Error::Full)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn free_slot(&mut self, a: Option<Active>) -> Result<Option<usize>, Error> {
         let Some(a) = a else { return Ok(Some(0)) };
         for i in 0..SLOTS {
@@ -305,7 +305,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
 
     /// Writes the other sector: every whole slot of the old one except those `skip` names, the new entry, the header last;
     /// then the old sector goes.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn rewrite(
         &mut self,
         a: Option<Active>,
@@ -350,7 +350,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         Ok(())
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn seal(&mut self, key: &DeviceKey, counter: u32, owner: &AppId, k: &[u8], v: &[u8]) -> Result<(), Error> {
         let cipher = key.cipher()?;
         self.buf[..SLOT].fill(0);
@@ -379,7 +379,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         Ok(())
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn verify(&mut self, at: u32) -> Result<(), Error> {
         let mut back = [0u8; 32];
         for (i, want) in self.buf[..SLOT].chunks(32).enumerate() {

@@ -93,7 +93,7 @@ fn wish() -> &'static mut Wish {
 static SCAN: AtomicU8 = AtomicU8::new(ScanState::Idle as u8);
 static CHANNEL: AtomicU8 = AtomicU8::new(0);
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn wanted() -> Request {
     if let Some(c) = wish().creds() {
         return Request::Join(c);
@@ -115,7 +115,7 @@ fn policy() -> &'static mut Policy {
 }
 
 /// What the policy decided, sent to the C6.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn apply(s: &mut Session, act: Act) {
     if !s.wifi_on() {
         return;
@@ -132,7 +132,7 @@ fn apply(s: &mut Session, act: Act) {
 }
 
 /// The link came up: tell the C6 what is wanted (it may have rebooted, or still hold an earlier image's network).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn link_up(s: &mut Session) {
     if !s.wifi_on() {
         kprintln!("c6 wifi: no channel (older c6 image)");
@@ -148,14 +148,14 @@ pub fn link_up(s: &mut Session) {
 }
 
 /// Every serve pass: a radio that could not start is asked again when its backoff is over.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn tick(s: &mut Session, now_ms: u32) {
     let act = policy().tick(now_ms);
     apply(s, act);
 }
 
 /// The link went down: the station's state is unknown until the next report.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn link_down() {
     policy().link_down();
     STATE.store(StaState::Off as u8, Relaxed);
@@ -166,7 +166,7 @@ pub fn link_down() {
 }
 
 /// A STATUS from the C6.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn status(s: &mut Session, st: Status, now_ms: u32) {
     STATE.store(st.state as u8, Relaxed);
     #[cfg(feature = "c6-mgr")]
@@ -213,7 +213,7 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
 
 /// NET_STATUS's answer: the radio's state. `has_ip` is reserved and always false: the IP stack is the net service's (a U-mode
 /// process), the kernel never sees an address, and its consumers ask the net service (`svc::net` INFO).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn net() -> Net {
     let wifi = match StaState::from_u8(STATE.load(Relaxed)) {
         Some(StaState::Up) => WifiState::Connected,
@@ -226,14 +226,14 @@ pub fn net() -> Net {
 
 /// Whether the station is associated (the Ethernet channel carries frames only then).
 #[cfg(feature = "c6-mgr")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn station_up() -> bool {
     STATE.load(Relaxed) == StaState::Up as u8
 }
 
 /// The station's MAC as last reported (zero before any report).
 #[cfg(feature = "c6-mgr")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn station_mac() -> [u8; 6] {
     let mut m = [0u8; 6];
     for (d, a) in m.iter_mut().zip(MAC.iter()) {
@@ -245,7 +245,7 @@ pub fn station_mac() -> [u8; 6] {
 /// The Wi-Fi bench words (#871): `wifi scan|list|status|join|leave`. Never takes or prints a secret; the lists carry the
 /// neighbours' SSIDs and BSSIDs on purpose, for the person at the bench.
 #[cfg(feature = "dev-wifi")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn word(line: &str) {
     use crate::kreplyln;
     use lichen_kcore::wificmd::{self, Wifi};
@@ -323,7 +323,7 @@ pub fn word(line: &str) {
 }
 
 /// A scan finished or was refused (`HostEvent::WifiScan`).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn scan_done(st: ScanStatus) {
     let s = match st {
         ScanStatus::Done => ScanState::Done,
@@ -335,7 +335,7 @@ pub fn scan_done(st: ScanStatus) {
 
 /// The system service's WIFI_SCAN: ask the C6 for a scan. ENODEV without a link to a C6 that speaks Wi-Fi, EBUSY while the
 /// previous ask has not left.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn scan() -> Result<(), Errno> {
     super::super::prodlink::with_session(|s| {
         if !s.is_up() || !s.wifi_on() {
@@ -350,7 +350,7 @@ pub fn scan() -> Result<(), Errno> {
 
 /// WIFI_AP: network `index` of the last scan, its SSID into `ssid`. `None` past the end, and while a scan runs (its list
 /// is being replaced).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn ap(index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<ApRow>, Errno> {
     if SCAN.load(Relaxed) != ScanState::Done as u8 {
         return Ok(None);
@@ -380,7 +380,7 @@ fn wire_auth(a: Auth) -> WifiAuth {
 
 /// WIFI_JOIN: want this network from now on. The credentials stay in `WISH` until `leave`; the JOIN goes out now when the
 /// link is up, and at every later link-up.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
     let c = Creds::new(ssid, psk).ok_or(err::EINVAL)?;
     wish().set(&c);
@@ -391,7 +391,7 @@ pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
 }
 
 /// WIFI_LEAVE: drop the wish, wipe the credentials and tell the C6.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn leave() -> Result<(), Errno> {
     wish().wipe();
     // Disconnect: the network stays saved but is no longer joined by itself at the next boot
@@ -403,7 +403,7 @@ pub fn leave() -> Result<(), Errno> {
 }
 
 /// WIFI_STATUS: state and numbers only.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn report() -> WifiStatus {
     let up = STATE.load(Relaxed) == StaState::Up as u8;
     let sta = match StaState::from_u8(STATE.load(Relaxed)) {
@@ -522,24 +522,24 @@ mod saved {
 }
 
 /// A reboot: join the network that was active when the badge went down, from the sealed list.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn restore() {
     if wish().set {
         return;
     }
     let (mut ssid, mut psk) = ([0u8; WIFI_SSID_MAX], [0u8; WIFI_PSK_MAX]);
-    if let Some((sl, pl)) = saved::active(&mut ssid, &mut psk) {
-        if let Some(c) = Creds::new(&ssid[..sl], &psk[..pl]) {
-            wish().set(&c);
-            wish().persisted = true;
-        }
+    if let Some((sl, pl)) = saved::active(&mut ssid, &mut psk)
+        && let Some(c) = Creds::new(&ssid[..sl], &psk[..pl])
+    {
+        wish().set(&c);
+        wish().persisted = true;
     }
     wipe(&mut ssid);
     wipe(&mut psk);
 }
 
 /// The first time a typed network is up, it is saved: a join that never worked is not remembered.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn persist_first_join() {
     let w = wish();
     if !w.set || w.persisted {
@@ -554,13 +554,13 @@ fn persist_first_join() {
 }
 
 /// WIFI_SAVED: network `index` of the saved list.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn saved_name(index: u8, ssid: &mut [u8; WIFI_SSID_MAX]) -> Result<Option<(u8, bool)>, Errno> {
     saved::name(index, ssid)
 }
 
 /// WIFI_FORGET: delete the saved network; leave it too when it is the one wanted.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn forget(ssid: &[u8]) -> Result<(), Errno> {
     if !saved::forget(ssid)? {
         return Err(err::ENOENT);
@@ -573,7 +573,7 @@ pub fn forget(ssid: &[u8]) -> Result<(), Errno> {
 }
 
 /// WIFI_JOIN_SAVED: join the saved network with the passphrase kept in the sealed list.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn join_saved(ssid: &[u8]) -> Result<(), Errno> {
     let mut psk = [0u8; WIFI_PSK_MAX];
     let r = match saved::select(ssid, &mut psk)? {

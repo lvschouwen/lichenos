@@ -195,13 +195,13 @@ core::arch::global_asm!(include_str!("boot_check_esp32p4.S"));
 
 /// A kernel word that app tests try to read and overwrite; the harness checks it afterwards.
 #[cfg(feature = "check")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static mut KCANARY: u32 = 0x5AFE_C0DE;
 #[cfg(feature = "check")]
 pub const KCANARY_VALUE: u32 = 0x5AFE_C0DE;
 
 #[cfg(feature = "qemu-virt")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     platform::init();
     sched::init();
@@ -217,7 +217,7 @@ extern "C" fn kmain() -> ! {
 /// is the load-ram dev path (the ROM leaves junk in a1, 0x14 was seen): no trial, no watchdog handover. bringup checks
 /// it.
 #[cfg(feature = "esp32p4")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn kmain(hart: usize, boot_info: *const u8) -> ! {
     // The console divider first (#823): a reset keeps what a load-ram session left in UART0, so a stage boot sets it
     // back; a load-ram boot keeps the rate the download path gave it, which the bench reads.

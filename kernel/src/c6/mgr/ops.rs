@@ -79,7 +79,7 @@ pub(super) enum Src {
 }
 
 /// Start `a`; Some(event) when it is answered at once.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
     w.s.op = Op::Idle;
     match a {
@@ -139,7 +139,7 @@ pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
 }
 
 /// One pass of the action in progress; Some(event) when it is done.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn poll(w: &mut Work, now: u64) -> Option<Event> {
     let ev = match w.s.op {
         Op::Idle => return None,
@@ -207,7 +207,7 @@ fn failed_event(op: &Op, why: &'static str) -> Event {
 
 /// Let the C6 run its own flash. A C6 this manager reset or put in its ROM loader gets the EN pulse (strap high);
 /// one that runs from the boot's own release is left alone. Its boot log is read from here on.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn release(w: &mut Work) {
     if w.s.in_rom {
         hw::c6::reset_pulse();
@@ -234,7 +234,7 @@ fn uart_id(w: &mut Work, now: u64) -> Option<Event> {
     None
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn uart_poll(w: &mut Work, now: u64, until: u64, pulsed: bool) -> Option<Event> {
     if let Some(i) = w.s.id {
         return Some(Event::UartId(Some(i)));
@@ -264,7 +264,7 @@ fn hold(w: &mut Work) {
 /// The C6's UART from its last reset on, into the ID line scan and onto the console as `c6log` lines (#770), at most
 /// `CAPTURE_MAX` bytes a pass; never while the ROM loader owns the UART (the caller checks `in_rom`). It runs every pass
 /// of the manager, the boot check's and the runtime's alike.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn capture(w: &mut Work) {
     for _ in 0..CAPTURE_MAX {
         let Some(b) = u1::get_byte() else { return };
@@ -278,7 +278,7 @@ pub(super) fn capture(w: &mut Work) {
 }
 
 /// One `c6log` line, or a drop when the console ring has no room for it (the count goes out with the next that fits).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn show_log(l: &mut lichen_kcore::c6log::LogLines) {
     // the line, its prefix and a drop note
     if crate::platform::console_free() < l.line().len() + 48 {
@@ -293,7 +293,7 @@ fn show_log(l: &mut lichen_kcore::c6log::LogLines) {
 }
 
 /// Into the ROM loader with `Info` passed, at `baud`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn rom(w: &mut Work, reset: bool, baud: u32) -> Option<Event> {
     if reset || !w.s.rom_ok {
         // the reset takes the link down: a HELLO from before no longer counts, and the drop is no runtime reset
@@ -316,7 +316,7 @@ fn change_baud(w: &mut Work, baud: u32) -> Option<Event> {
     start_job(w, Job::ChangeBaud(baud), Op::Rom { step: RomStep::Baud, baud })
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn rom_poll(w: &mut Work, step: RomStep, baud: u32, now: u64) -> Option<Event> {
     if let RomStep::Settle(until) = step {
         return (now >= until).then_some(Event::Rom(Ok(())));
@@ -340,7 +340,7 @@ fn rom_poll(w: &mut Work, step: RomStep, baud: u32, now: u64) -> Option<Event> {
 }
 
 /// Both selector sectors, one 64-byte read each; the reads stay for this session's `WriteSelector`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn sel_poll(w: &mut Work, i: usize) -> Option<Event> {
     let at = c6sel::RECORD_AT[i];
     match w.link.pump(&mut RomIo::Read { buf: &mut w.s.sel[i], at }, BUDGET_US) {
@@ -366,7 +366,7 @@ pub(super) fn stage(w: &mut Work) -> &'static mut [u8] {
 
 /// A stage rewrite (#734): the stage in the buffer (copied from c6rec for `rescue`; the install put its image's there)
 /// checked against `part`'s CRC before anything is erased, then the header-last writes.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn stage_begin(w: &mut Work, part: Part, rescue: bool) -> Option<Event> {
     let len = part.len as usize;
     let buf = stage(w);
@@ -389,7 +389,7 @@ fn stage_begin(w: &mut Work, part: Part, rescue: bool) -> Option<Event> {
 }
 
 /// Start write `i` of the stage's order (an empty one is skipped); Done once all went out.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn stage_next(w: &mut Work, part: Part, mut i: usize) -> Option<Event> {
     let writes = stage_writes(part.len);
     while writes.get(i).is_some_and(|&(_, len, _)| len == 0) {
@@ -428,7 +428,7 @@ fn stage_next(w: &mut Work, part: Part, mut i: usize) -> Option<Event> {
     start_job(w, Job::Write(v), Op::Stage { part, i })
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn stage_poll(w: &mut Work) -> Option<Event> {
     let Op::Stage { part, i } = w.s.op else { return None };
     let (off, len, blank) = stage_writes(part.len)[i];
@@ -445,7 +445,7 @@ fn stage_poll(w: &mut Work) -> Option<Event> {
 }
 
 /// The recovery parts' bytes from c6rec through `PartCheck`, a piece per pass, before anything is erased.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn check_poll(w: &mut Work) -> Option<Event> {
     let Op::Check { parts, i, pos, chk } = &mut w.s.op else { return None };
     let Some(slot) = parts.get(*i) else { return Some(Event::Parts(Ok(()))) };
@@ -469,7 +469,7 @@ fn check_poll(w: &mut Work) -> Option<Event> {
 }
 
 /// A write: its bytes through `PartCheck` from their source, then `Job::Write` (erase, write, the ROM's MD5).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn write_poll(w: &mut Work) -> Option<Event> {
     let Op::Write { part, src, pos, chk, sent } = &mut w.s.op else { return None };
     let (part, src) = (*part, *src);
@@ -524,7 +524,7 @@ fn feed(src: Src, rec: &[u8], part: &Part, pos: &mut u32, c: &mut PartCheck) -> 
 }
 
 /// Erase and program one install record sector in sysdata, then read it back.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn write_record(sector: u8, r: &record::Record) -> bool {
     let Some(at) = record_at(sector) else { return false };
     let bytes = r.encode();

@@ -36,7 +36,7 @@ const HPCORE1_SW_RESET: u32 = 1 << 29;
 /// (#692): boot word cleared, so a restarting core 1 waits in the ROM; then, only if core 1 is out of reset, its reset
 /// pulse and the RST_EN0 hold. Returns what it found for `stage_main`'s line: RST_EN0 in the low word, the boot word in
 /// the high word. Core 1's own CPU-subsystem windows are never touched.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn stage_core1_hold() -> u64 {
     // SAFETY: LP_SYSTEM, LP_CLKRST and HP_SYS_CLKRST registers of the whole chip, core 0 at the stage's first
     // instructions (hart 1 parked in boot.S): nothing in this boot has started core 1.
@@ -493,7 +493,7 @@ pub fn mtime() -> u64 {
 const ROM_CACHE_INVALIDATE_ADDR: usize = 0x4FC0_03E4;
 const MAP_L1_ICACHE: u32 = 0b11;
 
-extern "C" {
+unsafe extern "C" {
     static _stage_start: u8;
     static _stack_top: u8;
     static _stack_bottom: u8;

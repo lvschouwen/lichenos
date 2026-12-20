@@ -40,10 +40,10 @@ impl Alarm {
                 continue;
             }
             let local = d * 86_400 + tod;
-            if let Some(utc) = local_to_utc(zone, local) {
-                if utc * 1_000_000 > after_us as i64 {
-                    return Some(utc as u64 * 1_000_000);
-                }
+            if let Some(utc) = local_to_utc(zone, local)
+                && utc * 1_000_000 > after_us as i64
+            {
+                return Some(utc as u64 * 1_000_000);
             }
         }
         None

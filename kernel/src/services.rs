@@ -64,7 +64,7 @@ static SVC: Global<ConsoleSvc> = Global::new(ConsoleSvc {
 /// Core 0 only, outside any trap (from `Link::call`, or between stages for `take_stats`), and no other reference from
 /// `svc` live: each public entry takes it once and passes it down.
 unsafe fn svc() -> &'static mut ConsoleSvc {
-    SVC.get()
+    unsafe { SVC.get() }
 }
 
 /// Lifetime totals of the forwarded-syscall service, for the console's `ipc` (#660): requests received, answers

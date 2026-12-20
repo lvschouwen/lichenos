@@ -80,15 +80,15 @@ impl<L: Link> Dev<L> {
         let Some(n) = self.link.recv(&mut self.rx) else { return false };
         self.rx_len = n.min(FRAME_MAX);
         let frame = self.rx.get(..self.rx_len).unwrap_or(&[]);
-        if let Some(t) = self.dad_target {
-            if ra::dad_conflict(frame, &t, self.mac) {
-                self.dad_conflict = true;
-            }
+        if let Some(t) = self.dad_target
+            && ra::dad_conflict(frame, &t, self.mac)
+        {
+            self.dad_conflict = true;
         }
-        if let Some(m) = icmperr::classify(frame) {
-            if let Some(slot) = self.icmp.iter_mut().find(|s| s.is_none()) {
-                *slot = Some(m);
-            }
+        if let Some(m) = icmperr::classify(frame)
+            && let Some(slot) = self.icmp.iter_mut().find(|s| s.is_none())
+        {
+            *slot = Some(m);
         }
         let mut seen: [Option<(Ipv6Addr, u32)>; 4] = [None; 4];
         let mut k = 0;

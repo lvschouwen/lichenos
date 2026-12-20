@@ -43,7 +43,7 @@ const HALF: &str = if cfg!(feature = "check-a") {
     "check"
 };
 
-extern "C" {
+unsafe extern "C" {
     static _load_start: u8;
     static _load_end: u8;
     static _noload_start: u8;
@@ -370,8 +370,8 @@ fn clock(t: &mut Tally) -> bool {
             "{:?}: CPU {mhz:?} MHz by mcycle vs SYSTIMER (want {CPU_MHZ} +- {CPU_TOL_PCT} %), mtime {hz} Hz source={source:?}, \
              generation {} -> {}, switch {} us by SYSTIMER",
             sw.out.map(|_| ()),
-            sw.old.gen,
-            sw.new.gen,
+            sw.old.gen_no,
+            sw.new.gen_no,
             sw.sys_ticks / 16
         ),
     );
@@ -437,7 +437,7 @@ fn timer(t: &mut Tally) {
     let mtvec = hw::trap::mtvec();
     record(t, "trap.mtvec", Some(mtvec & 3 == 3), format_args!("mtvec={mtvec:#010x} (mode 3 = CLIC)"));
     let before = hw::clic::line(lichen_kcore::trap::IRQ_MTIMER as usize);
-    let gen = crate::timebase::gen();
+    let gen_no = crate::timebase::gen_no();
     let period = crate::timebase::us_to_ticks(TICK_US);
     kprintln!("timer: mtimectl={:#x} line 7 before ip/ie/attr/ctl {before:?}", hw::clint::ctl());
     platform::flush();
@@ -481,7 +481,7 @@ fn timer(t: &mut Tally) {
             s.missed
         ),
     );
-    let hz = crate::timebase::hz_in(gen);
+    let hz = crate::timebase::hz_in(gen_no);
     let jitter = lichen_kcore::perf::jitter_max(period, s.gap_min, s.gap_max);
     kprintln!(
         "perf: kernel.timer_jitter_core0 = core 0's tick, max |gap - {TICK_US} us|; core 0 in wfi, nothing printing"

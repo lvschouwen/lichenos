@@ -174,7 +174,7 @@ fn armed_slot() -> Option<Part> {
 /// May `[offset, offset + len)` be erased or programmed? Bootstate A/B, one writable place of the sysdata map, or the
 /// armed kernel slot.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 pub fn write_allowed(offset: u32, len: u32) -> bool {
     allowed_with(offset, len, armed_slot())
 }
@@ -250,7 +250,7 @@ fn ticks() -> Option<u64> {
 
 /// Spin until SPI1's CMD reads 0 (the transaction is over), at most `us`.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn wait_cmd_done(us: u64) -> Result<(), Fail> {
     let t0 = ticks().ok_or(Fail::NoClock)?;
     loop {
@@ -267,7 +267,7 @@ fn wait_cmd_done(us: u64) -> Result<(), Fail> {
 
 /// One user transaction: `op`, an optional 24-bit address, then `mosi` out or `miso` in (at most 64 bytes, not both).
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn xfer(op: u8, addr: Option<u32>, mosi: &[u8], miso: &mut [u8], pe: bool, us: u64) -> Result<(), Fail> {
     if mosi.len() > BUF || miso.len() > BUF {
         return Err(Fail::Refused);
@@ -330,7 +330,7 @@ fn xfer(op: u8, addr: Option<u32>, mosi: &[u8], miso: &mut [u8], pe: bool, us: u
 }
 
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn read_status() -> Result<u8, Fail> {
     let mut sr = [0u8; 1];
     xfer(OP_RDSR, None, &[], &mut sr, false, XFER_US)?;
@@ -339,7 +339,7 @@ fn read_status() -> Result<u8, Fail> {
 
 /// Poll the status register until the flash is not busy, at most `us`; returns the last status.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn wait_idle(us: u64) -> Result<u8, Fail> {
     let t0 = ticks().ok_or(Fail::NoClock)?;
     loop {
@@ -355,7 +355,7 @@ fn wait_idle(us: u64) -> Result<u8, Fail> {
 
 /// Idle, unprotected, then WREN with WEL read back.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn write_enable() -> Result<(), Fail> {
     if wait_idle(IDLE_US)? & SR_BP != 0 {
         return Err(Fail::Protected);
@@ -369,7 +369,7 @@ fn write_enable() -> Result<(), Fail> {
 
 /// The only place 0x20 is issued: the range guard comes first.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn erase_raw(offset: u32) -> Result<(), Fail> {
     let ok = erase_allowed(offset);
     // Kept in release builds (review-665 L1): a write outside the range is a kernel bug, never a recoverable error.
@@ -381,7 +381,7 @@ fn erase_raw(offset: u32) -> Result<(), Fail> {
 
 /// The only place 0x02 is issued: the range guard comes first.
 #[inline(never)]
-#[link_section = ".text.ram.flash"]
+#[unsafe(link_section = ".text.ram.flash")]
 fn program_raw(offset: u32, data: &[u8]) -> Result<(), Fail> {
     let ok = program_allowed(offset, data.len() as u32);
     // Kept in release builds (review-665 L1): a write outside the range is a kernel bug, never a recoverable error.

@@ -57,7 +57,9 @@ fn run(name: &str, change: core::fmt::Arguments) {
     let (bad, first, bit8, other) = aia();
     // SAFETY: read of the controller's raw interrupt flags.
     let raw = unsafe { read32(INT_RAW) };
-    pl!("VARIANT {name}: {change} -> {bad} bad of 1572864 words (bit 8 only: {bit8}, other bits: {other}); int_raw before {raw_before:#x} after {raw:#x}; invalidate {r}");
+    pl!(
+        "VARIANT {name}: {change} -> {bad} bad of 1572864 words (bit 8 only: {bit8}, other bits: {other}); int_raw before {raw_before:#x} after {raw:#x}; invalidate {r}"
+    );
     if bad != 0 {
         pl!(
             "VARIANT {name}:   first offsets {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",

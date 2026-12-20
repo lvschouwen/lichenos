@@ -125,7 +125,7 @@ fn pin_owner(app: &str) -> Result<AppId, Errno> {
 
 impl<F: Flash> Vault<'_, F> {
     /// The device key; `None` when there is none yet (nothing is persisted then).
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn key(&mut self) -> Result<Option<DeviceKey>, Errno> {
         match load_key(self.keys) {
             Ok(k) => Ok(Some(k)),
@@ -136,7 +136,7 @@ impl<F: Flash> Vault<'_, F> {
 
     /// The device key, made when there is none. What a lost key sealed can never open again and would only hold slots,
     /// so both stores start empty under a new one.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn key_or_make(&mut self) -> Result<DeviceKey, Errno> {
         if let Some(k) = self.key()? {
             return Ok(k);
@@ -156,7 +156,7 @@ impl<F: Flash> Vault<'_, F> {
     }
 
     /// Who the card image `app` with hash `sha` is. Any doubt (no key, no pin, a flash error) is "nobody vouches".
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn attest(&mut self, app: &str, sha: &[u8; 32]) -> Attested {
         let mut pin = [0u8; PIN_LEN];
         let found = match (self.key(), pin_owner(app)) {
@@ -170,7 +170,7 @@ impl<F: Flash> Vault<'_, F> {
     }
 
     /// Vouches for the image of `app` that `publisher` signed, just installed.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn pin(&mut self, app: &str, publisher: [u8; 8], sha: &[u8; 32]) -> Result<(), Errno> {
         let owner = pin_owner(app)?;
         let key = self.key_or_make()?;
@@ -186,7 +186,7 @@ impl<F: Flash> Vault<'_, F> {
     }
 
     /// Stops vouching for `app` (its secrets stay: an update may ask for them again).
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn unpin(&mut self, app: &str) -> Result<(), Errno> {
         let owner = pin_owner(app)?;
         let Some(key) = self.key()? else { return Ok(()) };
@@ -194,7 +194,7 @@ impl<F: Flash> Vault<'_, F> {
         pins.delete(&key, &owner, PIN_KEY).map(|_| ()).map_err(errno)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn holds(&mut self, caller: &AppId, key: &str, value: &[u8]) -> Result<bool, Errno> {
         let Some(k) = self.key()? else { return Ok(false) };
         let mut old = [0u8; crate::secrets::VALUE_MAX];
@@ -218,13 +218,13 @@ impl<F: Flash> Vault<'_, F> {
 }
 
 impl<F: Flash> Persisted for Vault<'_, F> {
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn get(&mut self, caller: &AppId, key: &str, out: &mut [u8]) -> Result<Option<usize>, Errno> {
         let Some(k) = self.key()? else { return Ok(None) };
         self.store()?.get(&k, caller, key.as_bytes(), out).map_err(errno)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn put(&mut self, caller: &AppId, key: &str, value: &[u8]) -> Result<(), Errno> {
         // the value already there: nothing to write, nothing to charge
         if self.holds(caller, key, value)? {
@@ -235,7 +235,7 @@ impl<F: Flash> Persisted for Vault<'_, F> {
         self.store()?.put(&k, caller, key.as_bytes(), value).map_err(errno)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn delete(&mut self, caller: &AppId, key: &str) -> Result<bool, Errno> {
         let Some(k) = self.key()? else { return Ok(false) };
         // only a secret that is there costs a write
@@ -249,13 +249,13 @@ impl<F: Flash> Persisted for Vault<'_, F> {
         self.store()?.delete(&k, caller, key.as_bytes()).map_err(errno)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn count_of(&mut self, caller: &AppId) -> Result<usize, Errno> {
         let Some(k) = self.key()? else { return Ok(0) };
         self.store()?.count_of(&k, caller).map_err(errno)
     }
 
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn purge(&mut self, app: &str) -> Result<usize, Errno> {
         let Some(k) = self.key()? else { return Ok(0) };
         let card = |o: &AppId| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER;

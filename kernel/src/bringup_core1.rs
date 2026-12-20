@@ -26,7 +26,7 @@ const UPAGE: usize = 4096;
 /// Round-trip samples in mtime ticks (bss, not the stack).
 static RTT: crate::global::Global<[u32; PINGS]> = crate::global::Global::new([0; PINGS]);
 
-extern "C" {
+unsafe extern "C" {
     fn u_illegal_at();
 }
 
@@ -227,7 +227,7 @@ fn shapes(t: &mut Tally, l: &mut Link) {
 /// loaded and stored from U on core 0 with core 1 out of reset and parked. Run with pmp-612's sweep under core 0's
 /// U view.
 fn clic1_sweep(t: &mut Tally) {
-    extern "C" {
+    unsafe extern "C" {
         static _utext: u8;
     }
     // SAFETY: `_utext` is the linker's start of the U stub page (link-esp32p4.ld); naming an extern static is the only
@@ -312,7 +312,9 @@ fn pings(t: &mut Tally, l: &mut Link) {
     let (med, p95) = perf::median_p95(&mut rtt[..n]).unwrap_or((0, 0));
     let us = |c: u32| Us100(perf::cycles_to_us100(c, hz));
     // The PERF grammar (#643, v3/perf/README.md) is key=value numbers only; the conditions go on their own line.
-    kprintln!("perf: kernel.mailbox_rtt = core 0 -> core 1 -> core 0 message round trip, mcycle on core 0, push to pop; both ends polled, no wake latency, no syscall work");
+    kprintln!(
+        "perf: kernel.mailbox_rtt = core 0 -> core 1 -> core 0 message round trip, mcycle on core 0, push to pop; both ends polled, no wake latency, no syscall work"
+    );
     kprintln!(
         "PERF kernel.mailbox_rtt median_us={} p95_us={} min_us={} max_us={} n={n} median_cycles={med} cpu_hz={hz} \
          mcountinhibit={inhibit}",
@@ -371,7 +373,7 @@ fn coherence(t: &mut Tally, l: &mut Link) {
 
 fn timer(t: &mut Tally, l: &mut Link) {
     begin("core1.timer");
-    let gen = timebase::gen();
+    let gen_no = timebase::gen_no();
     let ms = C1_TICK_US * C1_TICKS as u64 / 1000 + 1000;
     let r = l.call(smp::OP_TICK, [C1_TICK_US as u32, C1_TICKS, 0, 0, 0, 0], ms);
     let Some(r) = r else {
@@ -397,8 +399,8 @@ fn timer(t: &mut Tally, l: &mut Link) {
     );
     kprintln!(
         "PERF kernel.timer_jitter max_us={} p2p_us={} n={count} period_us={C1_TICK_US}",
-        Us { ticks: jitter, hz: timebase::hz_in(gen) },
-        Us { ticks: (gmax.saturating_sub(gmin)) as u64, hz: timebase::hz_in(gen) }
+        Us { ticks: jitter, hz: timebase::hz_in(gen_no) },
+        Us { ticks: (gmax.saturating_sub(gmin)) as u64, hz: timebase::hz_in(gen_no) }
     );
 }
 
@@ -427,7 +429,7 @@ fn u_preempt(t: &mut Tally, l: &mut Link) {
 /// hardware privilege check (code 5) and stores in the PMP (code 7) instead of hanging the hart. Core 1's own CLIC
 /// (0x2080_0000), the other core's CLIC (0x2081_0000; core 0 is running, so its window is safe to reach) and the CLINT.
 fn u_deny(t: &mut Tally, l: &mut Link) {
-    extern "C" {
+    unsafe extern "C" {
         fn u_load();
         fn u_store();
     }

@@ -61,7 +61,7 @@ static BOUNCE: [Global<Bounce>; MAX_PROCS] = [const {
 /// The caller owns it now (module doc): the client hart while place `i` has no call in flight, the router's hart from
 /// the request to its answer.
 pub unsafe fn bounce(i: usize) -> &'static mut Bounce {
-    BOUNCE[i].get()
+    unsafe { BOUNCE[i].get() }
 }
 
 /// The router and the in-kernel services. Core 0 only: from its service loop (`services`, never in a trap) for core
@@ -118,19 +118,19 @@ static HUB_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// # Safety
 /// Core 0 only, and no other reference from `hub` live (each entry takes it once).
 unsafe fn hub() -> &'static mut Hub {
-    let h = HUB.get();
-    if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
-        let p = h.as_mut_ptr();
-        // SAFETY: the MaybeUninit's storage is valid for writes and nothing refers into it yet; field by field, so the
-        // 1.2 KB router is never built on a stack (core 1's trap path can reach this, by the call graph at least).
-        unsafe {
+    unsafe {
+        let h = HUB.get();
+        if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            let p = h.as_mut_ptr();
+            // SAFETY: the MaybeUninit's storage is valid for writes and nothing refers into it yet; field by field, so the
+            // 1.2 KB router is never built on a stack (core 1's trap path can reach this, by the call graph at least).
             Router::init_at(core::ptr::addr_of_mut!((*p).router));
             core::ptr::addr_of_mut!((*p).svc).write(new_svc());
+            HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
         }
-        HUB_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: written above, or at an earlier first use.
+        h.assume_init_mut()
     }
-    // SAFETY: written above, or at an earlier first use.
-    unsafe { h.assume_init_mut() }
 }
 
 /// prod: only core 1 runs processes, so the mailbox way is the only one and the direct way is not built in.

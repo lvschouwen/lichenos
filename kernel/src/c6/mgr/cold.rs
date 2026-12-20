@@ -125,7 +125,7 @@ fn work() -> Option<&'static mut Work> {
 
 /// One `c6up ...` line of the dev console.
 #[cfg(feature = "dev-c6up")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 pub(crate) fn word(line: &str) {
     if let Err(reason) = run(line) {
@@ -134,7 +134,7 @@ pub(crate) fn word(line: &str) {
 }
 
 #[cfg(feature = "dev-c6up")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = c6upcmd::parse(line)?;
     let w = work().ok_or("no_manager")?;
@@ -171,7 +171,7 @@ pub(crate) enum InstallSource<'a> {
 /// `nofs`, `no_target`, `may_install`'s, `notready`); the outcome comes from `result`. The other P4 slot must not
 /// change until then: its image is verified and its manifest read at the start.
 #[allow(dead_code)] // until the updater (#640) calls it
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> Result<(), &'static str> {
     let w = work().ok_or("no_manager")?;
     let src = match src {
@@ -188,7 +188,7 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
 /// Whether an install into the other C6 slot may start now (`Manager::may_install`): the updater asks before its first
 /// P4 erase.
 #[allow(dead_code)] // until the updater (#640) calls it
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn may_install_other() -> Result<(), &'static str> {
     let w = work().ok_or("no_manager")?;
     let own = w.s.mgr.target().ok_or("no_target")?.slot;
@@ -197,13 +197,13 @@ pub(crate) fn may_install_other() -> Result<(), &'static str> {
 
 /// The last install's outcome, once (the fw_id and C6 slot it wrote, or why not); None while one runs or none ended.
 #[allow(dead_code)] // until the updater (#640) calls it
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn result() -> Option<Result<(u32, u8), &'static str>> {
     work()?.s.inst.result.take()
 }
 
 #[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err("nofs");
@@ -218,7 +218,7 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
 /// Begin an install: the manager at rest with a pair of its own, the staging memory ready. The updater (#640) will
 /// start one here too.
 #[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     if w.s.inst.src.is_some() || queue().window_open() {
         return Err("busy");
@@ -247,7 +247,7 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
 }
 
 /// A card window failed (`prod::jobs`): the next pass ends the install.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn window_failed(status: i32) {
     if let Some(w) = work() {
         w.s.inst.failed = Some(status);
@@ -255,7 +255,7 @@ pub(crate) fn window_failed(status: i32) {
 }
 
 /// One pass of the install, from the manager's pass.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn poll(w: &mut Work, now: u64) {
     match w.s.inst.step {
         // a window fs was still writing when this install stopped lands held: released then, and only that one
@@ -276,7 +276,7 @@ pub(super) fn poll(w: &mut Work, now: u64) {
 /// manifest in the whole verified image, never from bytes that did not verify (#734 decision; review H1: this gate must
 /// not fail open). One pass (the verify and the scan read the image once each, a few hundred KB); then the bundle's
 /// first window is asked for.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn scan(w: &mut Work) {
     let Some(own) = w.s.mgr.target().map(|t| t.slot) else { return end(w, Err("no_target")) };
     let slot = 1 - own;
@@ -303,7 +303,7 @@ fn scan(w: &mut Work) {
 }
 
 /// The bundle's header, once its first window is held: exactly the paired manifest's image, or nothing is touched.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn header(w: &mut Work, now: u64) {
     if let Err(e) = arrival(w, now) {
         return end(w, Err(e));
@@ -356,7 +356,7 @@ fn header(w: &mut Work, now: u64) {
 }
 
 /// The stream: the window it waits for, until the manager's install is over.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn stream(w: &mut Work, now: u64) {
     if w.s.mgr.installing().is_none() {
         let d = w.s.mgr.diag();
@@ -383,7 +383,7 @@ fn stream(w: &mut Work, now: u64) {
 
 /// A signed install's last check: the kernel part the stream delivered is the signed image (#866). A mismatch fails the
 /// install's result, so the updater never sets TRIAL for it.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn sig_final(w: &mut Work) -> Result<(), &'static str> {
     match w.s.inst.sig.take() {
         Some(s) => s.kernel.finish().map_err(|e| e.name()),
@@ -392,15 +392,15 @@ fn sig_final(w: &mut Work) -> Result<(), &'static str> {
 }
 
 /// A failed card window, or an upload that stopped bringing bytes; else the asked window's arrival.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
     if w.s.inst.failed.take().is_some() {
         return Err("sd_read");
     }
-    if let (Some(at), Some((held, _))) = (w.s.inst.asked, queue().window()) {
-        if held == at {
-            (w.s.inst.asked, w.s.inst.need) = (None, None);
-        }
+    if let (Some(at), Some((held, _))) = (w.s.inst.asked, queue().window())
+        && held == at
+    {
+        (w.s.inst.asked, w.s.inst.need) = (None, None);
     }
     // an asked window that is gone without arriving (an upload whose digest failed, review-734 L7): asked again, a
     // few times
@@ -426,7 +426,7 @@ fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
 }
 
 /// Ask the source for the window from bundle byte `at`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn ask(w: &mut Work, at: u32, now: u64) {
     let q = queue();
     let asked = match w.s.inst.src {
@@ -455,7 +455,7 @@ fn ask(w: &mut Work, at: u32, now: u64) {
 
 /// End the install from outside the manager's own course: an install in progress gets the failure as its answer (the
 /// C6 is released onto its working pair); before it began, the install just ends.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn stop(w: &mut Work, now: u64, why: &'static str) {
     match w.s.mgr.install_abort(why) {
         Some(a) => {
@@ -469,7 +469,7 @@ fn stop(w: &mut Work, now: u64, why: &'static str) {
 }
 
 /// The install is over: the window goes back, the result line goes out.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn end(w: &mut Work, r: Result<(), &'static str>) {
     let t = w.s.inst.target;
     let q = queue();

@@ -244,10 +244,10 @@ mod tests {
                 OP_RDSR | OP_RDSR2 => {
                     let n = self.reads;
                     self.reads += 1;
-                    if let Some((at, v)) = self.glitch {
-                        if at == n {
-                            return v;
-                        }
+                    if let Some((at, v)) = self.glitch
+                        && at == n
+                    {
+                        return v;
                     }
                     let i = (op == OP_RDSR2) as usize;
                     let wip = if self.busy > 0 {

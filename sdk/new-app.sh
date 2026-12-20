@@ -28,7 +28,7 @@ cat > "$dir/Cargo.toml" <<TOML
 [package]
 name = "$name"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
 publish = false
 

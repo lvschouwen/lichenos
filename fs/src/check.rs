@@ -66,16 +66,16 @@ pub fn check_volume<'m, B: Backend<'m, N>, const N: usize>(vol: &mut B, deep: bo
             }
             Ok(r) => {
                 next[level] = r.next;
-                if r.count == 1 {
-                    if let Some(base) = visit(vol, &ent[0], &mut path, &mut plen, deep, &mut rep) {
-                        if level + 1 < DEPTH {
-                            mark[level + 1] = base;
-                            level += 1;
-                            next[level] = Some(0);
-                        } else {
-                            rep.note(FsError::NameTooLong);
-                            plen = base;
-                        }
+                if r.count == 1
+                    && let Some(base) = visit(vol, &ent[0], &mut path, &mut plen, deep, &mut rep)
+                {
+                    if level + 1 < DEPTH {
+                        mark[level + 1] = base;
+                        level += 1;
+                        next[level] = Some(0);
+                    } else {
+                        rep.note(FsError::NameTooLong);
+                        plen = base;
                     }
                 }
             }
@@ -115,10 +115,8 @@ fn visit<'m, B: Backend<'m, N>, const N: usize>(
         FileKind::File => {
             rep.files = rep.files.saturating_add(1);
             rep.bytes = rep.bytes.saturating_add(e.size);
-            if deep {
-                if let Err(err) = read_through(vol, full, e.size) {
-                    rep.note(err);
-                }
+            if deep && let Err(err) = read_through(vol, full, e.size) {
+                rep.note(err);
             }
             None
         }

@@ -106,7 +106,7 @@ impl Spec {
 macro_rules! manifest {
     ($spec:expr) => {
         #[used]
-        #[cfg_attr(target_os = "none", link_section = ".lichen.manifest")]
+        #[cfg_attr(target_os = "none", unsafe(link_section = ".lichen.manifest"))]
         static LICHEN_MANIFEST: [u8; $crate::manifest::Spec::len(&$spec)] = $spec.encode();
     };
 }

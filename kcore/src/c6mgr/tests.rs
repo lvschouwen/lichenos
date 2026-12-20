@@ -14,10 +14,8 @@ fn boot(s: &mut Sim, good: bool) -> (Manager, Action) {
     let mut m = Manager::new(s.record());
     let a = s.start(&mut m);
     let mut rest = drive(&mut m, s, a, MAX);
-    if good {
-        if let Some(a) = m.pair_good() {
-            rest = drive(&mut m, s, a, MAX);
-        }
+    if good && let Some(a) = m.pair_good() {
+        rest = drive(&mut m, s, a, MAX);
     }
     (m, rest)
 }

@@ -19,7 +19,7 @@ static STAGE: AtomicU32 = AtomicU32::new(0);
 /// Watchdog: polls of spin(10_000) with no stage change before core 0 calls core 1 silent (~5-10 s, uncalibrated).
 const IDLE_LIMIT: u32 = 4000;
 
-extern "C" {
+unsafe extern "C" {
     fn _start1();
 }
 
@@ -107,7 +107,7 @@ pub fn launch(id: &str) -> ! {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn p1main() -> ! {
     STAGE.store(1, SeqCst);
     pl!(

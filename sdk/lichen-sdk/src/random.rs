@@ -123,7 +123,7 @@ pub static GLOBAL: Global<Sys> = Global::new();
 #[macro_export]
 macro_rules! getrandom_custom_backend {
     () => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), ::getrandom::Error> {
             // SAFETY: getrandom hands a writable buffer of `len` bytes that may be uninitialised: it is zeroed first, so
             // the slice is initialised, and nothing else uses it during the call.

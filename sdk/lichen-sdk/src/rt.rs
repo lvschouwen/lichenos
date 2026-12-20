@@ -81,14 +81,14 @@ macro_rules! entry {
         // Names `_start` so the linker takes the SDK's runtime object (and its panic handler) even when nothing else in
         // the app refers to it.
         #[cfg(all(target_arch = "riscv32", target_os = "none"))]
-        extern "C" {
+        unsafe extern "C" {
             fn _start();
         }
         #[cfg(all(target_arch = "riscv32", target_os = "none"))]
         #[used]
         static LICHEN_START: unsafe extern "C" fn() = _start;
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn app_main(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
             $crate::rt::run($main, $crate::rt::Args::from_entry(a0, a1, a2, a3))
         }

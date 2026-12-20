@@ -43,7 +43,7 @@ pub const NOT_PREPARED: u32 = 3;
 const UPAGE: usize = 4096;
 const IMG_MAX: usize = 128;
 
-extern "C" {
+unsafe extern "C" {
     static _utext: u8;
     fn u_idle();
     static proc_spin_start: u8;

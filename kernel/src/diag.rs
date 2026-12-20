@@ -170,10 +170,10 @@ fn act_body(a: Action) {
             }
         }
         Command::Ps | Command::Run(_) | Command::Kill(_) => {
-            if let Err(reason) = desk().req.post(cmd) {
-                if room(ERR_ROOM) {
-                    reply_error(reason);
-                }
+            if let Err(reason) = desk().req.post(cmd)
+                && room(ERR_ROOM)
+            {
+                reply_error(reason);
             }
         }
         Command::Mem => reply_mem(),

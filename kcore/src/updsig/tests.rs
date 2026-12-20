@@ -230,7 +230,9 @@ fn gathered_chunks_verify_once() {
 fn the_python_signer_output_verifies() {
     // tools/sign_update.py (key id 1, version 3, min 2, link 4; p4 = "a"*10, c6 = "b"*20, stage = "c"*5): the host tool
     // and this verifier agree on the domain tag and the layout byte for byte.
-    let signed = hex("4c53554d0101040003000000020000000a000000bf2cb58a68f684d95a3b78ef8f661c9a4e5b09e82cc8f9cc88cce90528caeb2714000000efbe42620ff99f5929a6316de76740a3a55aa641f6e69538c83995156933d7d0050000006304fbfe2b22557c34c42a70056616786a733b3d09fb326308c813d6ab712ec08ddc9bb5098076a9056574e7b2c645180c3c351d4fc951b241cc852c7438465d972ac1deccca5ed214a23df84ad58b8e931f906d0b80a685cc0c3d6005a2100f");
+    let signed = hex(
+        "4c53554d0101040003000000020000000a000000bf2cb58a68f684d95a3b78ef8f661c9a4e5b09e82cc8f9cc88cce90528caeb2714000000efbe42620ff99f5929a6316de76740a3a55aa641f6e69538c83995156933d7d0050000006304fbfe2b22557c34c42a70056616786a733b3d09fb326308c813d6ab712ec08ddc9bb5098076a9056574e7b2c645180c3c351d4fc951b241cc852c7438465d972ac1deccca5ed214a23df84ad58b8e931f906d0b80a685cc0c3d6005a2100f",
+    );
     let mut pk = [0u8; 32];
     pk.copy_from_slice(&hex("3ee2a8a7283cb2fd728943daa127ef09e483071a8b4bc699ba4522f09b14cfde"));
     let keys = [None, Some(FirmwareKey(pk))];

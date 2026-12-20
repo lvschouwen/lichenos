@@ -342,7 +342,7 @@ pub fn start_coreapp(
 /// (#749, #639): the image is linked for place `i` (`elf::load_installed` admitted it), the book holds the group's other
 /// places for its life, and a place of the group that is not free is `Busy` (a later try).
 #[inline(never)]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn start_card(l: &mut Link, i: usize, name: &'static str, img: &[u8], grant: Grant) -> Result<(), StartError> {
     start_placed(l, i, name, img, [0; 4], grant)
 }

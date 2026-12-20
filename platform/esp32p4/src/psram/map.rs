@@ -74,8 +74,10 @@ pub const fn cached_range(off: usize, len: usize) -> Option<usize> {
 /// # Safety
 /// The page of `off` must be mapped (`map_identity`, or `map_identity_with_hole` for the excluded range); `off` 4-byte aligned.
 pub unsafe fn uncached_read32(off: usize) -> u32 {
-    assert!(off < MAPPED_BYTES && off & 3 == 0);
-    core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32)
+    unsafe {
+        assert!(off < MAPPED_BYTES && off & 3 == 0);
+        core::ptr::read_volatile((CACHED_BASE + UNCACHED_OFFSET + off) as *const u32)
+    }
 }
 
 /// MMU content word of a mapping to physical page `ppage` (psram page numbers are below 1024).
@@ -118,12 +120,14 @@ pub fn next_run(valid: &dyn Fn(usize) -> bool, from: usize, pages: usize) -> Opt
 
 /// Apply `f(address, bytes)` to every run of pages for which `valid` is true; returns the sum of its results.
 unsafe fn for_runs(valid: &dyn Fn(usize) -> bool, pages: usize, f: unsafe fn(usize, usize) -> i32) -> i32 {
-    let (mut failed, mut from) = (0, 0);
-    while let Some((start, n)) = next_run(valid, from, pages) {
-        failed += f(CACHED_BASE + start * PAGE_BYTES, n * PAGE_BYTES);
-        from = start + n;
+    unsafe {
+        let (mut failed, mut from) = (0, 0);
+        while let Some((start, n)) = next_run(valid, from, pages) {
+            failed += f(CACHED_BASE + start * PAGE_BYTES, n * PAGE_BYTES);
+            from = start + n;
+        }
+        failed
     }
-    failed
 }
 
 /// What a remap does to the entry of page `p`: `Some(valid)` = write it (the new word, or 0 to clear it), `None` = leave it. Every
@@ -142,18 +146,20 @@ pub const fn entry_update(was_mapped: bool, p: usize, pages: usize, new_valid: b
 /// pages that lose their entry leave nothing cached), write the new entries, then invalidate the pages that are valid now
 /// (nothing of an older mapping survives). Returns the number of failed cache operations (0 = fine).
 unsafe fn map_pages(pages: usize, with_hole: bool) -> i32 {
-    assert!(pages <= MMU_ENTRIES);
-    let new_valid = |p: usize| with_hole || !overlaps_excluded(p * PAGE_BYTES, PAGE_BYTES);
-    let mut failed = for_runs(&is_mapped, MMU_ENTRIES, cache_writeback_invalidate);
-    for p in 0..MMU_ENTRIES {
-        if let Some(on) = entry_update(is_mapped(p), p, pages, new_valid(p)) {
-            write32(MMU_INDEX, p as u32);
-            write32(MMU_CONTENT, if on { mmu_word(p as u32) } else { 0 });
-            set_mapped(p, on);
+    unsafe {
+        assert!(pages <= MMU_ENTRIES);
+        let new_valid = |p: usize| with_hole || !overlaps_excluded(p * PAGE_BYTES, PAGE_BYTES);
+        let mut failed = for_runs(&is_mapped, MMU_ENTRIES, cache_writeback_invalidate);
+        for p in 0..MMU_ENTRIES {
+            if let Some(on) = entry_update(is_mapped(p), p, pages, new_valid(p)) {
+                write32(MMU_INDEX, p as u32);
+                write32(MMU_CONTENT, if on { mmu_word(p as u32) } else { 0 });
+                set_mapped(p, on);
+            }
         }
+        failed += for_runs(&|p| p < pages && new_valid(p), MMU_ENTRIES, cache_invalidate);
+        failed
     }
-    failed += for_runs(&|p| p < pages && new_valid(p), MMU_ENTRIES, cache_invalidate);
-    failed
 }
 
 /// Map virtual pages `0..pages` of the PSRAM window to physical pages `0..pages` (64 KB pages), leaving the excluded range's pages
@@ -164,7 +170,7 @@ unsafe fn map_pages(pages: usize, with_hole: bool) -> i32 {
 /// cache syncs that timed out. The shadow of mapped pages starts at zero: that relies on callers running
 /// `cache_invalidate_all_l2` first (nothing of an unknown earlier mapping is cached) and on nothing else writing the PSRAM MMU.
 pub unsafe fn map_identity(pages: usize) -> i32 {
-    map_pages(pages, false)
+    unsafe { map_pages(pages, false) }
 }
 
 /// As `map_identity` but also maps the excluded range: for the diagnostics that test the hole and nothing else.
@@ -172,7 +178,7 @@ pub unsafe fn map_identity(pages: usize) -> i32 {
 /// # Safety
 /// As `map_identity`; nothing but diagnostics may use the hole.
 pub unsafe fn map_identity_with_hole(pages: usize) -> i32 {
-    map_pages(pages, true)
+    unsafe { map_pages(pages, true) }
 }
 
 // ---- cache maintenance ----------------------------------------------------------------------------------------------------
@@ -366,22 +372,28 @@ fn display_with<R: SyncRegs>(
 /// must keep that input section in internal RAM) and touches registers directly, so it stays safe once the code runs from
 /// flash or PSRAM and the operation covers the lines of the code itself.
 #[inline(never)]
-#[link_section = ".text.ram.cache_sync"]
+#[unsafe(link_section = ".text.ram.cache_sync")]
 unsafe fn sync(ctrl_op: u32, addr: usize, len: usize) -> i32 {
     // The caller's memory stores (a fill, a zeroing) must be ordered before the SYNC_CTRL store that starts the
     // operation (I/O): `rw, rw` would not order them against the device write (as in `cache::sync_icache`, #621 M1).
     #[cfg(target_arch = "riscv32")]
-    core::arch::asm!("fence iorw, iorw", options(nostack));
+    // SAFETY: a fence touches no state of its own; it only orders this hart's accesses.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack))
+    };
     sync_with(&mut Regs, &FLAGS, Caller::Shared, ctrl_op, addr as u32, len as u32, SYNC_SPINS)
 }
 
 /// The display's write-back (#684), in RAM like `sync`.
 #[inline(never)]
-#[link_section = ".text.ram.cache_sync_display"]
+#[unsafe(link_section = ".text.ram.cache_sync_display")]
 unsafe fn sync_display(range: Option<(u32, u32)>) -> Result<(), DisplaySync> {
     // As in `sync`: the CPU's pixel stores before the SYNC_CTRL store.
     #[cfg(target_arch = "riscv32")]
-    core::arch::asm!("fence iorw, iorw", options(nostack));
+    // SAFETY: as in `sync`.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack))
+    };
     display_with(&mut Regs, &FLAGS, range, SYNC_SPINS)
 }
 
@@ -391,7 +403,7 @@ unsafe fn sync_display(range: Option<(u32, u32)>) -> Result<(), DisplaySync> {
 /// # Safety
 /// Cache controller registers; one caller.
 pub unsafe fn cache_writeback(addr: usize, len: usize) -> i32 {
-    sync(WRITEBACK_ENA, addr, len)
+    unsafe { sync(WRITEBACK_ENA, addr, len) }
 }
 
 /// Write dirty lines back, then drop the range (IDF's patched `Cache_WriteBack_Invalidate_Addr`). Returns 0, or 1 on a timeout.
@@ -399,7 +411,7 @@ pub unsafe fn cache_writeback(addr: usize, len: usize) -> i32 {
 /// # Safety
 /// Cache controller registers; one caller.
 pub unsafe fn cache_writeback_invalidate(addr: usize, len: usize) -> i32 {
-    sync(WRITEBACK_INVALIDATE_ENA, addr, len)
+    unsafe { sync(WRITEBACK_INVALIDATE_ENA, addr, len) }
 }
 
 /// Why `display_writeback` did not write back.
@@ -423,7 +435,7 @@ pub enum DisplaySync {
 /// # Safety
 /// Cache controller registers, one caller at a time: core 0, outside any trap handler (the kernel's wrapper checks).
 pub unsafe fn display_writeback(fb: &crate::dma::ScanoutBuf, off: u32, len: u32) -> Result<(), DisplaySync> {
-    sync_display(fb.range(off, len))
+    unsafe { sync_display(fb.range(off, len)) }
 }
 
 /// Has a display write-back timed out this boot?
@@ -447,8 +459,10 @@ const MAP_L2: u32 = 1 << 5;
 /// # Safety
 /// Calls mask ROM code; discards every dirty L2 line.
 pub unsafe fn cache_invalidate_all_l2() -> i32 {
-    let f: extern "C" fn(u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ALL);
-    f(MAP_L2)
+    unsafe {
+        let f: extern "C" fn(u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ALL);
+        f(MAP_L2)
+    }
 }
 
 /// IDF `cache_hal_init_l2_cache`: `Cache_Set_L2_Cache_Mode(size, ways, line)`. v2 uses 256 KB (`CACHE_SIZE_256K` = 10), 8 ways,
@@ -457,8 +471,10 @@ pub unsafe fn cache_invalidate_all_l2() -> i32 {
 /// # Safety
 /// Calls mask ROM code; reconfigures the L2 cache, so nothing may be cached through it meanwhile.
 pub unsafe fn cache_set_l2_mode(size_code: u32, ways: u32, line_code: u32) {
-    let f: extern "C" fn(u32, u32, u32) = core::mem::transmute(ROM_CACHE_SET_L2_MODE);
-    f(size_code, ways, line_code)
+    unsafe {
+        let f: extern "C" fn(u32, u32, u32) = core::mem::transmute(ROM_CACHE_SET_L2_MODE);
+        f(size_code, ways, line_code)
+    }
 }
 
 /// Drop `[addr, addr + len)` from the data caches without writing it back (the next cached read fetches PSRAM).
@@ -467,8 +483,10 @@ pub unsafe fn cache_set_l2_mode(size_code: u32, ways: u32, line_code: u32) {
 /// # Safety
 /// Calls mask ROM code; discards dirty lines in the range.
 pub unsafe fn cache_invalidate(addr: usize, len: usize) -> i32 {
-    let f: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
-    f(MAP_DATA, addr as u32, len as u32)
+    unsafe {
+        let f: extern "C" fn(u32, u32, u32) -> i32 = core::mem::transmute(ROM_CACHE_INVALIDATE_ADDR);
+        f(MAP_DATA, addr as u32, len as u32)
+    }
 }
 
 #[cfg(test)]

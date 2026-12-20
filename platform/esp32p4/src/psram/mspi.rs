@@ -77,41 +77,43 @@ pub fn delay_us(us: u32) {
 /// # Safety
 /// The PSRAM controller must be clocked and configured (`init` order); calls ROM code.
 pub unsafe fn xact(cmd: u32, addr: u32, dummy_bits: u32, tx: Option<(&[u32], u32)>, rx: Option<(&mut [u32], u32)>) {
-    if let Some((b, n)) = &tx {
-        assert!(
-            *n as usize <= FIFO_MAX_BYTES * 8 && *n as usize <= b.len() * 32,
-            "tx bits exceed the FIFO or the buffer"
-        );
+    unsafe {
+        if let Some((b, n)) = &tx {
+            assert!(
+                *n as usize <= FIFO_MAX_BYTES * 8 && *n as usize <= b.len() * 32,
+                "tx bits exceed the FIFO or the buffer"
+            );
+        }
+        if let Some((b, n)) = &rx {
+            assert!(
+                *n as usize <= FIFO_MAX_BYTES * 8 && *n as usize <= b.len() * 32,
+                "rx bits exceed the FIFO or the buffer"
+            );
+        }
+        assert!(dummy_bits <= 255);
+        let (txp, txb) = tx.map_or((core::ptr::null(), 0), |(b, n)| (b.as_ptr(), n));
+        let (rxp, rxb) = match rx {
+            Some((b, n)) => (b.as_mut_ptr(), n),
+            None => (core::ptr::null_mut(), 0),
+        };
+        let set_mode: extern "C" fn(i32, i32) = transmute(ROM_SPI_SET_OP_MODE);
+        let cmd_config: extern "C" fn(i32, *const RomSpiCmd) = transmute(ROM_SPI_CMD_CONFIG);
+        let cmd_start: extern "C" fn(i32, *mut u8, u16, u8, bool) = transmute(ROM_SPI_CMD_START);
+        set_mode(MSPI_ID_PERI, OPI_DTR_MODE);
+        let conf = RomSpiCmd {
+            cmd: cmd as u16,
+            cmd_bitlen: CMD_BITLEN as u16,
+            addr: &addr,
+            addr_bitlen: ADDR_BITLEN,
+            tx: txp,
+            tx_bitlen: txb,
+            rx: rxp,
+            rx_bitlen: rxb,
+            dummy_bitlen: dummy_bits,
+        };
+        cmd_config(MSPI_ID_PERI, &conf);
+        cmd_start(MSPI_ID_PERI, rxp as *mut u8, (rxb / 8) as u16, CS_MASK, false);
     }
-    if let Some((b, n)) = &rx {
-        assert!(
-            *n as usize <= FIFO_MAX_BYTES * 8 && *n as usize <= b.len() * 32,
-            "rx bits exceed the FIFO or the buffer"
-        );
-    }
-    assert!(dummy_bits <= 255);
-    let (txp, txb) = tx.map_or((core::ptr::null(), 0), |(b, n)| (b.as_ptr(), n));
-    let (rxp, rxb) = match rx {
-        Some((b, n)) => (b.as_mut_ptr(), n),
-        None => (core::ptr::null_mut(), 0),
-    };
-    let set_mode: extern "C" fn(i32, i32) = transmute(ROM_SPI_SET_OP_MODE);
-    let cmd_config: extern "C" fn(i32, *const RomSpiCmd) = transmute(ROM_SPI_CMD_CONFIG);
-    let cmd_start: extern "C" fn(i32, *mut u8, u16, u8, bool) = transmute(ROM_SPI_CMD_START);
-    set_mode(MSPI_ID_PERI, OPI_DTR_MODE);
-    let conf = RomSpiCmd {
-        cmd: cmd as u16,
-        cmd_bitlen: CMD_BITLEN as u16,
-        addr: &addr,
-        addr_bitlen: ADDR_BITLEN,
-        tx: txp,
-        tx_bitlen: txb,
-        rx: rxp,
-        rx_bitlen: rxb,
-        dummy_bitlen: dummy_bits,
-    };
-    cmd_config(MSPI_ID_PERI, &conf);
-    cmd_start(MSPI_ID_PERI, rxp as *mut u8, (rxb / 8) as u16, CS_MASK, false);
 }
 
 /// Mode registers MR0..MR8 as IDF's `hex_psram_mode_reg_t` lays them out, one byte each.
@@ -205,9 +207,11 @@ pub fn reg_dummy() -> u32 {
 /// # Safety
 /// As `xact`.
 pub unsafe fn read_regs_with(dummy: u32) -> (u8, u8) {
-    let mut r = [0u32; 1];
-    xact(REG_READ, 0, dummy, None, Some((&mut r, 16)));
-    (byte(&r, 0), byte(&r, 1))
+    unsafe {
+        let mut r = [0u32; 1];
+        xact(REG_READ, 0, dummy, None, Some((&mut r, 16)));
+        (byte(&r, 0), byte(&r, 1))
+    }
 }
 
 static MODE_PROGRAMMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -244,17 +248,19 @@ fn word2(lo: u8, hi: u8) -> [u32; 1] {
 /// # Safety
 /// As `xact`.
 pub unsafe fn init_mode_regs(rl: u8, wl: u8) {
-    let mut r = [0u32; 1];
-    xact(REG_READ, 0, rd_reg_dummy(), None, Some((&mut r, 16)));
-    let (m0, m1) = (byte(&r, 0), byte(&r, 1));
-    xact(REG_READ, 4, rd_reg_dummy(), None, Some((&mut r, 16)));
-    let (m4, m5) = (byte(&r, 0), byte(&r, 1));
-    xact(REG_WRITE, 0, 0, Some((&word2(mr0_value(m0, rl), m1), 16)), None);
-    xact(REG_WRITE, 4, 0, Some((&word2(mr4_value(m4, wl), m5), 16)), None);
-    xact(REG_READ, 8, rd_reg_dummy(), None, Some((&mut r, 8)));
-    let m8 = byte(&r, 0);
-    xact(REG_WRITE, 8, 0, Some((&word2(mr8_value(m8), 0), 16)), None);
-    MODE_PROGRAMMED.store(true, Relaxed);
+    unsafe {
+        let mut r = [0u32; 1];
+        xact(REG_READ, 0, rd_reg_dummy(), None, Some((&mut r, 16)));
+        let (m0, m1) = (byte(&r, 0), byte(&r, 1));
+        xact(REG_READ, 4, rd_reg_dummy(), None, Some((&mut r, 16)));
+        let (m4, m5) = (byte(&r, 0), byte(&r, 1));
+        xact(REG_WRITE, 0, 0, Some((&word2(mr0_value(m0, rl), m1), 16)), None);
+        xact(REG_WRITE, 4, 0, Some((&word2(mr4_value(m4, wl), m5), 16)), None);
+        xact(REG_READ, 8, rd_reg_dummy(), None, Some((&mut r, 8)));
+        let m8 = byte(&r, 0);
+        xact(REG_WRITE, 8, 0, Some((&word2(mr8_value(m8), 0), 16)), None);
+        MODE_PROGRAMMED.store(true, Relaxed);
+    }
 }
 
 /// `s_get_psram_mode_reg`: MR0..MR4 and MR8 as the chip reports them now.
@@ -262,17 +268,19 @@ pub unsafe fn init_mode_regs(rl: u8, wl: u8) {
 /// # Safety
 /// As `xact`.
 pub unsafe fn read_mode_regs() -> ModeRegs {
-    let mut r = [0u32; 1];
-    let mut m = ModeRegs::default();
-    xact(REG_READ, 0, rd_reg_dummy(), None, Some((&mut r, 16)));
-    (m.mr0, m.mr1) = (byte(&r, 0), byte(&r, 1));
-    xact(REG_READ, 2, rd_reg_dummy(), None, Some((&mut r, 16)));
-    (m.mr2, m.mr3) = (byte(&r, 0), byte(&r, 1));
-    xact(REG_READ, 4, rd_reg_dummy(), None, Some((&mut r, 8)));
-    m.mr4 = byte(&r, 0);
-    xact(REG_READ, 8, rd_reg_dummy(), None, Some((&mut r, 8)));
-    m.mr8 = byte(&r, 0);
-    m
+    unsafe {
+        let mut r = [0u32; 1];
+        let mut m = ModeRegs::default();
+        xact(REG_READ, 0, rd_reg_dummy(), None, Some((&mut r, 16)));
+        (m.mr0, m.mr1) = (byte(&r, 0), byte(&r, 1));
+        xact(REG_READ, 2, rd_reg_dummy(), None, Some((&mut r, 16)));
+        (m.mr2, m.mr3) = (byte(&r, 0), byte(&r, 1));
+        xact(REG_READ, 4, rd_reg_dummy(), None, Some((&mut r, 8)));
+        m.mr4 = byte(&r, 0);
+        xact(REG_READ, 8, rd_reg_dummy(), None, Some((&mut r, 8)));
+        m.mr8 = byte(&r, 0);
+        m
+    }
 }
 
 /// `s_check_psram_connected`: write `REF_DATA` at address 0 and read it back.
@@ -280,11 +288,13 @@ pub unsafe fn read_mode_regs() -> ModeRegs {
 /// # Safety
 /// As `xact`.
 pub unsafe fn check_connected() -> bool {
-    let w = [REF_DATA];
-    xact(SYNC_WRITE, 0, wr_dummy(), Some((&w, 32)), None);
-    let mut r = [0u32; 1];
-    xact(SYNC_READ, 0, rd_dummy(), None, Some((&mut r, 32)));
-    r[0] == REF_DATA
+    unsafe {
+        let w = [REF_DATA];
+        xact(SYNC_WRITE, 0, wr_dummy(), Some((&w, 32)), None);
+        let mut r = [0u32; 1];
+        xact(SYNC_READ, 0, rd_dummy(), None, Some((&mut r, 32)));
+        r[0] == REF_DATA
+    }
 }
 
 /// Write `data` (a whole number of words) at `addr` in FIFO-sized pieces (`mspi_timing_config_psram_write_data`).
@@ -292,9 +302,11 @@ pub unsafe fn check_connected() -> bool {
 /// # Safety
 /// As `xact`.
 pub unsafe fn write_data(data: &[u32], mut addr: u32) {
-    for chunk in data.chunks(FIFO_MAX_BYTES / 4) {
-        xact(SYNC_WRITE, addr, wr_dummy(), Some((chunk, chunk.len() as u32 * 32)), None);
-        addr += chunk.len() as u32 * 4;
+    unsafe {
+        for chunk in data.chunks(FIFO_MAX_BYTES / 4) {
+            xact(SYNC_WRITE, addr, wr_dummy(), Some((chunk, chunk.len() as u32 * 32)), None);
+            addr += chunk.len() as u32 * 4;
+        }
     }
 }
 
@@ -303,10 +315,12 @@ pub unsafe fn write_data(data: &[u32], mut addr: u32) {
 /// # Safety
 /// As `xact`.
 pub unsafe fn read_data(out: &mut [u32], mut addr: u32) {
-    for chunk in out.chunks_mut(FIFO_MAX_BYTES / 4) {
-        let bits = chunk.len() as u32 * 32;
-        xact(SYNC_READ, addr, rd_dummy(), None, Some((chunk, bits)));
-        addr += bits / 8;
+    unsafe {
+        for chunk in out.chunks_mut(FIFO_MAX_BYTES / 4) {
+            let bits = chunk.len() as u32 * 32;
+            xact(SYNC_READ, addr, rd_dummy(), None, Some((chunk, bits)));
+            addr += bits / 8;
+        }
     }
 }
 

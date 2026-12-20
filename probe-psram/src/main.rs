@@ -73,7 +73,7 @@ fn park() -> ! {
 }
 
 /// Any trap: report the cause once and park. The probe takes none on purpose, so one is a result.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn ptrap() -> ! {
     let (c, e, t): (usize, usize, usize);
     // SAFETY: reads of M-mode trap CSRs.
@@ -84,7 +84,7 @@ extern "C" fn ptrap() -> ! {
     park()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn pmain() -> ! {
     pl!("psram: probe stage={STAGE}");
     dump();
@@ -149,10 +149,10 @@ extern "C" fn pmain() -> ! {
                 if stage == "isolate" {
                     variants::isolate();
                 }
-                if stage == "variants" {
-                    if let Some(t) = i.tuned {
-                        variants::run_group(GROUP, t);
-                    }
+                if stage == "variants"
+                    && let Some(t) = i.tuned
+                {
+                    variants::run_group(GROUP, t);
                 }
                 if stage == "regs" {
                     regs_dump();

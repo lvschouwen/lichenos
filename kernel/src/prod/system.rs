@@ -119,23 +119,23 @@ impl Host for Badge {
     }
     // Cold with the rest of the service: only the cold entry reaches it (#770).
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn net(&self) -> Option<lichen_abi::svc::system::Net> {
         Some(crate::c6::cold::wifi::net())
     }
     // The Wi-Fi ops (#863), cold with the rest of the service: only the cold entry reaches them.
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_scan(&mut self) -> Result<(), Errno> {
         crate::c6::cold::wifi::scan()
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_status(&self) -> Option<lichen_abi::svc::system::WifiStatus> {
         Some(crate::c6::cold::wifi::report())
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_ap(
         &self,
         index: u8,
@@ -144,17 +144,17 @@ impl Host for Badge {
         crate::c6::cold::wifi::ap(index, ssid)
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_join(&mut self, ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
         crate::c6::cold::wifi::join(ssid, psk)
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_leave(&mut self) -> Result<(), Errno> {
         crate::c6::cold::wifi::leave()
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_saved(
         &mut self,
         index: u8,
@@ -163,12 +163,12 @@ impl Host for Badge {
         crate::c6::cold::wifi::saved_name(index, ssid)
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_forget(&mut self, ssid: &[u8]) -> Result<(), Errno> {
         crate::c6::cold::wifi::forget(ssid)
     }
     #[cfg(feature = "c6-link")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn wifi_join_saved(&mut self, ssid: &[u8]) -> Result<(), Errno> {
         crate::c6::cold::wifi::join_saved(ssid)
     }
@@ -190,28 +190,28 @@ impl Host for Badge {
     }
     // The updater's ops (#640): the P4 slot update's state and its start from the card. Cold like the update itself.
     #[cfg(feature = "c6-mgr")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn updater_status(&self) -> Option<lichen_abi::svc::updater::Status<'static>> {
         Some(crate::p4up::status())
     }
     #[cfg(feature = "c6-mgr")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn updater_install(&mut self, i: &lichen_abi::svc::updater::Install<'_>) -> Result<(), Errno> {
         crate::p4up::start_sd(i.manifest, i.image, i.c6)
     }
     #[cfg(feature = "c6-mgr")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn updater_abort(&mut self) -> Result<(), Errno> {
         crate::p4up::abort_install()
     }
     // The app package install and its trusted publishers (#863, #864): only an image with the card has them.
     #[cfg(feature = "blk")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn pkg_install(&mut self, pid: u32, id: &str) -> Result<(), Errno> {
         super::pkginstall::begin(pid, id)
     }
     #[cfg(feature = "blk")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn pkg_status<'v>(
         &mut self,
         pid: u32,
@@ -220,17 +220,17 @@ impl Host for Badge {
         Some(super::pkginstall::status(pid, val))
     }
     #[cfg(feature = "blk")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn publishers(&self) -> Option<lichen_kcore::apppkg::TrustStore> {
         Some(super::pkginstall::publishers())
     }
     #[cfg(feature = "blk")]
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn set_publishers(&mut self, store: lichen_kcore::apppkg::TrustStore) {
         super::pkginstall::set_publishers(store);
     }
     // Cold with the rest of the service (#842): only the cold entry reaches it.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn power(&mut self, op: PowerOp) -> Result<(), Errno> {
         if op == PowerOp::Sleep {
             return Err(err::ENOTSUP);
@@ -270,7 +270,7 @@ crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8
 
 /// The stored backlight settings into their consumer, once at boot.
 #[cfg(feature = "blk")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn load_backlight(s: &mut SystemSvc<Badge>) {
     let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
     for key in backlight::KEYS {
@@ -353,7 +353,7 @@ pub(super) fn note_end(end: &End) {
 /// The thermal watch's power-off: booked by the kernel itself, due at once (there is no reply to wait for) and with
 /// the sequencer's thermal backstop.
 #[cfg(feature = "kcold")]
-#[link_section = ".kcold.text"]
+#[unsafe(link_section = ".kcold.text")]
 pub(super) fn thermal_off() {
     // EBUSY: a power-off is booked already.
     let _ = poweroff::book().request(PowerOp::PowerOff);

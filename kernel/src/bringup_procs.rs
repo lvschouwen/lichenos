@@ -27,7 +27,7 @@ const UPAGE: usize = 4096;
 /// The no-fault code of an OP_URUN reply.
 const NO_FAULT: u32 = 0xFFF;
 
-extern "C" {
+unsafe extern "C" {
     fn u_idle();
     static _utext: u8;
 }
@@ -217,7 +217,7 @@ fn u_limit_finite_tick(t: &mut Tally) {
 /// spins, see `procs`). run_u always has a tick, so the stub cannot park the hart if that ever changes; it exits
 /// with a0 if the wfi returns.
 fn u_wfi(t: &mut Tally, l: &mut Link) {
-    extern "C" {
+    unsafe extern "C" {
         fn u_wfi();
     }
     begin("proc.u-wfi");

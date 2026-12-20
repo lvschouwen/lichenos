@@ -542,8 +542,8 @@ pub(crate) mod tests {
                 r
             };
             prop_assert!(buf[(STAGING.end - STAGING.start) as usize..].iter().all(|&b| b == 0xAA));
-            if let Ok(v) = r {
-                if let Ok(p) = plan(&LAYOUT, &v, &MAP) {
+            if let Ok(v) = r
+                && let Ok(p) = plan(&LAYOUT, &v, &MAP) {
                     // the whole window from the new page, or the old window from the old page (#740)
                     let legacy = (p.handoff, p.dst) == (LEGACY.start, LEGACY.end);
                     prop_assert!(legacy || (p.handoff, p.dst) == (HANDOFF.start, WINDOW.start));
@@ -556,7 +556,6 @@ pub(crate) mod tests {
                     }
                     prop_assert!(legacy || v.segments().iter().any(|sg| sg.len != 0 && sg.load_addr < LEGACY.end) || v.entry < LEGACY.end);
                 }
-            }
         }
     }
 }

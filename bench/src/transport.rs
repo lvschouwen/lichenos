@@ -449,12 +449,12 @@ impl Transport for Ssh {
             .spawn()
             .map_err(|e| io("ssh", e))?;
         let relay = self.relay_stderr(&mut child);
-        if let Some(mut si) = child.stdin.take() {
-            if let Err(e) = si.write_all(data) {
-                drop(si);
-                end_child(&mut child);
-                return Err(io("ssh upload", e));
-            }
+        if let Some(mut si) = child.stdin.take()
+            && let Err(e) = si.write_all(data)
+        {
+            drop(si);
+            end_child(&mut child);
+            return Err(io("ssh upload", e));
         }
         let status = child.wait().map_err(|e| io("ssh", e))?;
         if let Some(r) = relay {
@@ -653,10 +653,10 @@ pub mod fake {
             let script = render(cmd).map_err(crate::error::BenchError::Refused)?;
             self.log.push(script);
             self.ops.push(cmd.clone());
-            if let Some((n, chip)) = &self.chip_after_writes {
-                if self.writes >= *n {
-                    self.chip = chip.clone();
-                }
+            if let Some((n, chip)) = &self.chip_after_writes
+                && self.writes >= *n
+            {
+                self.chip = chip.clone();
             }
 
             let port_cmd = matches!(cmd, Remote::Esptool(_) | Remote::Capture(_));

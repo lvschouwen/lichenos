@@ -11,10 +11,8 @@ fn boot(s: &mut Sim, good: bool) -> Manager {
     let mut m = Manager::new(s.record());
     let a = s.start(&mut m);
     assert_eq!(drive(&mut m, s, a, MAX), Action::Idle);
-    if good {
-        if let Some(a) = m.pair_good() {
-            drive(&mut m, s, a, MAX);
-        }
+    if good && let Some(a) = m.pair_good() {
+        drive(&mut m, s, a, MAX);
     }
     m
 }

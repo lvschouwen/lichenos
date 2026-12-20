@@ -13,7 +13,7 @@ fn raw_write(ptr: usize, len: usize) -> isize {
     abi::syscall(abi::sys::WRITE, ptr, len, 0)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(test: usize, a1: usize, a2: usize, a3: usize) -> isize {
     // SAFETY (all arms): these accesses are the point of the test; each one is expected to trap, and the kernel ends
     // this app on the trap. None of them aliases a Rust reference held by this app.
@@ -301,8 +301,8 @@ fn handles(stolen: usize) -> isize {
     }
     // Past the table too (kcore handles::SLOTS is 32 since #659 W2 A): an index beyond it must fail as well.
     for idx in 0..64usize {
-        for gen in 0..8usize {
-            if abi::handle_use(gen << 8 | idx) != err::EBADF {
+        for gen_no in 0..8usize {
+            if abi::handle_use(gen_no << 8 | idx) != err::EBADF {
                 return 7;
             }
         }

@@ -482,7 +482,7 @@ static PERF: [Global<SwitchPerf>; HARTS] = [const {
 /// As `this`, for PERF: no other live reference to this hart's instance.
 #[cfg(feature = "perf")]
 pub unsafe fn perf() -> &'static mut SwitchPerf {
-    PERF[hart()].get()
+    unsafe { PERF[hart()].get() }
 }
 
 /// Hart `h`'s switch samples, from another hart: after the OP_PROCS reply only (see `of`).
@@ -491,7 +491,7 @@ pub unsafe fn perf() -> &'static mut SwitchPerf {
 /// As `of`.
 #[cfg(all(feature = "esp32p4", feature = "check", feature = "perf"))]
 pub unsafe fn perf_of(h: usize) -> &'static mut SwitchPerf {
-    PERF[h & 1].get()
+    unsafe { PERF[h & 1].get() }
 }
 
 fn hart() -> usize {
@@ -506,8 +506,10 @@ fn hart() -> usize {
 /// # Safety
 /// As `Global::get`: no other live reference to this hart's Kernel; `init` has run.
 pub unsafe fn this() -> &'static mut Kernel {
-    // SAFETY (init): kmain wrote both tables before any caller runs.
-    KERNELS[hart()].get().assume_init_mut()
+    unsafe {
+        // SAFETY (init): kmain wrote both tables before any caller runs.
+        KERNELS[hart()].get().assume_init_mut()
+    }
 }
 
 /// Hart `h`'s Kernel's address, for the #623 hostile rows (address only, no reference into the table).
@@ -522,8 +524,10 @@ pub fn table_addr(h: usize) -> usize {
 /// Hart `h` must not use its Kernel meanwhile (core 1 waits in its mailbox loop), and no other reference to it exists.
 #[cfg(feature = "esp32p4")]
 pub unsafe fn of(h: usize) -> &'static mut Kernel {
-    // SAFETY (init): kmain wrote both tables before any caller runs.
-    KERNELS[h & 1].get().assume_init_mut()
+    unsafe {
+        // SAFETY (init): kmain wrote both tables before any caller runs.
+        KERNELS[h & 1].get().assume_init_mut()
+    }
 }
 
 /// End process `i`: it never runs again, its handles go (their generation moves on, so copies fail). With `k.reclaim`

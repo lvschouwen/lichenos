@@ -9,7 +9,7 @@ use lichen_abi as abi;
 
 /// The round counter is the first word of the data region (`.data.first`, apps/app.ld.in), where core 0 can read it
 /// after the stage without knowing this app's layout.
-#[link_section = ".data.first"]
+#[unsafe(link_section = ".data.first")]
 static mut ROUNDS: u32 = 0;
 const WORDS: usize = 32;
 static mut CANARY: [u32; WORDS] = [0; WORDS];
@@ -18,7 +18,7 @@ fn pattern(i: usize) -> u32 {
     (i as u32).wrapping_mul(0x0101_0101) ^ 0xC3C3_C3C3
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(a0: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     // a0 != 0 (#619): also a pinger, a short forwarded WRITE every a0 rounds; one that comes back short ends it (7).
     let ping_every = a0 as u32;

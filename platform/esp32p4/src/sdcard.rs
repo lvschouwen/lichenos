@@ -387,18 +387,20 @@ pub mod vo4 {
     /// # Safety
     /// Core 0, once per boot before slot 0's pads are used: VO4 also feeds the pads of GPIO39..48.
     pub unsafe fn on(delay_us: &mut dyn FnMut(u32)) -> bool {
-        use crate::mmio::modify32;
-        if is_rail(word()) {
-            return false;
+        unsafe {
+            use crate::mmio::modify32;
+            if is_rail(word()) {
+                return false;
+            }
+            modify32(ANA, 0, EN_CUR_LIM);
+            modify32(LDO, 0, TIEH);
+            modify32(LDO, TIEH_SEL, FORCE_TIEH_SEL);
+            modify32(ANA, 0, EN_VDET);
+            modify32(LDO, 0, XPD);
+            modify32(ANA, EN_CUR_LIM, 0);
+            delay_us(STABLE_US);
+            true
         }
-        modify32(ANA, 0, EN_CUR_LIM);
-        modify32(LDO, 0, TIEH);
-        modify32(LDO, TIEH_SEL, FORCE_TIEH_SEL);
-        modify32(ANA, 0, EN_VDET);
-        modify32(LDO, 0, XPD);
-        modify32(ANA, EN_CUR_LIM, 0);
-        delay_us(STABLE_US);
-        true
     }
 }
 

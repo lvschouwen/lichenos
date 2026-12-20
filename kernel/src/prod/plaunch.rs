@@ -243,10 +243,10 @@ pub(super) fn cancel(place: usize) {
 #[inline(never)]
 pub(super) fn poll(each: &mut dyn FnMut(u16, SvcEvent)) {
     let mut ev: Event = None;
-    if op(POLL, 0, 0, &mut ev as *mut _ as *mut ()) != 0 {
-        if let Some(e) = ev {
-            each(id::PROC, e);
-        }
+    if op(POLL, 0, 0, &mut ev as *mut _ as *mut ()) != 0
+        && let Some(e) = ev
+    {
+        each(id::PROC, e);
     }
 }
 

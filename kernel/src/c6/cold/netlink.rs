@@ -39,7 +39,7 @@ impl Host for IsNet {
 type Svc = NetLinkSvc<IsNet, 8, 4>;
 
 /// The service, taking its block on the first call. None: PSRAM is not ready, or has no room (net-svc sees EAGAIN and asks again).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn svc() -> Option<&'static mut Svc> {
     let mut p = PTR.load(Relaxed);
     if p == 0 {
@@ -64,7 +64,7 @@ fn svc() -> Option<&'static mut Svc> {
 }
 
 /// The service's side of `ColdBlk::call` for id `NETLINK`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
     if NET_PID.load(Relaxed) == 0 || c.pid != NET_PID.load(Relaxed) {
         return SvcOut::Fail(err::EPERM);
@@ -76,18 +76,18 @@ pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
 }
 
 /// A connection to the service ended.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn closed(c: &ConnInfo) {
-    if PTR.load(Relaxed) != 0 {
-        if let Some(s) = svc() {
-            s.closed(id::NETLINK, c);
-        }
+    if PTR.load(Relaxed) != 0
+        && let Some(s) = svc()
+    {
+        s.closed(id::NETLINK, c);
     }
 }
 
 /// Frames dropped for a full queue: `(from the C6, to the C6)`; `None` before net-svc first took the queues.
 #[cfg(feature = "dev-wifi")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn drops() -> Option<(u32, u32)> {
     if PTR.load(Relaxed) == 0 {
         return None;
@@ -96,13 +96,13 @@ pub fn drops() -> Option<(u32, u32)> {
 }
 
 /// Whether the link should be polled at full speed now.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn hot(now_ms: u32) -> bool {
     HOT_UNTIL.load(Relaxed).wrapping_sub(now_ms) < (1 << 31)
 }
 
 /// One serve pass after the session's poll: the link state to the service, then one frame each way.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn pump(s: &mut Session, now_ms: u32) {
     if NET_PID.load(Relaxed) == 0 {
         return;
@@ -120,11 +120,11 @@ pub fn pump(s: &mut Session, now_ms: u32) {
         s.net_release();
         moved = true;
     }
-    if let Some(f) = svc.take_tx() {
-        if s.net_send(f).is_ok() {
-            svc.tx_sent();
-            moved = true;
-        }
+    if let Some(f) = svc.take_tx()
+        && s.net_send(f).is_ok()
+    {
+        svc.tx_sent();
+        moved = true;
     }
     if moved {
         HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);

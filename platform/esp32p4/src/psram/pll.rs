@@ -48,25 +48,31 @@ pub const fn mpll_mhz_of_word(w: u8) -> u32 {
 /// # Safety
 /// Analog I2C master of the LP block; PSRAM bring-up only, one caller at a time.
 unsafe fn regi2c_select() {
-    modify32(ANA_CONF2, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF1, 0x00FF_FFFF, 0);
-    modify32(ANA_CONF2, 0, MPLL_SEL_BIT);
+    unsafe {
+        modify32(ANA_CONF2, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF1, 0x00FF_FFFF, 0);
+        modify32(ANA_CONF2, 0, MPLL_SEL_BIT);
+    }
 }
 unsafe fn regi2c_wait() {
-    while read32(I2C0_CTRL) & BUSY != 0 {}
+    unsafe { while read32(I2C0_CTRL) & BUSY != 0 {} }
 }
 unsafe fn regi2c_read(reg: u8) -> u8 {
-    regi2c_select();
-    regi2c_wait();
-    write32(I2C0_CTRL, I2C_MPLL as u32 | ((reg as u32) << 8));
-    regi2c_wait();
-    ((read32(I2C0_CTRL) >> 16) & 0xFF) as u8
+    unsafe {
+        regi2c_select();
+        regi2c_wait();
+        write32(I2C0_CTRL, I2C_MPLL as u32 | ((reg as u32) << 8));
+        regi2c_wait();
+        ((read32(I2C0_CTRL) >> 16) & 0xFF) as u8
+    }
 }
 unsafe fn regi2c_write(reg: u8, data: u8) {
-    regi2c_select();
-    regi2c_wait();
-    write32(I2C0_CTRL, I2C_MPLL as u32 | ((reg as u32) << 8) | WR | ((data as u32) << 16));
-    regi2c_wait();
+    unsafe {
+        regi2c_select();
+        regi2c_wait();
+        write32(I2C0_CTRL, I2C_MPLL as u32 | ((reg as u32) << 8) | WR | ((data as u32) << 16));
+        regi2c_wait();
+    }
 }
 
 /// Power the MPLL (`clk_ll_mpll_enable`).
@@ -74,8 +80,10 @@ unsafe fn regi2c_write(reg: u8, data: u8) {
 /// # Safety
 /// PMU and LP clock registers; call once, after the PSRAM LDO is up (IDF acquires the LDO first, esp_clk_tree_mpll_acquire).
 pub unsafe fn mpll_enable() {
-    modify32(PMU_RF_PWC, 0, PMU_MSPI_PHY_XPD);
-    modify32(LP_CLKRST_HP_CLK_CTRL, 0, HP_MPLL_500M_CLK_EN);
+    unsafe {
+        modify32(PMU_RF_PWC, 0, PMU_MSPI_PHY_XPD);
+        modify32(LP_CLKRST_HP_CLK_CTRL, 0, HP_MPLL_500M_CLK_EN);
+    }
 }
 
 /// Configure the MPLL to `mhz` (`rtc_clk_mpll_configure` with `clk_ll_mpll_set_config_v1`) and return the frequency read
@@ -84,26 +92,28 @@ pub unsafe fn mpll_enable() {
 /// # Safety
 /// As `mpll_enable`; the analog I2C master clock must be on (it is the reset default; `i2c_master_state` shows it).
 pub unsafe fn mpll_configure(mhz: u32, spins: u32) -> Option<u32> {
-    // bootloader_hardware_init(): analog I2C master clock on, and the 160 MHz source selected
-    modify32(LPPERI_CLK_EN, 0, CK_EN_LP_I2CMST);
-    modify32(CLK160M, 0, 1);
-    modify32(ANA_PLL_CTRL0, MSPI_CAL_STOP, 0); // calibration start
-    let dhref = regi2c_read(MPLL_DHREF_REG);
-    regi2c_write(MPLL_DHREF_REG, dhref | (3 << 4));
-    let rstb = regi2c_read(MPLL_IR_CAL_RSTB_REG);
-    regi2c_write(MPLL_IR_CAL_RSTB_REG, rstb & 0xDF);
-    regi2c_write(MPLL_IR_CAL_RSTB_REG, rstb | (1 << 5));
-    regi2c_write(MPLL_DIV_REG, mpll_div_word(mhz));
-    let mut n = 0;
-    while read32(ANA_PLL_CTRL0) & MSPI_CAL_END == 0 {
-        n += 1;
-        if n > spins {
-            modify32(ANA_PLL_CTRL0, 0, MSPI_CAL_STOP);
-            return None;
+    unsafe {
+        // bootloader_hardware_init(): analog I2C master clock on, and the 160 MHz source selected
+        modify32(LPPERI_CLK_EN, 0, CK_EN_LP_I2CMST);
+        modify32(CLK160M, 0, 1);
+        modify32(ANA_PLL_CTRL0, MSPI_CAL_STOP, 0); // calibration start
+        let dhref = regi2c_read(MPLL_DHREF_REG);
+        regi2c_write(MPLL_DHREF_REG, dhref | (3 << 4));
+        let rstb = regi2c_read(MPLL_IR_CAL_RSTB_REG);
+        regi2c_write(MPLL_IR_CAL_RSTB_REG, rstb & 0xDF);
+        regi2c_write(MPLL_IR_CAL_RSTB_REG, rstb | (1 << 5));
+        regi2c_write(MPLL_DIV_REG, mpll_div_word(mhz));
+        let mut n = 0;
+        while read32(ANA_PLL_CTRL0) & MSPI_CAL_END == 0 {
+            n += 1;
+            if n > spins {
+                modify32(ANA_PLL_CTRL0, 0, MSPI_CAL_STOP);
+                return None;
+            }
         }
+        modify32(ANA_PLL_CTRL0, 0, MSPI_CAL_STOP); // calibration stop
+        Some(mpll_mhz_of_word(regi2c_read(MPLL_DIV_REG)))
     }
-    modify32(ANA_PLL_CTRL0, 0, MSPI_CAL_STOP); // calibration stop
-    Some(mpll_mhz_of_word(regi2c_read(MPLL_DIV_REG)))
 }
 
 #[cfg(test)]

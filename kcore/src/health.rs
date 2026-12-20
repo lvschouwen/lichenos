@@ -61,10 +61,10 @@ impl Health {
 
     /// Service `i` is bound and running at `now` (also after a restart): its window starts here.
     pub fn bound(&mut self, i: usize, now: u64) {
-        if let Some(s) = self.slot(i) {
-            if *s != Svc::Failed {
-                *s = Svc::Up { since: now, last: now };
-            }
+        if let Some(s) = self.slot(i)
+            && *s != Svc::Failed
+        {
+            *s = Svc::Up { since: now, last: now };
         }
     }
 
@@ -81,10 +81,10 @@ impl Health {
 
     /// Service `i` ended and waits for its restart: the window is gone until `bound` again.
     pub fn restarting(&mut self, i: usize) {
-        if let Some(s) = self.slot(i) {
-            if *s != Svc::Failed {
-                *s = Svc::Down;
-            }
+        if let Some(s) = self.slot(i)
+            && *s != Svc::Failed
+        {
+            *s = Svc::Down;
         }
     }
 
@@ -98,10 +98,10 @@ impl Health {
     /// Service `i` is out of restarts after its last life reached the storage medium: storage is degraded, the OS
     /// goes on and GOOD does not wait for it (#831). A service already `Failed` stays so.
     pub fn degraded(&mut self, i: usize) {
-        if let Some(s) = self.slot(i) {
-            if *s != Svc::Failed {
-                *s = Svc::Degraded;
-            }
+        if let Some(s) = self.slot(i)
+            && *s != Svc::Failed
+        {
+            *s = Svc::Degraded;
         }
     }
 

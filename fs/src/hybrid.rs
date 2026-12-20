@@ -83,19 +83,19 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> HybridBackend<'m,
     fn list_root(&mut self, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError> {
         let mut count = 0;
         let mut next = None;
-        if cursor < VIRTUAL {
-            if let Some(bulk) = self.bulk.as_mut() {
-                let r = bulk.readdir("/", cursor, out)?;
-                // a FAT entry named exactly like a system directory is unreachable (the path routes to LittleFS): not listed
-                for i in 0..r.count {
-                    if !SYS_ROOTS.contains(&out[i].name()) {
-                        out[count] = out[i];
-                        count += 1;
-                    }
+        if cursor < VIRTUAL
+            && let Some(bulk) = self.bulk.as_mut()
+        {
+            let r = bulk.readdir("/", cursor, out)?;
+            // a FAT entry named exactly like a system directory is unreachable (the path routes to LittleFS): not listed
+            for i in 0..r.count {
+                if !SYS_ROOTS.contains(&out[i].name()) {
+                    out[count] = out[i];
+                    count += 1;
                 }
-                if r.next.is_some() {
-                    return Ok(ReadDir { count, next: r.next });
-                }
+            }
+            if r.next.is_some() {
+                return Ok(ReadDir { count, next: r.next });
             }
         }
         let mut i = if cursor >= VIRTUAL { (cursor - VIRTUAL) as usize } else { 0 };
@@ -180,10 +180,10 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
     }
 
     fn idle_step(&mut self) -> Result<bool, FsError> {
-        if let Some(s) = self.sys.as_mut() {
-            if s.idle_step()? {
-                return Ok(true);
-            }
+        if let Some(s) = self.sys.as_mut()
+            && s.idle_step()?
+        {
+            return Ok(true);
         }
         match self.bulk.as_mut() {
             Some(b) => b.idle_step(),

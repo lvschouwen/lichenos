@@ -30,7 +30,7 @@ const ALIAS: usize = hw::mem::PSRAM_UNCACHED + OFF;
 
 /// The image's descriptor: all zero in the link, patched into the ELF before it is made an image. Read with
 /// `read_volatile` so the compiler never folds the zeros in.
-#[link_section = ".lichen.kcold"]
+#[unsafe(link_section = ".lichen.kcold")]
 #[used]
 static DESC: [u8; kcold::DESC_LEN] = [0; kcold::DESC_LEN];
 

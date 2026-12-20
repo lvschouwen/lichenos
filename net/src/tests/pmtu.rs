@@ -55,8 +55,8 @@ fn largest_frame_of_a_transfer(l: &mut Lab) -> usize {
     });
     assert_eq!(got, data.len(), "the echo came back whole");
     l.net.tcp_release(APP, s).unwrap();
-    let n = *big.borrow();
-    n
+
+    *big.borrow()
 }
 
 #[test]

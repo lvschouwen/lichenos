@@ -189,11 +189,11 @@ fn pma_table() -> [lichen_kcore::pma::Entry; lichen_kcore::pma::ENTRIES] {
 #[cfg(feature = "check")]
 pub static COHERE_WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-extern "C" {
+unsafe extern "C" {
     fn _start1();
 }
 #[cfg(feature = "check")]
-extern "C" {
+unsafe extern "C" {
     fn u_spin_illegal();
     static _utext: u8;
 }
@@ -277,7 +277,7 @@ static C1: crate::global::Global<core::mem::MaybeUninit<C1Ends>> =
 /// Core 1 only, after `kmain1` wrote them; no other reference from `c1` is live (the mailbox loop takes its borrow per
 /// message and holds none across `procs::stage`, whose traps take their own).
 pub unsafe fn c1() -> &'static mut C1Ends {
-    C1.get().assume_init_mut()
+    unsafe { C1.get().assume_init_mut() }
 }
 
 /// Hart 1 is done for good with `code`; core 0 ends the run (see the console rule).
@@ -746,7 +746,7 @@ pub fn idle_woke(k: &mut crate::sched::Kernel, tick: bool) {
 
 /// Hart 1's Rust entry, from `_start1` (own stack; a check build: mtvec = trap_entry, mscratch = its trap stack top;
 /// prod: mtvec = task_trap_entry, mscratch = 0).
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn kmain1() -> ! {
     let mtvec = hw::trap::mtvec();
     kprintln!("core1: up, mhartid={} mtvec={mtvec:#010x}; its own PMA and PMP follow", hartid());

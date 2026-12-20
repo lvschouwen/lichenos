@@ -88,10 +88,10 @@ fn home_path_remainder(root: &str, tail: &str) -> String {
     if let Some(at) = tail.find(reg) {
         // skip the registry's index dir (`index.crates.io-<hash>/`): keep `<crate>-<version>/<file>:<line>`
         let after = &tail[at + reg.len()..];
-        if let Some((_, krate)) = after.split_once('/') {
-            if !krate.is_empty() {
-                return krate.to_string();
-            }
+        if let Some((_, krate)) = after.split_once('/')
+            && !krate.is_empty()
+        {
+            return krate.to_string();
         }
     }
     tail.rsplit('/').find(|s| !s.is_empty()).unwrap_or("-").to_string()

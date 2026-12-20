@@ -237,18 +237,20 @@ impl Results {
     /// `dst` is valid for writes and aligned; every field is written.
     #[allow(unsafe_code)]
     unsafe fn init_in_place(dst: *mut Results) {
-        use core::ptr::addr_of_mut as f;
-        f!((*dst).line).write_bytes(0, 1);
-        f!((*dst).line_len).write(0);
-        f!((*dst).echo).write_bytes(0, 1);
-        f!((*dst).echo_len).write(0);
-        let ev = f!((*dst).events) as *mut Option<HostEvent>;
-        for i in 0..EVENTS {
-            ev.add(i).write(None);
+        unsafe {
+            use core::ptr::addr_of_mut as f;
+            f!((*dst).line).write_bytes(0, 1);
+            f!((*dst).line_len).write(0);
+            f!((*dst).echo).write_bytes(0, 1);
+            f!((*dst).echo_len).write(0);
+            let ev = f!((*dst).events) as *mut Option<HostEvent>;
+            for i in 0..EVENTS {
+                ev.add(i).write(None);
+            }
+            f!((*dst).head).write(0);
+            f!((*dst).count).write(0);
+            f!((*dst).lost).write(0);
         }
-        f!((*dst).head).write(0);
-        f!((*dst).count).write(0);
-        f!((*dst).lost).write(0);
     }
 
     const fn new() -> Self {
@@ -426,14 +428,16 @@ impl ScanList {
     /// `dst` is valid for writes and aligned; every field is written.
     #[allow(unsafe_code)]
     unsafe fn init_in_place(dst: *mut ScanList) {
-        use core::ptr::addr_of_mut as f;
-        let e = f!((*dst).entries) as *mut Option<ScanEntry>;
-        for i in 0..SCAN_MAX_APS {
-            e.add(i).write(None);
+        unsafe {
+            use core::ptr::addr_of_mut as f;
+            let e = f!((*dst).entries) as *mut Option<ScanEntry>;
+            for i in 0..SCAN_MAX_APS {
+                e.add(i).write(None);
+            }
+            f!((*dst).n).write(0);
+            f!((*dst).pages).write(0);
+            f!((*dst).next).write(0);
         }
-        f!((*dst).n).write(0);
-        f!((*dst).pages).write(0);
-        f!((*dst).next).write(0);
     }
 
     const fn new() -> Self {
@@ -494,43 +498,45 @@ impl Session {
     /// `dst` must be valid for writes and suitably aligned; the session is initialised on return.
     #[allow(unsafe_code)]
     pub unsafe fn init_in_place(dst: *mut Session, build_id: u32) {
-        use core::ptr::addr_of_mut as f;
-        f!((*dst).link).write(Link::new(Role::Host, host_config(build_id)));
-        f!((*dst).phase).write(Phase::WaitReady);
-        f!((*dst).ctr).write(Counters::new());
-        f!((*dst).stats).write(Stats::new());
-        f!((*dst).hello_misses).write(0);
-        f!((*dst).seen_gen).write(None);
-        f!((*dst).bounced).write(false);
-        f!((*dst).compat_current).write(false);
-        f!((*dst).nonce).write(0);
-        f!((*dst).tx).write_bytes(0, 1);
-        f!((*dst).out_len).write(0);
-        f!((*dst).out_since).write(0);
-        f!((*dst).last_len).write(0);
-        f!((*dst).rx).write_bytes(0, 1);
-        f!((*dst).diag).write_bytes(0, 1);
-        f!((*dst).diag_len).write(0);
-        f!((*dst).bl).write([0; 4]);
-        f!((*dst).bl_len).write(0);
-        f!((*dst).wifi).write_bytes(0, 1);
-        f!((*dst).wifi_len).write(0);
-        f!((*dst).burst).write(0);
-        Results::init_in_place(f!((*dst).res));
-        f!((*dst).last_poll).write(0);
-        #[cfg(feature = "net")]
-        {
-            f!((*dst).net_tx).write_bytes(0, 1);
-            f!((*dst).net_tx_len).write(0);
-            f!((*dst).net_rx).write_bytes(0, 1);
-            f!((*dst).net_rx_len).write(0);
-        }
-        #[cfg(feature = "lora")]
-        f!((*dst).lora).write(None);
-        #[cfg(feature = "wifi-scan")]
-        {
-            f!((*dst).scan_ask).write(false);
-            ScanList::init_in_place(f!((*dst).scan));
+        unsafe {
+            use core::ptr::addr_of_mut as f;
+            f!((*dst).link).write(Link::new(Role::Host, host_config(build_id)));
+            f!((*dst).phase).write(Phase::WaitReady);
+            f!((*dst).ctr).write(Counters::new());
+            f!((*dst).stats).write(Stats::new());
+            f!((*dst).hello_misses).write(0);
+            f!((*dst).seen_gen).write(None);
+            f!((*dst).bounced).write(false);
+            f!((*dst).compat_current).write(false);
+            f!((*dst).nonce).write(0);
+            f!((*dst).tx).write_bytes(0, 1);
+            f!((*dst).out_len).write(0);
+            f!((*dst).out_since).write(0);
+            f!((*dst).last_len).write(0);
+            f!((*dst).rx).write_bytes(0, 1);
+            f!((*dst).diag).write_bytes(0, 1);
+            f!((*dst).diag_len).write(0);
+            f!((*dst).bl).write([0; 4]);
+            f!((*dst).bl_len).write(0);
+            f!((*dst).wifi).write_bytes(0, 1);
+            f!((*dst).wifi_len).write(0);
+            f!((*dst).burst).write(0);
+            Results::init_in_place(f!((*dst).res));
+            f!((*dst).last_poll).write(0);
+            #[cfg(feature = "net")]
+            {
+                f!((*dst).net_tx).write_bytes(0, 1);
+                f!((*dst).net_tx_len).write(0);
+                f!((*dst).net_rx).write_bytes(0, 1);
+                f!((*dst).net_rx_len).write(0);
+            }
+            #[cfg(feature = "lora")]
+            f!((*dst).lora).write(None);
+            #[cfg(feature = "wifi-scan")]
+            {
+                f!((*dst).scan_ask).write(false);
+                ScanList::init_in_place(f!((*dst).scan));
+            }
         }
     }
 
@@ -1200,12 +1206,12 @@ impl Session {
     fn build_scan(&mut self, now: u32) -> bool {
         if self.scan_ask && self.wifi_on() && self.link.may_send(Channel::Wifi) {
             let mut b = [0u8; 1];
-            if lichen_link::wifi::Request::ScanReq.encode(&mut b).is_some() {
-                if let Ok(n) = self.link.send(Channel::Wifi, &b, &mut self.tx) {
-                    self.scan_ask = false;
-                    self.commit(n, now);
-                    return true;
-                }
+            if lichen_link::wifi::Request::ScanReq.encode(&mut b).is_some()
+                && let Ok(n) = self.link.send(Channel::Wifi, &b, &mut self.tx)
+            {
+                self.scan_ask = false;
+                self.commit(n, now);
+                return true;
             }
         }
         false

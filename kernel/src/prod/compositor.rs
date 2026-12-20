@@ -152,11 +152,11 @@ impl State {
     /// Give back the memory of every surface the compositor no longer holds.
     fn reclaim(&mut self) {
         for i in 0..SURFACES {
-            if let Some((id, m)) = self.mem[i] {
-                if !self.comp.holds(id) {
-                    self.mem[i] = None;
-                    let _ = crate::psram::free_kernel(m.handle);
-                }
+            if let Some((id, m)) = self.mem[i]
+                && !self.comp.holds(id)
+            {
+                self.mem[i] = None;
+                let _ = crate::psram::free_kernel(m.handle);
             }
         }
     }

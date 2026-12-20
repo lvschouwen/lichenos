@@ -43,7 +43,7 @@ impl Calib {
     }
 
     /// The temperature in milli-degrees C for a 24-bit ADC value.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn millicelsius(&self, adc: u32) -> i32 {
         let d = i64::from(adc & 0x00FF_FFFF) - 256 * i64::from(self.t1);
         let linear = (d * i64::from(self.t2) * (1 << 18) + d * d * i64::from(self.t3)) / (1 << 32);
@@ -57,20 +57,20 @@ pub trait Bus {
     fn transfer(&mut self, t: &Txn, rx: &mut [u8]) -> bool;
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn read(bus: &mut impl Bus, reg: u8, out: &mut [u8]) -> Option<()> {
     let t = Txn::new(ADDR, &[reg], out.len())?;
     bus.transfer(&t, out).then_some(())
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn write(bus: &mut impl Bus, reg: u8, value: u8) -> Option<()> {
     let t = Txn::new(ADDR, &[reg, value], 0)?;
     bus.transfer(&t, &mut []).then_some(())
 }
 
 /// Checks the chip, reads its calibration, turns the heater off and starts the first measurement.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn set_up(bus: &mut impl Bus) -> Option<Calib> {
     let (mut id, mut t2, mut t1) = ([0u8; 1], [0u8; 3], [0u8; 2]);
     read(bus, REG_CHIP_ID, &mut id)?;
@@ -91,7 +91,7 @@ fn set_up(bus: &mut impl Bus) -> Option<Calib> {
 }
 
 /// The last measurement's temperature, and the next one started.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn take(bus: &mut impl Bus, c: &Calib) -> Option<i32> {
     let mut f = [0u8; 8];
     read(bus, REG_FIELD, &mut f)?;
@@ -115,7 +115,7 @@ impl Bme690 {
     }
 
     /// The temperature in milli-degrees C, or 0 (no reading). The first call after a fault only sets the chip up.
-    #[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn poll(&mut self, bus: &mut impl Bus) -> i32 {
         let Some(c) = self.calib else {
             self.calib = set_up(bus);

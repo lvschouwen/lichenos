@@ -157,10 +157,10 @@ pub fn core1_run() -> ! {
         if !k.procs.iter().any(|p| p.state == State::Ready) {
             sched::wait_ready(k, <ProdSup as Supervise>::poll);
         }
-        if k.procs[k.current].state != State::Ready {
-            if let Some(i) = k.procs.iter().position(|p| p.state == State::Ready) {
-                k.current = i;
-            }
+        if k.procs[k.current].state != State::Ready
+            && let Some(i) = k.procs.iter().position(|p| p.state == State::Ready)
+        {
+            k.current = i;
         }
         let ctx = sched::schedule_current(k);
         csr::mstatus_return_to_user();

@@ -33,7 +33,7 @@ pub(crate) struct HostJob {
 #[derive(Clone, Copy)]
 pub(crate) struct TcpSlot {
     pub owner: Option<OwnerId>,
-    pub gen: u8,
+    pub gen_no: u8,
     pub family: Family,
     pub phase: TcpPhase,
     pub err: Option<Error>,
@@ -49,7 +49,7 @@ pub(crate) struct TcpSlot {
 impl TcpSlot {
     pub const FREE: TcpSlot = TcpSlot {
         owner: None,
-        gen: 0,
+        gen_no: 0,
         family: Family::Any,
         phase: TcpPhase::Idle,
         err: None,
@@ -64,7 +64,7 @@ impl TcpSlot {
 #[derive(Clone, Copy)]
 pub(crate) struct UdpSlot {
     pub owner: Option<OwnerId>,
-    pub gen: u8,
+    pub gen_no: u8,
     pub family: Family,
     pub lost: bool,
     /// Where the last datagram went: an ICMP error is believed only when it is about that one.
@@ -75,7 +75,7 @@ pub(crate) struct UdpSlot {
 
 impl UdpSlot {
     pub const FREE: UdpSlot =
-        UdpSlot { owner: None, gen: 0, family: Family::Any, lost: false, last_dst: None, err: None };
+        UdpSlot { owner: None, gen_no: 0, family: Family::Any, lost: false, last_dst: None, err: None };
 }
 
 impl<'a, L: Link> NetStack<'a, L> {
@@ -164,7 +164,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub(crate) fn tcp_idx(&self, owner: OwnerId, s: Sock) -> Result<usize, Error> {
         let i = usize::from(s.idx);
         match self.tcp.get(i) {
-            Some(t) if !s.udp && t.owner == Some(owner) && t.gen == s.gen => Ok(i),
+            Some(t) if !s.udp && t.owner == Some(owner) && t.gen_no == s.gen_no => Ok(i),
             _ => Err(Error::Stale),
         }
     }
@@ -172,7 +172,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     fn udp_idx(&self, owner: OwnerId, s: Sock) -> Result<usize, Error> {
         let i = usize::from(s.idx);
         match self.udp.get(i) {
-            Some(t) if s.udp && t.owner == Some(owner) && t.gen == s.gen => Ok(i),
+            Some(t) if s.udp && t.owner == Some(owner) && t.gen_no == s.gen_no => Ok(i),
             _ => Err(Error::Stale),
         }
     }
@@ -200,16 +200,16 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub(crate) fn free_tcp(&mut self, i: usize) {
         let Some(slot) = self.tcp.get(i).copied() else { return };
         let Some(owner) = slot.owner else { return };
-        if let Some(j) = slot.job {
-            if let Some(d) = self.dnsq.get(usize::from(j.dns.idx)) {
-                if d.owner == Some(owner) && d.gen == j.dns.gen {
-                    self.free_dns(usize::from(j.dns.idx));
-                }
-            }
+        if let Some(j) = slot.job
+            && let Some(d) = self.dnsq.get(usize::from(j.dns.idx))
+            && d.owner == Some(owner)
+            && d.gen_no == j.dns.gen_no
+        {
+            self.free_dns(usize::from(j.dns.idx));
         }
         self.tcp_sock(i).abort();
         self.refund(owner, self.tcp_cost());
-        self.tcp[i] = TcpSlot { gen: slot.gen.wrapping_add(1), ..TcpSlot::FREE };
+        self.tcp[i] = TcpSlot { gen_no: slot.gen_no.wrapping_add(1), ..TcpSlot::FREE };
     }
 
     fn free_udp(&mut self, i: usize) {
@@ -217,7 +217,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let Some(owner) = slot.owner else { return };
         self.udp_sock(i).close();
         self.refund(owner, self.udp_cost());
-        self.udp[i] = UdpSlot { gen: slot.gen.wrapping_add(1), ..UdpSlot::FREE };
+        self.udp[i] = UdpSlot { gen_no: slot.gen_no.wrapping_add(1), ..UdpSlot::FREE };
     }
 
     pub fn tcp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
@@ -229,9 +229,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.charge(owner, self.tcp_cost())?;
         self.tcp_sock(i).abort();
         let slot = &mut self.tcp[i];
-        let gen = slot.gen;
-        *slot = TcpSlot { owner: Some(owner), gen, family, ..TcpSlot::FREE };
-        Ok(Sock { udp: false, idx: i as u8, gen })
+        let gen_no = slot.gen_no;
+        *slot = TcpSlot { owner: Some(owner), gen_no, family, ..TcpSlot::FREE };
+        Ok(Sock { udp: false, idx: i as u8, gen_no })
     }
 
     pub fn tcp_connect(&mut self, owner: OwnerId, s: Sock, addr: IpAddr, port: u16) -> Result<(), Error> {
@@ -376,9 +376,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         let i = self.udp.iter().take(self.class.udp).position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
         self.charge(owner, self.udp_cost())?;
         let slot = &mut self.udp[i];
-        let gen = slot.gen;
-        *slot = UdpSlot { owner: Some(owner), gen, family, ..UdpSlot::FREE };
-        Ok(Sock { udp: true, idx: i as u8, gen })
+        let gen_no = slot.gen_no;
+        *slot = UdpSlot { owner: Some(owner), gen_no, family, ..UdpSlot::FREE };
+        Ok(Sock { udp: true, idx: i as u8, gen_no })
     }
 
     /// Binds to `port`; 0 picks an ephemeral port. A chosen port needs `LISTEN`. Rebinding after a link loss
@@ -434,10 +434,10 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(Error::LinkLost);
         }
         // a datagram that did arrive wins over an error about an earlier one
-        if !self.udp_sock(i).can_recv() {
-            if let Some(e) = self.udp[i].err.take() {
-                return Err(e);
-            }
+        if !self.udp_sock(i).can_recv()
+            && let Some(e) = self.udp[i].err.take()
+        {
+            return Err(e);
         }
         loop {
             let (n, meta) = self.udp_sock(i).recv_slice(buf).map_err(|e| match e {

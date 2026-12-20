@@ -88,7 +88,7 @@ crate::kcold_fn!(12, __kcold_entry_12, drive_cold(now_ms: u32) -> bool {
 
 /// Starts `step`; true when it is finished already.
 #[cfg(feature = "kcold")]
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn run(step: Step, skipped: u8) -> bool {
     match step {
         // no path yet (module docs)
@@ -122,7 +122,7 @@ fn run(step: Step, skipped: u8) -> bool {
 /// gets its badge back. On battery the IP5306 has cut the 5 V long before (about 32 s). Prod never wakes.
 const DEV_WAKE_SECS: u32 = 60;
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn wake_secs() -> Option<u32> {
     cfg!(feature = "sys-dev").then_some(DEV_WAKE_SECS)
 }

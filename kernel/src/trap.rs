@@ -14,7 +14,7 @@ impl Context {
 }
 const _: () = assert!(core::mem::size_of::<Context>() == 136);
 
-extern "C" {
+unsafe extern "C" {
     /// Enter `ctx` (mstatus.MPP must be U) and come back only through `task_leave`, with its value.
     pub fn task_run(ctx: *mut Context) -> usize;
     /// From trap context: return `v` from this hart's `task_run`.
@@ -24,7 +24,7 @@ extern "C" {
     pub fn task_trap_entry();
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn trap_handler(ctx: *mut Context) -> *mut Context {
     let _trap = crate::global::trap_scope();
     // SAFETY: trap_handler is this hart's only kernel entry while processes run and is not re-entrant (Global
@@ -62,7 +62,7 @@ pub fn check_return(k: &sched::Kernel, next: *const Context) {
 
 /// A trap taken while the kernel itself ran: a kernel bug. Report and stop; never resume. task_kernel_trap has put
 /// mscratch back to 0 and switched to the fault stack first.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn kernel_fault() -> ! {
     platform::enter_fatal();
     // The tick (and every peripheral line, #628) off first: should the dump fault again, task_kernel_trap's wfi loop

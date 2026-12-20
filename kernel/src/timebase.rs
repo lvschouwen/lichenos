@@ -30,7 +30,7 @@ static HZ: AtomicU32 = AtomicU32::new(UNMEASURED_HZ);
 static GEN: AtomicU32 = AtomicU32::new(0);
 /// The current epoch; written by core 0 only, before core 1 starts (`switch` enforces it); read by both harts (`now_us`),
 /// core 1 only after it started, so it only ever sees the final value.
-static EPOCH: Global<Epoch> = Global::new(Epoch { hz: UNMEASURED_HZ as u64, gen: 0, mtime0: 0, us0: 0 });
+static EPOCH: Global<Epoch> = Global::new(Epoch { hz: UNMEASURED_HZ as u64, gen_no: 0, mtime0: 0, us0: 0 });
 
 /// SYSTIMER's microseconds since the chip reset at the boot measurement (#779): the log timeline's offset, so a record
 /// stamped after `boot()` continues where the SYSTIMER-stamped ones before it stopped. Written with `EPOCH` (core 0
@@ -46,7 +46,7 @@ pub fn hz() -> u64 {
 
 /// The current clock generation.
 #[cfg(feature = "check")]
-pub fn gen() -> u32 {
+pub fn gen_no() -> u32 {
     GEN.load(Ordering::Relaxed)
 }
 
@@ -54,7 +54,7 @@ pub fn gen() -> u32 {
 /// from it prints 0.00 instead of a number in the wrong rate.
 #[cfg(feature = "check")]
 pub fn hz_in(g: u32) -> u64 {
-    Rate { hz: hz(), gen: gen() }.at(g)
+    Rate { hz: hz(), gen_no: gen_no() }.at(g)
 }
 
 /// The kernel's monotonic time in microseconds since the boot measurement, on either hart (#625: TIME_MONO, timers and
@@ -76,7 +76,7 @@ pub fn log_us() -> u64 {
     // the only race is a trap on core 0 printing in the middle of its own store: that stamp may be wrong (a fault
     // report during a clock switch), and nothing else reads it. A seqlock would cost every record for that.
     let (e, base) = unsafe { (*EPOCH.get(), *LOG_BASE.get()) };
-    if e.gen == 0 && crate::smp::hartid() != 0 {
+    if e.gen_no == 0 && crate::smp::hartid() != 0 {
         return 0;
     }
     timebase::log_us(&e, base, hw::clint::mtime(), SWITCHING.load(Ordering::Relaxed), hw::psram::systimer::now_ticks)
@@ -111,7 +111,7 @@ fn store(e: Epoch) {
     unsafe { *EPOCH.get() = e };
     // PLAUSIBLE_HZ ends at 1 GHz, so the rate fits in u32.
     HZ.store(e.hz as u32, Ordering::Relaxed);
-    GEN.store(e.gen, Ordering::Relaxed);
+    GEN.store(e.gen_no, Ordering::Relaxed);
 }
 
 /// The boot measurement: the first epoch, if the rate is plausible (the stored rate stays `UNMEASURED_HZ` otherwise).

@@ -74,15 +74,7 @@ fn ping(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
             "the worker pinged during the flood: {} pings came back (want >= {MIN_PINGS}), the slowest in {max_us} us \
              (want <= {PING_BOUND_MS} ms); worker {:?} end {:x?}, rogue {:?} end {:x?} with {} of its WRITEs back; core 0 \
              served {}, held {} for room, refused {}",
-            w.call_n,
-            w.state,
-            w.end,
-            r.state,
-            r.end,
-            r.call_n,
-            svc.served,
-            svc.held,
-            svc.refused
+            w.call_n, w.state, w.end, r.state, r.end, r.call_n, svc.served, svc.held, svc.refused
         ),
     );
     crate::kprintln!(
@@ -208,13 +200,7 @@ fn budget(t: &mut Tally, l: &mut Link, cpu_hz: u64) {
             "the flooding rogue ended {:x?} (want Budget) at {cycles} cycles of a {FLOOD_BUDGET} budget (at most {slack} \
              over) after {} syscalls, {} forwarded; stale replies on core 1 {} (a call in flight at the kill answers \
              nobody); core 0 served {}, held {}, dropped {}; the worker ran on alone for {alone} ticks, {rounds} rounds",
-            r.end,
-            r.syscalls,
-            k.fwd.sent,
-            k.calls.stale,
-            svc.served,
-            svc.held,
-            svc.dropped
+            r.end, r.syscalls, k.fwd.sent, k.calls.stale, svc.served, svc.held, svc.dropped
         ),
     );
     released(t, k, "fwd.budget.released");

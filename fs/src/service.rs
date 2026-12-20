@@ -186,12 +186,11 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     pub fn revoke(&mut self, cap: Capability) -> Result<(), FsError> {
         let mut result = Ok(());
         for i in 0..FILES {
-            if self.slots[i].owner == cap.id {
-                if let Some(file) = self.slots[i].file.take() {
-                    if let Err(e) = self.vol.close(file) {
-                        result = Err(e);
-                    }
-                }
+            if self.slots[i].owner == cap.id
+                && let Some(file) = self.slots[i].file.take()
+                && let Err(e) = self.vol.close(file)
+            {
+                result = Err(e);
             }
         }
         result

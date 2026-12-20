@@ -33,7 +33,7 @@ const fn verb(job: Job) -> &'static str {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn report(job: Job, status: i32, text: &str) {
     // `text` is fs's: kept to printable ASCII so that it cannot forge a line of its own
     let clean = text.bytes().all(|b| (0x20..=0x7e).contains(&b));
@@ -48,7 +48,7 @@ pub(super) fn report(job: Job, status: i32, text: &str) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn lost(job: Job) {
     // an install or a removal whose job fs lost has failed like one fs refused
     if step_done(job, lichen_abi::err::EIO as i32) {
@@ -69,7 +69,7 @@ const fn state_name(v: Volume) -> &'static str {
 /// An app image uploaded raw (`/apps/<id>/app.elf`, the dev way): checked as the launch will check it before it may
 /// replace the installed one. A bad one is dropped and the old app stays. (An app with a record is refused earlier,
 /// at the upload's start: `record_arrived`.)
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn validate(q: &mut Ingress, len: u32) -> Result<(), &'static str> {
     let Some(id) = fscmd::app_image(q.path()) else { return Ok(()) };
     let ok = lichen_kcore::procman::sd_name_ok(id) && super::svc::load_card(&staging()[..len as usize], id).is_ok();
@@ -118,7 +118,7 @@ static WAITING: Global<Waiting> =
 /// A put or remove of an install or a removal finished: go on at once, in the same call, so nothing else (a launch's
 /// record read, a console word) can take the job slot and the staging memory between two steps. False for the console's
 /// own jobs, which print their own reply.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn step_done(job: Job, status: i32) -> bool {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
     let rem = unsafe { REMOVAL.get() };
@@ -128,10 +128,11 @@ fn step_done(job: Job, status: i32) -> bool {
         core::str::from_utf8(&id[..n as usize]).is_ok_and(|id| lichen_kcore::appinstall::is_step(path, id, part))
     };
     // an uploaded package is on the card: the production install job takes it from there (#864)
-    if job == Job::Put && status == 0 {
-        if let Some(id) = fscmd::app_package(path) {
-            super::pkginstall::begin_dev(id);
-        }
+    if job == Job::Put
+        && status == 0
+        && let Some(id) = fscmd::app_package(path)
+    {
+        super::pkginstall::begin_dev(id);
     }
     if job == Job::Put && rem.next == Todo::Tomb && mine(&rem.id, rem.id_len, Part::Rec)
         || job == Job::Remove && rem.next == Todo::Elf && mine(&rem.id, rem.id_len, Part::Elf)
@@ -146,7 +147,7 @@ fn step_done(job: Job, status: i32) -> bool {
 
 /// An upload for an app: first the app's record is read (the answer is `record_arrived`), because what the upload may
 /// be depends on it. No reply until then.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn begin_app_put(id: &str, len: u32, path: &str) -> Result<(), &'static str> {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
@@ -161,7 +162,7 @@ fn begin_app_put(id: &str, len: u32, path: &str) -> Result<(), &'static str> {
 }
 
 /// A record read the console asked for has arrived (`status` 0) or failed (the record is `jobs::record`).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn record_arrived(why: Why, status: i32) {
     let missing = status as isize == lichen_abi::err::ENOENT;
     match why {
@@ -171,7 +172,7 @@ pub(super) fn record_arrived(why: Why, status: i32) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn put_ready(status: i32, missing: bool) {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
@@ -194,7 +195,7 @@ fn put_ready(status: i32, missing: bool) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn info_reply(status: i32, missing: bool) {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
@@ -235,7 +236,7 @@ fn info_reply(status: i32, missing: bool) {
 }
 
 /// A removal's previous step finished with `status`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn remove_step(status: i32) {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
@@ -262,7 +263,7 @@ fn remove_step(status: i32) {
 
 /// The record `pkg app remove` / `forget` asked for arrived. Remove writes the tombstone first (the floor must outlive
 /// the app) and then deletes the ELF; forget clears a tombstone (or a record nothing can read) from the dev console.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn removal_start(why: Why, status: i32, missing: bool) {
     // SAFETY: core 0 only (the console words and the serve pass); no other reference to this is live.
@@ -301,7 +302,7 @@ fn removal_start(why: Why, status: i32, missing: bool) {
 }
 
 /// Stage the tombstone record and start its put.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn put_tombstone(id: &str, bytes: &[u8]) -> Result<(), &'static str> {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = apprec::path(id, apprec::REC_FILE, &mut dest).ok_or("pkg_path")?;
@@ -312,7 +313,7 @@ fn put_tombstone(id: &str, bytes: &[u8]) -> Result<(), &'static str> {
     q.stage_bytes(staging, path, bytes, |d| lichen_kcore::sha::sha256_parts(&[d])).map(drop).map_err(Refusal::name)
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn remove_part(id: &str, part: Part) {
     let mut dest = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let n = match part {
@@ -328,7 +329,7 @@ fn remove_part(id: &str, part: Part) {
 }
 
 /// `pkg app info|remove <id>`.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn app_word(cmd: PkgCmd<'_>) {
     if super::blk::FS_PID.load(Acquire) == 0 || !stage_ready() {
@@ -366,7 +367,7 @@ fn app_word(cmd: PkgCmd<'_>) {
 }
 
 /// One `pkg ...` line of the dev console (#640): the publisher words, and an app's info and removal.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 pub(crate) fn pkg_word(line: &str) {
     match pkgcmd::parse(line) {
@@ -378,7 +379,7 @@ pub(crate) fn pkg_word(line: &str) {
 }
 
 /// One `fs ...` line of the dev console.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 pub(crate) fn command(line: &str) {
     if let Err(reason) = run(line) {
@@ -386,7 +387,7 @@ pub(crate) fn command(line: &str) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn run(line: &str) -> Result<(), &'static str> {
     let cmd = fscmd::parse(line)?;
     let (q, stage) = super::jobs::slot();

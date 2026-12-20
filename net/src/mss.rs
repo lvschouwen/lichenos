@@ -94,13 +94,13 @@ pub fn clamp_syn(frame: &mut [u8], limit: impl Fn(&IpAddr) -> Option<u16>) -> bo
                 }
                 if kind == OPT_MSS && len == 4 {
                     let at = i.saturating_add(2);
-                    if let (Some(&h), Some(&l)) = (tcp.get(at), tcp.get(at.saturating_add(1))) {
-                        if u16::from_be_bytes([h, l]) > max {
-                            let b = max.to_be_bytes();
-                            if let Some(d) = tcp.get_mut(at..at.saturating_add(2)) {
-                                d.copy_from_slice(&b);
-                                changed = true;
-                            }
+                    if let (Some(&h), Some(&l)) = (tcp.get(at), tcp.get(at.saturating_add(1)))
+                        && u16::from_be_bytes([h, l]) > max
+                    {
+                        let b = max.to_be_bytes();
+                        if let Some(d) = tcp.get_mut(at..at.saturating_add(2)) {
+                            d.copy_from_slice(&b);
+                            changed = true;
                         }
                     }
                 }

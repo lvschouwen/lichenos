@@ -9,7 +9,7 @@ use lichen_abi as abi;
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
 #[used]
-#[link_section = ".lichen.manifest"]
+#[unsafe(link_section = ".lichen.manifest")]
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
@@ -24,7 +24,7 @@ fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
     r
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("echo-svc: up\n");
     let mut buf = [0u8; 64];
