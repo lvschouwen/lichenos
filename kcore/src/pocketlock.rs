@@ -43,6 +43,7 @@ impl PocketLock {
     pub fn release(&mut self) {
         self.locked = false;
         self.both_since = None;
+        (self.late_esc, self.late_backspace) = (self.esc, self.backspace);
     }
 
     /// Locks now. Keys already down count as down (a held Esc then needs a new press only if it is let go first).
@@ -83,6 +84,24 @@ impl PocketLock {
         true
     }
 
+    /// One key edge, as the kernel sees it: whether the lock engages on it and whether it goes on. `enabled` is the
+    /// setting, `woke` that this edge ended a screen the timeout put out, `hand` that a hand pressed it. Switching the
+    /// setting off opens a lock that was on. Only a hand wakes into the lock; injected edges neither lock nor are held
+    /// back.
+    pub fn edge(&mut self, enabled: bool, woke: bool, hand: bool, code: u8, pressed: bool, now_ms: u32) -> Edge {
+        if !enabled && self.locked {
+            self.release();
+        }
+        if !hand {
+            return Edge { engaged: false, passes: true };
+        }
+        let engaged = enabled && woke && !self.locked;
+        if engaged {
+            self.engage();
+        }
+        Edge { engaged, passes: self.key(code, pressed, now_ms) }
+    }
+
     /// How far the hold has got, 0 to 100 (the cover's bar); 0 when not held.
     pub fn progress(&self, now_ms: u32) -> u8 {
         match self.both_since.filter(|_| self.locked) {
@@ -90,6 +109,13 @@ impl PocketLock {
             None => 0,
         }
     }
+}
+
+/// What `PocketLock::edge` decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub engaged: bool,
+    pub passes: bool,
 }
 
 impl Default for PocketLock {
@@ -115,10 +141,33 @@ mod tests {
     }
 
     #[test]
-    fn release_opens_the_lock_without_the_combo() {
+    fn release_opens_the_lock_without_the_combo_and_keeps_a_held_combo_key_out_of_the_apps() {
         let mut l = locked();
+        l.key(ESC, true, 0);
         l.release();
         assert!(!l.locked() && l.key(0x20, true, 0));
+        assert!(!l.key(ESC, false, 1), "the Esc that was down is let go without reaching an app");
+        assert!(l.key(ESC, true, 2));
+    }
+
+    #[test]
+    fn edge_locks_only_when_enabled_woken_by_a_hand_and_never_holds_back_injected_keys() {
+        let mut l = PocketLock::new();
+        // disabled: a waking hand key does not lock
+        assert_eq!(l.edge(false, true, true, 0x20, true, 0), Edge { engaged: false, passes: true });
+        // an injected waking key does not lock either
+        assert_eq!(l.edge(true, true, false, 0x20, true, 0), Edge { engaged: false, passes: true });
+        // not woken: an ordinary key
+        assert_eq!(l.edge(true, false, true, 0x20, true, 0), Edge { engaged: false, passes: true });
+        // enabled, woken by a hand: engages and the waking key is dropped
+        assert_eq!(l.edge(true, true, true, 0x20, true, 0), Edge { engaged: true, passes: false });
+        assert!(l.locked());
+        // locked: hand keys dropped, injected pass, no second engage
+        assert_eq!(l.edge(true, false, true, 0x21, true, 1), Edge { engaged: false, passes: false });
+        assert_eq!(l.edge(true, false, false, 0x21, true, 1), Edge { engaged: false, passes: true });
+        // switched off while locked: opens, and the key passes
+        assert_eq!(l.edge(false, false, true, 0x22, true, 2), Edge { engaged: false, passes: true });
+        assert!(!l.locked());
     }
 
     #[test]

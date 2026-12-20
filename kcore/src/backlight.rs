@@ -90,6 +90,14 @@ impl Backlight {
         core::mem::replace(&mut self.idle, false)
     }
 
+    /// A setting changed: restarts the timeout, but never wakes a screen the timeout put out. Only a key wakes it, so
+    /// the pocket lock sees the press (#863: a remote settings write used to light the screen and skip the lock).
+    pub fn touch(&mut self, now_ms: u32) {
+        if !self.idle {
+            self.active_ms = now_ms;
+        }
+    }
+
     /// The levels at `now_ms`. Both go off after the timeout without activity (0: never).
     pub fn wanted(&mut self, now_ms: u32) -> Levels {
         let limit = self.timeout_s as u32 * 1000;
@@ -270,6 +278,19 @@ mod tests {
         d.lost();
         assert!(!d.dark());
         assert_eq!(d.due(Levels::OFF), Some(Levels::OFF));
+    }
+
+    #[test]
+    fn a_settings_change_restarts_the_timeout_but_never_wakes_a_dark_screen() {
+        let mut b = Backlight::new();
+        b.set(TIMEOUT, b"15");
+        b.activity(0);
+        b.touch(10_000);
+        assert_eq!(b.wanted(24_999).screen, SCREEN_MIN, "dim by then, the timeout restarted at 10 s");
+        assert_eq!(b.wanted(25_000), Levels::OFF);
+        b.touch(26_000);
+        assert_eq!(b.wanted(26_001), Levels::OFF, "still dark: a change is not a key");
+        assert!(b.activity(27_000), "the next key is the waking press");
     }
 
     #[test]

@@ -37,12 +37,13 @@ fn with<T>(f: impl FnOnce(&mut Light) -> T) -> T {
     f(unsafe { LIGHT.get() })
 }
 
-/// A settings key now holds `value`. A change of ours is activity too, so it shows at once. Cold, as its callers are.
+/// A settings key now holds `value`. A change restarts the screen timeout but never wakes a dark screen (`touch`): only a
+/// key does, so the pocket lock sees it. Cold, as its callers are.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn changed(key: &str, value: &[u8]) {
     with(|l| {
         if l.model.set(key, value) {
-            l.model.activity(now_ms());
+            l.model.touch(now_ms());
         }
     });
 }
@@ -51,22 +52,15 @@ pub(super) fn changed(key: &str, value: &[u8]) {
 pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
     with(|l| {
         let woke = l.model.activity(now_ms);
-        let enabled = l.model.pocket_lock();
-        if !enabled && l.lock.locked() {
-            // switched off while locked: nobody is held in a lock they turned off
-            l.lock.release();
-        }
         let blind = woke && screen_dark();
         // Only a hand wakes into the lock: the bench's injected keys (#844) neither lock nor are held back by it.
-        let lock_passes = !key.origin.is_hand() || {
-            if enabled && woke && !l.lock.locked() {
-                l.lock.engage();
-                kprintln!("kernel: pocket lock on: hold Esc and Backspace to unlock");
-                // Home draws the cover: the same system raise as hold-Esc
-                super::dispsvc::request_reclaim();
-            }
-            l.lock.key(key.code, key.pressed, now_ms)
-        };
+        let e = l.lock.edge(l.model.pocket_lock(), woke, key.origin.is_hand(), key.code, key.pressed, now_ms);
+        if e.engaged {
+            kprintln!("kernel: pocket lock on: hold Esc and Backspace to unlock");
+            // Home draws the cover: the same system raise as hold-Esc
+            super::dispsvc::request_reclaim();
+        }
+        let lock_passes = e.passes;
         goes_on(&mut l.swallow, lock_passes, key.code, key.pressed, blind)
     })
 }
