@@ -217,6 +217,17 @@ pub fn alloc_scrubbed(
 ) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_scrubbed(owner, kind, req, purpose, life, within, &mut CachedZero))
 }
+/// A kernel block at the fixed physical `off` (`Palloc::reserve`, #917's diagnostic word; zeroed).
+#[cfg(feature = "sys-dev")]
+pub fn reserve_kernel(
+    kind: Kind,
+    off: usize,
+    req: usize,
+    purpose: Purpose,
+    life: Life,
+) -> Result<(Handle, Block), Error> {
+    with(|a| a.reserve(kind, off, req, purpose, life, &mut CachedZero))
+}
 /// The block of `len` bytes at physical `off` for `owner`: an image's link place (#659, `Palloc::alloc_at`).
 pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_at(owner, kind, off, len, &mut CachedZero))
