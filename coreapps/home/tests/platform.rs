@@ -26,7 +26,7 @@ fn record_of(name: &str) -> Option<Vec<u8>> {
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Phase};
     use lichen_sdk::abi::manifest::Limits;
     let phase = match name {
-        "fine" => Phase::Installed,
+        "fine" | "bg" => Phase::Installed,
         "half" => Phase::Installing,
         "gone" => Phase::Removed,
         _ => return None,
@@ -37,7 +37,7 @@ fn record_of(name: &str) -> Option<Vec<u8>> {
         elf_len: 100,
         elf_sha256: [2; 32],
         grants: Grants {
-            caps: 0,
+            caps: if name == "bg" { lichen_sdk::abi::manifest::cap::BACKGROUND } else { 0 },
             services: 0,
             limits: Limits { heap_max: 1 << 20, shm_max: 1 << 18, handles: 16, cpu_permille: 500 },
             heap_block: 0,
@@ -264,4 +264,60 @@ fn poll_with_a_nonsense_answer_is_broken() {
     assert_eq!(SdkPlatform::connect(&os).poll(5), Child::Broken);
     // no process manager at all: unknown, never an end
     assert_eq!(SdkPlatform::connect(&MockOs::base_only()).poll(5), Child::Unknown);
+}
+
+#[test]
+fn only_an_installed_app_that_holds_background_may_stay_running_behind_another() {
+    let os = MockOs::new();
+    serve_fs(&os, READY, &["fine", "bg", "half", "gone", "unregistered"]);
+    let mut p = SdkPlatform::connect(&os);
+    assert!(p.background_ok("bg"));
+    assert!(!p.background_ok("fine"), "an app that never asked");
+    assert!(!p.background_ok("half"), "a torn install");
+    assert!(!p.background_ok("unregistered"), "no record, no approval");
+    assert!(!p.background_ok("nobody"));
+    for core in CORE_APPS {
+        assert!(!p.background_ok(core), "{core}");
+    }
+    // no card service: nothing may stay behind
+    let os = MockOs::new();
+    assert!(!SdkPlatform::connect(&os).background_ok("bg"));
+}
+
+#[test]
+fn the_notice_of_a_process_is_read_from_the_system_notices_and_other_pids_are_not_it() {
+    let os = MockOs::new();
+    os.serve(id::SYSTEM, |_, bytes| {
+        let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+        match req.unwrap() {
+            system::Request::NotifyGet { index: 0 } => {
+                reply(&h, &system::Reply::Notice(system::Notice { pid: 7, count: 2 }))
+            }
+            system::Request::NotifyGet { index: 1 } => {
+                reply(&h, &system::Reply::Notice(system::Notice { pid: 9, count: 40 }))
+            }
+            system::Request::NotifyGet { .. } => error(&h, lichen_sdk::abi::err::ENOENT),
+            _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+        }
+    });
+    let mut p = SdkPlatform::connect(&os);
+    assert_eq!((p.notice(7), p.notice(9), p.notice(8)), (2, 40, 0));
+    // a system service that refuses (no SHELL, an old kernel): no count, never an error
+    let os = MockOs::new();
+    os.serve(id::SYSTEM, |_, bytes| {
+        let (h, _) = msg::decode::<system::Request>(bytes).unwrap();
+        error(&h, lichen_sdk::abi::err::EPERM)
+    });
+    assert_eq!(SdkPlatform::connect(&os).notice(7), 0);
+    assert_eq!(SdkPlatform::connect(&MockOs::new()).notice(7), 0);
+}
+
+#[test]
+fn a_busy_card_slot_maps_to_busy_and_nothing_else_does() {
+    let os = MockOs::new();
+    os.serve(id::PROC, |_, bytes| {
+        let (h, _) = msg::decode::<proc::Request>(bytes).unwrap();
+        error(&h, lichen_sdk::abi::err::EBUSY)
+    });
+    assert_eq!(SdkPlatform::connect(&os).launch("x"), Err(LaunchError::Busy));
 }

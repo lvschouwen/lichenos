@@ -49,6 +49,8 @@ pub enum LaunchError {
     NoMemory,
     NotFound,
     Denied,
+    /// The single card-app slot is held (an app from the card is running), or its place is still being freed.
+    Busy,
     Other,
 }
 
@@ -58,6 +60,7 @@ impl From<Error> for LaunchError {
             Error::NOMEM => LaunchError::NoMemory,
             Error::NOENT => LaunchError::NotFound,
             Error::PERM => LaunchError::Denied,
+            Error::BUSY => LaunchError::Busy,
             _ => LaunchError::Other,
         }
     }
@@ -88,6 +91,15 @@ pub trait Platform {
     fn poll(&mut self, pid: u32) -> Child;
     /// Ends process `pid`, one this platform started. `NotFound` when it is already gone.
     fn stop(&mut self, pid: u32) -> Result<(), LaunchError>;
+    /// Whether app `name` may keep running when another is launched (#880): an installed app that holds
+    /// `cap::BACKGROUND`, which the user approved at install. A core app is never parked.
+    fn background_ok(&mut self, _name: &str) -> bool {
+        false
+    }
+    /// The count the background process `pid` left for the strip (the system notices, `cap::SHELL`), 0 for none.
+    fn notice(&mut self, _pid: u32) -> u16 {
+        0
+    }
 }
 
 /// Battery percent from millivolts (a linear 3.3 V to 4.2 V Li-ion estimate), None for "no reading" (0 mV).
@@ -187,6 +199,25 @@ impl<O: Os> Platform for SdkPlatform<O> {
             Err(Error::PROTO) => Child::Broken,
             Err(_) => Child::Unknown,
         }
+    }
+
+    fn background_ok(&mut self, name: &str) -> bool {
+        if CORE_APPS.contains(&name) {
+            return false;
+        }
+        let Some(fs) = self.fs.as_mut() else { return false };
+        apps::info(fs, name)
+            .ok()
+            .and_then(|i| i.record().map(|r| r.grants.caps & lichen_sdk::abi::manifest::cap::BACKGROUND != 0))
+            .unwrap_or(false)
+    }
+
+    fn notice(&mut self, pid: u32) -> u16 {
+        let Some(sys) = self.system.as_mut() else { return 0 };
+        (0..lichen_sdk::abi::svc::system::NOTICES_MAX as u8)
+            .map_while(|i| sys.notice(i).ok())
+            .find(|n| n.pid == pid)
+            .map_or(0, |n| n.count)
     }
 
     fn stop(&mut self, pid: u32) -> Result<(), LaunchError> {

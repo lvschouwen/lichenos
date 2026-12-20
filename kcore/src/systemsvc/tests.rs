@@ -4,10 +4,10 @@ use crate::apppkg::TrustStore;
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
-use lichen_abi::svc::system::{Notice, VALUE_MAX};
 use lichen_abi::svc::system::{
     ClockState, LinkState, Psk, ScanState, TimeInfo, TimeSource, WifiAuth, WifiFail, WifiSta, WIFI_SSID_MAX,
 };
+use lichen_abi::svc::system::{Notice, VALUE_MAX};
 use std::string::String;
 use std::vec;
 use std::vec::Vec;

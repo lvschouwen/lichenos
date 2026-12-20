@@ -54,6 +54,11 @@ impl Write for Line {
 
 /// The status strip: what is true now, in plain words.
 pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
+    strip_with(status, page, pages, None)
+}
+
+/// The strip with the app running behind (#880): its name and, when it left a count, how many things wait.
+pub fn strip_with(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>) -> Line {
     let mut l = Line::new();
     let _ = match status.sd {
         Sd::Ready => l.write_str("SD card ready"),
@@ -66,6 +71,15 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
     }
     if pages > 1 {
         let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
+    }
+    match parked {
+        Some((name, 0)) => {
+            let _ = write!(l, " {SEP} {name} runs behind");
+        }
+        Some((name, n)) => {
+            let _ = write!(l, " {SEP} {name}: {n} new");
+        }
+        None => {}
     }
     l
 }
@@ -83,6 +97,9 @@ pub fn launch_failure(name: &str, why: LaunchError) -> Line {
         LaunchError::NoMemory => write!(l, "{name} did not start: not enough memory. Close an app and try again."),
         LaunchError::NotFound => write!(l, "{name} did not start: it is gone. Check the SD card."),
         LaunchError::Denied => write!(l, "{name} did not start: it is not allowed to run."),
+        LaunchError::Busy => {
+            write!(l, "{name} did not start: a card app is running. Stop it first (Back), then try again.")
+        }
         LaunchError::Other => write!(l, "{name} did not start. Try again."),
     };
     l
@@ -129,6 +146,10 @@ pub struct Home<P: Platform> {
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
+    /// An app that holds `cap::BACKGROUND`, left running while another was launched or opened (#880): one at a time. Its
+    /// count on the strip is `parked_count`.
+    parked: Option<(u32, AppName)>,
+    parked_count: u16,
 }
 
 impl<P: Platform> Home<P> {
@@ -145,6 +166,8 @@ impl<P: Platform> Home<P> {
             raise: None,
             regain: false,
             poll_noted: false,
+            parked: None,
+            parked_count: 0,
         };
         h.refresh();
         h
@@ -184,6 +207,7 @@ impl<P: Platform> Home<P> {
         }
         self.ui.invalidate();
         self.poll_child();
+        self.poll_parked();
         if let Some((_, n)) = self.child {
             self.notice = Line::new();
             let _ = write!(self.notice, "{} is still running.", n.as_str());
@@ -313,8 +337,13 @@ impl<P: Platform> Home<P> {
             ROWS as i32,
             GAP,
         );
-        let strip_line = strip(&self.status, self.page, self.pages());
-        let hint_line = hint(self.pages(), self.child());
+        let strip_line = strip_with(
+            &self.status,
+            self.page,
+            self.pages(),
+            self.parked.as_ref().map(|(_, n)| (n.as_str(), self.parked_count)),
+        );
+        let hint_line = hint(self.pages(), self.child().or_else(|| self.parked.as_ref().map(|(_, n)| n.as_str())));
         let (apps, page, notice) = (&self.apps, self.page, self.notice);
         let ready = self.status.sd == Sd::Ready;
         let installed = apps.len().saturating_sub(crate::platform::CORE_APPS.len());
@@ -345,15 +374,17 @@ impl<P: Platform> Home<P> {
 
     /// The launch request. A failure is shown, never fatal. A success hands the screen and the keys to the child:
     /// Home stops drawing until the input service gives the focus back.
+    ///
+    /// An app that is already running is raised, not started again. One that holds `cap::BACKGROUND` (a mesh app listening
+    /// for messages) is parked, not refused, when another app is opened: it keeps running behind at the background share
+    /// and its count shows on the strip (#880). One app is parked at a time; any other running app is stopped with Back first.
     fn launch(&mut self, index: usize) {
-        if let Some((_, running)) = self.child {
-            self.notice = Line::new();
-            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
+        let Some(name) = self.apps.get(index) else { return };
+        let name = AppName::new(name);
+        if self.reopen(name) || !self.make_room() {
             self.ui.invalidate();
             return;
         }
-        let Some(name) = self.apps.get(index) else { return };
-        let name = AppName::new(name);
         match self.platform.launch(name.as_str()) {
             Ok(pid) => {
                 self.child = Some((pid, name));
@@ -367,22 +398,99 @@ impl<P: Platform> Home<P> {
         self.ui.invalidate();
     }
 
+    /// `name` is already running (the child, or the parked app): give it the screen again. True when it was.
+    fn reopen(&mut self, name: AppName) -> bool {
+        let running = match (self.child, self.parked) {
+            (Some((pid, n)), _) if n == name => Some(pid),
+            (_, Some((pid, n))) if n == name => {
+                // the parked app comes to the front; a child in front of it (a core app) is still there, so only
+                // the focus moves: the child is parked in its turn when it can be, else it must be stopped first
+                if let Some((_, front)) = self.child {
+                    self.notice = Line::new();
+                    let _ = write!(self.notice, "Close {} first, then open {}.", front.as_str(), name.as_str());
+                    return true;
+                }
+                self.child = self.parked.take();
+                self.parked_count = 0;
+                Some(pid)
+            }
+            _ => None,
+        };
+        let Some(pid) = running else { return false };
+        self.notice = Line::new();
+        self.visible = false;
+        self.raise = Some(pid);
+        true
+    }
+
+    /// Room for a new child: nothing runs, or what runs can wait behind. False (and says why) when it cannot.
+    fn make_room(&mut self) -> bool {
+        let Some((pid, running)) = self.child else { return true };
+        self.notice = Line::new();
+        if self.parked.is_some() {
+            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
+            return false;
+        }
+        if !self.platform.background_ok(running.as_str()) {
+            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
+            return false;
+        }
+        self.parked = Some((pid, running));
+        self.parked_count = self.platform.notice(pid);
+        self.child = None;
+        true
+    }
+
     /// Back while a child runs: kill it. "Already gone" is as good as stopped.
     fn stop_child(&mut self) {
-        let Some((pid, name)) = self.child else { return };
+        let Some((pid, name)) = self.child.or(self.parked) else { return };
+        let was_parked = self.child.is_none();
         self.notice = Line::new();
         match self.platform.stop(pid) {
             Ok(()) => {
                 let _ = write!(self.notice, "Stopped {}.", name.as_str());
-                self.child = None;
-                self.raise = None;
+                self.forget(was_parked);
             }
-            Err(LaunchError::NotFound) => (self.child, self.raise) = (None, None),
+            Err(LaunchError::NotFound) => self.forget(was_parked),
             Err(_) => {
                 let _ = write!(self.notice, "{} did not stop. Try again.", name.as_str());
             }
         }
         self.ui.invalidate();
+    }
+}
+
+impl<P: Platform> Home<P> {
+    /// The process just stopped (or found gone) was the parked app or the child.
+    fn forget(&mut self, parked: bool) {
+        if parked {
+            (self.parked, self.parked_count) = (None, 0);
+        } else {
+            (self.child, self.raise) = (None, None);
+        }
+    }
+
+    /// Looks at the parked app without blocking: ended (exit, kill, fault) is forgotten and said once; alive, its count is
+    /// read again (the strip repaints only when the count changed).
+    pub fn poll_parked(&mut self) {
+        let Some((pid, name)) = self.parked else { return };
+        let ended = match self.platform.poll(pid) {
+            Child::Running | Child::Unknown | Child::Broken => None,
+            Child::Exited => Some(" ended."),
+            Child::Failed => Some(" stopped with an error."),
+        };
+        if let Some(how) = ended {
+            (self.parked, self.parked_count) = (None, 0);
+            self.notice = Line::new();
+            let _ = write!(self.notice, "{}{how}", name.as_str());
+            self.ui.invalidate();
+            return;
+        }
+        let count = self.platform.notice(pid);
+        if count != self.parked_count {
+            self.parked_count = count;
+            self.ui.invalidate();
+        }
     }
 }
 
