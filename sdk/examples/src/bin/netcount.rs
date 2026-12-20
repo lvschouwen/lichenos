@@ -48,7 +48,9 @@ fn main(_: Args) -> Result<()> {
     let mut at = 0;
     let (tcp, t_end) = fill(&mut net, false, &mut held, &mut at);
     let (udp, u_end) = fill(&mut net, true, &mut held, &mut at);
-    println!("netcount: tcp={tcp} ({t_end}) udp={udp} ({u_end})");
+    println!(
+        "netcount: opened {tcp} tcp and {udp} udp sockets (tcp ended by {t_end}, udp by {u_end}; \"refused\" = the service's quota was reached)"
+    );
     for s in held.iter().flatten() {
         let _ = net.release(*s);
     }

@@ -52,7 +52,9 @@ fn main(_: Args) -> Result<()> {
     let mut at = 0;
     let (tcp, t_end) = fill(&mut net, false, &mut held, &mut at);
     let (udp, u_end) = fill(&mut net, true, &mut held, &mut at);
-    println!("nethold: tcp={tcp} ({t_end}) udp={udp} ({u_end})");
+    println!(
+        "nethold: opened {tcp} tcp and {udp} udp sockets (tcp ended by {t_end}, udp by {u_end}; \"refused\" = the service's quota was reached)"
+    );
     // never released: the kernel's cleanup of an exited or killed app is what the bench checks
     let _ = held;
     for _ in 0..HOLD_S {

@@ -113,7 +113,8 @@ fn exchange(net: &mut Net, s: Socket) -> Result<()> {
     }
 }
 
-fn run() -> Result<bool> {
+/// (passed, losses seen)
+fn run() -> Result<(bool, u32)> {
     let mut buf = [0u8; 160];
     let (host, port) = target(&mut buf)?;
     let mut net = Net::connect(Sys)?;
@@ -163,12 +164,17 @@ fn run() -> Result<bool> {
         let _ = net.release(s);
     }
     println!("netlink: exchanges={ok_total} losses={lost} after_loss={after}");
-    Ok(lost > 0 && after > 0)
+    Ok((lost > 0 && after > 0, lost))
 }
 
 fn main(_: Args) -> Result<()> {
-    let ok = run().unwrap_or(false);
-    println!("netlink: RESULT {}", if ok { "PASS" } else { "FAIL" });
+    let (ok, why) = match run() {
+        Ok((true, _)) => (true, ""),
+        Ok((false, 0)) => (false, " (no loss seen: the link was never broken while it ran)"),
+        Ok((false, _)) => (false, " (the link broke but no exchange worked afterwards)"),
+        Err(_) => (false, " (the target file or the net service was not usable)"),
+    };
+    println!("netlink: RESULT {}{why}", if ok { "PASS" } else { "FAIL" });
     if ok {
         Ok(())
     } else {
