@@ -291,7 +291,8 @@ fn the_bullet_is_drawn_as_a_dot_not_a_glyph() {
     // the hint row: no '?' fallback glyph is checked here; the dot lives between "move" and "Enter"
     let y = N as usize - 150 + 3 * 30 + 6;
     let row = &b[y * N as usize..(y + 1) * N as usize];
-    let dim = (11u16 << 11) | (22 << 5) | 13;
+    // the dark palette's dim (the default, #926) as raw RGB565 (16, 36, 20)
+    let dim = (16u16 << 11) | (36 << 5) | 20;
     assert!(row.iter().filter(|&&p| p == dim).count() >= 6);
 }
 

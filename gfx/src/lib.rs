@@ -1,7 +1,7 @@
 //! First Light renderer (#684): pure drawing into a caller-owned 720x720 RGB565 framebuffer: the bring-up patterns
 //! and the status screen (stage 6).
 //!
-//! No allocation, no global state, no hardware. The kernel owns the PSRAM framebuffer and passes it in as a
+//! No allocation, no hardware, no global state beyond the one-byte palette mode (`palette`). The kernel owns the PSRAM framebuffer and passes it in as a
 //! slice plus a stride in pixels; every write is clipped to the panel and to the slice, so a short or oddly
 //! strided buffer loses pixels but never panics and never writes elsewhere.
 #![cfg_attr(not(test), no_std)]
@@ -10,6 +10,7 @@ mod bench;
 mod commit;
 mod compose;
 mod frame;
+mod palette;
 mod patterns;
 pub mod service;
 mod splash;
@@ -21,6 +22,7 @@ pub use bench::{bench_fill, bench_status, fill_rect, frame_crc, Crc32, Fill, BAN
 pub use commit::{span, FrameMut, WriteBack, LINE};
 pub use compose::{Canvas, Caps, Compositor, Damage, Error, Flip, Layout, Rect, BACKGROUND, DAMAGE_RECTS, SURFACES};
 pub use frame::{to_phys, Frame, HEIGHT, WIDTH};
+pub use palette::{mode, palette, set_from_setting, set_mode, Mode, Palette, DARK, LIGHT, SETTING_KEY};
 pub use patterns::{render_bars, render_first_light, render_orientation, BAND, FIRST_LIGHT_PROBES};
 pub use splash::{
     console_line, label_rect, render as render_splash, render_bar, render_failed, render_frame, render_label,

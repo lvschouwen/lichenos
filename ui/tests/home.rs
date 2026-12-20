@@ -31,11 +31,11 @@ fn home_grid_renders_six_cards() {
     assert_eq!(out.activated, Some(3));
     // The focused card carries the shadow: ink just right of and below its box.
     let c = grid.cell(3);
-    assert_eq!(s.pixel(c.right() + 2, c.y + 20), Some(INK_RAW));
-    assert_eq!(s.pixel(c.x + 20, c.bottom() + 2), Some(INK_RAW));
+    assert_eq!(s.pixel(c.right() + 2, c.y + 20), Some(ink_raw()));
+    assert_eq!(s.pixel(c.x + 20, c.bottom() + 2), Some(ink_raw()));
     // A card that is not focused has none.
     let c0 = grid.cell(0);
-    assert_ne!(s.pixel(c0.right() + 2, c0.y + 20), Some(INK_RAW));
+    assert_ne!(s.pixel(c0.right() + 2, c0.y + 20), Some(ink_raw()));
 
     let mut ppm = format!("P6\n{N} {N}\n255\n").into_bytes();
     for y in 0..N as i32 {
@@ -49,5 +49,8 @@ fn home_grid_renders_six_cards() {
     std::fs::write(dir.join("home-grid.ppm"), ppm).unwrap();
 }
 
-/// `INK` as raw RGB565 (2, 4, 3).
-const INK_RAW: u16 = (2 << 11) | (4 << 5) | 3;
+/// The ink of the palette in force as raw RGB565.
+fn ink_raw() -> u16 {
+    use embedded_graphics::prelude::RawData;
+    embedded_graphics::pixelcolor::raw::RawU16::from(ink()).into_inner()
+}

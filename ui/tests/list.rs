@@ -98,7 +98,7 @@ fn shrinking_list_clamps_the_window() {
 
 fn raw_bg() -> u16 {
     use embedded_graphics::prelude::RawData;
-    embedded_graphics::pixelcolor::raw::RawU16::from(BG).into_inner()
+    embedded_graphics::pixelcolor::raw::RawU16::from(bg()).into_inner()
 }
 
 #[test]

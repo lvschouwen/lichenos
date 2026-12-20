@@ -14,6 +14,9 @@ pub enum Kind {
     Seconds(&'static [u16]),
     /// Shown, never changed here (the radio keys: the store refuses every writer).
     ReadOnlyFlag,
+    /// One of these words, stored as text (`ui.theme`: dark or light); the value is the index. Up, Down and Enter
+    /// all cycle: there is no ordering to clamp at.
+    Choice(&'static [&'static str]),
     /// Opens a page of its own (Wi-Fi, #863): Enter opens it, the arrows do nothing.
     Page,
 }
@@ -26,12 +29,14 @@ pub struct Def {
     pub default: u16,
 }
 
+/// `lichen_ui::Mode::text()` of each mode, dark first: the default.
+const THEMES: [&str; 2] = ["dark", "light"];
 const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
 /// writes any app may read. There is no Volume row: `audio.volume` is stored but nothing plays sound yet (docs/sysdata.md),
 /// so a row for it would be a control that does nothing (ui-standard 10); it returns with the audio service.
-pub const DEFS: [Def; 7] = [
+pub const DEFS: [Def; 8] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
@@ -39,6 +44,7 @@ pub const DEFS: [Def; 7] = [
     Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Page, default: 0 },
     Def { key: "radio.lora", label: "LoRa", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
+    Def { key: "ui.theme", label: "Theme", kind: Kind::Choice(&THEMES), default: 0 },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +89,17 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
             };
             list[to]
         }
+        Kind::Choice(list) => ((v as usize + 1) % list.len().max(1)) as u16,
         Kind::ReadOnlyFlag | Kind::Page => v,
     }
 }
 
-fn parse(bytes: &[u8]) -> Option<u16> {
-    core::str::from_utf8(bytes.trim_ascii()).ok()?.parse().ok()
+fn parse(kind: Kind, bytes: &[u8]) -> Option<u16> {
+    let text = core::str::from_utf8(bytes.trim_ascii()).ok()?;
+    match kind {
+        Kind::Choice(list) => list.iter().position(|w| *w == text).map(|i| i as u16),
+        _ => text.parse().ok(),
+    }
 }
 
 /// Whether `v` is a value `kind` can hold (a stored value that is not falls back to the default).
@@ -97,6 +108,7 @@ fn legal(kind: Kind, v: u16) -> bool {
         Kind::Percent { .. } => v <= 100,
         Kind::Toggle | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
+        Kind::Choice(list) => (v as usize) < list.len(),
     }
 }
 
@@ -125,7 +137,7 @@ impl<S: Store> Settings<S> {
         for (i, d) in DEFS.iter().enumerate() {
             let mut buf = [0u8; 16];
             self.values[i] = match self.store.get(d.key, &mut buf) {
-                Ok(n) => parse(&buf[..n]).filter(|&v| legal(d.kind, v)).unwrap_or(d.default),
+                Ok(n) => parse(d.kind, &buf[..n]).filter(|&v| legal(d.kind, v)).unwrap_or(d.default),
                 Err(StoreError::NotSet | StoreError::Denied) => d.default,
                 Err(_) => {
                     self.available = false;
@@ -194,13 +206,17 @@ impl<S: Store> Settings<S> {
         let to = self.values[i];
         let mut text = [0u8; 8];
         let n = fmt_u16(to, &mut text);
-        if let Err(e) = self.store.set(d.key, &text[..n]) {
+        let value = match d.kind {
+            Kind::Choice(list) => list.get(to as usize).map_or(&[][..], |w| w.as_bytes()),
+            _ => &text[..n],
+        };
+        if let Err(e) = self.store.set(d.key, value) {
             self.available = e != StoreError::Unavailable;
             return Err(ChangeError::Store(e));
         }
         let mut buf = [0u8; 16];
         let n = self.store.get(d.key, &mut buf).map_err(ChangeError::Store)?;
-        match parse(&buf[..n]) {
+        match parse(d.kind, &buf[..n]) {
             Some(v) if v == to => Ok(()),
             _ => Err(ChangeError::NotApplied),
         }

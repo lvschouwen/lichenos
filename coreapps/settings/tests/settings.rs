@@ -276,3 +276,22 @@ fn enter_on_the_wifi_row_opens_its_page_and_the_arrows_there_change_nothing() {
     assert_eq!(sc.take_page(), Some("radio.wifi"));
     assert_eq!(sc.take_page(), None, "once");
 }
+
+const THEME: usize = 7;
+
+#[test]
+fn the_theme_row_is_dark_until_light_is_chosen_and_is_stored_as_text() {
+    assert_eq!(DEFS[THEME].key, lichen_ui::SETTING_KEY);
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.value(THEME), 0, "an empty store is dark");
+    assert_eq!(s.change(THEME, Dir::Up, true), Ok(1));
+    assert_eq!(get(s.store(), "ui.theme").as_deref(), Some("light"));
+    s.reload();
+    assert_eq!(s.value(THEME), 1);
+    assert_eq!(s.change(THEME, Dir::Up, true), Ok(0), "Enter cycles back");
+    assert_eq!(get(s.store(), "ui.theme").as_deref(), Some("dark"));
+    // an unknown stored word is the default
+    s.store().set("ui.theme", b"sepia").unwrap();
+    s.reload();
+    assert_eq!(s.value(THEME), 0);
+}

@@ -26,6 +26,9 @@ Every screen (OS and apps) is checked against these rules. Panel 720x720, keyboa
    (SMALL), dim for secondary, scroll only when it does not fit, no jumps when values update.
 8. **Colour has one meaning each.** Amber = focus/attention, teal = OK/live, red = failed/down. Never colour alone
    (add a word or icon); screenshots cannot show panel colour bugs (#106), so colour is checked by Lucas on the glass.
+   Two palettes (#926, `gfx/src/palette.rs`): dark is the default, the cream poster sheet is light, chosen by the registry
+   key `ui.theme` in Settings. Draw only from the palette (never a literal colour); the same hues and the 6 px hard focus
+   shadow in both; text 4.5:1 and focus shadow or hue fill 3:1 against the sheet in dark (pinned by a host test).
 9. **One word per thing.** Same action, same word everywhere (Restart, not Reboot here and Restart there); same unit
    format; MeshCore terms as the MeshCore apps use them.
 10. **Every key and transition shows something.** A visible response at once; no blank or garbage screen longer than

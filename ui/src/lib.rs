@@ -22,5 +22,8 @@ pub use layout::{Grid, VStack};
 pub use list::{scroll_into_view, visible_rows, Scroll};
 pub use sprite::{Mask, Sprite};
 pub use surface::{panel_index, Surface};
-pub use theme::{Hue, TextSize, BG, DIM, INK, PAPER, SHADOW};
+pub use theme::{
+    bg, dim, ink, mode, on_hue, palette, paper, set_from_setting, set_mode, Hue, Mode, Palette, TextSize, DARK, LIGHT,
+    SETTING_KEY, SHADOW,
+};
 pub use ui::{Output, State, Ui, MAX_WIDGETS};

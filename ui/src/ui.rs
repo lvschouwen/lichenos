@@ -7,7 +7,7 @@ use crate::focus::{navigate, Key, NONE};
 use crate::geom::Rect;
 use crate::sprite::Sprite;
 use crate::surface::Surface;
-use crate::theme::{Hue, TextSize, BG, DIM, INK, PAPER, SHADOW};
+use crate::theme::{bg, dim, ink, mode, on_hue, paper, Hue, Mode, TextSize, SHADOW};
 use embedded_graphics::pixelcolor::Rgb565;
 
 /// Widgets tracked per screen; more are still drawn (every frame, unfocusable) but are not diffed.
@@ -30,13 +30,15 @@ pub struct State {
     n: usize,
     pub(crate) focus: u16,
     fresh: bool,
+    /// The palette mode the surface was last painted in: a change repaints everything (#926).
+    seen: Mode,
     /// The scrolling list of the last frame, `(first id, count)`: its Up and Down are the list's, not spatial.
     pub(crate) list: (u16, u16),
 }
 
 impl State {
     pub const fn new() -> Self {
-        State { slots: [NO_SLOT; MAX_WIDGETS], n: 0, focus: NONE, fresh: true, list: (0, 0) }
+        State { slots: [NO_SLOT; MAX_WIDGETS], n: 0, focus: NONE, fresh: true, seen: Mode::Dark, list: (0, 0) }
     }
 
     /// The focused widget's id, NONE before the first frame.
@@ -158,6 +160,10 @@ impl<'a, 'b> Ui<'a, 'b> {
         }
         // Set again by `list` each frame it is on screen.
         st.list = (0, 0);
+        if st.seen != mode() {
+            st.seen = mode();
+            st.fresh = true;
+        }
         let all = st.fresh;
         if all {
             st.n = 0;
@@ -250,12 +256,12 @@ impl<'a, 'b> Ui<'a, 'b> {
     fn clear_dirty(&mut self) {
         self.s.clear_clip();
         if self.all {
-            self.s.fill_rect(self.s.bounds(), BG);
+            self.s.fill_rect(self.s.bounds(), bg());
             self.nd = 0;
             return;
         }
         for d in &self.dirty[..self.nd] {
-            self.s.fill_rect(*d, BG);
+            self.s.fill_rect(*d, bg());
         }
     }
 
@@ -279,7 +285,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             frame(s, r, hue.colour(), focus);
             s.set_clip(r.inset(PAD));
             let t = TextSize::Card;
-            s.text(r.x.saturating_add(PAD), r.bottom().saturating_sub(PAD + t.height()), title, t, INK);
+            s.text(r.x.saturating_add(PAD), r.bottom().saturating_sub(PAD + t.height()), title, t, on_hue());
         });
     }
 
@@ -287,15 +293,15 @@ impl<'a, 'b> Ui<'a, 'b> {
     pub fn row(&mut self, id: u16, r: Rect, label: &str, value: &str) {
         let sig = sig(2, id, &[], label) ^ sig(3, id, &[], value);
         self.widget(id, r, sig, |s, r, focus| {
-            frame(s, r, PAPER, focus);
+            frame(s, r, paper(), focus);
             let t = TextSize::Body;
             let y = r.y.saturating_add(r.h.saturating_sub(t.height()) / 2);
             let vw = Surface::text_width(value, t);
             // The value keeps its place; the label is clipped before it (ui-standard 3: value always visible).
             s.set_clip(Rect::new(r.x.saturating_add(PAD), r.y, r.w.saturating_sub(3 * PAD + vw).max(0), r.h));
-            s.text(r.x.saturating_add(PAD), y, label, t, INK);
+            s.text(r.x.saturating_add(PAD), y, label, t, ink());
             s.set_clip(r.inset(BORDER));
-            s.text(r.right().saturating_sub(PAD + vw), y, value, t, DIM);
+            s.text(r.right().saturating_sub(PAD + vw), y, value, t, dim());
         });
     }
 
@@ -312,7 +318,7 @@ impl<'a, 'b> Ui<'a, 'b> {
                 r.y.saturating_add(r.h.saturating_sub(t.height()) / 2),
                 label,
                 t,
-                INK,
+                on_hue(),
             );
         });
     }
@@ -321,7 +327,7 @@ impl<'a, 'b> Ui<'a, 'b> {
     pub fn toggle(&mut self, id: u16, r: Rect, label: &str, on: bool) {
         let sig = sig(5, id, &[on as u32], label);
         self.widget(id, r, sig, |s, r, focus| {
-            frame(s, r, PAPER, focus);
+            frame(s, r, paper(), focus);
             let t = TextSize::Body;
             let (tw, th) = (2 * t.height(), t.height());
             let track =
@@ -332,13 +338,13 @@ impl<'a, 'b> Ui<'a, 'b> {
                 track.x.saturating_sub(r.x).saturating_sub(2 * PAD).max(0),
                 r.h,
             ));
-            s.text(r.x.saturating_add(PAD), r.y.saturating_add(r.h.saturating_sub(t.height()) / 2), label, t, INK);
+            s.text(r.x.saturating_add(PAD), r.y.saturating_add(r.h.saturating_sub(t.height()) / 2), label, t, ink());
             s.set_clip(r.inset(BORDER));
-            s.fill_rect(track, if on { Hue::Sky.colour() } else { BG });
-            s.stroke_rect(track, BORDER, INK);
+            s.fill_rect(track, if on { Hue::Sky.colour() } else { bg() });
+            s.stroke_rect(track, BORDER, ink());
             let kx = if on { track.right().saturating_sub(th).saturating_add(4) } else { track.x.saturating_add(4) };
             let knob = Rect::new(kx, track.y.saturating_add(4), th - 8, th - 8);
-            s.fill_rect(knob, INK);
+            s.fill_rect(knob, if on { on_hue() } else { ink() });
         });
     }
 
@@ -347,7 +353,7 @@ impl<'a, 'b> Ui<'a, 'b> {
         let sig = sig(6, NONE, &[size as u32, dim as u32], text);
         self.widget(NONE, r, sig, |s, r, _| {
             s.set_clip(r);
-            s.text(r.x, r.y, text, size, if dim { DIM } else { INK });
+            s.text(r.x, r.y, text, size, if dim { crate::theme::dim() } else { ink() });
         });
     }
 
@@ -426,11 +432,11 @@ fn reach(id: u16, r: Rect) -> Rect {
 /// Fill, and when focused the hard shadow behind it and an ink outline (ui-standard 6: focus always visible).
 fn frame(s: &mut Surface, r: Rect, fill: Rgb565, focus: bool) {
     if focus {
-        s.fill_rect(Rect::new(r.x.saturating_add(SHADOW), r.y.saturating_add(SHADOW), r.w, r.h), INK);
+        s.fill_rect(Rect::new(r.x.saturating_add(SHADOW), r.y.saturating_add(SHADOW), r.w, r.h), ink());
     }
     s.fill_rect(r, fill);
     if focus {
-        s.stroke_rect(r, BORDER, INK);
+        s.stroke_rect(r, BORDER, ink());
     }
 }
 

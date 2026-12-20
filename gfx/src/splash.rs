@@ -11,7 +11,7 @@
 use crate::frame::{HEIGHT, WIDTH};
 use crate::status::{fill, text};
 use crate::text::Target;
-use embedded_graphics::{pixelcolor::Rgb565, prelude::*, primitives::Rectangle};
+use embedded_graphics::{prelude::*, primitives::Rectangle};
 
 /// The most steps the bar shows (display, the table's entries, home).
 pub const STEPS_MAX: usize = 16;
@@ -22,14 +22,10 @@ pub const NAME_MAX: usize = 22;
 /// The splash gives up after this long without home's first frame: a service that does not come up within its bound.
 pub const LIMIT_MS: u64 = 20_000;
 
-// The poster-wall palette of lichen-ui (`ui/src/theme.rs`): a cream sheet, near-black ink, the family hues.
-const SHEET: Rgb565 = Rgb565::new(31, 60, 26);
-const INK: Rgb565 = Rgb565::new(2, 4, 3);
-const PAPER: Rgb565 = Rgb565::new(31, 63, 31);
-const DIM: Rgb565 = Rgb565::new(11, 22, 13);
-const SUN: Rgb565 = Rgb565::new(31, 52, 4);
-const CORAL: Rgb565 = Rgb565::new(30, 25, 12);
-const SKY: Rgb565 = Rgb565::new(9, 46, 29);
+// The colours come from the system palette (`palette.rs`, #926): dark by default, the poster-wall cream sheet in light.
+fn pal() -> &'static crate::palette::Palette {
+    crate::palette::palette()
+}
 
 const MARGIN: i32 = 36;
 const CARD_H: u32 = 432;
@@ -317,19 +313,19 @@ pub fn label_rect() -> Rectangle {
 /// The whole splash with every segment empty and the line "display up"; `build` small in the bottom corner.
 #[inline(always)]
 pub fn render_frame(fb: &mut impl Target, build: &str) {
-    fill(fb, rect(0, 0, WIDTH, HEIGHT), SHEET);
+    fill(fb, rect(0, 0, WIDTH, HEIGHT), pal().bg);
     let card_w = WIDTH - 2 * MARGIN as u32;
     // hard shadow, ink border, sun card (ui-standard: no blur)
-    fill(fb, rect(MARGIN + SHADOW, MARGIN + SHADOW, card_w, CARD_H), INK);
-    fill(fb, rect(MARGIN, MARGIN, card_w, CARD_H), INK);
-    fill(fb, rect(MARGIN + BORDER as i32, MARGIN + BORDER as i32, card_w - 2 * BORDER, CARD_H - 2 * BORDER), SUN);
+    fill(fb, rect(MARGIN + SHADOW, MARGIN + SHADOW, card_w, CARD_H), pal().ink);
+    fill(fb, rect(MARGIN, MARGIN, card_w, CARD_H), pal().ink);
+    fill(fb, rect(MARGIN + BORDER as i32, MARGIN + BORDER as i32, card_w - 2 * BORDER, CARD_H - 2 * BORDER), pal().sun);
     let w = WORD.len() as i32 * 10 * WORD_SCALE as i32;
     let x = (WIDTH as i32 - w) / 2 / WORD_SCALE as i32 * WORD_SCALE as i32;
     let y = (MARGIN + (CARD_H as i32 - 20 * WORD_SCALE as i32) / 2) / WORD_SCALE as i32 * WORD_SCALE as i32;
-    text(fb, WORD, x, y, WORD_SCALE, INK, SUN);
+    text(fb, WORD, x, y, WORD_SCALE, pal().on_hue, pal().sun);
     // the font is 10 px per character, no spacing
     let bw = build.len() as i32 * 10;
-    text(fb, build, WIDTH as i32 - MARGIN - bw, BUILD_Y, 1, DIM, SHEET);
+    text(fb, build, WIDTH as i32 - MARGIN - bw, BUILD_Y, 1, pal().dim, pal().bg);
 }
 
 /// The bar of `n` segments, empty (called after `render_frame` with the step count).
@@ -345,12 +341,12 @@ pub fn render_bar(fb: &mut impl Target, n: usize) {
 pub fn render_segment(fb: &mut impl Target, n: usize, i: usize, s: Seg) -> Rectangle {
     let r = segment_rect(n, i);
     let inner = match s {
-        Seg::Todo => PAPER,
-        Seg::Active => SKY,
-        Seg::Done => CORAL,
+        Seg::Todo => pal().paper,
+        Seg::Active => pal().sky,
+        Seg::Done => pal().coral,
     };
     let b = SEG_BORDER;
-    fill(fb, r, INK);
+    fill(fb, r, pal().ink);
     let sz = r.size;
     fill(fb, rect(r.top_left.x + b as i32, r.top_left.y + b as i32, sz.width - 2 * b, sz.height - 2 * b), inner);
     r
@@ -362,7 +358,7 @@ pub fn render_label(fb: &mut impl Target, s: &str) -> Rectangle {
     let mut buf = [b' '; LABEL_MAX];
     let n = s.len().min(LABEL_MAX);
     buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-    text(fb, core::str::from_utf8(&buf).unwrap_or(""), MARGIN, LABEL_Y, LABEL_SCALE, INK, SHEET);
+    text(fb, core::str::from_utf8(&buf).unwrap_or(""), MARGIN, LABEL_Y, LABEL_SCALE, pal().ink, pal().bg);
     label_rect()
 }
 
@@ -391,5 +387,5 @@ pub fn render_failed(fb: &mut impl Target, name: &str) {
         *d = if ch.is_ascii_graphic() { ch } else { b'?' };
     }
     let line = core::str::from_utf8(&buf).unwrap_or("");
-    text(fb, line, FAIL_X, FAIL_Y, 2, crate::status::AMBER, crate::status::BG);
+    text(fb, line, FAIL_X, FAIL_Y, 2, pal().sun, pal().bg);
 }

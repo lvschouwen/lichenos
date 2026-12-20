@@ -183,6 +183,10 @@ impl Host for Badge {
     }
     fn setting_changed(&mut self, key: &str, value: &[u8]) {
         super::light::changed(key, value);
+        // the splash and the status screen follow the palette too (#926); a deleted key is the default, dark
+        if key == lichen_gfx::SETTING_KEY {
+            lichen_gfx::set_from_setting(Some(value));
+        }
     }
     // The updater's ops (#640): the P4 slot update's state and its start from the card. Cold like the update itself.
     #[cfg(feature = "c6-mgr")]
@@ -273,6 +277,10 @@ fn load_backlight(s: &mut SystemSvc<Badge>) {
         if let Some(n) = s.stored(key, &mut v) {
             super::light::changed(key, &v[..n]);
         }
+    }
+    // the stored theme, for what the kernel draws (#926); none stored is dark
+    if let Some(n) = s.stored(lichen_gfx::SETTING_KEY, &mut v) {
+        lichen_gfx::set_from_setting(Some(&v[..n]));
     }
     // the publishers the owner confirmed on this badge, if any (#864)
     super::pkginstall::restore(s.load_publishers());

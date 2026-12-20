@@ -1,14 +1,29 @@
-//! The poster-wall palette (direction A of #652): a cream sheet, near-black ink, three family hues.
+//! The poster-wall look (direction A of #652): a sheet, ink, three family hues, in a dark and a light palette.
 use embedded_graphics::{mono_font::ascii::FONT_10X20, mono_font::MonoFont, pixelcolor::Rgb565};
 
+// The colours are runtime (#926): dark by default, the poster-wall cream sheet in light (`lichen_gfx::palette`).
+pub use lichen_gfx::{mode, palette, set_from_setting, set_mode, Mode, Palette, DARK, LIGHT, SETTING_KEY};
+
 /// The sheet every screen starts from.
-pub const BG: Rgb565 = Rgb565::new(31, 60, 26);
+pub fn bg() -> Rgb565 {
+    palette().bg
+}
 /// Text, outlines and the hard focus shadow.
-pub const INK: Rgb565 = Rgb565::new(2, 4, 3);
+pub fn ink() -> Rgb565 {
+    palette().ink
+}
 /// Rows and buttons.
-pub const PAPER: Rgb565 = Rgb565::new(31, 63, 31);
+pub fn paper() -> Rgb565 {
+    palette().paper
+}
 /// Secondary text.
-pub const DIM: Rgb565 = Rgb565::new(11, 22, 13);
+pub fn dim() -> Rgb565 {
+    palette().dim
+}
+/// Text on a family hue.
+pub fn on_hue() -> Rgb565 {
+    palette().on_hue
+}
 /// The focus shadow's offset in pixels (ui-standard: 6 px, hard, no blur). Widgets that can take focus need that much
 /// free space right and below them (a grid gap of at least this), because a focus change redraws the widget's box
 /// plus the shadow reach over the sheet colour.
@@ -23,11 +38,12 @@ pub enum Hue {
 }
 
 impl Hue {
-    pub const fn colour(self) -> Rgb565 {
+    pub fn colour(self) -> Rgb565 {
+        let p = palette();
         match self {
-            Hue::Coral => Rgb565::new(30, 25, 12),
-            Hue::Sun => Rgb565::new(31, 52, 4),
-            Hue::Sky => Rgb565::new(9, 46, 29),
+            Hue::Coral => p.coral,
+            Hue::Sun => p.sun,
+            Hue::Sky => p.sky,
         }
     }
 }

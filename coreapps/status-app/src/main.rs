@@ -38,6 +38,7 @@ const REFRESH_US: u64 = 1_000_000;
 type Power = PowerScreen<SystemPower<Sys>>;
 
 fn main(_: Args) -> Result<()> {
+    lichen_home::present::load_theme(Sys);
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect(Sys)?;
     let mut input = Input::connect(Sys, &mut hub)?;

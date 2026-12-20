@@ -15,13 +15,11 @@ use embedded_graphics::{
     primitives::{PrimitiveStyle, Rectangle},
 };
 
-// The brand palette (firmware theme.h: THEME_BG #101820, THEME_TEXT, THEME_DIM, THEME_AMBER, THEME_TEAL) in RGB565.
-pub const BG: Rgb565 = Rgb565::new(2, 6, 4);
-pub const TEXT: Rgb565 = Rgb565::new(30, 60, 30);
-pub const DIM: Rgb565 = Rgb565::new(16, 36, 20);
-pub const AMBER: Rgb565 = Rgb565::new(30, 45, 0);
-pub const TEAL: Rgb565 = Rgb565::new(7, 48, 22);
-const RULE: Rgb565 = Rgb565::new(5, 14, 9);
+// The colours come from the system palette (`palette.rs`, #926). Dark, the default, is the brand set of the firmware
+// theme (#101820 sheet, amber and teal); the light set is the poster wall's.
+fn pal() -> &'static crate::palette::Palette {
+    crate::palette::palette()
+}
 
 const CH_W: i32 = 10;
 const CH_H: i32 = 20;
@@ -213,9 +211,9 @@ fn cell(i: usize) -> (i32, i32, i32, usize) {
 
 fn colour(i: usize, f: &Field) -> Rgb565 {
     match (i, f.tone) {
-        (ROWS, _) | (_, Tone::Notice) => AMBER,
-        (_, Tone::Missing) => DIM,
-        _ => TEXT,
+        (ROWS, _) | (_, Tone::Notice) => pal().sun,
+        (_, Tone::Missing) => pal().dim,
+        _ => pal().ink,
     }
 }
 
@@ -229,19 +227,19 @@ pub fn render_field(fb: &mut impl Target, i: usize, f: &Field) -> Rectangle {
     let mut padded = *f;
     padded.n = chars.min(FIELD_MAX);
     padded.b[f.n.min(padded.n)..padded.n].fill(b' ');
-    text(fb, padded.as_str(), x, y, scale as u32, colour(i, f), BG);
+    text(fb, padded.as_str(), x, y, scale as u32, colour(i, f), pal().bg);
     field_rect(i)
 }
 
 /// Full redraw: background, the wordmark and its mark, the labels, every cell.
 pub fn render_screen(fb: &mut impl Target, s: &Status) {
-    fill(fb, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)), BG);
+    fill(fb, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)), pal().bg);
     wordmark(fb);
-    fill(fb, Rectangle::new(Point::new(LABEL_X, 212), Size::new(WIDTH - 2 * LABEL_X as u32, 2)), RULE);
+    fill(fb, Rectangle::new(Point::new(LABEL_X, 212), Size::new(WIDTH - 2 * LABEL_X as u32, 2)), pal().rule);
     for (i, l) in LABELS.iter().enumerate() {
-        text(fb, l, LABEL_X, ROW0 + i as i32 * ROW_H, 1, DIM, BG);
+        text(fb, l, LABEL_X, ROW0 + i as i32 * ROW_H, 1, pal().dim, pal().bg);
     }
-    text(fb, "Uptime", LABEL_X, UPTIME_Y + (CH_H * UPTIME_SCALE - CH_H) / 2, 1, DIM, BG);
+    text(fb, "Uptime", LABEL_X, UPTIME_Y + (CH_H * UPTIME_SCALE - CH_H) / 2, 1, pal().dim, pal().bg);
     for (i, f) in fields(s).iter().enumerate() {
         render_field(fb, i, f);
     }
@@ -250,21 +248,27 @@ pub fn render_screen(fb: &mut impl Target, s: &Status) {
 /// "lichen" (the logo wordmark is lowercase) in teal, "OS v3" in amber, "First Light" under it, and the
 /// symbiosis mark: amber nodes (the P4) and teal nodes (the C6) woven into one mesh.
 fn wordmark(fb: &mut impl Target) {
-    text(fb, "lichen", LABEL_X, 40, 5, TEAL, BG);
-    text(fb, "OS v3", LABEL_X + 6 * CH_W * 5 + 20, 100, 2, AMBER, BG);
-    text(fb, "First Light", LABEL_X, 150, 2, DIM, BG);
+    text(fb, "lichen", LABEL_X, 40, 5, pal().sky, pal().bg);
+    text(fb, "OS v3", LABEL_X + 6 * CH_W * 5 + 20, 100, 2, pal().sun, pal().bg);
+    text(fb, "First Light", LABEL_X, 150, 2, pal().dim, pal().bg);
     // Threads first, nodes over them.
     for &(x, y, w, h, c) in &[
-        (548, 64, 104, 4, TEAL),
-        (548, 64, 4, 104, AMBER),
-        (648, 64, 4, 104, TEAL),
-        (548, 164, 104, 4, AMBER),
-        (598, 64, 4, 104, AMBER),
-        (548, 114, 104, 4, TEAL),
+        (548, 64, 104, 4, pal().sky),
+        (548, 64, 4, 104, pal().sun),
+        (648, 64, 4, 104, pal().sky),
+        (548, 164, 104, 4, pal().sun),
+        (598, 64, 4, 104, pal().sun),
+        (548, 114, 104, 4, pal().sky),
     ] {
         fill(fb, Rectangle::new(Point::new(x, y), Size::new(w, h)), c);
     }
-    for &(x, y, c) in &[(540, 56, AMBER), (640, 56, TEAL), (590, 106, AMBER), (540, 156, TEAL), (640, 156, AMBER)] {
+    for &(x, y, c) in &[
+        (540, 56, pal().sun),
+        (640, 56, pal().sky),
+        (590, 106, pal().sun),
+        (540, 156, pal().sky),
+        (640, 156, pal().sun),
+    ] {
         fill(fb, Rectangle::new(Point::new(x, y), Size::new(20, 20)), c);
     }
 }

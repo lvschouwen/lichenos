@@ -40,6 +40,7 @@ const BUSY_US: u64 = 300_000;
 const IDLE_US: u64 = 5_000_000;
 
 fn main(_: Args) -> Result<()> {
+    lichen_home::present::load_theme(Sys);
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect(Sys)?;
     let mut input = Input::connect(Sys, &mut hub)?;

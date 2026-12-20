@@ -37,3 +37,14 @@ pub fn render_with(
     }
     Some(Rect { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 })
 }
+
+/// The palette the person chose (#926): reads the registry key `ui.theme` through the system service and sets the mode
+/// for this app. Every core app calls it once at startup; a service that does not answer, a key not set or one holding
+/// anything but `light` leaves the default, dark.
+pub fn load_theme<O: lichen_sdk::Os>(os: O) {
+    let mut v = [0u8; 16];
+    let n = lichen_sdk::system::System::connect(os)
+        .and_then(|mut sys| sys.setting_get(lichen_ui::SETTING_KEY, &mut v))
+        .ok();
+    lichen_ui::set_from_setting(n.map(|n| &v[..n]));
+}

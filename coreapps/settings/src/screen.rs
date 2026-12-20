@@ -20,6 +20,11 @@ pub fn value_text(i: usize, v: u16) -> Line {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
         Kind::Page => l.write_str("Networks"),
+        Kind::Choice(list) => {
+            let w = list.get(v as usize).copied().unwrap_or("");
+            let mut c = w.chars();
+            c.next().map_or(Ok(()), |f| write!(l, "{}{}", f.to_ascii_uppercase(), c.as_str()))
+        }
         Kind::ReadOnlyFlag => l.write_str(if v == 0 { "Off (not changed here)" } else { "On (not changed here)" }),
         Kind::Seconds(_) => match v {
             0 => l.write_str("Never"),
@@ -102,6 +107,18 @@ impl<S: Store> SettingsScreen<S> {
         };
     }
 
+    /// The theme row's value is the palette in force, stepped or restored: the change shows at once, and a change that
+    /// did not stick is shown undone (`Ui::frame` repaints everything when the palette changes).
+    fn apply_theme(&self) {
+        if let Some(i) = DEFS.iter().position(|d| d.key == lichen_ui::SETTING_KEY) {
+            let word = match DEFS[i].kind {
+                Kind::Choice(list) => list.get(self.settings.value(i) as usize).copied(),
+                _ => None,
+            };
+            lichen_ui::set_from_setting(word.map(str::as_bytes));
+        }
+    }
+
     /// Whether a value waits to be stored: the app then calls `settle` once the keys have been quiet.
     pub fn pending(&self) -> bool {
         self.settings.pending()
@@ -156,6 +173,7 @@ impl<S: Store> SettingsScreen<S> {
         } else if key.is_some() || change.is_some() {
             self.held_back = false;
         }
+        self.apply_theme();
         let b = s.bounds();
         let area = Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 120).max(ROW_H));
         let (st, scroll, notice) = (&self.settings, &mut self.scroll, self.notice);

@@ -11,8 +11,8 @@ fn ascii(s: &Surface, hue: u16) -> String {
         for x in 0..W as i32 {
             let p = s.pixel(x, y).unwrap();
             out.push(match p {
-                p if p == raw(BG) => '.',
-                p if p == raw(INK) => 'I',
+                p if p == raw(bg()) => '.',
+                p if p == raw(ink()) => 'I',
                 p if p == hue => 'H',
                 _ => '?',
             });
@@ -68,7 +68,7 @@ fn unfocused_card_is_flat() {
             if (14..24).contains(&x) || y >= 12 {
                 continue; // card 2's area
             }
-            assert_eq!(s.pixel(x, y).unwrap(), if inside { h } else { raw(BG) }, "({x},{y})");
+            assert_eq!(s.pixel(x, y).unwrap(), if inside { h } else { raw(bg()) }, "({x},{y})");
         }
     }
 }
@@ -138,7 +138,7 @@ fn removed_trailing_widget_is_cleared_and_focus_recovers() {
     });
     // The focused card is gone: focus moves to the nearest one left in this same frame, which repaints.
     assert_eq!(o.damage, Some(Rect::new(10, 10, 182, 66)));
-    assert_eq!(s.pixel(120, 30), Some(raw(BG)));
+    assert_eq!(s.pixel(120, 30), Some(raw(bg())));
     assert_eq!(st.focus(), 1);
     // With nothing focusable left, focus is NONE and comes back to the first widget later.
     let mut s = Surface::new(&mut buf, 200, 100, 200).unwrap();
@@ -159,7 +159,7 @@ fn text_is_clipped_to_its_widget() {
     // Nothing right of the row and its shadow was touched.
     for y in 0..100 {
         for x in 117..200 {
-            assert_eq!(s.pixel(x, y), Some(raw(BG)), "({x},{y})");
+            assert_eq!(s.pixel(x, y), Some(raw(bg())), "({x},{y})");
         }
     }
 }
@@ -325,7 +325,7 @@ fn narrow_toggle_stays_inside_its_rect() {
             let inside_toggle = (r.x..r.x + 36).contains(&x) && (r.y..r.y + 36).contains(&y);
             let card = (150..176).contains(&x) && (70..96).contains(&y);
             if !inside_toggle && !card {
-                assert_eq!(px(&buf, x as usize, y as usize), raw(BG), "({x},{y})");
+                assert_eq!(px(&buf, x as usize, y as usize), raw(bg()), "({x},{y})");
             }
         }
     }

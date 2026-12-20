@@ -42,6 +42,7 @@ const REFRESH_US: u64 = 2_000_000;
 const RETRY_US: u64 = 100_000;
 
 fn main(_: Args) -> Result<()> {
+    lichen_home::present::load_theme(Sys);
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect(Sys)?;
     let mut input = Input::connect(Sys, &mut hub)?;
