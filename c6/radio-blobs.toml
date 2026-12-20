@@ -16,28 +16,28 @@
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libble_app.a"
 sha256 = "88ad3871130c3424c75c864f1d7ec00c8d990dc60ae965626234b345dbb401b2"
 shipped = false
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libbtbb.a"
 sha256 = "1843c31dbd6abfabe33439882bf1ad4ffa5ac60d885da98040c0d909872187e2"
 shipped = false
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libcoexist.a"
 sha256 = "86b40f13090563c026cf531e8173260778f6e236791aa540b0cf82ce86d2dca7"
 shipped = false
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libcore.a"
 sha256 = "2177652780cfde29ff7f2000299a41408bfc65fdf3df49d5ba71211badd84a5b"
 shipped = true
@@ -46,7 +46,7 @@ upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libespnow.a"
 sha256 = "ceec66eea0cd5a597285d7cdf4fa650f8c30718c792a91ff35e741958848bd86"
 shipped = true
@@ -55,7 +55,7 @@ upstream = "Espressif esp32-wifi-lib (ESP-IDF)"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libmesh.a"
 sha256 = "26c053e45fc4b75c9ea3ee1fcd5bfd7785b97dce9124161075e83e6693983067"
 shipped = true
@@ -64,7 +64,7 @@ upstream = "Espressif esp32-wifi-lib (ESP-IDF)"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libnet80211.a"
 sha256 = "6cd630f338006fdb7dde1f895eeceff653b1c97fdc8e6b7daeac20759690edbf"
 shipped = true
@@ -73,7 +73,7 @@ upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libphy.a"
 sha256 = "5ebda577864f5e90a34d90317360a5957d6c5ba133446461d697d65297caf04e"
 shipped = true
@@ -82,7 +82,7 @@ upstream = "Espressif esp-phy-lib (ESP-IDF), git 552b044"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libpp.a"
 sha256 = "4be44aeb1df591f15ca711fa09ffb9c39cb3f46b139545c9043bbc40fa31f0d6"
 shipped = true
@@ -91,7 +91,7 @@ upstream = "Espressif esp32-wifi-lib (ESP-IDF), git e12a754"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libprintf.a"
 sha256 = "5bcc597df5323744b9f4b3f549bd5b07e68616fc17ff15582fa8470bc506e796"
 shipped = true
@@ -100,7 +100,7 @@ upstream = "esp-wifi-sys build of a printf.c for the blobs' log calls; source an
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libregulatory.a"
 sha256 = "0d59b155ca4aeffb2cd8bdd4e4635f6068f0db09633162b2b7b11ad294a68f19"
 shipped = true
@@ -109,21 +109,21 @@ upstream = "ESP-IDF components/esp_wifi/regulatory, built by Espressif"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libsmartconfig.a"
 sha256 = "cd891316ade55231a991c753c53efffa0d38a034289ca44f6834301bc39135a8"
 shipped = false
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libwapi.a"
 sha256 = "72f37d369a015ff7db679710f7d859cea89189800924df9103ab83c9f565e663"
 shipped = false
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
-version = "0.3.0"
+version = "0.4.0"
 path = "libs/libwpa_supplicant.a"
 sha256 = "5140dfd16605d4545708fffe91bc5f505dad8e24632508a5e569a9f92b259852"
 shipped = true
@@ -133,7 +133,780 @@ upstream = "ESP-IDF components/wpa_supplicant (hostap, BSD-3-Clause; esp_supplic
 # esp-rom-sys carries the ESP32 (not C6) ROM's helper library; the C6 build never links it.
 [[blob]]
 crate = "esp-rom-sys"
-version = "0.1.5"
+version = "0.1.6"
 path = "libs/esp32/libesp_rom.a"
 sha256 = "3162bebdf925974eaaef5b7d99c027394e7cf2735cda49857deda5e188a0dc42"
+shipped = false
+
+# esp-radio 1.0.0-rc.0 lists every chip's esp-wifi-sys crate as an optional dependency, so the lock and cargo metadata carry them
+# although only esp32c6 is built; none is linked (the map check below fails if one were).
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libbtdm_app.a"
+sha256 = "358899ccf9ee4ad6e212ce744aaa8f7bc96ed9bb706193b82d32d78b5bab83e2"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "ba2406f9e228b10b86a5c496dd5517a1d437b1677fd6b21e0f6588d3900b8a70"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "a4836cf0896b0ce4c1630109ebe26e9553d9d64e980565aa34f4f18fbadba950"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "85d3a3d7a4d435e91c6378aa7fc4336b5d769baa288a4ec738a3d5ddbb9f217c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "e2b9abeff2776f53bc2c0b1de5cf689ef8f5a71068cdb4ea9c39ec533c066313"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "018dd68296790dadf4b4e9632f174d6c3a685ef786ec9d7429d3c4c6439f0cf1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "c2521071695734afa8f6f1ca3d3b604a1d08dd63fe52060449a11cfe8bac5740"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "779b433254f3269b0a75b7e11eadaa113b310970cc160f473691d1835001b808"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "9f4ef30b19bbfee236f77d6806e6a066624d6272176a1de94cebd598b0265329"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "e4292b359a6d8d8c5bc83edf0adac9ac30fe61f2ace8827f2858392217c7105c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/librtc.a"
+sha256 = "e3411aeeb48d1da8acd304808290196baa0d6a2397db1a0c7741abee85dade61"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "c16ce48dc75c96c955fb3d6f731f9cac61ddca5273293bfb85587d5212d932c1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "c4c7ca0d60e00147f47e1d1b9e0c7fbffd115f4279037acfd2bcdc18982fbd13"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "5699a493498bbec65ff6d93ed28432ff00a623190feea0216d1d7db9dae18448"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libble_app.a"
+sha256 = "05389b15a39246101614a6dfbf56224432d7426a0fab43ba2d47863d13edbfd9"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "fb9c63f5bc690bdf956fbb1d26d38a4e282c5007414b8dc93e1cbc5f7ce5127d"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "c852c94fe54d9c424abb1c8771feb00845c02fdd83b3f0f40825bd0d82128836"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "2c16e346de2f5fa92a037b6640b626ddca5ecbb25bfb6ec619d2d1bc9bdf69d1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "141197619557081a8e83e7bf205f1844c0cdfa8d344a3cb968cceb8388c96bfe"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "d82a0ccacb460a7fca19ec468a75ace4715162d5f1321297375786f5e18aa9bc"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "63d8b006d169c19667f6e50f16a0dbdaae2dc58928a9a146300ad292423b395f"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "62e23e569fcb98f91754861d7d19b6bb8c428e7c291927b80fdf021e9ca707ed"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "4013f1d5614e54ce5a39df4ae1ed33dce9351790227d709e15a0075e56dfdf82"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "d3e4bb90e04db4c3aee0ff0a2378d1e6f6ec226e59edbdd72d7d1379bd21e92c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "ade36e46b40fe1b72340d4ab9c6906ffc9b6af1d4923f3351eff7984a92cd411"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c2"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "7e432f3897ebaf15263d358e5eda2dbd94def79dd541743d3bfffaeaf123d5f8"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "35cc741979cd054b23e6c41addea9d9e2e207e9ea99fcf225652a96ecc35c15c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libbtdm_app.a"
+sha256 = "2c503e2f86294f7284cec7c879abb2ad3d3c76252b27d85d682cb643880f08e7"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "13f0606291f3974823c178b14c49abda38ea22b62392a619666c4012533a4b12"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "2177652780cfde29ff7f2000299a41408bfc65fdf3df49d5ba71211badd84a5b"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "173efd59c0f0cf71304087f0bbf904affec15a5bb1837b11b52df4d133a312ab"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "21c20815dd660e6c0964bf0cf15de48b240b08a702c8f29caf106d0746b6bdaa"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "0fcbed322d3254063b2c191bc8b8004e703ffd640296164a6552676180909a0c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "65d3591af8d982c6497a6b083dafce8a10f7c7beb86dde9735cece4d0a69202f"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "756aa3ba9fcd8bef1ee5a8ec36c82406b5ed3a4d43f94ef6b15e05b2cd7a593c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "4013f1d5614e54ce5a39df4ae1ed33dce9351790227d709e15a0075e56dfdf82"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "d3e4bb90e04db4c3aee0ff0a2378d1e6f6ec226e59edbdd72d7d1379bd21e92c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "f1a914a1a2738b8e9c9887d2cdd117fd9e3ca4ce4b24912f41db7be91913c629"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "72f37d369a015ff7db679710f7d859cea89189800924df9103ab83c9f565e663"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c3"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "f9bae7e68653f8afeb9704e60b2f20e20a054b58e95cf75de4c8e441937de321"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libble_app.a"
+sha256 = "464d6d59b0be05ece09198dc56ab66ccc201be3a68ed91a0dc4352130799d021"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "9cbaf5bce18e6190dfab3213d2ecc65e2a5dd8bbde48bf5218dbbf47cc23da11"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "64b1521b9bc4e895f696250c44b1c9c63826107a06fba3fd4b9d74e459251376"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "2c16e346de2f5fa92a037b6640b626ddca5ecbb25bfb6ec619d2d1bc9bdf69d1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "fb94a201fc2d1b4463d6d4a949e308bdbede68b00ec4510ed3e772e80ad9e2ce"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "fd1864cc95a78e4151288d9ed0a8204e4f1c21f186c90ce15404c5d064c579f1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "4c86fc1d2f40a933af7f672972978eb7c82651d838fd10584e006438d585793b"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "dbf33c418c8d408d4005c849d12a1432deea82e2e5e57de3c8ddf914d104fffb"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "a06374436b70eb6b8a2b8d653976218db6e08e7dbe90c8414b07ad9e923d9f99"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "a944e34d39a4af260a039c4c0cfc5c41a88499a896028d766eb851c56f437d39"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "a055a64e6113f8fe81a4855dbea225517daffc5dd89c60db1eb53c368d592607"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "56ab6008736a8bf271d1c669e99c31a7e7c9c9b319f3548ae8f6d1123490d90b"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "72f37d369a015ff7db679710f7d859cea89189800924df9103ab83c9f565e663"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c5"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "c5e07e3a766022a5066eaded7f6b7e96eb2f08ff9308780ee3d2efc0969b8e6c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libble_app.a"
+sha256 = "0b507f0bd83f3bdbfcc7ce5ad6cbfcdc0cee09bab9e91aff2bdc0f541ae7ab67"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "80febe5a27c3086e82f29b7914c930e8bce23317b5fea7b79cf0e45f05757d46"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "5bcca1428a4ecbda057f73b8482a741f32bdbac5f4b0f1d520f3a8f22685fafb"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "2c16e346de2f5fa92a037b6640b626ddca5ecbb25bfb6ec619d2d1bc9bdf69d1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "ceec66eea0cd5a597285d7cdf4fa650f8c30718c792a91ff35e741958848bd86"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "26c053e45fc4b75c9ea3ee1fcd5bfd7785b97dce9124161075e83e6693983067"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "86f48ec0eed40a9abb394eb82293a19b2f4e196e1fe8a3d16ac7fa595eb13c0e"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "815f5e295ccd2660bd1c8ca4acc3a4182a1b098448022268a3905f4bd95b80ba"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "870bfac13ac7b86cc7fda5e2669f85f1783cbcacabc7e58d6c9a5534ada9f8b1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "a944e34d39a4af260a039c4c0cfc5c41a88499a896028d766eb851c56f437d39"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "58b25bd971593e42142b425c3c25bd5751d980e1d11796fa835eca9037206d73"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "1e9e173d07f42834015974e0d49fa4011bb9f98fcc283aa3674cfa702aaecb16"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "72f37d369a015ff7db679710f7d859cea89189800924df9103ab83c9f565e663"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32c61"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "1a0d81269aaca2c3cab6af9bde208040e08ea4d636cc716205597b2f5703dab0"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "ae8e0ebd72d01dd513f1c9c992ba4c82cdb6e0b0e7f6b37f7824aadba731203c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "0b71e93870b455cf257f7a7a43f0b6c54104018a5b0e350476a227326e8a5b29"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "cdb5ff1c2a68f585c39172bada16631f56b79ef267489606d6c876cd6b6d3c94"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "3b0b6d3f64b03663736b257e34b2395bf818ed20ae01265eaeb9ae5ed9ff3a31"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "df1a279db19ac84febf0c3b140f9c2a20d2ca2b629463bbc80641fa0d5d74511"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "3dd7ff0ed5a24241c2b5b7661c30fc73dc31fe3e299384526b57025cc0034872"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "807664feb0e3b0510b1ce2ee521744630d84fe31ead3bcc57aa0dd4b7b2ebeda"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "308834216c58d335893565ff1ec179da9ab5219533b8258db423df5bdcacd40f"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "455260ffcf92eafe49a528a2740a375138992733024a00c70add4121252da4a6"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "52d924b6d116a095986e6bed4b027cae8e1787dc480d297d8030ec327143fdb7"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "d5fc67ed046c327cf3262d846a80832f02f171c1fa65904c8d67ab46731f1053"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s2"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "27051ee3a62f4bd84d775d00bd3bab3e8781c96a38862283b456adfdbeb4349a"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "4d60de87cad0fa9519d68e0e40778a68dc61af040853fd0b5c45efa2a010ee94"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libbtdm_app.a"
+sha256 = "513488f088f7806c5a815580fd00e189265962a8824091b1e60618b7f345d0c1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "6f118a37c2a495b8d114f345dd9d05e19e205ff416346c1e89865cabfd1bed63"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "7f4292928b5d6b6620ec89d603198ff4f720cb9aab8eca6cdfecac78eaa182ed"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "e71ef8fc2fed2186f0c48d689d8f1e9aa04e4ec6fc764a7363137c782439b8b8"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "dbba6dae63d27b95fa85d089d2e0c792f3156cf7b04299a667ea3549593a7173"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "265e5c89ac0d2a9444b5b466afee49f631ec549f96774f91a721ab5069c58e20"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "038ac2bc37dc297e295811bc095d2b360a49aa0dddaa51ccb4b60ce2d1b2b73f"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "ae7004d00c2c5e1cf106548b22e2ed5bb3a059d65393f4e15791019658191cdb"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "ab4b1b39ba81f55a1042c1516ffa97c91d02e80781fd0f302209d5710e752f46"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "c0357a9ca77c4564f523721e2d81ed64457e284bc17da5341abed0453ba36c4f"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "5b7827fd40df928cc03dcb2dafaa06cb53142715837de3bbb3921b0312b6720d"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "47c29d31b915377e2e1298d2baf2f841e8f72f2e8356d9c41f2bf4257367f2f1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s3"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "bdf0589588adefde55df01d3c15588927514ff4cc74996490f5b2bcbe995e28d"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libble_app.a"
+sha256 = "62dbe7216619d1f1e3dcd51233d91b211add15c7c746851af0be6a632cdae195"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libbredr_app.a"
+sha256 = "d3ea92e80bb60805d86a7bc831d52cb8b4c408d0ba9fe4425c88b6f03dca2093"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libbtbb.a"
+sha256 = "f6fb6e5f64b1d0a930ea65445c0bcc982be68abaae4d4a66914a8434212d41c7"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libbtdm_common.a"
+sha256 = "fa22a8a2aca48b807addda2bbad78868d6774c82bcdeb8090f9140f6cbccd099"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libcoexist.a"
+sha256 = "9b8f55b1a1670ac8da1323595c817eca7340f073e783c162d3a2dfde7bbd19c8"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libcore.a"
+sha256 = "649dac152b6aa6a0c41d14a2e15eb2421bd85247e227aaf4bb6fbd638a748cfa"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libespnow.a"
+sha256 = "0dc76a695732593c5078a98b253814ca3763e2ff9fcd2dc89463a4050409a593"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libmesh.a"
+sha256 = "5cd5e3ea8f03708d9d6e2de9e329d12fcebf00af416bfa19dc1d24b6f13a590c"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libnet80211.a"
+sha256 = "bb011bf4e8125426fe869a560808a73c12aaa19bec8cfdc68bedb7c33d1a0e24"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libphy.a"
+sha256 = "37a56eb83a54cf4378c121ff131befbc10a4490347ffe36317d66d95483578e7"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libpp.a"
+sha256 = "1fe72c9b13813c30b5016055e2d3f374fd82a05fdab4d56aefcc7ea82d51dfec"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libprintf.a"
+sha256 = "7524617cf66e12760d4fcacf0b2e5baf1f18513a8bb6169442dced1a954bc5c1"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libregulatory.a"
+sha256 = "cea35934a1737f34461b59265e57b950005ee36a2113ee9f958d55d4ea5ad021"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libsmartconfig.a"
+sha256 = "f50b3c4537842374dbe2076de6427af1eb2eebc389654058e49ebb3cf02e3f2e"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libwapi.a"
+sha256 = "1db945577a23ccdcb722e074958a656885746bfc50b31d1b2e4db3b136b83986"
+shipped = false
+
+[[blob]]
+crate = "esp-wifi-sys-esp32s31"
+version = "0.4.0"
+path = "libs/libwpa_supplicant.a"
+sha256 = "28353b46a2406bc96d8c1010eec1953ed0a711fff6c0923371550763ee0c785a"
 shipped = false

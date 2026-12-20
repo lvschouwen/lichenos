@@ -35,15 +35,17 @@ chacha20poly1305 0.11.0  (Apache-2.0 OR MIT)
 cipher 0.5.2  (MIT OR Apache-2.0)
     in: kernel (lichen-kernel, esp32p4)
 cmov 0.5.4  (Apache-2.0 OR MIT)
-    in: kernel (lichen-kernel, esp32p4)
+    in: C6 kernel (lichen-c6-kernel); kernel (lichen-kernel, esp32p4)
 const-default 1.0.0  (MIT)
+    in: C6 kernel (lichen-c6-kernel)
+cpubits 0.1.1  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 critical-section 1.2.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 crypto-common 0.2.2  (MIT OR Apache-2.0)
-    in: C6 boot stage (boot-esp32c6); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
+    in: C6 boot stage (boot-esp32c6); C6 kernel (lichen-c6-kernel); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
 ctutils 0.4.9  (Apache-2.0 OR MIT)
-    in: kernel (lichen-kernel, esp32p4)
+    in: C6 kernel (lichen-c6-kernel); kernel (lichen-kernel, esp32p4)
 digest 0.11.3  (MIT OR Apache-2.0)
     in: C6 boot stage (boot-esp32c6); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
 docsplay 0.1.3  (MIT OR Apache-2.0)
@@ -54,11 +56,9 @@ embassy-futures 0.1.2  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 embassy-net-driver 0.2.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-embassy-sync 0.6.2  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
-embassy-sync 0.7.2  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
 embassy-sync 0.8.0  (MIT OR Apache-2.0)
+    in: C6 kernel (lichen-c6-kernel)
+embassy-sync 0.9.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 embedded-graphics 0.8.2  (MIT OR Apache-2.0)
     in: kernel (lichen-kernel, esp32p4)
@@ -68,41 +68,35 @@ embedded-hal 1.0.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 embedded-hal-async 1.0.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-embedded-io 0.6.1  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
 embedded-io 0.7.1  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
-embedded-io-async 0.6.1  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 embedded-io-async 0.7.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 enumset 1.1.15  (MIT/Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-alloc 0.11.0  (MIT OR Apache-2.0)
+esp-alloc 0.12.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-config 0.8.0  (MIT OR Apache-2.0)
+esp-config 0.9.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-hal 1.2.3  (MIT OR Apache-2.0)
+esp-hal 1.3.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-metadata-generated 0.5.3  (MIT OR Apache-2.0)
+esp-metadata-generated 0.7.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-phy 0.3.0  (MIT OR Apache-2.0)
+esp-phy 0.4.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-radio 1.0.0-beta.1  (MIT OR Apache-2.0)
+esp-radio 1.0.0-rc.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-radio-rtos-driver 0.4.2  (MIT OR Apache-2.0)
+esp-radio-rtos-driver 0.5.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-riscv-rt 0.15.0  (MIT OR Apache-2.0)
+esp-riscv-rt 0.16.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-rom-sys 0.1.5  (MIT OR Apache-2.0)
+esp-rom-sys 0.1.6  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-sync 0.3.0  (MIT OR Apache-2.0)
+esp-sync 0.4.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp-wifi-sys-esp32c6 0.3.0  (MIT OR Apache-2.0)
+esp-wifi-sys-esp32c6 0.4.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-esp32c6 0.24.0  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
-esp32c6 0.25.0  (MIT OR Apache-2.0)
+esp32c6 0.26.0  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 float-cmp 0.9.0  (MIT)
     in: kernel (lichen-kernel, esp32p4)
@@ -112,11 +106,9 @@ futures-core 0.3.34  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 futures-sink 0.3.34  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-futures-task 0.3.34  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
-futures-util 0.3.34  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
 gcd 2.3.0  (MIT/Apache-2.0)
+    in: C6 kernel (lichen-c6-kernel)
+ghash 0.6.0  (Apache-2.0 OR MIT)
     in: C6 kernel (lichen-c6-kernel)
 hadris-common 3.0.0-rc.2  (MIT)
     in: system service fs-svc
@@ -132,12 +124,12 @@ hadris-storage 3.0.0-rc.4  (MIT)
     in: system service fs-svc
 hash32 0.3.1  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-heapless 0.8.0  (MIT OR Apache-2.0)
-    in: C6 kernel (lichen-c6-kernel)
 heapless 0.9.4  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
 hybrid-array 0.4.15  (MIT OR Apache-2.0)
     in: C6 boot stage (boot-esp32c6); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
+hybrid-array 0.4.16  (MIT OR Apache-2.0)
+    in: C6 kernel (lichen-c6-kernel)
 inout 0.2.6  (MIT OR Apache-2.0)
     in: kernel (lichen-kernel, esp32p4)
 linked_list_allocator 0.10.6  (Apache-2.0/MIT)
@@ -146,12 +138,14 @@ littlefs 0.1.0  (BSD-3-Clause)
     in: system service fs-svc
 micromath 2.2.0  (Apache-2.0 OR MIT)
     in: kernel (lichen-kernel, esp32p4)
+mutex-traits 1.0.1  (MIT OR Apache-2.0)
+    in: C6 kernel (lichen-c6-kernel)
 num-traits 0.2.19  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel); kernel (lichen-kernel, esp32p4)
-pin-project-lite 0.2.19  (Apache-2.0 OR MIT)
-    in: C6 kernel (lichen-c6-kernel)
 poly1305 0.9.1  (Apache-2.0 OR MIT)
     in: kernel (lichen-kernel, esp32p4)
+polyval 0.7.3  (Apache-2.0 OR MIT)
+    in: C6 kernel (lichen-c6-kernel)
 portable-atomic 1.15.0  (Apache-2.0 OR MIT)
     in: C6 kernel (lichen-c6-kernel)
 portable_atomic_enum 0.3.1  (MIT)
@@ -175,15 +169,15 @@ static_cell 2.1.1  (MIT OR Apache-2.0)
 strum 0.27.2  (MIT)
     in: C6 kernel (lichen-c6-kernel)
 typenum 1.20.1  (MIT OR Apache-2.0)
-    in: C6 boot stage (boot-esp32c6); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
+    in: C6 boot stage (boot-esp32c6); C6 kernel (lichen-c6-kernel); boot stage (boot-esp32p4); kernel (lichen-kernel, esp32p4)
 universal-hash 0.6.1  (MIT OR Apache-2.0)
-    in: kernel (lichen-kernel, esp32p4)
+    in: C6 kernel (lichen-c6-kernel); kernel (lichen-kernel, esp32p4)
 vcell 0.1.3  (MIT OR Apache-2.0)
     in: C6 kernel (lichen-c6-kernel)
-xarxa-driver 0.1.0  (0BSD)
+xarxa-driver 0.2.0  (0BSD)
     in: C6 kernel (lichen-c6-kernel)
 zeroize 1.9.2  (Apache-2.0 OR MIT)
-    in: kernel (lichen-kernel, esp32p4)
+    in: C6 kernel (lichen-c6-kernel); kernel (lichen-kernel, esp32p4)
 
 ==============================================================================
 aead 0.6.1  (MIT OR Apache-2.0)
@@ -1712,6 +1706,41 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+cpubits 0.1.1  (MIT OR Apache-2.0)
+==============================================================================
+
+--- LICENSE-APACHE
+(same text as aead 0.6.1, LICENSE-APACHE)
+
+--- LICENSE-MIT
+
+Copyright (c) 2023-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 critical-section 1.2.0  (MIT OR Apache-2.0)
 ==============================================================================
 
@@ -1937,7 +1966,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-embassy-sync 0.6.2  (MIT OR Apache-2.0)
+embassy-sync 0.8.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -1960,18 +1989,11 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-embassy-sync 0.7.2  (MIT OR Apache-2.0)
+embassy-sync 0.9.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
-(same text as embassy-sync 0.6.2, SPDX-MIT (generated))
-
-==============================================================================
-embassy-sync 0.8.0  (MIT OR Apache-2.0)
-==============================================================================
-
---- SPDX-MIT (generated)
-(same text as embassy-sync 0.6.2, SPDX-MIT (generated))
+(same text as embassy-sync 0.8.0, SPDX-MIT (generated))
 
 ==============================================================================
 embedded-graphics 0.8.2  (MIT OR Apache-2.0)
@@ -2096,7 +2118,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-embedded-io 0.6.1  (MIT OR Apache-2.0)
+embedded-io 0.7.1  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- LICENSE-APACHE
@@ -2131,17 +2153,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-embedded-io 0.7.1  (MIT OR Apache-2.0)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as az 1.2.1, LICENSE-APACHE)
-
---- LICENSE-MIT
-(same text as embedded-io 0.6.1, LICENSE-MIT)
-
-==============================================================================
-embedded-io-async 0.6.1  (MIT OR Apache-2.0)
+embedded-io-async 0.7.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- LICENSE-APACHE
@@ -2174,16 +2186,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-embedded-io-async 0.7.0  (MIT OR Apache-2.0)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as az 1.2.1, LICENSE-APACHE)
-
---- LICENSE-MIT
-(same text as embedded-io-async 0.6.1, LICENSE-MIT)
 
 ==============================================================================
 enumset 1.1.15  (MIT/Apache-2.0)
@@ -2221,7 +2223,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-alloc 0.11.0  (MIT OR Apache-2.0)
+esp-alloc 0.12.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2244,7 +2246,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-config 0.8.0  (MIT OR Apache-2.0)
+esp-config 0.9.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2267,7 +2269,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-hal 1.2.3  (MIT OR Apache-2.0)
+esp-hal 1.3.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2290,7 +2292,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-metadata-generated 0.5.3  (MIT OR Apache-2.0)
+esp-metadata-generated 0.7.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2313,7 +2315,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-phy 0.3.0  (MIT OR Apache-2.0)
+esp-phy 0.4.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2336,7 +2338,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-radio 1.0.0-beta.1  (MIT OR Apache-2.0)
+esp-radio 1.0.0-rc.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2359,7 +2361,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-radio-rtos-driver 0.4.2  (MIT OR Apache-2.0)
+esp-radio-rtos-driver 0.5.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2382,7 +2384,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-riscv-rt 0.15.0  (MIT OR Apache-2.0)
+esp-riscv-rt 0.16.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2405,7 +2407,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-rom-sys 0.1.5  (MIT OR Apache-2.0)
+esp-rom-sys 0.1.6  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2428,7 +2430,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-sync 0.3.0  (MIT OR Apache-2.0)
+esp-sync 0.4.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2451,7 +2453,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp-wifi-sys-esp32c6 0.3.0  (MIT OR Apache-2.0)
+esp-wifi-sys-esp32c6 0.4.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2474,7 +2476,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER I
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-esp32c6 0.24.0  (MIT OR Apache-2.0)
+esp32c6 0.26.0  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- SPDX-MIT (generated)
@@ -2495,13 +2497,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-esp32c6 0.25.0  (MIT OR Apache-2.0)
-==============================================================================
-
---- SPDX-MIT (generated)
-(same text as esp32c6 0.24.0, SPDX-MIT (generated))
 
 ==============================================================================
 float-cmp 0.9.0  (MIT)
@@ -3014,26 +3009,6 @@ futures-sink 0.3.34  (MIT OR Apache-2.0)
 (same text as futures-core 0.3.34, LICENSE-MIT)
 
 ==============================================================================
-futures-task 0.3.34  (MIT OR Apache-2.0)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as futures-core 0.3.34, LICENSE-APACHE)
-
---- LICENSE-MIT
-(same text as futures-core 0.3.34, LICENSE-MIT)
-
-==============================================================================
-futures-util 0.3.34  (MIT OR Apache-2.0)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as futures-core 0.3.34, LICENSE-APACHE)
-
---- LICENSE-MIT
-(same text as futures-core 0.3.34, LICENSE-MIT)
-
-==============================================================================
 gcd 2.3.0  (MIT/Apache-2.0)
 ==============================================================================
 
@@ -3067,6 +3042,16 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+ghash 0.6.0  (Apache-2.0 OR MIT)
+==============================================================================
+
+--- LICENSE-APACHE
+(same text as aead 0.6.1, LICENSE-APACHE)
+
+--- LICENSE-MIT
+(same text as chacha20 0.10.2, LICENSE-MIT)
 
 ==============================================================================
 hadris-common 3.0.0-rc.2  (MIT)
@@ -3167,7 +3152,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-heapless 0.8.0  (MIT OR Apache-2.0)
+heapless 0.9.4  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- LICENSE-APACHE
@@ -3202,17 +3187,17 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-heapless 0.9.4  (MIT OR Apache-2.0)
+hybrid-array 0.4.15  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- LICENSE-APACHE
-(same text as az 1.2.1, LICENSE-APACHE)
+(same text as aead 0.6.1, LICENSE-APACHE)
 
 --- LICENSE-MIT
-(same text as heapless 0.8.0, LICENSE-MIT)
+(same text as cmov 0.5.4, LICENSE-MIT)
 
 ==============================================================================
-hybrid-array 0.4.15  (MIT OR Apache-2.0)
+hybrid-array 0.4.16  (MIT OR Apache-2.0)
 ==============================================================================
 
 --- LICENSE-APACHE
@@ -3561,6 +3546,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+mutex-traits 1.0.1  (MIT OR Apache-2.0)
+==============================================================================
+
+--- SPDX-MIT (generated)
+
+MIT License
+
+Copyright (c) James Munns, Eliza Weisman
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 num-traits 0.2.19  (MIT OR Apache-2.0)
 ==============================================================================
 
@@ -3571,7 +3579,52 @@ num-traits 0.2.19  (MIT OR Apache-2.0)
 (same text as bitflags 2.13.2, LICENSE-MIT)
 
 ==============================================================================
-pin-project-lite 0.2.19  (Apache-2.0 OR MIT)
+poly1305 0.9.1  (Apache-2.0 OR MIT)
+==============================================================================
+
+--- LICENSE-APACHE
+(same text as aead 0.6.1, LICENSE-APACHE)
+
+--- LICENSE-MIT
+
+Copyright (c) 2015-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+polyval 0.7.3  (Apache-2.0 OR MIT)
+==============================================================================
+
+--- LICENSE-APACHE
+(same text as aead 0.6.1, LICENSE-APACHE)
+
+--- LICENSE-MIT
+(same text as chacha20 0.10.2, LICENSE-MIT)
+
+==============================================================================
+portable-atomic 1.15.0  (Apache-2.0 OR MIT)
 ==============================================================================
 
 --- LICENSE-APACHE
@@ -3752,51 +3805,6 @@ pin-project-lite 0.2.19  (Apache-2.0 OR MIT)
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
-
---- LICENSE-MIT
-(same text as allocator-api2 0.3.1, LICENSE-MIT)
-
-==============================================================================
-poly1305 0.9.1  (Apache-2.0 OR MIT)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as aead 0.6.1, LICENSE-APACHE)
-
---- LICENSE-MIT
-
-Copyright (c) 2015-2026 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-==============================================================================
-portable-atomic 1.15.0  (Apache-2.0 OR MIT)
-==============================================================================
-
---- LICENSE-APACHE
-(same text as pin-project-lite 0.2.19, LICENSE-APACHE)
 
 --- LICENSE-MIT
 (same text as allocator-api2 0.3.1, LICENSE-MIT)
@@ -4280,10 +4288,10 @@ vcell 0.1.3  (MIT OR Apache-2.0)
 (same text as az 1.2.1, LICENSE-APACHE)
 
 --- LICENSE-MIT
-(same text as heapless 0.8.0, LICENSE-MIT)
+(same text as heapless 0.9.4, LICENSE-MIT)
 
 ==============================================================================
-xarxa-driver 0.1.0  (0BSD)
+xarxa-driver 0.2.0  (0BSD)
 ==============================================================================
 
 --- SPDX-0BSD (generated)
@@ -4344,39 +4352,39 @@ unauditable vendor code, confined to the C6 radio behind Lichen's own interfaces
 SHA-256 below are enforced by tools/check_licences.py (c6/radio-blobs.toml).
 
 libcore.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libcore.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libcore.a
     upstream: Espressif esp32-wifi-lib (ESP-IDF), git e12a754
     sha256: 2177652780cfde29ff7f2000299a41408bfc65fdf3df49d5ba71211badd84a5b
 libespnow.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libespnow.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libespnow.a
     upstream: Espressif esp32-wifi-lib (ESP-IDF)
     sha256: ceec66eea0cd5a597285d7cdf4fa650f8c30718c792a91ff35e741958848bd86
 libmesh.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libmesh.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libmesh.a
     upstream: Espressif esp32-wifi-lib (ESP-IDF)
     sha256: 26c053e45fc4b75c9ea3ee1fcd5bfd7785b97dce9124161075e83e6693983067
 libnet80211.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libnet80211.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libnet80211.a
     upstream: Espressif esp32-wifi-lib (ESP-IDF), git e12a754
     sha256: 6cd630f338006fdb7dde1f895eeceff653b1c97fdc8e6b7daeac20759690edbf
 libphy.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libphy.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libphy.a
     upstream: Espressif esp-phy-lib (ESP-IDF), git 552b044
     sha256: 5ebda577864f5e90a34d90317360a5957d6c5ba133446461d697d65297caf04e
 libpp.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libpp.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libpp.a
     upstream: Espressif esp32-wifi-lib (ESP-IDF), git e12a754
     sha256: 4be44aeb1df591f15ca711fa09ffb9c39cb3f46b139545c9043bbc40fa31f0d6
 libprintf.a  (MIT OR Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libprintf.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libprintf.a
     upstream: esp-wifi-sys build of a printf.c for the blobs' log calls; source and licence NOT independently verified (the source is not in the crate; licence taken from the crate's declaration)
     sha256: 5bcc597df5323744b9f4b3f549bd5b07e68616fc17ff15582fa8470bc506e796
 libregulatory.a  (Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libregulatory.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libregulatory.a
     upstream: ESP-IDF components/esp_wifi/regulatory, built by Espressif
     sha256: 0d59b155ca4aeffb2cd8bdd4e4635f6068f0db09633162b2b7b11ad294a68f19
 libwpa_supplicant.a  (BSD-3-Clause AND Apache-2.0)
-    from: esp-wifi-sys-esp32c6 0.3.0, libs/libwpa_supplicant.a
+    from: esp-wifi-sys-esp32c6 0.4.0, libs/libwpa_supplicant.a
     upstream: ESP-IDF components/wpa_supplicant (hostap, BSD-3-Clause; esp_supplicant, Apache-2.0), built by Espressif
     sha256: 5140dfd16605d4545708fffe91bc5f505dad8e24632508a5e569a9f92b259852
 
