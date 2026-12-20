@@ -8,7 +8,7 @@
 //! for less than the hold: for the natural-eviction row), 2 = the scan-out channel is suspended for the hold, 4 = the
 //! block holds its own physical offset per word (address in address; `fill` is then ignored).
 //!
-//! Cold code (KCOLD). Core 0 only: `tick` runs in the serve pass.
+//! Resident (the sys-dev-prod KCOLD region is full). Core 0 only: `tick` runs in the serve pass.
 use crate::global::Global;
 use crate::kreplyln;
 use crate::platform::hw;
@@ -66,7 +66,6 @@ const SUSPEND: u32 = hw::dsi::video::CHEN0_SUSPEND;
 const RESUME: u32 = 0x0100_0000; // suspend write-enable, suspend 0
 
 /// The numbers after `psram flips `, hex, space separated: at most six, the rest 0 (no `str::parse`: cold code is scarce).
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn numbers(line: &str) -> [u64; 6] {
     let (mut out, mut i) = ([0u64; 6], 0);
     for t in line.get("psram flips ".len()..).unwrap_or("").split(' ').take(6) {
@@ -92,7 +91,6 @@ fn scanout(suspend: bool) {
 }
 
 /// The block: at `at` (a fixed physical offset) when it is not 0, else first fit.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn take(kib: u64, at: u64) -> Option<(Handle, lichen_kcore::palloc::Block)> {
     let len = kib as usize * 1024;
     if at != 0 {
@@ -103,7 +101,6 @@ fn take(kib: u64, at: u64) -> Option<(Handle, lichen_kcore::palloc::Block)> {
 }
 
 /// `psram flips <kib> <fill> <wait ms> [<at> [<flags>]]`, every number hex.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(crate) fn word(line: &str) {
     let [kib, fill, wait, at, flags, _] = numbers(line);
     // SAFETY: core 0's console, one reference at a time.
@@ -130,7 +127,6 @@ pub(crate) fn word(line: &str) {
 }
 
 /// One serve pass: hold, then scan a slice past the caches.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 pub(crate) fn tick() {
     // SAFETY: core 0's serve pass, one reference at a time.
     let r = unsafe { RUN.get() };
@@ -143,7 +139,6 @@ pub(crate) fn tick() {
 }
 
 /// The hold is over: resume the scan-out, and write back what the no-write-back flag left in the caches.
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn end_hold(r: &mut Run) {
     if r.flags & PAUSE_SCANOUT != 0 {
         scanout(false);
@@ -155,7 +150,6 @@ fn end_hold(r: &mut Run) {
     r.phase = Phase::Scanning;
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn scan(r: &mut Run) {
     for _ in 0..4096 {
         if r.pos >= r.len {
@@ -180,7 +174,6 @@ fn scan(r: &mut Run) {
     }
 }
 
-#[cfg_attr(feature = "kcold", link_section = ".kcold.text")]
 fn done(r: &mut Run) {
     // the bits that went up (0 to 1) and down (1 to 0) anywhere in the block, as masks
     kreplyln!(
