@@ -72,8 +72,16 @@ pub fn plan_signed<'a>(
     if m.name != id {
         return Err(PlanError::Package(apppkg::Error::NameMismatch));
     }
-    let elf_err = PlanError::Package(apppkg::Error::Elf);
-    let app = elf::manifest_of(v.elf()).ok().and_then(|b| Manifest::decode(b).ok()).ok_or(elf_err)?;
+    // three refusals, told apart (#934): no manifest to read, one this kernel does not define a capability of (the package is
+    // newer than the OS), and one that is refused for another reason
+    let bytes = elf::manifest_of(v.elf()).map_err(|_| PlanError::Package(apppkg::Error::Elf))?;
+    let app = Manifest::decode(bytes).map_err(|_| {
+        PlanError::Package(if Manifest::refused_for_unknown_caps(bytes) {
+            apppkg::Error::UnknownCap
+        } else {
+            apppkg::Error::ElfManifest
+        })
+    })?;
     if app.name != id {
         return Err(PlanError::Package(apppkg::Error::NameMismatch));
     }

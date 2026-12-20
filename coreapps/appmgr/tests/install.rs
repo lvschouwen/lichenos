@@ -230,6 +230,10 @@ fn a_refusal_is_in_words() {
         ("pkg_downgrade", "A newer version is installed already."),
         ("publishers_full", "Eight publishers are trusted already. Revoke one first."),
         ("something_new", "That did not work. Try again."),
+        // #934: a package newer than the OS says so; the other ELF refusals are a damaged package
+        ("pkg_unknown_cap", "This package asks for something this Lichen OS does not have. Update the OS first."),
+        ("pkg_elf_manifest", "The package is damaged. Copy it to the card again."),
+        ("pkg_elf", "The package is damaged. Copy it to the card again."),
     ] {
         assert_eq!(text::install_failure(reason), word);
     }
