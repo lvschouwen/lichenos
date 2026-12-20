@@ -67,6 +67,7 @@ pub mod perf;
 pub mod pkgcmd;
 pub mod pma;
 pub mod pmp;
+pub mod pocketlock;
 pub mod power;
 pub mod procdiag;
 pub mod procman;

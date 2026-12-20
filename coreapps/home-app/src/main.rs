@@ -38,6 +38,8 @@ manifest!(SPEC);
 
 /// How often the SD card and battery are looked at again.
 const REFRESH_US: u64 = 2_000_000;
+/// How often the pocket lock is asked about (#863): a cover appears and its bar moves within a quarter second.
+const LOCK_US: u64 = 250_000;
 /// While a hand-over is pending (the child has no surface yet, so gfx FOCUS is refused): look again soon.
 const RETRY_US: u64 = 100_000;
 
@@ -53,9 +55,10 @@ fn main(_: Args) -> Result<()> {
     let clock = lichen_sdk::time::Clock(Sys);
     let mut home = Home::new(SdkPlatform::connect(Sys));
     home.started(granted);
+    let mut next_refresh = clock.now()?.as_micros() + REFRESH_US;
     loop {
         draw(&mut home, &mut gfx, &mut surface, None)?;
-        let wait = if home.needs_retry() { RETRY_US } else { REFRESH_US };
+        let wait = if home.needs_retry() { RETRY_US } else { LOCK_US };
         timer.set(clock.now()?.as_micros() + wait, 0)?;
         let bits = hub.wait_forever()?;
         let mut keys = Presses::new();
@@ -68,8 +71,13 @@ fn main(_: Args) -> Result<()> {
             })?;
         }
         if fired(bits, tick) {
-            home.tick();
+            let now = clock.now()?.as_micros();
+            if now >= next_refresh {
+                home.tick();
+                next_refresh = now + REFRESH_US;
+            }
         }
+        home.poll_lock();
         home.poll_child();
         home.poll_parked();
         for key in keys.iter() {

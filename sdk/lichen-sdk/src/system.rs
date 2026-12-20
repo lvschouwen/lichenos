@@ -97,6 +97,13 @@ impl WallTime {
     }
 }
 
+/// The pocket lock as `System::lock_state` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockState {
+    pub locked: bool,
+    pub progress: u8,
+}
+
 /// What `System::log_read` found: the history's index of the first byte copied, the bytes written since boot, and how
 /// many bytes were copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +300,15 @@ impl<O: Os> System<O> {
         let mut b = [0; MSG_MAX];
         match self.call(&Request::NotifyGet { index }, &mut b)? {
             Reply::Notice(n) => Ok(n),
+            _ => Err(Error::PROTO),
+        }
+    }
+    /// The pocket lock: whether it is on, and how far the unlocking hold (Esc and Backspace) has got, 0 to 100. Any
+    /// app may ask (Home draws the cover from it); ENOTSUP where the kernel has no lock.
+    pub fn lock_state(&mut self) -> Result<LockState> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::LockState, &mut b)? {
+            Reply::Lock { locked, progress } => Ok(LockState { locked, progress }),
             _ => Err(Error::PROTO),
         }
     }
@@ -505,6 +521,20 @@ mod tests {
         assert_eq!(sys.notice(0), Ok(system::Notice { pid: 12, count: 3 }));
         assert_eq!(sys.notice(1), Err(Error::PERM));
         assert_eq!(sys.notify(9), Err(Error::NOSPC));
+    }
+
+    #[test]
+    fn lock_state_reports_the_lock_and_the_hold() {
+        let os = MockOs::new();
+        os.serve(id::SYSTEM, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::LockState => reply(&h, &Reply::Lock { locked: true, progress: 40 }, None),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut sys = System::connect(&os).unwrap();
+        assert_eq!(sys.lock_state(), Ok(LockState { locked: true, progress: 40 }));
     }
 
     #[test]

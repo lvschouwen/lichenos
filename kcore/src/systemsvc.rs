@@ -59,6 +59,10 @@ pub trait Host {
     fn log_read(&mut self, _from: u32, _out: &mut [u8]) -> Option<(u32, usize, u32)> {
         None
     }
+    /// The pocket lock: whether it is on and the unlocking hold's progress (0 to 100). `None` where the kernel has none.
+    fn lock_state(&mut self) -> Option<(bool, u8)> {
+        None
+    }
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
@@ -332,6 +336,10 @@ impl<H: Host> SystemSvc<H> {
             Request::SysInfo => Reply::SysInfo(self.host.sysinfo()),
             Request::Health => Reply::Health(self.host.health()),
             Request::C6Status => Reply::C6(self.host.c6()),
+            Request::LockState => {
+                let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
+                Reply::Lock { locked, progress }
+            }
             Request::LogRead { offset } => {
                 let (at, n, total) = self.host.log_read(offset, val).ok_or(err::ENOTSUP)?;
                 Reply::LogChunk { at, total, data: &val[..n] }

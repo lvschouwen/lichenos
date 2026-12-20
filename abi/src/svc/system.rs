@@ -116,6 +116,9 @@ pub mod op {
     pub const NOTIFY_GET: u16 = 31;
     /// The kernel log's history from a byte index (`Reply::LogChunk`): needs `cap::LOGS` (#863).
     pub const LOG_READ: u16 = 32;
+    /// Whether the pocket lock is on and how far the unlocking hold has got (#863, `Reply::Lock`): any caller. Home
+    /// polls it to draw the cover.
+    pub const LOCK_STATE: u16 = 33;
 }
 
 /// How many processes may hold a notice at once.
@@ -501,6 +504,7 @@ pub enum Request<'a> {
     LogRead {
         offset: u32,
     },
+    LockState,
 }
 
 impl<'a> Request<'a> {
@@ -516,6 +520,7 @@ impl<'a> Request<'a> {
             Request::NotifySet { .. } => op::NOTIFY_SET,
             Request::NotifyGet { .. } => op::NOTIFY_GET,
             Request::LogRead { .. } => op::LOG_READ,
+            Request::LockState => op::LOCK_STATE,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -542,7 +547,7 @@ impl<'a> Request<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus => Ok(()),
+            Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus | Request::LockState => Ok(()),
             Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
             Request::Publishers { index } => w.u8(index),
             Request::PublisherRevoke { id } => w.raw(&id),
@@ -587,6 +592,7 @@ impl<'a> Request<'a> {
             op::PKG_STATUS => Request::PkgStatus,
             op::PUBLISHERS => Request::Publishers { index: r.u8()? },
             op::LOG_READ => Request::LogRead { offset: r.u32()? },
+            op::LOCK_STATE => Request::LockState,
             op::PUBLISHER_REVOKE => {
                 let mut id = [0u8; pkginstall::ID_LEN];
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
@@ -675,6 +681,11 @@ pub enum Reply<'a> {
         total: u32,
         data: &'a [u8],
     },
+    /// LOCK_STATE: the pocket lock is on, and the unlocking hold's progress, 0 to 100.
+    Lock {
+        locked: bool,
+        progress: u8,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -690,6 +701,7 @@ impl<'a> Reply<'a> {
             Reply::NotifySet => op::NOTIFY_SET,
             Reply::Notice(_) => op::NOTIFY_GET,
             Reply::LogChunk { .. } => op::LOG_READ,
+            Reply::Lock { .. } => op::LOCK_STATE,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -724,6 +736,10 @@ impl<'a> Reply<'a> {
             }
             Reply::PkgStatus(s) => s.put(w),
             Reply::Publisher(p) => p.put(w),
+            Reply::Lock { locked, progress } => {
+                w.bool(locked)?;
+                w.u8(progress)
+            }
             Reply::LogChunk { at, total, data } => {
                 w.u32(at)?;
                 w.u32(total)?;
@@ -818,6 +834,7 @@ impl<'a> Reply<'a> {
             op::PUBLISHER_REVOKE => Reply::PublisherRevoked,
             op::NOTIFY_SET => Reply::NotifySet,
             op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
+            op::LOCK_STATE => Reply::Lock { locked: r.bool()?, progress: r.u8()? },
             op::LOG_READ => Reply::LogChunk { at: r.u32()?, total: r.u32()?, data: r.bytes(LOG_CHUNK)? },
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
@@ -1009,6 +1026,18 @@ mod tests {
         assert_eq!((op_needs(id::SYSTEM, op::PKG_STATUS), op_needs(id::SYSTEM, op::PUBLISHERS)), (0, 0));
         // the last op is the revoke: no op after it adds or confirms a publisher
         assert_eq!(op::PUBLISHER_REVOKE, op::PKG_INSTALL + 3);
+    }
+
+    #[test]
+    fn the_lock_state_op_round_trips_and_needs_no_cap() {
+        let ops = check_payload!(Request, &[Request::LockState]);
+        assert!(ops[op::LOCK_STATE as usize]);
+        let ops = check_payload!(
+            Reply,
+            &[Reply::Lock { locked: true, progress: 40 }, Reply::Lock { locked: false, progress: 0 }]
+        );
+        assert!(ops[op::LOCK_STATE as usize]);
+        assert_eq!(crate::manifest::op_needs(id::SYSTEM, op::LOCK_STATE), 0);
     }
 
     #[test]

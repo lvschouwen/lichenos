@@ -134,6 +134,9 @@ mod light {
         true
     }
     pub(super) fn poll() {}
+    pub(super) fn lock_state() -> (bool, u8) {
+        (false, 0)
+    }
 }
 /// The dev console's storage words (#836): dev images with the card.
 #[cfg(all(

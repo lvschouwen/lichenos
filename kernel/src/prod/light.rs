@@ -6,6 +6,7 @@ use crate::global::Global;
 use crate::kprintln;
 use lichen_kcore::backlight::{Backlight, Levels, Swallow};
 use lichen_kcore::input::KeyEvent;
+use lichen_kcore::pocketlock::{goes_on, PocketLock};
 
 struct Light {
     model: Backlight,
@@ -13,10 +14,17 @@ struct Light {
     loaded: bool,
     last: Option<Levels>,
     swallow: Swallow,
+    /// The pocket lock (#863): engaged by the hand key that wakes a screen the timeout put out.
+    lock: PocketLock,
 }
 
-static LIGHT: Global<Light> =
-    Global::new(Light { model: Backlight::new(), loaded: false, last: None, swallow: Swallow::new() });
+static LIGHT: Global<Light> = Global::new(Light {
+    model: Backlight::new(),
+    loaded: false,
+    last: None,
+    swallow: Swallow::new(),
+    lock: PocketLock::new(),
+});
 
 fn now_ms() -> u32 {
     (crate::timebase::now_us() / 1000) as u32
@@ -42,9 +50,25 @@ pub(super) fn changed(key: &str, value: &[u8]) {
 /// A key went down or up. False for an edge to drop: its press woke a screen that was off, so it was pressed blind.
 pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
     with(|l| {
-        let blind = l.model.activity(now_ms) && screen_dark();
-        !l.swallow.drop_edge(key.code, key.pressed, blind)
+        let woke = l.model.activity(now_ms);
+        let blind = woke && screen_dark();
+        // Only a hand wakes into the lock: the bench's injected keys (#844) neither lock nor are held back by it.
+        let lock_passes = !key.origin.is_hand() || {
+            if woke && !l.lock.locked() {
+                l.lock.engage();
+                kprintln!("kernel: pocket lock on: hold Esc and Backspace to unlock");
+                // Home draws the cover: the same system raise as hold-Esc
+                super::dispsvc::request_reclaim();
+            }
+            l.lock.key(key.code, key.pressed, now_ms)
+        };
+        goes_on(&mut l.swallow, lock_passes, key.code, key.pressed, blind)
     })
+}
+
+/// Whether the pocket lock is on and how far the unlocking hold has got, for LOCK_STATE.
+pub(super) fn lock_state() -> (bool, u8) {
+    with(|l| (l.lock.locked(), l.lock.progress(now_ms())))
 }
 
 #[cfg(feature = "c6-link")]
@@ -57,6 +81,9 @@ fn screen_dark() -> bool {
 }
 
 pub(super) fn poll() {
+    if with(|l| l.lock.tick(now_ms())) {
+        kprintln!("kernel: pocket lock off");
+    }
     if !with(|l| l.loaded) {
         // Outside `with`: the load calls `changed`.
         system::apply_stored();

@@ -99,7 +99,18 @@ pub enum Child {
     Broken,
 }
 
+/// The pocket lock (#863) as Home draws it: on or off, and how far the unlocking hold (Esc and Backspace) has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lock {
+    pub locked: bool,
+    pub progress: u8,
+}
+
 pub trait Platform {
+    /// The pocket lock. A platform without one is never locked.
+    fn lock(&mut self) -> Lock {
+        Lock::default()
+    }
     /// Refills `out` with the installed apps. Never fails: what cannot be read is left out.
     fn list_apps(&mut self, out: &mut AppList);
     fn status(&mut self) -> Status;
@@ -190,6 +201,12 @@ impl<O: Os> SdkPlatform<O> {
 }
 
 impl<O: Os> Platform for SdkPlatform<O> {
+    fn lock(&mut self) -> Lock {
+        match self.system.as_mut().and_then(|s| s.lock_state().ok()) {
+            Some(l) => Lock { locked: l.locked, progress: l.progress },
+            None => Lock::default(),
+        }
+    }
     fn list_apps(&mut self, out: &mut AppList) {
         out.clear();
         for name in CORE_APPS {

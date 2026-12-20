@@ -109,6 +109,9 @@ impl Host for Badge {
             storage_degraded: super::svc::storage_degraded(),
         }
     }
+    fn lock_state(&mut self) -> Option<(bool, u8)> {
+        Some(super::light::lock_state())
+    }
     fn log_read(&mut self, from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
         platform::log_history(from, out)
     }

@@ -1,7 +1,7 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
-use crate::platform::{Child, LaunchError, Platform, Sd, Status};
+use crate::platform::{Child, LaunchError, Lock, Platform, Sd, Status};
 use core::fmt::Write;
 use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
@@ -149,6 +149,8 @@ pub struct Home<P: Platform> {
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
+    /// The pocket lock is on: Home shows the cover, with the unlocking hold's progress (#863).
+    cover: Option<u8>,
     /// An app that holds `cap::BACKGROUND`, left running while another was launched or opened (#880): one at a time. Its
     /// count on the strip is `parked_count`.
     parked: Option<(u32, AppName)>,
@@ -179,6 +181,7 @@ impl<P: Platform> Home<P> {
             raise: None,
             regain: false,
             poll_noted: false,
+            cover: None,
             parked: None,
             parked_count: 0,
             since_list: 0,
@@ -250,6 +253,33 @@ impl<P: Platform> Home<P> {
         self.raise = None;
         self.notice = Line::new();
         let _ = write!(self.notice, "{} keeps running behind Home.", name.as_str());
+    }
+
+    /// Whether the cover is up.
+    pub fn covered(&self) -> bool {
+        self.cover.is_some()
+    }
+
+    /// Asks the platform about the pocket lock (#863). The kernel raised Home's surface when the lock came on, so Home
+    /// only draws the cover; when the lock opens it hands the screen back to the app that was in front, or keeps it.
+    pub fn poll_lock(&mut self) {
+        let Lock { locked, progress } = self.platform.lock();
+        match (locked, self.cover) {
+            (true, now) if now != Some(progress) => {
+                self.cover = Some(progress);
+                self.visible = true;
+                self.ui.invalidate();
+            }
+            (false, Some(_)) => {
+                self.cover = None;
+                self.ui.invalidate();
+                if let Some((pid, _)) = self.child {
+                    self.visible = false;
+                    self.raise = Some(pid);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Looks, without blocking, whether the started app has ended (exit, kill or fault). If so Home forgets it,
@@ -383,6 +413,9 @@ impl<P: Platform> Home<P> {
         if !self.visible {
             return Output { activated: None, back: false, damage: None, overflow: false };
         }
+        if let Some(progress) = self.cover {
+            return self.cover_frame(s, progress);
+        }
         let key = if self.page_key(key) { None } else { key };
         let b = s.bounds();
         let grid = Grid::new(
@@ -450,6 +483,27 @@ impl<P: Platform> Home<P> {
         if let Some(index) = self.starting.take() {
             self.launch(index);
         }
+    }
+
+    /// The cover (#863): nothing else on the screen, and what to do. Keys do not arrive while it is up.
+    fn cover_frame(&mut self, s: &mut Surface, progress: u8) -> Output {
+        let b = s.bounds();
+        let mut bar = Line::new();
+        let _ = if progress == 0 {
+            bar.write_str("Hold both keys for a moment.")
+        } else {
+            write!(bar, "Unlocking: {progress}%")
+        };
+        Ui::frame(s, &mut self.ui, None, |ui| {
+            ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Locked");
+            ui.label(
+                Rect::new(MARGIN, b.h / 2 - 40, b.w - 2 * MARGIN, 20),
+                "Hold Esc and Backspace together to unlock.",
+                TextSize::Body,
+                true,
+            );
+            ui.label(Rect::new(MARGIN, b.h / 2, b.w - 2 * MARGIN, 20), bar.as_str(), TextSize::Body, false);
+        })
     }
 
     /// The launch request. A failure is shown, never fatal. A success hands the screen and the keys to the child:

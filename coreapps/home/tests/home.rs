@@ -20,6 +20,7 @@ struct Fake {
     background: Vec<String>,
     counts: std::collections::BTreeMap<u32, u16>,
     ended: std::collections::BTreeMap<u32, Child>,
+    lock: lichen_home::platform::Lock,
 }
 
 impl Fake {
@@ -36,11 +37,15 @@ impl Fake {
             background: vec![],
             counts: Default::default(),
             ended: Default::default(),
+            lock: Default::default(),
         }
     }
 }
 
 impl Platform for Fake {
+    fn lock(&mut self) -> lichen_home::platform::Lock {
+        self.lock
+    }
     fn list_apps(&mut self, out: &mut AppList) {
         self.list_calls += 1;
         out.clear();
@@ -767,4 +772,46 @@ fn raising_a_running_card_app_is_not_announced() {
     h.frame(&mut s, Some(Key::Enter));
     assert!(!h.launch_waits(), "it is running: raised at once, no slow start");
     assert_eq!(h.child(), Some("app0"));
+}
+
+#[test]
+fn the_cover_goes_up_with_the_lock_shows_its_progress_and_hands_the_screen_back() {
+    use lichen_home::platform::Lock;
+    let mut h = Home::new(Fake::new(3));
+    let mut px = vec![0u16; (N * N) as usize];
+    let mut draw = |h: &mut Home<Fake>| {
+        let mut s = Surface::new_panel(&mut px, N, N).unwrap();
+        h.frame(&mut s, None).damage
+    };
+    assert!(draw(&mut h).is_some() && !h.covered());
+    // an app is in front when the lock comes on: Home becomes visible and draws the cover
+    h.frame(&mut Surface::new_panel(&mut vec![0u16; (N * N) as usize], N, N).unwrap(), Some(Key::Enter));
+    assert!(!h.visible(), "the child has the screen");
+    h.platform().lock = Lock { locked: true, progress: 0 };
+    h.poll_lock();
+    assert!(h.covered() && h.visible());
+    assert!(draw(&mut h).is_some(), "the cover paints");
+    h.platform().lock = Lock { locked: true, progress: 60 };
+    h.poll_lock();
+    assert!(draw(&mut h).is_some(), "the bar moved");
+    h.poll_lock();
+    assert!(draw(&mut h).is_none(), "nothing changed, nothing repainted");
+    // the lock opens: the cover goes and the app that was in front is raised again
+    h.platform().lock = Lock::default();
+    h.poll_lock();
+    assert!(!h.covered() && !h.visible());
+    let mut raised = Raise(Vec::new());
+    h.sync_focus(&mut raised);
+    assert_eq!(raised.0.len(), 1, "the child's surface is raised again");
+}
+
+struct Raise(Vec<u32>);
+impl Focus for Raise {
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
+        Ok(true)
+    }
+    fn raise(&mut self, pid: u32) -> Result<(), lichen_sdk::Error> {
+        self.0.push(pid);
+        Ok(())
+    }
 }
