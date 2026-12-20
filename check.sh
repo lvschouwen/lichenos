@@ -623,24 +623,24 @@ guard_the_system_stand_ins_stay_out_of_prod_an() {
     fi
   done
   # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-  # prod's is exactly nine entries (84 bytes each after the 12-byte header: 768 bytes, count 9): the gfx service, the fs
-  # service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822), Updater (#640), Apps (#864, the Updater's place 3); roles service (1) or core app (0), no stand-in.
+  # prod's is exactly eleven entries (84 bytes each after the 12-byte header: 936 bytes, count 11): the gfx service, the fs
+  # service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822), Updater (#640), Apps (#864, the Updater's place 3), WiFi and Files (#863, place 3 too); roles service (1) or core app (0), no stand-in.
   if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
     echo "the empty system image table is not empty" >&2
     exit 1
   fi
   prod_table=target/lichen/esp32p4/sysimg-prod.bin
   prod_ok=1
-  if [ "$(stat -c %s $prod_table)" -ne 768 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\11\0'); then prod_ok=0; fi
+  if [ "$(stat -c %s $prod_table)" -ne 936 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\13\0'); then prod_ok=0; fi
   k=0
-  for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 Home:0 Settings:0 Status:0 Updater:0 Apps:0; do
+  for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 Home:0 Settings:0 Status:0 Updater:0 Apps:0 WiFi:0 Files:0; do
     off=$((12 + 84 * k)); name=${want%:*}; role=${want#*:}
     if ! cmp -s <(tail -c +$((off + 1)) $prod_table | head -c $((${#name} + 1))) <(printf '%s\0' "$name") ||
       [ "$(od -An -tu1 -j$((off + 56)) -N1 $prod_table | tr -d ' ')" != "$role" ]; then prod_ok=0; fi
     k=$((k + 1))
   done
   if [ $prod_ok -ne 1 ]; then
-    echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, then the core apps Home, Settings, Status, Updater and Apps" >&2
+    echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, then the core apps Home, Settings, Status, Updater, Apps, WiFi and Files" >&2
     exit 1
   fi
   # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
