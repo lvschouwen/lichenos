@@ -101,6 +101,10 @@ if [ -n "$agent_id" ]; then
     # word takes or prints a secret. `wifi list` names neighbouring networks: its output stays in local logs. Never on air
     wifire=' --send "wifi (scan|list|status|join|leave)" '
     while [[ $wcmd =~ $wifire ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
+    # #917 (Lucas 12-20): the PSRAM flip scan of the sys-dev diagnostic image, `psram flips <kib> <fill> <wait ms>` in
+    # lowercase hex; it fills, holds and scans a kernel PSRAM block, touches no storage and never goes on air
+    psramre=' --send "psram flips [0-9a-f]{1,8} [0-9a-f]{1,8} [0-9a-f]{1,8}" '
+    while [[ $wcmd =~ $psramre ]]; do wcmd=${wcmd/"${BASH_REMATCH[0]}"/" --send c6word "}; done
     # #844 (main 12-10): the sys-dev key injection into the input service, `key <key> [down|up|tap]` and `keys <key>...`
     # (up to 8); a key is a name, one [a-z0-9] character or k<1..80>. Whole quoted value only, never on air
     kk='(esc|square|triangle|cross|circle|cloud|diamond|backspace|tab|fn|shift|left|down|right|up|enter|space|[a-z0-9]|k([1-9]|[1-7][0-9]|80))'

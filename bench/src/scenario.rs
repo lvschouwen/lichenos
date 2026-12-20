@@ -107,6 +107,11 @@ fn nums(t: &[&str], min: usize, max: usize, max_len: usize) -> bool {
     (min..=max).contains(&t.len()) && t.iter().all(|x| num(x, max_len))
 }
 
+/// 1..=8 lowercase hex digits (the guard's `[0-9a-f]{1,8}`).
+fn hex_word(x: &str) -> bool {
+    (1..=8).contains(&x.len()) && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The words a scenario may send: the same exact allowlist the agents' guard applies to quoted `--send` values
 /// (`c6link <verb> <numbers>`, `svckill <n>`, `c6 status|info|rom|reset`, `c6 log <1..120>`), plus the read-only console words.
 /// A scenario file is therefore never a way past the guard: `c6 write c6img`, `c6 sdio`, `run` and `kill` stay out.
@@ -137,6 +142,8 @@ pub fn send_allowed(w: &str) -> bool {
         ["setting", ..] => crate::remote::setting_word_ok(w),
         // #871: the sys-dev-net Wi-Fi words, argument-free (`join` uses the image's own network; the guard's list, `net` stays out)
         ["wifi", "scan" | "list" | "status" | "join" | "leave"] => true,
+        // #917: the PSRAM flip scan of the sys-dev diagnostic image, `psram flips <kib> <fill> <wait ms>` in lowercase hex
+        ["psram", "flips", k, f, w] => [k, f, w].iter().all(|x| hex_word(x)),
         // #764: the clock words of the sys-dev image
         ["time", "get"] => true,
         ["time", "get", c] => caps_ok(c),
@@ -388,6 +395,8 @@ mod tests {
             "wifi status",
             "wifi join",
             "wifi leave",
+            "psram flips 80 0 3a98",
+            "psram flips 400 ffffffff ea60",
             "c6link start",
             "c6link status",
             "c6link reset",
@@ -434,6 +443,12 @@ mod tests {
             "wifi",
             "wifi net",
             "wifi join lab secret",
+            "psram flips",
+            "psram flips 80 0",
+            "psram flips 80 0 3A98",
+            "psram flips 123456789 0 1",
+            "psram flips 80 0 1 2",
+            "psram fill 80 0 1",
             "c6link flash",
             "c6link",
             "c6link echo hello",
