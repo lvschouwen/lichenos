@@ -49,6 +49,8 @@ pub mod md5;
 pub mod mem;
 #[cfg(feature = "loader")]
 pub mod partition;
+// The PSRAM ECC registers' reset state the P4 stage writes before a jump (#917).
+pub mod psramecc;
 pub mod select;
 // When the kernel may rewrite the other kernel slot (#640): the kernel only, like the bootstate writer.
 #[cfg(feature = "writer")]

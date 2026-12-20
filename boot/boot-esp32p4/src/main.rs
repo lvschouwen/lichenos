@@ -291,6 +291,8 @@ fn boot(flash: &mut hw::RomFlash, con: &mut Uart, cfg: boot_core::boot::BootConf
     } else {
         hw::rwdt_off();
     }
+    // #917: every kernel starts with the PSRAM ECC registers at their reset values, an older one included
+    hw::psram_ecc_off();
     let i = &mut chosen.info;
     i.mtime = hw::mtime();
     // SAFETY: the layout validated, `plan` came from select with it, interrupts are off (boot.S).

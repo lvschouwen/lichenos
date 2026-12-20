@@ -1,7 +1,8 @@
 //! The chip glue: UART0 console, the watchdogs the ROM arms, ROM flash read, the memory map and the jump. Register
 //! numbers are from the v1.0 headers (hw_ver1). Nothing here touches the eFuse controller, the clock tree, the MMU or
-//! PSRAM; the only cache work is the write-back and ICache invalidate a loader needs before code it wrote runs, and
-//! the only HP_SYS_CLKRST write is core 1's reset hold (#695).
+//! PSRAM; the only cache work is the write-back and ICache invalidate a loader needs before code it wrote runs, the
+//! only HP_SYS_CLKRST write is core 1's reset hold (#695), and the only PSRAM controller writes put its ECC registers
+//! back to their reset values before a jump (#917, `psram_ecc_off`).
 use boot_core::console::Console;
 use boot_core::flash::{FlashError, FlashRead};
 use boot_core::logstamp::{emit_stage, Stamper};
@@ -16,6 +17,13 @@ unsafe fn rd(addr: usize) -> u32 {
 unsafe fn wr(addr: usize, v: u32) {
     // SAFETY: caller passes a 4-byte aligned M-mode writable register.
     unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+}
+
+/// The PSRAM controller's ECC registers to their reset values (`boot_core::psramecc`, #917): they survive a warm
+/// reset, and a kernel from before #917 would otherwise run with PMS region 1 still in ECC mode.
+pub fn psram_ecc_off() {
+    // SAFETY: SPIMEM2 registers, clocked from reset; the stage never uses PSRAM, and no kernel runs yet.
+    boot_core::psramecc::apply(|a| unsafe { rd(a as usize) }, |a, v| unsafe { wr(a as usize, v) });
 }
 
 // ---- HP core 1 at entry (#695) ----

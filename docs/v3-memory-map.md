@@ -138,7 +138,9 @@ page corner), a single flipped bit is corrected, and the cache side addresses 7/
 controller converts them to chip addresses, so a chip landmark (the #620 hole's cells, the #917 weak band at chip
 0xC00000-0xD10000) sits at about 7/8 of its chip offset here. The hole stays where it was in this space (owner #741:
 keep it until there is evidence to reclaim it). The MMU pages past 28 MB are written invalid at every map
-(`map::entry_update`). Errors the ECC counted show in the `mem` reply (`ecc_errors`, `ecc_addr`, `ecc_bit`).
+(`map::entry_update`). The ECC registers survive a warm reset, so the P4 stage puts them back to their reset values
+before every kernel jump (boot-core `psramecc`, the platform's `ECC_OFF`): a crash-loop fallback to a kernel from
+before #917 starts clean. A RAM-only load bypasses the stage: load such an older kernel only after a power cycle. Errors the ECC counted show in the `mem` reply (`ecc_errors`, `ecc_addr`, `ecc_bit`).
 
 | offset | use | enforced by |
 |---|---|---|
