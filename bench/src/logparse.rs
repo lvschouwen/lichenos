@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn missing_required_id() {
         let text = FIXTURE.replace("CHECK l2.fit", "CHECK l2.other");
-        assert!(verdict(&parse(&text), &default_required()).contains(&"missing l2.fit".to_string()));
+        assert!(verdict(&parse(&text), &default_required()).iter().any(|i| i == "missing l2.fit"));
     }
 
     #[test]
