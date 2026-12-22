@@ -140,16 +140,18 @@ pub fn retry_ok(word: &str) -> bool {
 /// The dev images' words (#794 `c6link`, #797 `svckill`, #809): answered by one line of their own, not the ok/err grammar.
 /// The helper frames that line as the reply (`LINE_REPLY` in capture.py).
 pub fn is_line_reply(word: &str) -> bool {
-    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs"))
+    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "time" | "fs"))
 }
 
 /// The sys-dev words (#844, #848): `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
-/// and a word the console cannot parse `err reason=<x>` (`SYSDEV_PREFIX` in capture.py).
+/// `time` `time ...`, and a word the console cannot parse `err reason=<x>` (`SYSDEV_PREFIX` in capture.py).
 fn sysdev_prefix(word: &str) -> Option<&'static str> {
     match word.split(' ').next()? {
         "key" | "keys" => Some("key "),
         "power" => Some("power "),
         "setting" => Some("setting "),
+        // #764: `time ok|lp ...`, `time err errno=..`
+        "time" => Some("time "),
         // #836: `fs <verb> ok|err ...`; an upload's reply is its commit's
         "fs" => Some("fs "),
         _ => None,
@@ -608,7 +610,12 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
     #[test]
     fn bad_send_words_never_reach_the_flash_host() {
         let img = binimg(0x4FF10000, &[(0x4FF10000, 0x100)]);
-        for bad in [words(&["ver;reboot"]), words(&["VER"]), vec!["a".repeat(33)], vec!["ver".to_string(); 17]] {
+        for bad in [
+            words(&["ver;reboot"]),
+            words(&["VER"]),
+            vec!["a".repeat(33)],
+            vec!["ver".to_string(); crate::remote::SEND_MAX + 1],
+        ] {
             let mut b = FakeBadge::new(&badge_table());
             let o = LoadRamOpts { follow: true, send: bad.clone(), ..opts() };
             assert!(matches!(load_ram(&mut b, P, &img, &o), Err(crate::error::BenchError::Usage(_))), "{bad:?}");

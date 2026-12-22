@@ -24,8 +24,9 @@ pub struct Inputs {
     pub manifest: Option<Vec<u8>>,
 }
 
-/// The step's send words with `p4up manifest` (the `--manifest` bytes as `p4up put` chunks and `p4up verify`) and the
-/// two `p4up upload` words (with the slot image's length) written out; the other words as they are. At most
+/// The step's send words with `p4up manifest` (the `--manifest` bytes as `p4up put` chunks and `p4up verify`), the
+/// two `p4up upload` words (with the slot image's length) and `key <k> x<n>` repeats (#942) written out; the other words
+/// as they are. At most
 /// `remote::SEND_MAX` words come out.
 pub fn expand_send(send: &[String], inp: &Inputs) -> std::result::Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -51,7 +52,10 @@ pub fn expand_send(send: &[String], inp: &Inputs) -> std::result::Result<Vec<Str
                 }
                 out.push(format!("{w} {n}"));
             }
-            _ => out.push(w.clone()),
+            _ => match crate::scenario::key_repeat(w) {
+                Some(words) => out.extend(words),
+                None => out.push(w.clone()),
+            },
         }
     }
     if out.len() > crate::remote::SEND_MAX {
@@ -151,7 +155,7 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
             // #797: a flash step with sends or checks also captures the first boot of the new image (one reset)
             if !step.send.is_empty() || !step.checks.is_empty() {
                 let log = capture(t, port, step, inp, false)?;
-                judge_step(step, &log, out);
+                judge_step(step, inp, &log, out)?;
                 out.log.push_str(&benchlog::strip_host_paths(&log));
                 out.log.push('\n');
             }
@@ -170,7 +174,7 @@ fn one_step(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, out: &
         Kind::Reset | Kind::LoadRam => {
             let ram = step.kind == Kind::LoadRam || ram_only(inp);
             let log = capture(t, port, step, inp, ram)?;
-            judge_step(step, &log, out);
+            judge_step(step, inp, &log, out)?;
             out.log.push_str(&benchlog::strip_host_paths(&log));
             out.log.push('\n');
             Ok(())
@@ -216,7 +220,9 @@ fn capture(t: &mut dyn Transport, port: &str, step: &Step, inp: &Inputs, ram: bo
     Ok(r.log)
 }
 
-fn judge_step(step: &Step, log: &str, out: &mut Outcome) {
+fn judge_step(step: &Step, inp: &Inputs, log: &str, out: &mut Outcome) -> Result<()> {
+    // the replies are matched against the words that were sent, not the ones the file wrote (#942)
+    let sent = expand_send(&step.send, inp).map_err(BenchError::Usage)?;
     let fail = |out: &mut Outcome, m: String| out.failures.push(format!("step {}: {m}", step.id));
     let lines = logparse::lines(log);
     if out.build.is_empty() {
@@ -234,9 +240,7 @@ fn judge_step(step: &Step, log: &str, out: &mut Outcome) {
     if !step.allow_crash && logparse::parse(log).resets > 0 {
         fail(out, "the badge reset under the capture (ROM banner after the kernel's)".into());
     }
-    for p in
-        loadram::send_problems(&loadram::send_replies(log, &step.send)).into_iter().chain(loadram::pace_problems(log))
-    {
+    for p in loadram::send_problems(&loadram::send_replies(log, &sent)).into_iter().chain(loadram::pace_problems(log)) {
         fail(out, p);
     }
     let measured = perf::parse_log(log).0;
@@ -265,6 +269,7 @@ fn judge_step(step: &Step, log: &str, out: &mut Outcome) {
             },
         }
     }
+    Ok(())
 }
 
 fn op_holds(op: Op, v: f64, bound: f64) -> bool {
@@ -430,6 +435,48 @@ mod tests {
     }
 
     #[test]
+    fn a_key_repeat_reaches_the_helper_written_out_and_every_tap_is_judged() {
+        let steps = "[step.01]\nkind = \"reset\"\nsecs = 20\nsend = \"key down x7;key enter\"\n";
+        let five = "keys down down down down down";
+        let reply = |w: &str, got: &str| format!("\n--- send {w}\n--- got {got}\n--- reply {w} ok\n");
+        let ok = format!(
+            "{BOOT}{}{}{}",
+            reply(five, "key ok n=10"),
+            reply("keys down down", "key ok n=4"),
+            reply("key enter", "key ok n=2")
+        );
+        let (o, fake) = run_with(&sc(steps), &[&ok], &Inputs::default());
+        assert!(o.pass(), "{:?}", o.failures);
+        let cap =
+            fake.ops.iter().find_map(|o| if let Remote::Capture(c) = o { Some(c.clone()) } else { None }).unwrap();
+        assert_eq!(cap.send, [five, "wait 1", "keys down down", "wait 1", "key enter"]);
+        // a repeat cut short is a failure, not a shorter walk
+        let cut = format!("{BOOT}{}", reply(five, "key ok n=10"));
+        let (o, _) = run_with(&sc(steps), &[&cut], &Inputs::default());
+        assert!(o.failures.iter().any(|f| f.contains("keys down down: not_sent")), "{:?}", o.failures);
+    }
+
+    #[test]
+    fn the_clock_watchdog_row_wants_the_words_kept_after_the_reset() {
+        let mut s = scenario::builtin("clock-wdt").unwrap();
+        s.steps.retain(|x| x.kind == Kind::Reset);
+        let lp = |w: &str, kept: u8| {
+            let got = format!("time lp ok kept={kept} arms=1 armed_ticks=1 now_ticks=2 mono_us=3");
+            format!("\n--- send {w}\n{got}\n--- got {got}\n--- reply {w} ok\n")
+        };
+        let log = |kept: u8| {
+            format!(
+                "{BOOT}{}kernel: health bench: 'wdt' now\nkernel: this boot follows an RWDT reset (reason 9): x\n{}",
+                lp("time lp arm", 1),
+                lp("time lp", kept)
+            )
+        };
+        let (o, _) = run_with(&s, &[&log(1)], &Inputs::default());
+        assert!(o.pass(), "{:?}", o.failures);
+        assert!(!run_with(&s, &[&log(0)], &Inputs::default()).0.pass());
+    }
+
+    #[test]
     fn a_flash_step_with_sends_captures_the_first_boot_of_the_new_image() {
         let steps = "[step.01]\nkind = \"flash\"\nsecs = 20\nsend = \"svckill 4\"\nexpect.01 = \"kernel ready\"\n";
         let img = crate::deploy::tests_support::esp_image(0x4FF1_0000, 0x40);
@@ -548,8 +595,8 @@ mod tests {
         assert!(expand_send(&words(&["p4up manifest"]), &Inputs::default()).is_err());
         assert!(expand_send(&words(&["p4up upload"]), &Inputs { upload: None, ..inp.clone() }).is_err());
         assert!(expand_send(&words(&["p4up c6 upload"]), &Inputs { p4_len: Some(3000), ..inp.clone() }).is_err());
-        // the 16-word limit counts the expanded words
-        let many = words(&["ver"; 12]);
+        // the word limit counts the expanded words
+        let many = words(&["ver"; crate::remote::SEND_MAX - 1]);
         let mut with = many.clone();
         with.push("p4up manifest".into());
         assert!(expand_send(&with, &inp).is_err());

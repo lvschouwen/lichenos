@@ -79,6 +79,7 @@ pub struct Scenario {
 /// The scenarios built into the binary (so an agent's installed bench carries only what main reviewed and installed).
 pub const BUILTIN: &[(&str, &str)] = &[
     ("c6-link", include_str!("../scenarios/c6-link.toml")),
+    ("clock-wdt", include_str!("../scenarios/clock-wdt.toml")),
     ("first-interactive-boot", include_str!("../scenarios/first-interactive-boot.toml")),
     ("boot-rollback", include_str!("../scenarios/boot-rollback.toml")),
     ("compositor-recovery", include_str!("../scenarios/compositor-recovery.toml")),
@@ -138,6 +139,8 @@ pub fn send_allowed(w: &str) -> bool {
         ["key", k] => key_ok(k),
         ["key", k, "down" | "up" | "tap"] => key_ok(k),
         ["keys", rest @ ..] => (1..=8).contains(&rest.len()) && rest.iter().all(|k| key_ok(k)),
+        // #942: a paced repeat, expanded on the host into `keys` and `wait` words (`key_repeat`)
+        ["key", _, r] if r.starts_with('x') => key_repeat(w).is_some(),
         // #850: the settings words of the sys-dev image, the guard's row
         ["setting", ..] => crate::remote::setting_word_ok(w),
         // #871: the sys-dev-net Wi-Fi words, argument-free (`join` uses the image's own network; the guard's list, `net` stays out)
@@ -169,6 +172,32 @@ pub fn send_allowed(w: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The longest repeat of one key (#942): a core app's longest list is about 20 rows.
+pub const REPEAT_MAX: usize = 64;
+/// Taps in one expanded `keys` word: the app's input queue holds 16 events (8 taps, `inputsvc::QUEUE`), so two taps of
+/// margin are left for a single key sent just before. A long key name fits fewer in a word's bytes.
+const REPEAT_CHUNK: usize = 6;
+/// The longest send word (`remote::send_word_ok`, capture.py WORD).
+const WORD_MAX: usize = 32;
+/// The pause after each `keys` word of a repeat: its `key ok` only says the edges were queued, not that the app took
+/// them.
+const REPEAT_WAIT: &str = "wait 1";
+
+/// `key <k> x<1..=REPEAT_MAX>` written out as the words it sends (#942): `keys` words of at most [`REPEAT_CHUNK`] taps
+/// and [`WORD_MAX`] bytes, each followed by [`REPEAT_WAIT`], the last too, so a word after it finds the queue drained. None for any other word.
+pub fn key_repeat(w: &str) -> Option<Vec<String>> {
+    let t: Vec<&str> = w.split(' ').collect();
+    let ["key", k, count] = t.as_slice() else { return None };
+    let n = count.strip_prefix('x').filter(|n| num(n, 2) && !n.starts_with('0'))?;
+    let n: usize = n.parse().ok().filter(|n| *n <= REPEAT_MAX)?;
+    if !key_ok(k) {
+        return None;
+    }
+    let per = REPEAT_CHUNK.min((WORD_MAX - "keys".len()) / (k.len() + 1));
+    let chunk = |at: usize| format!("keys{}", format!(" {k}").repeat(per.min(n - at)));
+    Some((0..n).step_by(per).flat_map(|at| [chunk(at), REPEAT_WAIT.to_string()]).collect())
 }
 
 /// The optional `caps=<hex>` of a dev word.
@@ -301,8 +330,9 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
     };
     let send: Vec<String> =
         str_of(t, "send")?.map(|s| s.split(';').map(|w| w.trim().to_string()).collect()).unwrap_or_default();
-    if send.len() > crate::remote::SEND_MAX {
-        return Err(format!("at most {} send words", crate::remote::SEND_MAX));
+    // a repeat counts as the words it expands to, so a too long step fails here and not after the flash
+    if send.iter().map(|w| key_repeat(w).map_or(1, |v| v.len())).sum::<usize>() > crate::remote::SEND_MAX {
+        return Err(format!("at most {} send words, repeats written out", crate::remote::SEND_MAX));
     }
     if let Some(w) = send.iter().find(|w| !send_allowed(w)) {
         return Err(format!("send word '{w}' is not on the scenario allowlist (see scenario.rs send_allowed)"));
@@ -517,6 +547,37 @@ mod tests {
         ] {
             assert!(!send_allowed(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_key_repeat_is_paced_keys_words_that_are_each_allowed_themselves() {
+        let words = key_repeat("key down x12").unwrap();
+        let five = "keys down down down down down";
+        assert_eq!(words, [five, "wait 1", five, "wait 1", "keys down down", "wait 1"]);
+        for n in 1..=REPEAT_MAX {
+            let k = ["k80", "down", "backspace"][n % 3];
+            let words = key_repeat(&format!("key {k} x{n}")).unwrap();
+            let taps: usize = words.iter().map(|w| w.matches(k).count()).sum();
+            assert_eq!(taps, n);
+            // the queue bound: 8 taps are its 16 events
+            assert!(words.iter().all(|w| w.matches(k).count() <= 8), "{words:?}");
+            assert!(words
+                .iter()
+                .all(|w| send_allowed(w) && crate::remote::send_words_ok(std::slice::from_ref(w)).is_ok()));
+        }
+        assert!(send_allowed("key down x20"));
+        for bad in ["key down x0", "key down x65", "key down x05", "key down x", "key down x-1", "key down x100"] {
+            assert!(!send_allowed(bad), "{bad}");
+        }
+        for bad in ["key enterr x2", "keys down x2", "key down down x2", "key x2", "run x2"] {
+            assert_eq!(key_repeat(bad), None, "{bad}");
+        }
+        // the step's limit counts the words written out
+        let sc = |send: &str| {
+            parse(&format!("name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsecs = 9\nsend = \"{send}\"\n"))
+        };
+        assert!(sc("key down x64;key enter;key up x60").is_ok()); // 26 + 1 + 20
+        assert!(sc("key down x64;key down x64").is_err_and(|e| e.contains("repeats written out")));
     }
 
     #[test]

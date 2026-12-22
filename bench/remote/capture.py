@@ -12,7 +12,7 @@ kernel printed 'kernel ready' (a sys-dev kernel: its 'sysdev: console ready' lin
 next one only after the reply to the one before ended (its head record first, its own records, then 'ok'; or 'err
 reason=...'; log lines ignored). A word without a reply within reply_secs is written once more; silent again, it is
 no_reply and nothing after it is written. Every word is [a-z0-9] words joined by single spaces, 1..32 bytes, at most
-16 of them, and the only bytes ever written to the UART are a word and CR LF.
+48 of them, and the only bytes ever written to the UART are a word and CR LF.
 Each exchange is framed in the output as '--- send <word>' [... '--- resend <word>'] ... then the accepted reply
 as '--- got <line>' lines and '--- reply <word> ok|err|no_reply'; the run ends
 (exit 0) after the last reply.
@@ -67,7 +67,9 @@ READY = re.compile(rb"(^|[\r\n])" + STAMP + rb"kernel ready")
 # a diag console word (#674): the console's own grammar is narrower; this is the byte set that may reach the UART
 # words of [a-z0-9] joined by single spaces, 1..32 bytes (review-674 L2: no blank, leading or trailing space)
 WORD = re.compile(r"(?=.{1,32}$)[a-z0-9]+( [a-z0-9]+)*")
-MAX_WORDS = 16
+# #942: a paced key repeat is many words (64 taps are 22); 48 words at the default 5 s reply wait add 240 s to a run,
+# well inside the 1200 s a port command may take. Keep equal to remote.rs SEND_MAX.
+MAX_WORDS = 48
 # The storage words (#836, remote.rs fs_word_ok: keep both equal): their paths need their own exact grammar.
 FS_PATH = r"(?=.{1,80}$)(?:/(?!\.{1,2}(?:/|$))[a-z0-9._-]+)+"
 FS_PATH_RE = re.compile(FS_PATH)

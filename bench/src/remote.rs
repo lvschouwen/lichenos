@@ -168,7 +168,7 @@ pub struct Capture {
 }
 
 /// The most send words one run takes (#674).
-pub const SEND_MAX: usize = 16;
+pub const SEND_MAX: usize = 48;
 
 /// A send word (#674): `[a-z0-9]` words joined by single spaces, 1..=32 bytes; never blank, never a leading,
 /// trailing or double space (review-674 L2). With CR LF these are the only bytes lichen-bench ever has written to
@@ -919,7 +919,7 @@ mod tests {
             vec!["Ver".into()],
             vec!["a".repeat(33)],
             vec![String::new()],
-            vec!["ver".to_string(); 17],
+            vec!["ver".to_string(); SEND_MAX + 1],
             vec![" ".into()],
             vec![" ver".into()],
             vec!["ver ".into()],

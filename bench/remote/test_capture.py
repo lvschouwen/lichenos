@@ -524,6 +524,14 @@ class SendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture.Sender(PortRecorder({}), ["ver;reboot"], 2, lambda b: None).send_next()
 
+    def test_the_word_limit_takes_a_paced_repeat_and_no_more_than_the_limit(self):
+        """#942: 48 words, the same limit as lichen-bench's SEND_MAX."""
+        fixed = ["reset", P, "30", "10", "1", "1", "1", "0"]
+        words = ["keys down down down down down", "wait 1"] * 24
+        self.assertEqual(capture.MAX_WORDS, 48)
+        self.assertIsNotNone(capture.split_send(fixed + ["send", "3"] + words))
+        self.assertIsNone(capture.split_send(fixed + ["send", "3"] + words + ["ver"]))
+
     # ---- #816: pacing words are host-side only ----
 
     def test_pacing_words_are_never_written_and_gate_the_next_word(self):
@@ -727,7 +735,7 @@ class SendTests(unittest.TestCase):
         self.assertEqual(capture.split_send(fixed + ["send", "3", "ver", "run heartbeat"]),
                          (fixed, (3, ["ver", "run heartbeat"])))
         for bad in (["send"], ["send", "3"], ["send", "0", "ver"], ["send", "61", "ver"], ["send", "3", "Ver"],
-                    ["send", "3", "ver;x"], ["send", "3", "a" * 33], ["send", "3"] + ["ver"] * 17,
+                    ["send", "3", "ver;x"], ["send", "3", "a" * 33], ["send", "3"] + ["ver"] * (capture.MAX_WORDS + 1),
                     ["send", "3", ""], ["send", "3", " "], ["send", "3", " ver"], ["send", "3", "ver "],
                     ["send", "3", "run  x"]):
             self.assertIsNone(capture.split_send(fixed + bad), bad)

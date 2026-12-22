@@ -1,0 +1,26 @@
+# #764: does the LP-held clock survive a watchdog reset? The health-clock image (`./build.sh esp32p4 health-clock`)
+# stops feeding the RWDT 20 s after `kernel ready` on every boot; 5 s later the chip resets. It never confirms GOOD, so
+# after its trial attempts the stage goes back to the other slot by itself.
+# Run: scenario clock-wdt PORT --image kernel-health-clock.slot.bin --slot <the slot that is not preferred>
+name = "clock-wdt"
+about = "arm the LP words, let the health bench starve the RWDT, read them after the reset"
+profile = "esp32p4 health-clock (slot image)"
+
+[step.01]
+kind = "flash"
+
+[step.02]
+kind = "set-trial"
+
+[step.03]
+kind = "reset"
+secs = 90
+boot-secs = 20
+reply-secs = 60
+allow-crash = true
+ordered = true
+send = "time lp arm;until health bench:;until sysdev: console ready;time lp"
+expect.01 = "time lp ok "
+expect.02 = "health bench: .wdt. now"
+expect.03 = "this boot follows an RWDT reset"
+expect.04 = "time lp ok kept=1 arms=1 "
