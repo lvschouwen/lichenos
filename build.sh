@@ -231,8 +231,9 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
   elif [ -n "${3:-}" ]; then
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     # Apps (#864) shares the Updater's 64 KiB place with the install pages in it: its own target dir builds the drawing
-    # libraries for size, so Home, Status and Settings keep their speed-tuned ui and gfx
-    local small=(); [ "$1" = lichen-apps-app ] && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
+    # libraries for size, so Status and Settings keep their speed-tuned ui and gfx. Home does too since #863 (its place was
+    # full): its redraw time is logged ("home: redraw") for the bench to check against the speed-tuned build.
+    local small=(); { [ "$1" = lichen-apps-app ] || [ "$1" = lichen-home-app ]; } && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
       --config 'profile.release.package.lichen-gfx.opt-level="z"')
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       "${small[@]}" --target-dir "target/app-sys-$n-$PLAT"

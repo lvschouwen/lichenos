@@ -23,5 +23,12 @@ opt-level = "z"
 [profile.release.package.lichen-abi]
 opt-level = "z"
 
+# Home (#863): at 516 B of its 64 KiB place after the lock cover and the radio strip. Its own logic is built for size
+# (the SDK is not: opt-level z on lichen-sdk makes Home 5.9 KiB larger), and build.sh builds its ui and gfx for size too.
+[profile.release.package.lichen-home-app]
+opt-level = "z"
+[profile.release.package.lichen-home]
+opt-level = "z"
+
 [profile.dev]
 panic = "abort"

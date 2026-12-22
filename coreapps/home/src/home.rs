@@ -126,7 +126,9 @@ fn build(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>
 fn strip_width(text: &str) -> i32 {
     text.split(SEP)
         .enumerate()
-        .map(|(i, p)| Surface::text_width(p.trim(), TextSize::Body) + if i > 0 { 2 * DOT_GAP + DOT as i32 } else { 0 })
+        .map(|(i, p)| {
+            Surface::text_width(p.trim_matches(' '), TextSize::Body) + if i > 0 { 2 * DOT_GAP + DOT as i32 } else { 0 }
+        })
         .sum()
 }
 
@@ -692,7 +694,7 @@ fn parts(ui: &mut Ui, row: Rect, text: &str, tag0: u32) {
     let dot = Sprite::new(DOT, DOT, &DOT_PIX, Mask::Bits(&DOT_MASK)).unwrap();
     let mut x = row.x;
     for (i, part) in text.split(SEP).enumerate() {
-        let part = part.trim();
+        let part = part.trim_matches(' ');
         if i > 0 {
             ui.icon(x + DOT_GAP, row.y + (size.height() - DOT as i32) / 2, &dot, tag0 + i as u32);
             x += 2 * DOT_GAP + DOT as i32;
