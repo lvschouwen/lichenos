@@ -445,11 +445,11 @@ guard_sys_dev_stays_out_of_every_other_image() {
     echo "the screen capture (#916) is not in kernel-sys-dev-prod alone" >&2
     exit 1
   fi
-  # #944: `pkg app ...` is in sys-dev-net only and `time get|set` in sys-dev-net and sys-dev: sys-dev-prod has no KCOLD for
-  # them (`time lp` stays there). The `not_in_image` reply is a format piece, so the symbols are the proof.
-  if ! grep -Eq 'prod::pkgapp::' <<<"$sdn_nm" || ! grep -Eq 'sysdev::clock' <<<"$sdn_nm" || ! grep -Eq 'sysdev::clock' <<<"$sd_nm" \
-    || grep -Eq 'prod::pkgapp::|sysdev::clock' <<<"$sdp_nm" || ! grep -Eq 'sysdev::time_lp|sysdev::time' <<<"$sdp_nm"; then
-    echo "the app words or clock words (#944) are in the wrong dev image" >&2
+  # #944: `pkg app ...` is in sys-dev-net only and the `time` words in sys-dev only: the other two have no KCOLD for them.
+  # Short format pieces make poor greps, so the symbols are the proof.
+  if ! grep -Eq 'prod::pkgapp::' <<<"$sdn_nm" || ! grep -Eq 'sysdev::time' <<<"$sd_nm" \
+    || grep -Eq 'prod::pkgapp::|sysdev::time' <<<"$sdp_nm" || grep -Eq 'sysdev::time' <<<"$sdn_nm"; then
+    echo "the app words or time words (#944) are in the wrong dev image" >&2
     exit 1
   fi
   echo "sys-dev: only in kernel-sys-dev, kernel-sys-dev-prod and kernel-sys-dev-net"

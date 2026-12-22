@@ -21,7 +21,7 @@
 //!
 //! #764: `time get` and `time set <unix s> manual|net|netauth [caps=<hex>]` (TIME_SET is `caps=200`); reply
 //! `time ok state=.. source=.. utc_s=.. unc_us=.. mono_us=..` (state and source as `abi::svc::system` numbers) or
-//! `time err errno=..`. `get` and `set` are in a `dev-clock` image only (#944); the others answer `not_in_image`.
+//! `time err errno=..`. The `time` words are in a `dev-clock` image only (#944).
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
@@ -111,9 +111,10 @@ pub fn console_poll() {
 
 /// A line this console answers itself.
 fn is_word(l: &str) -> bool {
-    setcmd::is_setting(l) || setcmd::is_power(l) || setcmd::is_time(l) || keycmd::is_key(l) || l.starts_with("fs ")
+    setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) || l.starts_with("fs ")
         // #640 publishers' trust store, dispatched in `command` under the same feature (#906)
         || (cfg!(feature = "blk") && lichen_kcore::pkgcmd::is_pkg(l))
+        || (cfg!(feature = "dev-clock") && setcmd::is_time(l))
         // resident: a prefix test, the parser itself is cold (#734)
         || (cfg!(feature = "dev-c6up") && l.starts_with("c6up "))
         || (cfg!(feature = "dev-p4up") && l.starts_with("p4up "))
@@ -153,6 +154,7 @@ fn command(line: &str) {
     if lichen_kcore::pkgcmd::is_pkg(line) {
         return crate::prod::jobcmd::pkg_word(line);
     }
+    #[cfg(feature = "dev-clock")]
     if setcmd::is_time(line) {
         return time(line);
     }
@@ -239,24 +241,10 @@ fn power(line: &str) {
 
 /// One wall clock line (#764): TIME_GET or TIME_SET through the system service from a connection holding `caps`, so
 /// the bench sees both a refused setter and a permitted one. The reply names the monotonic clock beside it.
-#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn time(line: &str) {
-    // `time lp` is a prefix test here, so an image without `dev-clock` links no parser for the rest (#944)
-    #[cfg(not(feature = "dev-clock"))]
-    match line {
-        "time lp" => time_lp(false),
-        "time lp arm" => time_lp(true),
-        _ => kreplyln!("time err reason=not_in_image"),
-    }
-    #[cfg(feature = "dev-clock")]
-    clock(line);
-}
-
-/// `time get|set` and `time lp` (`dev-clock`, #944).
 #[cfg(feature = "dev-clock")]
 #[inline(never)]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn clock(line: &str) {
+fn time(line: &str) {
     let (req, caps) = match setcmd::parse_time(line) {
         Ok(TimeCmd::Lp { arm }) => return time_lp(arm),
         Ok(TimeCmd::Get) => (Request::TimeGet, 0),
@@ -293,6 +281,7 @@ fn clock(line: &str) {
 
 /// `time lp [arm]` (#764 spike): whether the LP SRAM words and the LP timer counter carried across the last reset. The bench
 /// arms, resets (`power reboot`, or a watchdog reset) and reads again: `kept=1` and `now_ticks` beyond `armed_ticks`.
+#[cfg(feature = "dev-clock")]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn time_lp(arm: bool) {
     let r = if arm { hw::lpret::arm() } else { hw::lpret::read() };
