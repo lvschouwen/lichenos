@@ -42,7 +42,7 @@ pub(super) fn name(i: usize) -> Option<&'static str> {
 }
 
 /// Whether card app `id` has a process that is not reaped yet (a remove never pulls an image from under it).
-#[cfg_attr(not(feature = "sys-dev"), allow(dead_code))]
+#[cfg_attr(not(feature = "dev-pkgapp"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn running(id: &str) -> bool {
     (FIRST..FIRST + PLACES).any(|i| name(i) == Some(id) && !reaper::place_free(i))
