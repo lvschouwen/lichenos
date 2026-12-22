@@ -97,6 +97,8 @@ const FAILED: usize = usize::MAX;
 /// One serve pass (through `c6::mgr_poll`, the resident entry: this module is cold as a whole).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn step() {
+    // for the status LED (#949); before `w` exists, since `running` borrows the same Work
+    super::WRITING.store(cold::running(), Relaxed);
     let w = match WORK.load(Relaxed) {
         // the first pass only sets up: the boot check's first action starts on the next, so `start`'s frame (the
         // Work is built there) is never under a ROM job's
@@ -116,7 +118,6 @@ pub(super) fn step() {
         // (this function's one caller) touches it, one pass at a time, and no other reference to it is live.
         a => unsafe { &mut *(a as *mut Work) },
     };
-    super::WRITING.store(cold::running(), Relaxed);
     let now = now_us();
     if let Some(a) = w.s.first.take() {
         begin(w, a, now);
