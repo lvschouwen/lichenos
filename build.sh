@@ -40,6 +40,9 @@
 #                                only, never release): target/lichen/esp32p4/kernel-ext-app.slot.bin; it prints one line and exits
 #   ./build.sh esp32p4 sys-dev   prod plus the #757 settings dev commands (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-sys-dev.bin (+ .elf)
+#   ./build.sh esp32p4 health-clock
+#                                (#764) sys-dev with the health bench's watchdog injection (dry bootstate, test apps), a
+#                                slot image, bench only: target/lichen/esp32p4/kernel-health-clock.slot.bin
 #   LICHEN_WIFI_FILE=<file> ./build.sh esp32p4 wifi-bench
 #                                the prod bundle and kernel (C6 manager included) with the bench network's credentials
 #                                (#770: `ssid=` and `psk=` lines), sent to the C6 as JOIN at every link-up. Bench only, never
@@ -506,8 +509,11 @@ else
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
         kernel c6-link-bench esp32p4,c6-link-bench,kcold kernel-c6-link-bench kcold ;;
     sys-dev) kernel sys-dev esp32p4,sys-dev,kcold,dev-clock kernel-sys-dev kcold ;;
+    # #764: sys-dev plus the health bench's watchdog injection (core 0 stops feeding the RWDT 20 s after ready, every
+    # boot), so one slot image can arm `time lp` and read it after a watchdog reset. A USB load would clear the LP words.
+    health-clock) LICHEN_HEALTH_BENCH=wdt kernel health-clock esp32p4,health-bench,sys-dev,kcold,dev-clock kernel-health-clock kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
-    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump, wifi-bench or sys-dev-net)" >&2; exit 2 ;;
+    *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, health-clock, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump, wifi-bench or sys-dev-net)" >&2; exit 2 ;;
   esac
 fi
