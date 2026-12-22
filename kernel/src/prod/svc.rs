@@ -122,6 +122,10 @@ pub(super) fn boot(k: &mut Kernel) {
     while let Some(s) = svc().and_then(|v| v.sup.next(now_ms())) {
         start_at_boot(k, s);
         super::splash::poll();
+        // #917: the frame counter re-arms the scan-out ring (the engine clears each item it played); the services load
+        // here for about 0.4 s with no serve pass, longer than the 32-item ring lasts (bench m352a: dead at the first
+        // watch sample). Each load takes at most ~120 ms, well inside it.
+        super::display::frames();
     }
 }
 
