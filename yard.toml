@@ -261,6 +261,9 @@ scratch = ["~/.local/state/lichen-orch/bench-build", "~/.local/state/lichen-orch
 # Ignored build output that may go with a slot (nothing else ignored ever goes). `legacy` v2 build dirs stay out on
 # purpose: ORCHESTRATION.md says the owner deletes them by hand once their lane is merged.
 disposable = ["target/**", "boot/target/**", "c6/target/**", "sdk/target/**", "sdk/examples/target/**", "coreapps/target/**", "bench/target/**", "**/__pycache__/**"]
+# Every hour yard removes the `dir/**` entries above from free slots and its own integration checkout when this output
+# changed (a toolchain bump makes them stale) or the disk runs low. Keep nothing in a target dir of a slot you give back.
+clean_when = ["rustc -Vv"]
 
 # --- review ------------------------------------------------------------------------------------------------------
 # CLAUDE.md "Product invariants": kernel traps, PMP and syscall checks, task and memory books, the P4 <-> C6 contract
