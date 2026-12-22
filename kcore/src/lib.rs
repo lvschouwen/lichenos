@@ -76,6 +76,7 @@ pub mod procsvc;
 pub mod pubtrust;
 pub mod restart;
 pub mod ring;
+pub mod saverraise;
 pub mod sched;
 pub mod sdfault;
 pub mod secrets;

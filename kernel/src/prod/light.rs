@@ -91,10 +91,10 @@ pub(super) fn lock_state() -> (bool, u8) {
 }
 
 /// Whether the clock screensaver is on, for SCREEN_STATE. Also true once after a key ended it before Home, already
-/// raised for it, had asked: Home then knows why it was raised and hands the screen back.
+/// raised for it, had asked (only the shell uses that up): Home then knows why it was raised and hands the screen back.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-pub(super) fn saving() -> bool {
-    let unseen = super::dispsvc::take_unseen_saver_raise();
+pub(super) fn saving(shell: bool) -> bool {
+    let unseen = super::dispsvc::take_unseen_saver_raise(shell);
     with(|l| l.model.saving()) || unseen
 }
 

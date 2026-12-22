@@ -21,10 +21,11 @@ use lichen_abi::svc::system::{Health, Level, PowerOp, SysInfo, C6, NO_SLOT};
 use lichen_abi::{err, Errno, ABI_VERSION};
 #[cfg(feature = "blk")]
 use lichen_kcore::backlight;
-use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
 use lichen_kcore::sched::End;
 use lichen_kcore::settings::{self, Flash};
 use lichen_kcore::sysdata::SETTINGS;
+use lichen_kcore::systemsvc::hub::{Entry, Shell};
 use lichen_kcore::systemsvc::{Host, SystemSvc};
 
 /// The production clock (prod::boot).
@@ -118,8 +119,8 @@ impl Host for Badge {
         super::light::unread(any);
     }
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    fn saving(&self) -> bool {
-        super::light::saving()
+    fn saving(&mut self, shell: bool) -> bool {
+        super::light::saving(shell)
     }
     fn log_read(&mut self, from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
         platform::log_history(from, out)
@@ -279,6 +280,10 @@ crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8
     if c.is_null() {
         return with(load_backlight);
     }
+    if buf.is_null() {
+        // SAFETY: `ColdEntry::closed` passes its own live `c`, valid for this call.
+        return with(|s| s.closed(id::SYSTEM, unsafe { &*c }));
+    }
     // SAFETY: `call` passes its own live arguments, valid for this call; core 0 alone (see `with`).
     unsafe { *out = with(|s| s.call(id::SYSTEM, &*c, &mut *buf, len, Moved::NONE, false)) }
 });
@@ -337,39 +342,21 @@ pub(crate) fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut 
     out
 }
 
-/// The router's handle on the service (the prod hub's `Svc`, nested in `svcpair::Pair` beside the others): a resident
-/// shell over the cold entry. The service has nothing to do for a cancel, a closed connection, a rejected handle or a
-/// poll, so those never leave the shell.
-pub struct SystemHub;
+/// The router's handle on the service (the prod hub's `Svc`, nested in `svcpair::Pair` beside the others): the
+/// resident shell (`kcore::systemsvc::hub`) over the cold entry.
+pub type SystemHub = Shell<ColdEntry>;
+pub const SYSTEM_HUB: SystemHub = Shell(ColdEntry);
 
-impl Services for SystemHub {
-    fn exists(&self, service: u16) -> bool {
-        service == id::SYSTEM
-    }
-    fn call(
-        &mut self,
-        _svc: u16,
-        c: &ConnInfo,
-        buf: &mut [u8; MSG_MAX],
-        len: usize,
-        moved: Moved,
-        oneway: bool,
-    ) -> SvcOut {
-        // The service's own rules, kept here so a refusal does not need the cold code.
-        if oneway {
-            return SvcOut::Fail(err::ENOTSUP);
-        }
-        if moved.is_some() {
-            return SvcOut::Fail(err::EINVAL);
-        }
+pub struct ColdEntry;
+
+impl Entry for ColdEntry {
+    fn call(&mut self, c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
         call(c, buf, len)
     }
-    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
-        Moved::NONE
+    fn closed(&mut self, c: &ConnInfo) {
+        // a null buffer: the connection ended. Not ready (no blob): the service never ran, so it holds nothing.
+        let _ = cold_call(c, core::ptr::null_mut(), 0, core::ptr::null_mut());
     }
-    fn closed(&mut self, _svc: u16, _c: &ConnInfo) {}
-    fn rejected(&mut self, _svc: u16, _give: Moved) {}
-    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
 }
 
 /// Process manager: a process ended (for health's fault count).

@@ -1,6 +1,7 @@
 extern crate std;
 use super::*;
 use crate::apppkg::TrustStore;
+use crate::ipc::{Answer, Caller, Port, Req, Router, Rx};
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
@@ -55,6 +56,8 @@ struct TestHost<'a> {
     job: crate::instjob::InstallJob,
     /// What `notices_changed` was last told.
     unread: bool,
+    /// Whether the last question about the screensaver came with `cap::SHELL`.
+    asked_as_shell: Option<bool>,
 }
 
 /// A station that keeps what it is told, for the Wi-Fi ops.
@@ -71,6 +74,13 @@ impl<'a> Host for TestHost<'a> {
     type Flash = Flaky<'a>;
     fn notices_changed(&mut self, any: bool) {
         self.unread = any;
+    }
+    fn lock_state(&mut self) -> Option<(bool, u8)> {
+        Some((false, 0))
+    }
+    fn saving(&mut self, shell: bool) -> bool {
+        self.asked_as_shell = Some(shell);
+        false
     }
     fn flash(&mut self) -> &mut Flaky<'a> {
         &mut self.nor
@@ -243,6 +253,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
         unread: false,
+        asked_as_shell: None,
     })
 }
 
@@ -368,6 +379,7 @@ fn store_errors_map_to_errnos() {
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
         unread: false,
+        asked_as_shell: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -961,6 +973,83 @@ fn the_host_hears_whether_any_notice_is_left() {
     assert!(s.host().unread, "another still waits");
     s.closed(id::SYSTEM, &ConnInfo { conn: 2, client: 0, pid: 8, badge: 0, caps: BG });
     assert!(!s.host().unread, "the process that held the last one ended");
+}
+
+/// The hub as the kernel has it, with the service itself behind the entry.
+struct Direct<'a>(SystemSvc<TestHost<'a>>);
+
+impl hub::Entry for Direct<'_> {
+    fn call(&mut self, c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
+        self.0.call(id::SYSTEM, c, buf, len, Moved::NONE, false)
+    }
+    fn closed(&mut self, c: &ConnInfo) {
+        self.0.closed(id::SYSTEM, c);
+    }
+}
+
+#[derive(Default)]
+struct Wire {
+    bounce: Vec<[u8; MSG_MAX]>,
+    answers: Vec<(usize, Answer)>,
+}
+
+impl Port for Wire {
+    fn copy(&mut self, from: usize, to: usize, len: usize) {
+        let b = self.bounce[from];
+        self.bounce[to][..len].copy_from_slice(&b[..len]);
+    }
+    fn buf(&mut self, p: usize) -> &mut [u8; MSG_MAX] {
+        &mut self.bounce[p]
+    }
+    fn answer(&mut self, p: usize, a: Answer) {
+        self.answers.push((p, a));
+    }
+    fn signal(&mut self, _p: usize, _conn: u32) -> bool {
+        true
+    }
+}
+
+/// A background app at place 1 leaves a count through the router and the hub; `end` then ends it. True when the
+/// count and the word to the kernel are gone.
+fn notice_gone_after(end: impl FnOnce(&mut Router<4>, u32, &mut hub::Shell<Direct<'_>>, &mut Wire)) -> bool {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut hub = hub::Shell(Direct(svc(&mut ram)));
+    let mut r: Router<4> = Router::new();
+    let mut w = Wire { bounce: vec![[0; MSG_MAX]; 4], answers: Vec::new() };
+    let who = Caller { pid: 7, caps: BG, services: 1 << id::SYSTEM, ..Caller::default() };
+    r.request(1, who, Req::Connect { service: id::SYSTEM, badge: 0 }, &mut hub, &mut w);
+    let conn = w.answers.pop().expect("answered").1.a0 as u32;
+    let len = encode(&Request::NotifySet { count: 4 }, 9, &mut w.bounce[1]).unwrap() as u32;
+    let call = Some(Rx { cap: 64, take: false, poll: false });
+    r.request(1, who, Req::Send { id: conn, len, moved: Moved::NONE, call }, &mut hub, &mut w);
+    assert!(hub.0 .0.host().unread, "the count is held");
+    end(&mut r, conn, &mut hub, &mut w);
+    let held = call_as(&mut hub.0 .0, 5, 9, SHELL, Request::NotifyGet { index: 0 });
+    held == Err(err::ENOENT) && !hub.0 .0.host().unread
+}
+
+#[test]
+fn a_notice_goes_through_the_hub_when_its_process_exits_or_faults() {
+    // exit: the handle table is released and the router hears the disconnect
+    assert!(notice_gone_after(|r, conn, hub, w| r.disconnect(conn, hub, w)));
+    // fault or kill: the router hears the process ended, then the disconnect of its handles
+    assert!(notice_gone_after(|r, conn, hub, w| {
+        r.ended(1, hub, w);
+        r.disconnect(conn, hub, w);
+    }));
+}
+
+#[test]
+fn only_the_shells_question_about_the_screen_counts_as_the_shells() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    for (caps, shell) in [(0, false), (BG, false), (SHELL, true)] {
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&Request::ScreenState, 9, &mut buf).unwrap();
+        let c = ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps };
+        assert!(matches!(s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, false), SvcOut::Reply { .. }));
+        assert_eq!(s.host().asked_as_shell, Some(shell), "{caps:#x}");
+    }
 }
 
 #[test]
