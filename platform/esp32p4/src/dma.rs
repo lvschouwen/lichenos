@@ -167,6 +167,15 @@ impl DmaMap {
         };
         Ok([one(self.fb[0])?, one(self.fb[1])?])
     }
+    /// The scan-out ring as a DMA buffer (#939, review-917ecc L7): the engine fetches its list items from it, so it must be
+    /// kernel memory like any `buf`. The kernel checks it before it hands out the framebuffers (`dma::scanout`): a ring
+    /// that left the kernel image, or lies on memory a process can be granted, keeps the display off.
+    pub fn ring(&self) -> Result<KernelBuf, DmaError> {
+        self.ring_at(ring_base())
+    }
+    fn ring_at(&self, base: u32) -> Result<KernelBuf, DmaError> {
+        KernelBuf::new(base, RING_BYTES, RING_ALIGN, &self.kernel, &self.process)
+    }
 }
 
 /// Whether this is core 0 (read from mhartid; the host build is core 0).
@@ -198,6 +207,11 @@ pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;
 struct RingMem(core::cell::UnsafeCell<[u32; (RING_BYTES / 4) as usize]>);
 // SAFETY: written only through `ScanoutBuf::write_ring` (`&mut` of the one FB0 buffer, core 0) and read by the DMA.
 unsafe impl Sync for RingMem {}
+/// The items' alignment (`RingMem`'s), which `DmaMap::ring` checks.
+const RING_ALIGN: u32 = 64;
+const _: () = assert!(
+    core::mem::align_of::<RingMem>() == RING_ALIGN as usize && core::mem::size_of::<RingMem>() == RING_BYTES as usize
+);
 static RING_MEM: RingMem = RingMem(core::cell::UnsafeCell::new([0; (RING_BYTES / 4) as usize]));
 
 /// The frame every item points at (`write_ring`'s last `src`), for `rearm_ring`; 0 before the first `write_ring`.
@@ -205,7 +219,7 @@ static RING_SRC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::
 
 /// Mark every item valid again (#917): the engine clears an item's valid bit when it writes the finished item back. The
 /// items are written whole, unconditionally (the CPU's cached copy still reads valid: it never saw the engine's write),
-/// then written back from the L1 data cache. Nothing before the first `write_ring`. False when the write-back timed out.
+/// then written back from the L1 data cache. Nothing before the first `write_ring`. False when the write-back timed out or a display sync failed earlier (the display is off).
 ///
 /// # Safety
 /// Core 0 (the cache sync registers' one caller), the same caller as `write_ring` (not concurrently with it).
@@ -232,7 +246,8 @@ unsafe fn fill_ring(src: u32) -> bool {
                 core::ptr::write_volatile(p.add((k * 16) as usize + i), *v);
             }
         }
-        crate::psram::map::cache_writeback(base as usize, RING_BYTES as usize) == 0
+        // A display sync (#939): a timeout stops the display, never palloc's syncs.
+        crate::psram::map::ring_writeback(base, RING_BYTES).is_ok()
     }
 }
 
@@ -445,7 +460,7 @@ impl ScanoutBuf {
     /// Write the double-buffer ring (#632, `RING_MEM` in internal SRAM): `RING` items, each a frame from the buffer at `src`
     /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle, then written back from the L1 data cache so the engine
     /// reads them. Rewriting it is the flip (and the re-arm): the engine fetches each item from memory at a frame's end,
-    /// so the next frame after the write-back comes from `src`. False when the write-back timed out. Called on FB0's
+    /// so the next frame after the write-back comes from `src`. False when the write-back timed out or a display sync failed earlier (the display is off). Called on FB0's
     /// buffer only (`&mut`: one writer).
     ///
     /// # Safety
@@ -654,6 +669,19 @@ mod tests {
     #[should_panic(expected = "the framebuffers overlap")]
     fn overlapping_framebuffers_are_refused() {
         let _ = map_with_fb(Span::new(core::hint::black_box(0x4818_0000), 0x4828_0000));
+    }
+
+    /// #939 (review-917ecc L7): the ring is a kernel buffer only in the kernel's own memory, whole and aligned.
+    #[test]
+    fn the_ring_passes_the_kernel_buffer_check() {
+        let m = p4_map();
+        let ok = m.ring_at(0x4FF2_0000).unwrap();
+        assert_eq!((ok.addr(), ok.len()), (0x4FF2_0000, RING_BYTES));
+        assert_eq!(m.ring_at(0x4FF2_A000), Err(DmaError::ProcessMemory), "the U stub page");
+        assert_eq!(m.ring_at(0x4FF6_0000), Err(DmaError::ProcessMemory), "an app slot");
+        assert_eq!(m.ring_at(FB.lo + FRAME_BYTES), Err(DmaError::ProcessMemory), "FB0's slack, its pre-#917 home");
+        assert_eq!(m.ring_at(0x4FF5_0000 - RING_BYTES / 2), Err(DmaError::NotKernel), "past the image's end");
+        assert_eq!(m.ring_at(0x4FF2_0020), Err(DmaError::Unaligned));
     }
 
     /// review-684 L2: the scan-out length is one frame, not the 1 MiB region (11 776 bytes, about 8 lines, more).

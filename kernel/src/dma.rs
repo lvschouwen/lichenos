@@ -71,11 +71,13 @@ pub fn map() -> DmaMap {
 
 /// The two display framebuffers as scan-out sources (#684, #632): claims the `DisplayFb` capability (core 0, once per
 /// boot; the platform reads the hart itself) and checks both through the map. None on any other core or on a second
-/// call. `ScanoutBuf::len` is one frame, the transfer length; `region_len` the whole region.
+/// call. `ScanoutBuf::len` is one frame, the transfer length; `region_len` the whole region. The scan-out ring, which
+/// the engine reads too, must pass the map first (#939): an error here keeps the display off.
 #[allow(dead_code)] // prod's display service is its caller; the check images have none
 pub fn scanout() -> Option<Result<[ScanoutBuf; 2], DmaError>> {
     let cap = DisplayFb::claim()?;
-    Some(map().display(cap))
+    let m = map();
+    Some(m.ring().and_then(|_| m.display(cap)))
 }
 
 /// Write the framebuffer bytes `[off, off + len)` back to PSRAM before the scan-out DMA may show them (#684). Core 0

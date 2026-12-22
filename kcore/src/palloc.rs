@@ -524,6 +524,9 @@ pub struct Palloc {
     peak_kernel: usize,
     peak_owner: [usize; OWNERS],
     ready: bool,
+    /// A block was granted since `configure` (#939, review-917b L8): from then on a page may be dirty though no block
+    /// holds it, so `mark_scrubbed` refuses.
+    taken: bool,
     /// The last grant sequence number issued. Never reset (not even by `configure`): an acknowledgement from an
     /// earlier life must never cover a later grant.
     seq: u32,
@@ -568,6 +571,7 @@ impl Palloc {
         peak_kernel: 0,
         peak_owner: [0; OWNERS],
         ready: false,
+        taken: false,
         seq: 0,
         live: [[0; HARTS]; OWNERS],
         pending: [scrub::Pending::NONE; DEFERRED],
@@ -604,16 +608,16 @@ impl Palloc {
         self.pending = [scrub::Pending::NONE; DEFERRED];
         (self.peak_total, self.peak_kernel, self.peak_owner) = (0, 0, [0; OWNERS]);
         self.kernel = Bits::ZERO;
-        self.ready = true;
+        (self.ready, self.taken) = (true, false);
         Ok(())
     }
 
     /// The caller zeroed every arena page itself and wrote it back, after `configure` and before any block (#940: the
     /// kernel's boot ECC scrub, which also left no PSRAM code in either core's ICache, so an exec page needs no ICache
-    /// drop either). Every page then counts as clean, and the first grants skip their zeroing. Refused once a block
-    /// was taken: a page in use or freed since is not the scrub's.
+    /// drop either). Every page then counts as clean, and the first grants skip their zeroing. Refused once any block
+    /// was granted since `configure`, even one freed again (#939): a page used since is not the scrub's.
     pub fn mark_scrubbed(&mut self) -> Result<(), Error> {
-        if !self.ready || self.arenas.iter().any(|a| a.used.any(0, a.pages)) || self.slots.iter().any(|s| s.live) {
+        if !self.ready || self.taken {
             return Err(Error::BadArena);
         }
         for a in self.arenas.iter_mut() {
@@ -819,6 +823,7 @@ impl Palloc {
         }
         // `clean` of a used page is never read: `drop_slot` sets it from the zeroing's result when the block is freed.
         a.used.set(p, n, true);
+        self.taken = true;
         let b = Block { off: a.base + p * PAGE, len, kind, owner, req, purpose, life };
         if owner == KERNEL {
             self.kernel.set(b.off / PAGE, n, true);

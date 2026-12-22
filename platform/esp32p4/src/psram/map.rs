@@ -513,6 +513,24 @@ pub unsafe fn display_writeback(fb: &crate::dma::ScanoutBuf, off: u32, len: u32)
     unsafe { sync_display(fb.range(off, len)) }
 }
 
+/// Write the scan-out ring's items back from the L1 data cache (#917 re-arm, #939 review-917ecc L6): a display sync like
+/// `display_writeback`, so a timeout latches only the display's failure and palloc's scrubs and the other syncs keep
+/// working. `base`, `len`: the ring (`dma::ring_base`, `dma::RING_BYTES`), which `DmaMap::ring` checks at boot.
+///
+/// # Safety
+/// As `display_writeback`.
+pub(crate) unsafe fn ring_writeback(base: u32, len: u32) -> Result<(), DisplaySync> {
+    unsafe { sync_display(ring_range(base, len)) }
+}
+
+/// The ring's sync range: None (`DisplaySync::Range`) when it is empty or wraps.
+const fn ring_range(base: u32, len: u32) -> Option<(u32, u32)> {
+    match base.checked_add(len) {
+        Some(_) if len != 0 => Some((base, len)),
+        _ => None,
+    }
+}
+
 /// Has a display write-back timed out this boot?
 pub fn display_sync_failed() -> bool {
     FLAGS.display_failed.load(core::sync::atomic::Ordering::Relaxed)
@@ -771,6 +789,19 @@ mod tests {
         assert_eq!(shared(&mut c, &f), 1);
         assert_eq!(display_with(&mut c, &f, FB, SPINS), Err(DisplaySync::Broken));
         assert_eq!((c.starts, c.polls), (1, polls), "nothing touches the controller after it broke");
+    }
+
+    /// #939 (review-917ecc L6): a ring write-back that never finishes stops the display, not every sync.
+    #[test]
+    fn a_ring_timeout_latches_only_the_display() {
+        let ring = ring_range(0x4FF2_0000, crate::dma::RING_BYTES);
+        assert_eq!(ring, Some((0x4FF2_0000, 2048)));
+        let (mut c, f) = (Ctl { stuck: true, ..Ctl::default() }, flags(false, false));
+        assert_eq!(display_with(&mut c, &f, ring, SPINS), Err(DisplaySync::Timeout));
+        assert_eq!(latches(&f), (false, true), "the shared syncs (palloc's scrub) keep working");
+        assert_eq!(display_with(&mut c, &f, ring, SPINS), Err(DisplaySync::Failed), "no re-arm after it");
+        assert_eq!(ring_range(0x4FF2_0000, 0), None);
+        assert_eq!(ring_range(u32::MAX - 63, 128), None);
     }
 
     #[test]

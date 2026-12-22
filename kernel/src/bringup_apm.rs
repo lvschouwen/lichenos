@@ -102,8 +102,14 @@ fn dma_policy(t: &mut Tally) {
         ("display fb end", hw::mem::DISPLAY_FB_CACHED + hw::mem::FB_BYTES - 64, Err(DmaError::ProcessMemory)),
         ("display fb1", hw::mem::DISPLAY_FB1_CACHED, Err(DmaError::ProcessMemory)), // #632
         ("AXI-DMA MMIO", 0x5008_A000, Err(DmaError::NotKernel)),
+        // #939: the scan-out ring (internal SRAM since #917) is a kernel buffer; `dma::scanout` checks it whole.
+        ("scan-out ring", hw::dma::ring_base() as usize, Ok(hw::dma::ring_base())),
     ];
-    let bad = cases.iter().filter(|(_, a, want)| buf(*a) != *want).count();
+    let ring = m.ring().map(|b| b.addr());
+    let bad = cases.iter().filter(|(_, a, want)| buf(*a) != *want).count() + usize::from(ring.is_err());
+    if let Err(e) = ring {
+        kprintln!("FINDING dma.policy: the whole scan-out ring -> {e:x?} (want a kernel buffer)");
+    }
     for (what, a, want) in cases.iter().filter(|(_, a, want)| buf(*a) != *want) {
         kprintln!("FINDING dma.policy: {what} {a:#010x} -> {:x?} (want {want:x?})", buf(*a));
     }
@@ -112,7 +118,7 @@ fn dma_policy(t: &mut Tally) {
         "dma.policy",
         Some(bad == 0),
         format_args!(
-            "{} cases (kernel bss, U stub page {utext:#x}, slots 0/1, uncached alias, PSRAM arena, display fb 0/1, MMIO), {bad} \
+            "{} cases (kernel bss, U stub page {utext:#x}, slots 0/1, uncached alias, PSRAM arena, display fb 0/1, MMIO, scan-out ring), {bad} \
              wrong; kernel image {lo:#x}..{hi:#x}; DMA_PMS is not relied on (APM-560/885)",
             cases.len()
         ),

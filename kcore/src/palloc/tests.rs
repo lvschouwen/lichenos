@@ -397,6 +397,11 @@ fn a_scrubbed_chip_grants_without_zeroing_until_a_block_comes_back() {
     assert!(mem.all(&c, 0));
     assert_eq!(mem.zeroed.len(), 1, "clean since the free: no second zeroing");
     let _ = x;
+    // #939 (review-917b L8): nothing in use any more, but pages were used since `configure`: still refused
+    let mut a = fresh(1 << 20);
+    let (h, _) = a.alloc(0, Kind::Data, 4 * PAGE, &mut mem).unwrap();
+    assert_eq!(a.free(0, h, &NONE, &mut mem), Ok(true));
+    assert_eq!(a.mark_scrubbed(), Err(Error::BadArena), "a block was granted and freed since configure");
     // without the scrub the same first grant zeroes (`zeroing_is_lazy_and_only_what_is_granted`)
     let mut a = Palloc::EMPTY;
     assert_eq!(a.mark_scrubbed(), Err(Error::BadArena), "not configured");

@@ -39,8 +39,8 @@ impl Hw for Board {
     }
     fn rearm_ring(&mut self) {
         // SAFETY: core 0 (the display's callers: `up`'s measure, the frame counter in the serve loop); never during a
-        // `write_ring` (same caller, sequential). A timed-out write-back latches the shared cache-sync failure, after
-        // which later syncs fail and say so; a ring left unarmed then stops scan-out, which the watch reports.
+        // `write_ring` (same caller, sequential). A timed-out write-back latches only the display's sync failure (#939);
+        // a ring left unarmed then stops scan-out, which the watch reports.
         let _ = unsafe { hw::dma::rearm_ring() };
     }
 }
