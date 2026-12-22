@@ -845,3 +845,42 @@ fn the_strip_says_what_the_radios_do_and_leaves_out_what_it_was_not_told() {
         "airplane mode says so once"
     );
 }
+
+#[test]
+fn the_strip_is_cut_down_to_the_screen_never_through_the_page_marker() {
+    use lichen_home::home::strip_fit;
+    use lichen_home::platform::{ClockFace, LoraBar, WifiBar};
+    let clock = lichen_home::platform::clock_face(1_797_771_900_000_000, "CET-1CEST,M3.5.0,M10.5.0/3");
+    let full = |sd| Status {
+        sd,
+        battery_pct: Some(80),
+        clock: Some(clock),
+        radio: Radio { wifi: Some(WifiBar::Connected(-61)), lora: Some(LoraBar::On) },
+    };
+    let _: Option<ClockFace> = Some(clock);
+    let width = |l: &lichen_home::home::Line| {
+        l.as_str()
+            .split(SEP)
+            .enumerate()
+            .map(|(i, p)| Surface::text_width(p.trim(), lichen_ui::TextSize::Body) + if i > 0 { 2 * 12 + 8 } else { 0 })
+            .sum::<i32>()
+    };
+    const AVAIL: i32 = 720 - 2 * 36;
+    // plenty of room: everything shows, the page marker last
+    let few = Status { battery_pct: None, clock: None, ..full(Sd::Ready) };
+    let l = strip_fit(&few, 1, 3, None, AVAIL);
+    let ok =
+        l.as_str().ends_with("Page 2 of 3") && l.as_str().contains("LoRa on") && l.as_str().contains("Wi-Fi -61 dBm");
+    assert!(ok, "{} px: {:?}", width(&l), l.as_str());
+    assert_eq!(l.as_str(), strip(&few, 1, 3).as_str(), "nothing is dropped while it fits");
+    // every card state, with a long running-behind name: it fits, ends with the marker, and keeps what matters most
+    for sd in [Sd::Ready, Sd::Missing, Sd::Unreadable, Sd::Unavailable] {
+        let l = strip_fit(&full(sd), 11, 12, Some(("a-long-app-name", 12)), AVAIL);
+        assert!(width(&l) <= AVAIL, "{sd:?}: {} px, {:?}", width(&l), l.as_str());
+        assert!(l.as_str().ends_with("Page 12 of 12"), "{:?}", l.as_str());
+        assert!(l.as_str().contains("a-long-app-name: 12 new"), "{:?}", l.as_str());
+    }
+    // the low-priority parts go first: LoRa, then Wi-Fi
+    let l = strip_fit(&full(Sd::Unreadable), 0, 2, None, AVAIL);
+    assert!(!l.as_str().contains("LoRa") && l.as_str().ends_with("Page 1 of 2"), "{:?}", l.as_str());
+}

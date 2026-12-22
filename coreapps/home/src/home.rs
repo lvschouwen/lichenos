@@ -59,19 +59,21 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
 
 /// The radios on the strip (#863): the Wi-Fi station and LoRa in a few words each; airplane mode says so once. A radio
 /// the service did not report is left out rather than guessed.
-fn radio_parts(l: &mut Line, status: &Status) {
+fn radio_parts(l: &mut Line, status: &Status, level: u8) {
     if status.radio.lora == Some(LoraBar::Airplane) {
-        let _ = write!(l, " {SEP} Airplane mode");
+        if level < 2 {
+            let _ = write!(l, " {SEP} Airplane mode");
+        }
         return;
     }
-    let _ = match status.radio.wifi {
+    let _ = match status.radio.wifi.filter(|_| level < 2) {
         Some(WifiBar::Off) => write!(l, " {SEP} Wi-Fi off"),
         Some(WifiBar::Searching) => write!(l, " {SEP} Wi-Fi searching"),
         Some(WifiBar::Connecting) => write!(l, " {SEP} Wi-Fi connecting"),
         Some(WifiBar::Connected(rssi)) => write!(l, " {SEP} Wi-Fi {rssi} dBm"),
         None => Ok(()),
     };
-    let _ = match status.radio.lora {
+    let _ = match status.radio.lora.filter(|_| level < 1) {
         Some(LoraBar::Off) => write!(l, " {SEP} LoRa off"),
         Some(LoraBar::On) => write!(l, " {SEP} LoRa on"),
         Some(LoraBar::Fault) => write!(l, " {SEP} LoRa fault"),
@@ -81,23 +83,30 @@ fn radio_parts(l: &mut Line, status: &Status) {
 
 /// The strip with the app running behind (#880): its name and, when it left a count, how many things wait.
 pub fn strip_with(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>) -> Line {
+    build(status, page, pages, parked, 0)
+}
+
+/// The strip of `level` shortening: 1 drops LoRa, 2 the Wi-Fi state, 3 the clock, 4 the battery, 5 shortens the card's
+/// sentence. The page marker and the app running behind stay.
+fn build(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>, level: u8) -> Line {
     let mut l = Line::new();
-    let _ = match status.sd {
-        Sd::Ready => l.write_str("SD card ready"),
-        Sd::Missing => l.write_str("No SD card: insert one to add apps"),
-        Sd::Unreadable => l.write_str("SD card not readable: blank, damaged or from another device"),
-        Sd::Unavailable => l.write_str("Storage is not answering: restart the badge"),
+    let short = level >= 5;
+    let _ = match (status.sd, short) {
+        (Sd::Ready, _) => l.write_str("SD card ready"),
+        (Sd::Missing, false) => l.write_str("No SD card: insert one to add apps"),
+        (Sd::Missing, true) => l.write_str("No SD card"),
+        (Sd::Unreadable, false) => l.write_str("SD card not readable: blank, damaged or from another device"),
+        (Sd::Unreadable, true) => l.write_str("SD card not readable"),
+        (Sd::Unavailable, false) => l.write_str("Storage is not answering: restart the badge"),
+        (Sd::Unavailable, true) => l.write_str("Storage not answering"),
     };
-    if let Some(p) = status.battery_pct {
+    if let (Some(p), true) = (status.battery_pct, level < 4) {
         let _ = write!(l, " {SEP} Battery {p}%");
     }
-    if let Some(c) = status.clock {
+    if let (Some(c), true) = (status.clock, level < 3) {
         let _ = write!(l, " {SEP} {:02}:{:02} {}", c.hour, c.minute, c.abbr.as_str());
     }
-    radio_parts(&mut l, status);
-    if pages > 1 {
-        let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
-    }
+    radio_parts(&mut l, status, level);
     match parked {
         Some((name, 0)) => {
             let _ = write!(l, " {SEP} {name} runs behind");
@@ -106,6 +115,30 @@ pub fn strip_with(status: &Status, page: usize, pages: usize, parked: Option<(&s
             let _ = write!(l, " {SEP} {name}: {n} new");
         }
         None => {}
+    }
+    if pages > 1 {
+        let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
+    }
+    l
+}
+
+/// The pixels the strip takes when `parts` draws it: each part's text and a dot with its gaps between parts.
+fn strip_width(text: &str) -> i32 {
+    text.split(SEP)
+        .enumerate()
+        .map(|(i, p)| Surface::text_width(p.trim(), TextSize::Body) + if i > 0 { 2 * DOT_GAP + DOT as i32 } else { 0 })
+        .sum()
+}
+
+/// The strip that fits `max_w` pixels: the most it can say, the least important part dropped first (LoRa, Wi-Fi, clock,
+/// battery, then the card's sentence cut short), so the page marker is never cut off (docs/ui-standard.md).
+pub fn strip_fit(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>, max_w: i32) -> Line {
+    let mut l = build(status, page, pages, parked, 0);
+    for level in 1..=5 {
+        if strip_width(l.as_str()) <= max_w {
+            break;
+        }
+        l = build(status, page, pages, parked, level);
     }
     l
 }
@@ -447,11 +480,12 @@ impl<P: Platform> Home<P> {
             ROWS as i32,
             GAP,
         );
-        let strip_line = strip_with(
+        let strip_line = strip_fit(
             &self.status,
             self.page,
             self.pages(),
             self.parked.as_ref().map(|(_, n)| (n.as_str(), self.parked_count)),
+            b.w - 2 * MARGIN,
         );
         let hint_line = hint(self.pages(), self.child().or_else(|| self.parked.as_ref().map(|(_, n)| n.as_str())));
         let (apps, page, notice) = (&self.apps, self.page, self.notice);
