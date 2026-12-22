@@ -355,6 +355,9 @@ pub fn take_frame(hw: &mut impl Hw) -> bool {
     let done = hw.read(CH0_INT_ST0) & BLOCK_DONE != 0;
     if done {
         hw.write(CH0_INT_CLR0, BLOCK_DONE);
+        // the item that frame came from was written back with its valid bit clear (#917): valid again before the ring
+        // comes round to it
+        hw.rearm_ring();
     }
     done
 }
@@ -363,7 +366,9 @@ pub fn take_frame(hw: &mut impl Hw) -> bool {
 // the channel is enabled is refused by the DW-GDMA's slave interface (`slvif_wronchen_err`) and comes back to core 0
 // as a store access fault (mcause 7, mtval 0x50081100). A flip between two framebuffers needs list mode with a
 // per-frame restart (IDF's way) or a descriptor chain in memory: the compositor's ring (`CFG0_LIST`, `ring_item`), whose
-// items the engine fetches at each frame's end and leaves valid (bench ac783b6a), so a flip rewrites memory only.
+// items the engine fetches at each frame's end, so a flip rewrites memory only. The engine writes each finished item back
+// with its valid bit clear (TRM 7.5 "LLI write-back"; bench ac783b6a saw them stay valid only because the ring was in
+// PSRAM, where the TRM says not to keep LLIs without SSTAT/DSTAT write-back): every frame block re-arms the ring.
 
 /// The tier-2 reading over one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +464,7 @@ pub fn measure(hw: &mut impl Hw, window_us: u64) -> Scan {
         s.frames += (v < last) as u32;
         if hw.read(CH0_INT_ST0) & BLOCK_DONE != 0 {
             hw.write(CH0_INT_CLR0, BLOCK_DONE);
+            hw.rearm_ring();
             s.blocks += 1;
         }
         s.changes += (v != last) as u32;

@@ -181,22 +181,60 @@ fn core0() -> bool {
     }
 }
 
-/// Items in the double-buffer scan-out ring (#632): item k goes on to item k + 1, the last back to the first, so eight
-/// frames pass between two fetches of the same item. Nothing re-arms the ring: the engine leaves its items valid (bench
-/// ac783b6a); it is written only to flip.
-pub const RING: u32 = 8;
+/// Items in the double-buffer scan-out ring (#632): item k goes on to item k + 1, the last back to the first, so 32
+/// frames (about 0.5 s at 60 Hz) pass between two fetches of the same item. The engine writes each finished item back
+/// with its valid bit clear (ESP32-P4 TRM 7.5, #917), so every frame block re-arms the ring (`rearm_ring`, from the
+/// kernel's frame counter); 32 items let scan-out ride out a core-0 stall of up to about half a second.
+pub const RING: u32 = 32;
 /// The ring's bytes.
 pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;
 
 /// The ring's memory: internal SRAM (L2MEM, kernel bss), 64-byte aligned items, as IDF keeps DW-GDMA list items
 /// (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`). It sat in FB0's slack in PSRAM until #917: under the MSPI ECC the engine's
 /// list-item fetch from PSRAM reads an item whose valid bit is clear (`SHADOWREG_OR_LLI_INVALID_ERR`, CH0_INTSTATUS
-/// 0x2000 on the bench, no block moved), the fetch being no whole 16-byte ECC group read. 512 bytes of SRAM.
+/// 0x2000 on the bench, no block moved), the fetch being no whole 16-byte ECC group read; the TRM (7.5) also says not to
+/// keep LLIs in PSRAM without SSTAT/DSTAT write-back. 2 KiB of SRAM.
 #[repr(C, align(64))]
 struct RingMem(core::cell::UnsafeCell<[u32; (RING_BYTES / 4) as usize]>);
 // SAFETY: written only through `ScanoutBuf::write_ring` (`&mut` of the one FB0 buffer, core 0) and read by the DMA.
 unsafe impl Sync for RingMem {}
 static RING_MEM: RingMem = RingMem(core::cell::UnsafeCell::new([0; (RING_BYTES / 4) as usize]));
+
+/// The frame every item points at (`write_ring`'s last `src`), for `rearm_ring`; 0 before the first `write_ring`.
+static RING_SRC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Mark every item valid again (#917): the engine clears an item's valid bit when it writes the finished item back. The
+/// items are written whole, unconditionally (the CPU's cached copy still reads valid: it never saw the engine's write),
+/// then written back from the L1 data cache. Nothing before the first `write_ring`. False when the write-back timed out.
+///
+/// # Safety
+/// Core 0 (the cache sync registers' one caller), the same caller as `write_ring` (not concurrently with it).
+pub unsafe fn rearm_ring() -> bool {
+    let src = RING_SRC.load(core::sync::atomic::Ordering::Relaxed);
+    if src == 0 {
+        return true;
+    }
+    // SAFETY: as above.
+    unsafe { fill_ring(src) }
+}
+
+/// Write all `RING` items for frames from `src` and write them back.
+///
+/// # Safety
+/// As `rearm_ring`.
+unsafe fn fill_ring(src: u32) -> bool {
+    unsafe {
+        let base = ring_base();
+        let p = base as *mut u32;
+        for k in 0..RING {
+            let w = ring_item(base, k, src);
+            for (i, v) in w.iter().enumerate() {
+                core::ptr::write_volatile(p.add((k * 16) as usize + i), *v);
+            }
+        }
+        crate::psram::map::cache_writeback(base as usize, RING_BYTES as usize) == 0
+    }
+}
 
 /// The ring's first item, the address the engine's LLP takes (list mode, #632).
 pub fn ring_base() -> u32 {
@@ -413,17 +451,9 @@ impl ScanoutBuf {
     /// # Safety
     /// Core 0 (the cache sync registers' one caller).
     pub unsafe fn write_ring(&mut self, src: FbAddr) -> bool {
-        unsafe {
-            let base = ring_base();
-            let p = base as *mut u32;
-            for k in 0..RING {
-                let w = ring_item(base, k, src.0);
-                for (i, v) in w.iter().enumerate() {
-                    core::ptr::write_volatile(p.add((k * 16) as usize + i), *v);
-                }
-            }
-            crate::psram::map::cache_writeback(base as usize, RING_BYTES as usize) == 0
-        }
+        RING_SRC.store(src.0, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { fill_ring(src.0) }
     }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
     pub const fn len(&self) -> u32 {

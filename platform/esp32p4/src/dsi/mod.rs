@@ -33,6 +33,10 @@ pub trait Hw {
     fn now_us(&mut self) -> Option<u64>;
     fn gpio_out(&mut self, pin: u32, level: bool);
     fn gpio_in(&mut self, pin: u32) -> bool;
+    /// A frame block completed: mark the scan-out ring's items valid again (#917; `dma::rearm_ring`). The engine
+    /// clears an item's valid bit when it writes the item back (ESP32-P4 TRM 7.5, "LLI write-back"). The tests' boards
+    /// have no ring.
+    fn rearm_ring(&mut self) {}
 }
 
 /// Bounds of the waits, from display-spec section 3 (IDF waits forever).

@@ -68,6 +68,8 @@ struct Fake {
     stop_mode: StopMode,
     disable_at: Option<u64>,
     suspended: bool,
+    /// `Hw::rearm_ring` calls (#917).
+    rearms: u32,
     aborting: bool,
     /// The command FIFO stops draining once this many headers were written.
     stuck_at: usize,
@@ -107,6 +109,7 @@ impl Fake {
             stop_mode: StopMode::Immediate,
             disable_at: None,
             suspended: false,
+            rearms: 0,
             aborting: false,
             scan_at: None,
             done_cleared: 0,
@@ -262,6 +265,9 @@ impl Hw for Fake {
     }
     fn gpio_in(&mut self, _pin: u32) -> bool {
         self.level17
+    }
+    fn rearm_ring(&mut self) {
+        self.rearms += 1;
     }
 }
 
@@ -712,6 +718,8 @@ fn the_frame_count_is_tier_two() {
     // 200 ms at 62.45 Hz: 12 or 13 BLOCK_TFR_DONE latches, each counted once (cleared when seen)
     assert!((12..=13).contains(&s.blocks), "{s:?}");
     assert_eq!(s.counted(), s.blocks.max(s.frames));
+    // #917: every counted block re-armed the ring (the engine clears each item's valid bit as it writes it back)
+    assert_eq!(f.rearms, s.blocks);
     assert!(s.max_gap_us < 16_000 && !s.underrun && !s.dead());
     // the full-window verdict uses the 1 s numbers: 62 frames in 1 s is healthy, 0 or underrun is not
     let one_s = video::Scan { blocks: 62, frames: 0, window_us: 1_000_000, ..*s };
@@ -1008,7 +1016,9 @@ fn take_frame_counts_a_latch_once_and_sample_with_leaves_it_alone() {
     let mut f = Fake::new();
     run(&mut f).0.unwrap();
     let _ = video::take_frame(&mut f); // whatever bring-up left latched
+    let armed = f.rearms;
     assert!(!video::take_frame(&mut f), "no frame end since the take");
+    assert_eq!(f.rearms, armed, "no frame, no re-arm");
     for _ in 0..4_000 {
         f.now_us(); // more than a frame
     }
@@ -1016,6 +1026,7 @@ fn take_frame_counts_a_latch_once_and_sample_with_leaves_it_alone() {
     let s = watch::sample_with(&mut f, false);
     assert!(!s.done);
     assert!(video::take_frame(&mut f), "the latch was left for its owner");
+    assert_eq!(f.rearms, armed + 1, "#917: a taken frame re-arms the ring");
     assert!(!video::take_frame(&mut f), "and cleared by it");
     // Before #632 `sample` cleared the latch itself; it still does, for the boot-time users.
     for _ in 0..4_000 {
