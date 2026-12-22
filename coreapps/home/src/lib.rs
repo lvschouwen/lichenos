@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod apps;
+pub mod clock;
 pub mod home;
 pub mod keys;
 pub mod platform;

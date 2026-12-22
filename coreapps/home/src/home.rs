@@ -1,7 +1,8 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
-use crate::platform::{Child, LaunchError, Lock, LoraBar, Platform, Radio, Sd, Status, WifiBar};
+use crate::clock;
+use crate::platform::{Child, LaunchError, LoraBar, Platform, Radio, Sd, Status, WifiBar};
 use core::fmt::Write;
 use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
@@ -191,6 +192,15 @@ pub trait Focus {
     }
 }
 
+/// What Home draws over everything else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shade {
+    /// The pocket lock's cover, with the unlocking hold's progress (#863). It goes over the clock.
+    Lock(u8),
+    /// The clock screensaver (#948).
+    Clock,
+}
+
 pub struct Home<P: Platform> {
     platform: P,
     ui: State,
@@ -207,8 +217,13 @@ pub struct Home<P: Platform> {
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
-    /// The pocket lock is on: Home shows the cover, with the unlocking hold's progress (#863).
-    cover: Option<u8>,
+    /// The lock's cover or the clock is up.
+    cover: Option<Shade>,
+    /// The app that was in front when the cover went up: it gets the screen back when the cover goes.
+    resume: Option<u32>,
+    unread: u16,
+    /// The clock as the surface holds it; None while it holds anything else.
+    drawn: Option<clock::Scene>,
     /// An app that holds `cap::BACKGROUND`, left running while another was launched or opened (#880): one at a time. Its
     /// count on the strip is `parked_count`.
     parked: Option<(u32, AppName)>,
@@ -240,6 +255,9 @@ impl<P: Platform> Home<P> {
             regain: false,
             poll_noted: false,
             cover: None,
+            resume: None,
+            unread: 0,
+            drawn: None,
             parked: None,
             parked_count: 0,
             since_list: 0,
@@ -281,11 +299,20 @@ impl<P: Platform> Home<P> {
     /// The input service's focus events: Home draws only while it has the focus. Regaining it repaints everything
     /// (the child drew over the screen) and says what still runs; a child that ended meanwhile is not "running".
     pub fn on_focus(&mut self, gained: bool) {
+        // first, while `visible` still tells who was in front: the focus may be the raise for a cover
+        if gained {
+            self.poll_cover();
+        }
         self.visible = gained;
         if !gained {
             return;
         }
         self.ui.invalidate();
+        self.drawn = None;
+        // raised for a cover: what runs in front gets the screen back after it, so nothing is parked or announced
+        if self.cover.is_some() {
+            return;
+        }
         // back on screen: an install may have finished meanwhile, so the next tick reads the list
         self.since_list = RELIST_TICKS;
         self.poll_child();
@@ -318,25 +345,30 @@ impl<P: Platform> Home<P> {
         self.cover.is_some()
     }
 
-    /// Asks the platform about the pocket lock (#863). The kernel raised Home's surface when the lock came on, so Home
-    /// only draws the cover; when the lock opens it hands the screen back to the app that was in front, or keeps it.
-    pub fn poll_lock(&mut self) {
-        let Lock { locked, progress } = self.platform.lock();
-        match (locked, self.cover) {
-            (true, now) if now != Some(progress) => {
-                self.cover = Some(progress);
-                self.visible = true;
-                self.ui.invalidate();
-            }
-            (false, Some(_)) => {
-                self.cover = None;
-                self.ui.invalidate();
-                if let Some((pid, _)) = self.child {
-                    self.visible = false;
-                    self.raise = Some(pid);
-                }
-            }
-            _ => {}
+    /// Asks the platform what covers the screen. The kernel raised Home's surface when the lock or the clock came on, so
+    /// Home only draws it; when it goes, the app that was in front is raised again.
+    pub fn poll_cover(&mut self) {
+        let c = self.platform.cover();
+        let want = match (c.locked, c.saver) {
+            (true, _) => Some(Shade::Lock(c.progress)),
+            (false, true) => Some(Shade::Clock),
+            (false, false) => None,
+        };
+        if want == self.cover {
+            return;
+        }
+        if self.cover.is_none() {
+            self.resume = self.child.filter(|_| !self.visible).map(|(pid, _)| pid);
+            self.unread = self.platform.unread();
+        }
+        self.cover = want;
+        self.drawn = None;
+        self.ui.invalidate();
+        if want.is_some() {
+            self.visible = true;
+        } else if let Some(pid) = self.resume.take() {
+            self.visible = false;
+            self.raise = Some(pid);
         }
     }
 
@@ -361,6 +393,7 @@ impl<P: Platform> Home<P> {
         };
         self.child = None;
         self.raise = None;
+        self.resume = None;
         self.notice = Line::new();
         let _ = write!(self.notice, "{}{ended}", name.as_str());
         self.visible = true;
@@ -406,6 +439,9 @@ impl<P: Platform> Home<P> {
     /// tick left Home deaf for about a second of each two (reading every app's record), so keys waited that long.
     pub fn tick(&mut self) {
         self.since_list = self.since_list.saturating_add(1);
+        if self.cover == Some(Shade::Clock) {
+            self.unread = self.platform.unread();
+        }
         let status = self.platform.status();
         if status.sd != self.status.sd || self.since_list >= RELIST_TICKS {
             return self.refresh();
@@ -471,8 +507,10 @@ impl<P: Platform> Home<P> {
         if !self.visible {
             return Output { activated: None, back: false, damage: None, overflow: false };
         }
-        if let Some(progress) = self.cover {
-            return self.cover_frame(s, progress);
+        match self.cover {
+            Some(Shade::Lock(progress)) => return self.cover_frame(s, progress),
+            Some(Shade::Clock) => return self.clock_frame(s),
+            None => {}
         }
         let key = if self.page_key(key) { None } else { key };
         let b = s.bounds();
@@ -563,6 +601,14 @@ impl<P: Platform> Home<P> {
             );
             ui.label(Rect::new(MARGIN, b.h / 2, b.w - 2 * MARGIN, 20), bar.as_str(), TextSize::Body, false);
         })
+    }
+
+    /// The clock screensaver (#948): drawn again only where it changed. Keys do not arrive while it is up.
+    fn clock_frame(&mut self, s: &mut Surface) -> Output {
+        let now = clock::Scene { time: self.status.clock, unread: self.unread };
+        let damage = clock::draw(s, self.drawn.as_ref(), &now);
+        self.drawn = Some(now);
+        Output { activated: None, back: false, damage, overflow: false }
     }
 
     /// The launch request. A failure is shown, never fatal. A success hands the screen and the keys to the child:

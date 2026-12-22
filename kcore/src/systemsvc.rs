@@ -63,6 +63,10 @@ pub trait Host {
     fn lock_state(&mut self) -> Option<(bool, u8)> {
         None
     }
+    /// Whether the clock screensaver is on (#948). Only asked where there is a `lock_state`.
+    fn saving(&self) -> bool {
+        false
+    }
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
@@ -355,6 +359,10 @@ impl<H: Host> SystemSvc<H> {
             Request::LockState => {
                 let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
                 Reply::Lock { locked, progress }
+            }
+            Request::ScreenState => {
+                let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
+                Reply::Screen { locked, progress, saver: self.host.saving() }
             }
             Request::LogRead { offset } => {
                 let (at, n, total) = self.host.log_read(offset, val).ok_or(err::ENOTSUP)?;

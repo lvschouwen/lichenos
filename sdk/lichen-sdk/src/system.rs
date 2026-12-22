@@ -104,6 +104,15 @@ pub struct LockState {
     pub progress: u8,
 }
 
+/// What covers the screen, as `System::screen_state` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenState {
+    pub locked: bool,
+    pub progress: u8,
+    /// The clock screensaver is on (#948).
+    pub saver: bool,
+}
+
 /// What `System::log_read` found: the history's index of the first byte copied, the bytes written since boot, and how
 /// many bytes were copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +321,15 @@ impl<O: Os> System<O> {
             _ => Err(Error::PROTO),
         }
     }
+    /// The pocket lock and the clock screensaver in one call: Home draws what covers the screen from it. Any app may
+    /// ask; ENOTSUP where the kernel has neither.
+    pub fn screen_state(&mut self) -> Result<ScreenState> {
+        let mut b = [0; MSG_MAX];
+        match self.call(&Request::ScreenState, &mut b)? {
+            Reply::Screen { locked, progress, saver } => Ok(ScreenState { locked, progress, saver }),
+            _ => Err(Error::PROTO),
+        }
+    }
     /// The kernel log's history from byte `offset` of everything written since boot, into `out` (needs `cap::LOGS`,
     /// EPERM otherwise; ENOTSUP where the kernel keeps none). An offset that was overwritten starts at the oldest
     /// byte kept, so read `at` of the answer rather than assuming `offset`.
@@ -451,7 +469,7 @@ impl<O: Os> System<O> {
 }
 
 /// The settings keys any app may read (`system::PUBLIC_KEYS`); every other key is secret.
-pub const PUBLIC_KEYS: [&str; 11] = system::PUBLIC_KEYS;
+pub const PUBLIC_KEYS: [&str; system::PUBLIC_KEYS.len()] = system::PUBLIC_KEYS;
 
 #[cfg(test)]
 mod tests {
@@ -521,6 +539,20 @@ mod tests {
         assert_eq!(sys.notice(0), Ok(system::Notice { pid: 12, count: 3 }));
         assert_eq!(sys.notice(1), Err(Error::PERM));
         assert_eq!(sys.notify(9), Err(Error::NOSPC));
+    }
+
+    #[test]
+    fn screen_state_reports_the_screensaver() {
+        let os = MockOs::new();
+        os.serve(id::SYSTEM, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::ScreenState => reply(&h, &Reply::Screen { locked: false, progress: 0, saver: true }, None),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut sys = System::connect(&os).unwrap();
+        assert_eq!(sys.screen_state(), Ok(ScreenState { locked: false, progress: 0, saver: true }));
     }
 
     #[test]

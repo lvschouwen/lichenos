@@ -51,8 +51,13 @@ pub(super) fn changed(key: &str, value: &[u8]) {
 /// A key went down or up. False for an edge to drop: its press woke a screen that was off, so it was pressed blind.
 pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
     with(|l| {
+        // the key that ends the clock screensaver (#948) does nothing else
+        let dismissed = key.pressed && l.model.dismiss();
+        if dismissed {
+            kprintln!("kernel: screensaver off");
+        }
         let woke = l.model.activity(now_ms);
-        let blind = woke && screen_dark();
+        let blind = dismissed || (woke && screen_dark());
         // Only a hand wakes into the lock: the bench's injected keys (#844) neither lock nor are held back by it.
         let e = l.lock.edge(l.model.pocket_lock(), woke, key.origin.is_hand(), key.code, key.pressed, now_ms);
         if e.engaged {
@@ -68,6 +73,20 @@ pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
 /// Whether the pocket lock is on and how far the unlocking hold has got, for LOCK_STATE.
 pub(super) fn lock_state() -> (bool, u8) {
     with(|l| (l.lock.locked(), l.lock.progress(now_ms())))
+}
+
+/// Whether the clock screensaver is on, for SCREEN_STATE.
+pub(super) fn saving() -> bool {
+    with(|l| l.model.saving())
+}
+
+/// The clock's turn (#948): when it comes on, Home is raised and draws it, the same way as for the pocket lock.
+fn screensaver() {
+    let frames = super::dispsvc::frames_shown();
+    if with(|l| l.model.saver_step(now_ms(), l.lock.locked(), frames)) {
+        kprintln!("kernel: screensaver on");
+        super::dispsvc::request_reclaim();
+    }
 }
 
 #[cfg(feature = "c6-link")]
@@ -93,6 +112,7 @@ pub(super) fn poll() {
         system::apply_stored();
         with(|l| l.loaded = true);
     }
+    screensaver();
     let want = with(|l| {
         let want = l.model.wanted(now_ms());
         if l.last != Some(want) {
