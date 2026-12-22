@@ -26,7 +26,10 @@ cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p l
 cargo clippy --locked -q -p lichen-home-app --features redraw-log --target $TARGET --target-dir target/clippy -- -D warnings
 
 step "app images, checked by lichen-pack"
-cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app -p lichen-updater-app -p lichen-apps-app -p lichen-wifi-app -p lichen-files-app -p lichen-logs-app
+cargo build --locked -q --release -p lichen-status-app -p lichen-settings-app -p lichen-updater-app -p lichen-apps-app -p lichen-wifi-app -p lichen-files-app -p lichen-logs-app
+# Home as ../build.sh ships it (#948): its ui and gfx built for size, or it does not fit its 64 KiB
+cargo build --locked -q --release -p lichen-home-app --config 'profile.release.package.lichen-ui.opt-level="z"' \
+  --config 'profile.release.package.lichen-gfx.opt-level="z"'
 out=$PWD/target/$TARGET/release
 for app in home status settings updater apps wifi files logs; do
   "$SYSROOT_BIN/llvm-objcopy" -O binary "$out/$app" "$out/$app.bin"

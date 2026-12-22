@@ -23,6 +23,10 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 static FOCUS: AtomicU32 = AtomicU32::new(0);
 /// Hold-Esc was seen by the input service: gfx takes it with RECLAIM and raises the shell (core 0 only, one writer).
 static RECLAIM: AtomicBool = AtomicBool::new(false);
+/// The clock screensaver's own raise (#948), apart from `RECLAIM` so that taking it back cannot swallow a hold-Esc or
+/// the pocket lock's. `SAVER_UNSEEN`: gfx took it and nobody has asked about the screensaver since.
+static SAVER_RAISE: AtomicBool = AtomicBool::new(false);
+static SAVER_UNSEEN: AtomicBool = AtomicBool::new(false);
 /// Flips taken since boot (wrapping): how busy the screen is, for the clock screensaver (#948). Core 0 only.
 #[cfg_attr(not(feature = "blk"), allow(dead_code))]
 static FLIPPED: AtomicU32 = AtomicU32::new(0);
@@ -77,7 +81,11 @@ impl Host for Board {
         FOCUS.store(pid.unwrap_or(0), Release);
     }
     fn take_reclaim(&mut self) -> bool {
-        RECLAIM.swap(false, AcqRel)
+        let saver = SAVER_RAISE.swap(false, AcqRel);
+        if saver {
+            SAVER_UNSEEN.store(true, Release);
+        }
+        RECLAIM.swap(false, AcqRel) || saver
     }
     fn show_diag(&mut self, buffer: usize) -> Result<(), FlipError> {
         display::show_diag(buffer)
@@ -97,10 +105,21 @@ pub(super) fn request_reclaim() {
     RECLAIM.store(true, Release);
 }
 
-/// Takes back a raise gfx has not asked for yet.
+// The three below are `light`'s, which only the images with the card driver have.
 #[cfg(feature = "blk")]
-pub(super) fn cancel_reclaim() {
-    RECLAIM.store(false, Release);
+pub(super) fn request_saver_raise() {
+    SAVER_RAISE.store(true, Release);
+}
+
+/// Takes back a screensaver raise gfx has not asked for yet.
+#[cfg(feature = "blk")]
+pub(super) fn cancel_saver_raise() {
+    SAVER_RAISE.store(false, Release);
+}
+
+#[cfg(feature = "blk")]
+pub(super) fn take_unseen_saver_raise() -> bool {
+    SAVER_UNSEEN.swap(false, AcqRel)
 }
 
 /// The gfx service's process (pid `pid`) is bound and running: a fresh view, no window.
@@ -123,6 +142,8 @@ pub(super) fn gfx_ended(for_good: bool) {
     GFX_PID.store(0, Release);
     // a hold-Esc seen before gfx went must not raise a later gfx life's surface
     RECLAIM.store(false, Release);
+    SAVER_RAISE.store(false, Release);
+    SAVER_UNSEEN.store(false, Release);
     crate::ipc::serve::display(|d| Control::gfx_down(d, for_good));
 }
 

@@ -109,12 +109,15 @@ impl Host for Badge {
             storage_degraded: super::svc::storage_degraded(),
         }
     }
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn lock_state(&mut self) -> Option<(bool, u8)> {
         Some(super::light::lock_state())
     }
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn notices_changed(&mut self, any: bool) {
         super::light::unread(any);
     }
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn saving(&self) -> bool {
         super::light::saving()
     }

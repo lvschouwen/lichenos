@@ -932,6 +932,19 @@ fn the_screensaver_covers_an_app_and_gives_it_the_screen_back_without_parking_it
 }
 
 #[test]
+fn a_focus_that_arrives_after_the_screensaver_already_ended_parks_nothing() {
+    let mut h = with_child_in_front(true);
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    // the key ends the clock before the raise reaches Home as the focus
+    h.platform().lock = Default::default();
+    h.on_focus(true);
+    assert_eq!((h.parked(), h.child()), (None, Some("app0")));
+    assert!(!h.visible());
+    assert_eq!(raised_after(&mut h), [41]);
+}
+
+#[test]
 fn a_screensaver_over_home_leaves_home_in_front() {
     // nothing runs
     let mut h = Home::new(Fake::new(3));

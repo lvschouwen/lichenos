@@ -301,7 +301,13 @@ impl<P: Platform> Home<P> {
     pub fn on_focus(&mut self, gained: bool) {
         // first, while `visible` still tells who was in front: the focus may be the raise for a cover
         if gained {
+            let covered = self.cover.is_some();
             self.poll_cover();
+            // the cover went in this very poll: this focus is the raise for it, already answered by raising what was in
+            // front, so it must not park or announce anything
+            if covered && self.cover.is_none() && self.raise.is_some() {
+                return;
+            }
         }
         self.visible = gained;
         if !gained {
