@@ -41,36 +41,39 @@ cargo rustc --locked -q --release -p lichen-c6-kernel --bin lichen-c6-kernel --t
 ELF=target/$TARGET/release/lichen-c6-kernel
 OUT=target/kernel-c6.bin
 ../boot/pack-c6.sh "$ELF" "$OUT"
+# Every variant below builds in this one directory, so their dependencies exist once and not once per variant (670 MB each).
+# Each build replaces the ELF of the one before: pack it to its own target/kernel-c6-<name>.bin before the next build.
+VARIANTS=target/variants
 # the MWDT0 bench build (#735: the idle thread starves, MWDT0 must reset the chip)
-cargo build --locked -q --release -p lichen-c6-kernel --features starve --target $TARGET --target-dir target/starve
-../boot/pack-c6.sh target/starve/$TARGET/release/lichen-c6-kernel target/kernel-c6-starve.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features starve --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-starve.bin
 # the stack-guard bench build (#754: a thread recurses into its guard, the PMP must fault and name it)
-cargo build --locked -q --release -p lichen-c6-kernel --features overflow --target $TARGET --target-dir target/overflow
-../boot/pack-c6.sh target/overflow/$TARGET/release/lichen-c6-kernel target/kernel-c6-overflow.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features overflow --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-overflow.bin
 # the SPI1-lock bench build (rev-735x M1: a thread reads an SPI1 register, the locked PMP entry must fault it)
-cargo build --locked -q --release -p lichen-c6-kernel --features spi1 --target $TARGET --target-dir target/spi1
-../boot/pack-c6.sh target/spi1/$TARGET/release/lichen-c6-kernel target/kernel-c6-spi1.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features spi1 --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-spi1.bin
 # the radio-scan bench build (#735: Wi-Fi up and a passive scan every 30 s; off in the production image)
-cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --target $TARGET --target-dir target/radio-scan
-../boot/pack-c6.sh target/radio-scan/$TARGET/release/lichen-c6-kernel target/kernel-c6-radio-scan.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features radio-scan --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-radio-scan.bin
 # review-735 M1: the scan's start is a run-time decision (black_box), so only this marker tells the images apart: the
 # production image must never be the bench build
 grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' target/kernel-c6-radio-scan.bin ||
   { echo "the radio-scan bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-RADIO-SCAN-BUILD' "$OUT" || { echo "the production C6 image is a radio-scan build" >&2; exit 1; }
 # the lora-dry bench build (#637: the radio is Ready with no driver and reports frames sent without transmitting)
-cargo build --locked -q --release -p lichen-c6-kernel --features lora-dry --target $TARGET --target-dir target/lora-dry
-../boot/pack-c6.sh target/lora-dry/$TARGET/release/lichen-c6-kernel target/kernel-c6-lora-dry.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features lora-dry --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-lora-dry.bin
 grep -aq 'LICHEN-C6-LORA-DRY-BUILD' target/kernel-c6-lora-dry.bin || { echo "the lora-dry bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-LORA-DRY-BUILD' "$OUT" || { echo "the production C6 image is a lora-dry build" >&2; exit 1; }
 # the fixed-20 dBm bench build (#770: the TX power never changes; the first join row)
-cargo build --locked -q --release -p lichen-c6-kernel --features tx-fixed-20 --target $TARGET --target-dir target/tx-fixed-20
-../boot/pack-c6.sh target/tx-fixed-20/$TARGET/release/lichen-c6-kernel target/kernel-c6-tx-fixed-20.bin
+cargo build --locked -q --release -p lichen-c6-kernel --features tx-fixed-20 --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-tx-fixed-20.bin
 grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' target/kernel-c6-tx-fixed-20.bin || { echo "the tx-fixed-20 bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' "$OUT" || { echo "the production C6 image is a tx-fixed-20 build" >&2; exit 1; }
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
-cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir target/rec
-../boot/pack-c6.sh target/rec/$TARGET/release/lichen-c6-kernel target/kernel-c6-rec.bin
+cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-rec.bin
 REC=$(stat -c %s target/kernel-c6-rec.bin)
 echo "C6 recovery kernel (no radio): $REC bytes; fw_id $(printf %08x $((~0x$LICHEN_C6_BUILD & 0xFFFFFFFF))) (the build's complement: the c6rec bundle's --label)"
 [ "$REC" -le $((512 * 1024 - 64 * 1024)) ] || { echo "the recovery kernel no longer leaves the c6rec bundle room for the stage" >&2; exit 1; }
