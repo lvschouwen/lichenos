@@ -97,6 +97,12 @@ pub(super) fn request_reclaim() {
     RECLAIM.store(true, Release);
 }
 
+/// Takes back a raise gfx has not asked for yet.
+#[cfg(feature = "blk")]
+pub(super) fn cancel_reclaim() {
+    RECLAIM.store(false, Release);
+}
+
 /// The gfx service's process (pid `pid`) is bound and running: a fresh view, no window.
 // the test-apps images and c6-dev start no services (`prod::svc` is a stand-in there): nothing calls these
 #[cfg_attr(

@@ -12,9 +12,10 @@ use lichen_kcore::pocketlock::{goes_on, PocketLock};
 
 /// The status LED (#949) on the badge: GPIO51, lit high.
 const LED_PIN: u32 = 51;
-/// Some process holds a notice (`systemsvc`), and the pin is driven high.
+/// Some process holds a notice (`systemsvc`).
 static UNREAD: AtomicBool = AtomicBool::new(false);
-static LED_LIT: AtomicBool = AtomicBool::new(false);
+/// The level last written. It starts "lit" so the first pass writes the pin low: it floats until something drives it.
+static LED_LIT: AtomicBool = AtomicBool::new(true);
 
 struct Light {
     model: Backlight,
@@ -65,6 +66,8 @@ pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
         // the key that ends the clock screensaver (#948) does nothing else
         let dismissed = key.pressed && l.model.dismiss();
         if dismissed {
+            // a raise still waiting would reach Home with the clock already gone and look like hold-Esc
+            super::dispsvc::cancel_reclaim();
             kprintln!("kernel: screensaver off");
         }
         let woke = l.model.activity(now_ms);
