@@ -11,6 +11,10 @@ lichen-home = { path = "../home" }
 lichen-sdk = { path = "../../sdk/lichen-sdk" }
 lichen-ui = { path = "../../ui" }
 
+[features]
+# Home writes "home: redraw N us (WxH)" for a page flip (#863): a bench build only, never the prod image
+redraw-log = []
+
 [[bin]]
 name = "home"
 path = "src/main.rs"

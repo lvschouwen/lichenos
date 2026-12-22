@@ -118,26 +118,30 @@ fn draw(
     }
     let (w, h) = surface.size();
     let mut map = surface.map()?;
+    #[cfg(feature = "redraw-log")]
     let t0 = lichen_sdk::time::now()?;
     // straight into the mapped surface: no staging picture (#805)
     let damage = render_into(home, map.as_u16_mut()?, w, h, key);
-    let took = lichen_sdk::time::now()?.duration_since(t0);
+    #[cfg(feature = "redraw-log")]
+    redraw_log(damage, key.is_some(), (w, h), lichen_sdk::time::now()?.duration_since(t0));
     drop(map);
-    if let (Some(d), Some(_)) = (damage, key) {
-        // a key that repaints more than a third of the screen (a page flip): its draw time, for the bench (#863)
-        if u32::from(d.w) * u32::from(d.h) * 3 > u32::from(w) * u32::from(h) {
-            let mut l = lichen_home::home::Line::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut l,
-                format_args!("home: redraw {} us ({}x{})\n", lichen_sdk::time::micros(took), d.w, d.h),
-            );
-            lichen_sdk::Os::write(Sys, l.as_str().as_bytes());
-        }
-    }
     if let Some(d) = damage {
         gfx.damage(surface, d)?;
         gfx.present(surface)?;
     }
     Ok(())
+}
+/// A key that repaints more than a third of the screen (a page flip): its draw time on the console, for the bench.
+#[cfg(feature = "redraw-log")]
+fn redraw_log(damage: Option<lichen_sdk::gfx::Rect>, keyed: bool, (w, h): (u16, u16), took: core::time::Duration) {
+    let Some(d) = damage.filter(|d| keyed && u32::from(d.w) * u32::from(d.h) * 3 > u32::from(w) * u32::from(h)) else {
+        return;
+    };
+    let mut l = lichen_home::home::Line::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut l,
+        format_args!("home: redraw {} us ({}x{})\n", lichen_sdk::time::micros(took), d.w, d.h),
+    );
+    lichen_sdk::Os::write(Sys, l.as_str().as_bytes());
 }
 entry!(main);

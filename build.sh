@@ -232,11 +232,15 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     # Apps (#864) shares the Updater's 64 KiB place with the install pages in it: its own target dir builds the drawing
     # libraries for size, so Status and Settings keep their speed-tuned ui and gfx. Home does too since #863 (its place was
-    # full): its redraw time is logged ("home: redraw") for the bench to check against the speed-tuned build.
-    local small=(); { [ "$1" = lichen-apps-app ] || [ "$1" = lichen-home-app ]; } && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
+    # full). The bench compares the two builds' page-flip time: LICHEN_HOME_SPEED=1 keeps Home's ui and gfx speed-tuned and
+    # LICHEN_HOME_REDRAW_LOG=1 makes Home log "home: redraw N us (WxH)"; neither is set for a prod image. These variants reuse
+    # sys-lichen-home-app.elf's name: remove it from the build's output directory between them.
+    local small=() feat=()
+    [ "$1" = lichen-apps-app ] || { [ "$1" = lichen-home-app ] && [ -z "${LICHEN_HOME_SPEED:-}" ]; } && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
       --config 'profile.release.package.lichen-gfx.opt-level="z"')
+    [ "$1" = lichen-home-app ] && [ -n "${LICHEN_HOME_REDRAW_LOG:-}" ] && feat=(--features redraw-log)
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
-      "${small[@]}" --target-dir "target/app-sys-$n-$PLAT"
+      "${small[@]}" "${feat[@]}" --target-dir "target/app-sys-$n-$PLAT"
   else
     # SLINK_SMALL=1: this bench-only image is built for size (opt-level z) so the bench code fits the place the prod service fills (#734)
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
