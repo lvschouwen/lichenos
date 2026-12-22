@@ -27,7 +27,7 @@ One per issue, rewritten by the implementer at every checkpoint (`lane.py set <i
 Unknown keys are kept. `merged` lanes are not reconciled.
 
 ## reviews/<issue>-<reviewer>.md
-One per reviewer, appended as each finding is confirmed, never only at the end (`review.py add|coverage|verdict|resolve`).
+One per reviewer, written by main from the reviewer's reports (`review.py add|coverage|verdict|resolve`).
 
     issue: 615
     range: origin/v3...cdec124e  (or base..tip shas; the text after the last `..` is the range end)
@@ -53,7 +53,7 @@ One per reviewer, appended as each finding is confirmed, never only at the end (
 - `review.py extend <issue> --to <sha>` moves the range end (two-dot or three-dot, a trailing note is kept) once every finding is `verified`, `deferred` or
   `wontfix` (open and fixed still refuse). The new end must descend from the old one: a rebase that changed code gets a delta review with a fresh `--range`, there is no
   override flag. It also refuses new commits that name an issue other than the record's own and the ones its `also:` line lists.
-- `also: #N #M` (header line, written by the reviewer with `review.py also <issue> #N ...`): the other issues whose commits the range holds and
+- `also: #N #M` (header line, written with `review.py also <issue> #N ...`): the other issues whose commits the range holds and
   the reviewer read. Coverage rule of the pre-push gate (#686): a code commit is covered by an ok record when it lies in the record's `range:`
   (or is named by one of its `verified:` findings, or has the patch-id of such a commit) and every issue the commit names is the record's own
   or listed in its `also:`. A pending or not-ok record of the commit's own issue still blocks it. Docs-only commits need nothing.
@@ -64,11 +64,12 @@ One per reviewer, appended as each finding is confirmed, never only at the end (
 Squash or reword it before `ready-for-review`. An agent commits a wip checkpoint whenever it has working progress, then runs
 `lane.py set <issue> checkpoint=<sha> status=wip-checkpoint next=...`.
 
-## Reviewers without write access
-A reviewer that cannot run `review.py` (the global read-only reviewers such as rust-reviewer) sends each finding to
-team-lead with SendMessage the moment it is confirmed (severity, file:line, defect, scenario, fix), and the coverage
-and verdict at the end. Main records them with `review.py add|coverage|verdict`. `lichen-reviewer` is allowed to call
-`review.py` itself and does.
+## Who writes a review record
+Main does (owner 2026-12-22); every reviewer is read-only, `lichen-reviewer` included, and a hook refuses its `review.py`
+writes. The reviewer sends each critical or high finding to team-lead with SendMessage the moment it is confirmed
+(severity, file:line, defect, scenario, fix), and all findings, the coverage and the verdict at the end. Main records them
+with `review.py add|coverage|verdict` under the reviewer's name, without changing the verdict. The yard approval stays
+the reviewer's own.
 
 ## Recovery
 `orchestration/tools/recover.sh` prints a deterministic, read-only report (worktrees, lanes reconciled against git, pending

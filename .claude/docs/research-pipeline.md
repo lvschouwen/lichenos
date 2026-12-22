@@ -1,10 +1,10 @@
-# Research pipeline (permanent workflow, owner directive 2026-12-11)
+# Research on demand (owner 2026-12-22; replaces the permanent pipeline of 2026-12-11)
 
-Research runs continuously beside implementation, several waves ahead. It never takes an implementation worktree, a heavy build or the badge. Deferred implementation does not mean deferred research. Research readiness is not implementation priority: a researched item is not promoted into the current wave without a decision on #724.
+Research starts when a concrete feature or blocker needs it, never as a standing workflow or because an earlier batch finished. It never takes an implementation worktree, a heavy build or the badge. A researched item is not promoted into the current wave without a decision on #724.
 
 ## Agents
 - Short-lived, read-only, `general-purpose` (no worktree, no repo writes, scratch notes in the scratchpad). Haiku for inventories and source exploration, Sonnet for technical and dependency research, Opus only for a concrete risk or a failed attempt. Effort `low`/`medium`.
-- Bounded parallel batches (about 5 at a time, besides the persistent teammates). When one finishes, main starts the next topic from the queue.
+- One agent per topic that is needed now; several at once only for independent topics.
 - Brief (under 2 k chars): the topic, issue numbers, what is already decided or being built (skip it), the 700-word return shape.
 - No private data in a public repo's issues: no IPs, hosts, SSIDs, tokens.
 
@@ -13,9 +13,8 @@ Reads the issues, decisions, source and docs first; skips settled research; pref
 
 ## What main does with it
 1. Update the existing issue (comment with the summary and references) and create the missing issues the findings justify. Label `research-ready` (state, not priority).
-2. Maintain the rolling queue on the tracking issue: implementation-ready slices in order, so a freed worktree starts at once.
+2. Put the implementation-ready slices, in order, on the issue that asked for the research.
 3. Ask the owner only for the genuine decisions, as multiple choice with a recommendation.
-4. Sweep the whole backlog (open, deferred, post-Core, future apps), not only the current wave, and look for platform capabilities that several apps share and for architecture that would restrict later functionality.
 
-## Budget (owner 2026-12-11)
-Directional effort split: about 70% implementation, 20% integration and validation, at most 10% anticipatory research. Research never takes precedence over available implementation work; no new research batch merely because the last one finished; pause anticipatory research while the implementation-ready queue covers several waves. Scope stays unrestricted (deferred issues, future apps, hardware, architecture, upstream); agents are short-lived with concrete deliverables; settled decisions are not re-investigated.
+## Limits
+Implementation goes first. Agents are short-lived with a concrete deliverable, and settled decisions are not investigated again.

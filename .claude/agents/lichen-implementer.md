@@ -67,4 +67,4 @@ Commit locally with a conventional message referencing the issue (`feat(kernel):
 - Economy (owner 12-08): messages to main or a teammate stay under ~150 words and go to one recipient. Never paste a
   whole build or bench log (tail or grep it; the log stays on disk). No status pings; report at a checkpoint, a
   blocker or the end. Don't re-derive decisions the brief or issue already records, and don't scan the whole repo.
-- Commit `wip(<scope>): ... (#n)` checkpoints freely; squash or reword them before hand-back. A resumed agent starts from `recover.sh`.
+- Commit `wip(<scope>): ... (#n)` checkpoints freely; squash or reword them before hand-back. A resumed agent starts from `yard recover`.
