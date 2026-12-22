@@ -31,6 +31,8 @@ use lichen_abi::wipe;
 use lichen_abi::wire::WireError;
 use lichen_abi::{err, Errno};
 
+pub mod hub;
+
 /// SETTING_SETs one pid may make per `SET_WINDOW_MS` (rev-757 M1): every changed value is a flash write and sooner or
 /// later a sector erase that stalls core 0, so a looping app must run into EAGAIN. 8 per 10 s covers a settings form
 /// saving its keys; sustained that is under one erase per second per pid.
@@ -63,8 +65,9 @@ pub trait Host {
     fn lock_state(&mut self) -> Option<(bool, u8)> {
         None
     }
-    /// Whether the clock screensaver is on (#948). Only asked where there is a `lock_state`.
-    fn saving(&self) -> bool {
+    /// Whether the clock screensaver is on (#948). Only asked where there is a `lock_state`. `shell`: the caller holds
+    /// `cap::SHELL`, so the answer reaches the one that draws the clock.
+    fn saving(&mut self, _shell: bool) -> bool {
         false
     }
     /// Whether any process holds a notice now (#880): told after every change, for the status LED (#949).
@@ -362,10 +365,6 @@ impl<H: Host> SystemSvc<H> {
                 let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
                 Reply::Lock { locked, progress }
             }
-            Request::ScreenState => {
-                let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
-                Reply::Screen { locked, progress, saver: self.host.saving() }
-            }
             Request::LogRead { offset } => {
                 let (at, n, total) = self.host.log_read(offset, val).ok_or(err::ENOTSUP)?;
                 Reply::LogChunk { at, total, data: &val[..n] }
@@ -386,7 +385,7 @@ impl<H: Host> SystemSvc<H> {
                 Reply::PowerAccepted
             }
             // answered in `call_inner`, which has the connection they are keyed by
-            Request::NotifySet { .. } | Request::NotifyGet { .. } => return Err(err::EINVAL),
+            Request::NotifySet { .. } | Request::NotifyGet { .. } | Request::ScreenState => return Err(err::EINVAL),
             Request::TimeGet => Reply::Time(self.clock.read(self.host.mono_us())),
             Request::TimeSync { report } => {
                 let now = self.host.mono_us();
@@ -484,6 +483,12 @@ impl<H: Host> SystemSvc<H> {
             }
         })
     }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn screen_state(&mut self, shell: bool) -> Result<Reply<'static>, Errno> {
+        let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
+        Ok(Reply::Screen { locked, progress, saver: self.host.saving(shell) })
+    }
 }
 
 impl<H: Host> Services for SystemSvc<H> {
@@ -574,6 +579,7 @@ impl<H: Host> SystemSvc<H> {
                     Reply::NotifySet
                 }),
                 Request::NotifyGet { index } => self.notices.get(index).map(Reply::Notice).ok_or(err::ENOENT),
+                Request::ScreenState => self.screen_state(c.caps & manifest::cap::SHELL != 0),
                 _ => self.serve(c.pid, req, &mut val),
             };
             match served {

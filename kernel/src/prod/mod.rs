@@ -137,7 +137,7 @@ mod light {
     pub(super) fn lock_state() -> (bool, u8) {
         (false, 0)
     }
-    pub(super) fn saving() -> bool {
+    pub(super) fn saving(_: bool) -> bool {
         false
     }
     pub(super) fn unread(_: bool) {}

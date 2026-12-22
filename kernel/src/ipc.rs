@@ -102,7 +102,7 @@ fn new_svc() -> Svc {
     lichen_kcore::svcpair::Pair::new(
         lichen_kcore::inputipc::InputIpc::new(lichen_kcore::keymap::Badge),
         lichen_kcore::svcpair::Pair::new(
-            crate::prod::system::SystemHub,
+            crate::prod::system::SYSTEM_HUB,
             lichen_kcore::svcpair::Pair::new(
                 crate::prod::dispsvc::new_display(),
                 lichen_kcore::svcpair::Pair::new(crate::prod::blk::new(), crate::prod::appsecrets::SecretHub),
