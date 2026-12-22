@@ -140,6 +140,8 @@ mod light {
     pub(super) fn saving() -> bool {
         false
     }
+    pub(super) fn unread(_: bool) {}
+    pub(super) fn led_off() {}
 }
 /// The dev console's storage words (#836): dev images with the card.
 #[cfg(all(

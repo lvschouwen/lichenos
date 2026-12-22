@@ -60,6 +60,15 @@ mod linkbench;
 #[cfg(feature = "c6-link-bench")]
 pub use linkbench::{console_poll, poll};
 
+/// A C6 image install runs (the boot's card repair too), for the status LED (#949): resident, set by the cold step.
+#[cfg(feature = "c6-mgr")]
+static WRITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "c6-mgr")]
+pub(crate) fn writing() -> bool {
+    WRITING.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 // The manager's one cold entry. Defined here, not in `mgr`: the link script sends all of `c6::mgr` to KCOLD, and the
 // trampoline must stay resident.
 #[cfg(feature = "c6-mgr")]

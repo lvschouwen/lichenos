@@ -53,6 +53,8 @@ struct TestHost<'a> {
     up: Option<lichen_abi::svc::updater::Phase>,
     up_paths: Vec<String>,
     job: crate::instjob::InstallJob,
+    /// What `notices_changed` was last told.
+    unread: bool,
 }
 
 /// A station that keeps what it is told, for the Wi-Fi ops.
@@ -67,6 +69,9 @@ struct WifiModel {
 
 impl<'a> Host for TestHost<'a> {
     type Flash = Flaky<'a>;
+    fn notices_changed(&mut self, any: bool) {
+        self.unread = any;
+    }
     fn flash(&mut self) -> &mut Flaky<'a> {
         &mut self.nor
     }
@@ -237,6 +242,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         up: None,
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
+        unread: false,
     })
 }
 
@@ -361,6 +367,7 @@ fn store_errors_map_to_errnos() {
         up: None,
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
+        unread: false,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
 }
@@ -941,6 +948,19 @@ fn a_notice_goes_with_the_connection_that_set_it() {
     // the process ending closes its connection
     s.closed(id::SYSTEM, &ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps: BG });
     assert_eq!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }), Err(err::ENOENT));
+}
+
+#[test]
+fn the_host_hears_whether_any_notice_is_left() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 4 }).unwrap();
+    assert!(s.host().unread);
+    call_as(&mut s, 8, 2, BG, Request::NotifySet { count: 1 }).unwrap();
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 0 }).unwrap();
+    assert!(s.host().unread, "another still waits");
+    s.closed(id::SYSTEM, &ConnInfo { conn: 2, client: 0, pid: 8, badge: 0, caps: BG });
+    assert!(!s.host().unread, "the process that held the last one ended");
 }
 
 #[test]
