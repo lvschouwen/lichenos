@@ -29,6 +29,7 @@ implicitly or destroys user data (#832, #836).
   registered, the script itself otherwise, no fallback after yard refused or timed out (exit 3 is not green). Agents start with `yard recover`.
 - Build safeguards (#887): target dirs on disk, RAM targets opt-in (`tools/ram-target.sh <tree>` plus `LICHEN_RAM_TARGET=1`). Without yard,
   `build.sh` and `check.sh` take the flock `tools/heavy-lock.sh` (`LICHEN_LOCK_WAIT_S`) and refuse under `LICHEN_MIN_DISK_MB` / `LICHEN_MIN_MEM_MB`. Max four implementation worktrees.
+- A brief for a new or redesigned screen asks for visual polish explicitly (within `docs/ui-standard.md`): Opus 5.6 keeps visuals simple unless asked.
 - A granted permission stays granted: check this file, the issue's comments and memory before asking the owner to
   approve something, and never ask again for what was already approved.
 
