@@ -14,6 +14,11 @@
 //! an app image to start.
 //!
 //! One job at a time. A job fs has taken is its own until `done` or until that fs life ends (`consumer_gone`).
+//!
+//! The held card (#951): an install that reads a file from the card window by window leaves the slot idle between two
+//! windows. While it holds the card (`hold_card`), no job that changes the card opens, so the file stays the one it
+//! checked. It takes the card only after the slot has been quiet (`settled`): a file uploaded in pieces leaves the slot
+//! idle between them too. Apps cannot change what the kernel installs from (`/sys`, `server::CoreRoles`).
 use lichen_abi::err;
 use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX, JOB_WINDOW};
 
@@ -60,6 +65,10 @@ enum Phase {
     Held,
 }
 
+/// How long the slot must have been unused before an install of the kernel's own may hold the card (`settled`): a
+/// source sends the next piece of its upload within milliseconds of the reply to the last.
+pub const SETTLE_US: u64 = 5_000_000;
+
 pub struct Ingress {
     phase: Phase,
     job: Job,
@@ -77,6 +86,15 @@ pub struct Ingress {
     check: bool,
     /// The job is one of the kernel's own steps (an install's put, a removal's remove): `abort` leaves it, like a load.
     step: bool,
+    /// An install reads from the card: no job that changes it may open (`hold_card`).
+    card_held: bool,
+    /// When `settled` last saw the slot in use.
+    used_us: Option<u64>,
+}
+
+/// Whether `job` can change what is on the card (a job not named here does).
+const fn writes(job: Job) -> bool {
+    !matches!(job, Job::Load | Job::Window | Job::Sum | Job::Check)
 }
 
 impl Ingress {
@@ -92,11 +110,14 @@ impl Ingress {
             record: false,
             check: false,
             step: false,
+            card_held: false,
+            used_us: None,
         }
     }
 
     fn open(&mut self, job: Job, arg: u32, path: &str, phase: Phase) -> Result<(), Refusal> {
-        if self.phase != Phase::Idle {
+        // a window upload is data for the kernel, not for the card
+        if self.phase != Phase::Idle || (self.card_held && writes(job)) {
             return Err(Refusal::Busy);
         }
         let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
@@ -105,6 +126,34 @@ impl Ingress {
         (self.job, self.arg, self.got, self.got_max, self.phase) = (job, arg, 0, arg, phase);
         (self.record, self.check, self.step) = (false, false, false);
         Ok(())
+    }
+
+    /// An install begins to read from the card: `Busy` while a job that changes it is open in any phase.
+    pub fn hold_card(&mut self) -> Result<(), Refusal> {
+        if self.phase != Phase::Idle && writes(self.job) {
+            return Err(Refusal::Busy);
+        }
+        self.card_held = true;
+        Ok(())
+    }
+
+    /// The install is over.
+    pub fn release_card(&mut self) {
+        self.card_held = false;
+    }
+
+    pub fn card_held(&self) -> bool {
+        self.card_held
+    }
+
+    /// Whether the slot has been unused for `SETTLE_US` (asked on every pass by an install that waits to start; a slot
+    /// never seen in use counts). A window is an install's own and does not count.
+    pub fn settled(&mut self, now_us: u64) -> bool {
+        if self.phase != Phase::Idle && self.job != Job::Window {
+            self.used_us = Some(now_us);
+            return false;
+        }
+        self.used_us.is_none_or(|at| now_us.saturating_sub(at) >= SETTLE_US)
     }
 
     /// A job of the kernel's own multi-step work (a removal): like `request`, but `abort` leaves it.
@@ -492,6 +541,54 @@ mod tests {
         q.take();
         q.write(&mut big, 0, &std::vec![0u8; JOB_WINDOW as usize]).unwrap();
         assert_eq!(q.write(&mut big, JOB_WINDOW, &[0]), Err(err::ENOSPC));
+    }
+
+    /// #951: an upload of the bundle in two pieces, a boot repair that comes up in its middle, and the repair's read.
+    #[test]
+    fn the_card_is_not_taken_between_pieces_and_not_written_while_held() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 16];
+        let path = "/sys/c6/00000001.c6img";
+        assert!(q.settled(0), "a slot never used");
+        // the first piece is open, then with fs: no hold, and the repair waits
+        q.begin_put(4, st.len(), path).unwrap();
+        assert!(!q.settled(1_000));
+        assert_eq!(q.hold_card(), Err(Refusal::Busy));
+        q.push(&mut st, &[1; 4]).unwrap();
+        q.commit(&st, &hash(&[1; 4]), hash).unwrap();
+        q.take();
+        assert_eq!(q.hold_card(), Err(Refusal::Busy), "fs is writing");
+        assert!(!q.settled(2_000));
+        q.done(true);
+        // the gap before the append: idle, but not settled
+        assert!(!q.settled(3_000));
+        q.begin_append(4, st.len(), path).unwrap();
+        assert!(!q.settled(4_000));
+        assert!(q.abort());
+        assert!(!q.settled(4_000 + SETTLE_US - 1));
+        assert!(q.settled(4_000 + SETTLE_US));
+        // held: every change of the card is refused at once, between windows too, and reads still go
+        q.hold_card().unwrap();
+        assert!(q.card_held());
+        assert_eq!(q.begin_put(4, st.len(), path), Err(Refusal::Busy));
+        assert_eq!(q.begin_append(4, st.len(), path), Err(Refusal::Busy));
+        assert_eq!(q.request(Job::Remove, 0, path), Err(Refusal::Busy));
+        assert_eq!(q.request(Job::Format, 0, ""), Err(Refusal::Busy));
+        assert_eq!(q.request_step(Job::Remove, path), Err(Refusal::Busy));
+        assert!(q.stage(&mut st).is_err());
+        q.request_window(path, 0).unwrap();
+        q.take();
+        q.done(true);
+        q.release();
+        q.request_load("/apps/a/app.elf").unwrap();
+        assert!(q.abort() || q.take().0 == Job::Load);
+        q.done(false);
+        q.request(Job::Sum, 0, path).unwrap();
+        assert!(q.abort());
+        q.begin_window_put(0, 4, st.len()).unwrap();
+        assert!(q.drop_window());
+        q.release_card();
+        q.begin_put(4, st.len(), path).unwrap();
     }
 
     /// #734: a window upload (a C6 image over USB) is digest-checked as a Put and then held for the kernel, never
