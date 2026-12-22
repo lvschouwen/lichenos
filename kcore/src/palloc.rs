@@ -608,6 +608,20 @@ impl Palloc {
         Ok(())
     }
 
+    /// The caller zeroed every arena page itself and wrote it back, after `configure` and before any block (#940: the
+    /// kernel's boot ECC scrub, which also left no PSRAM code in either core's ICache, so an exec page needs no ICache
+    /// drop either). Every page then counts as clean, and the first grants skip their zeroing. Refused once a block
+    /// was taken: a page in use or freed since is not the scrub's.
+    pub fn mark_scrubbed(&mut self) -> Result<(), Error> {
+        if !self.ready || self.arenas.iter().any(|a| a.used.any(0, a.pages)) || self.slots.iter().any(|s| s.live) {
+            return Err(Error::BadArena);
+        }
+        for a in self.arenas.iter_mut() {
+            a.clean.set(0, a.pages, true);
+        }
+        Ok(())
+    }
+
     pub fn set_quota(&mut self, owner: usize, bytes: usize) -> Result<(), Error> {
         *self.quota.get_mut(owner).ok_or(Error::BadOwner)? = bytes;
         Ok(())

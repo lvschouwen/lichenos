@@ -379,6 +379,29 @@ fn zeroing_is_lazy_and_only_what_is_granted() {
     assert_eq!(mem.read(b.off + b.len + GUARD), BOOT);
 }
 
+/// #940: after the boot scrub (`mark_scrubbed`) the first grants zero nothing; a freed block is zeroed as before, and
+/// the next grant of its pages finds them clean from that. Refused once a block exists.
+#[test]
+fn a_scrubbed_chip_grants_without_zeroing_until_a_block_comes_back() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    a.mark_scrubbed().unwrap();
+    let (h, b) = a.alloc(0, Kind::Data, 4 * PAGE, &mut mem).unwrap();
+    let (_, x) = a.alloc(0, Kind::Exec, 2 * PAGE, &mut mem).unwrap();
+    assert!(mem.zeroed.is_empty(), "the scrub zeroed them: {:?}", mem.zeroed);
+    assert_eq!(a.mark_scrubbed(), Err(Error::BadArena), "blocks exist: not the scrub's pages any more");
+    mem.write(b.off, b.len, 0x77);
+    assert_eq!(a.free(0, h, &NONE, &mut mem), Ok(true));
+    assert_eq!(mem.zeroed, [(b.off, b.len)], "a free still zeroes");
+    let (_, c) = a.alloc(1, Kind::Data, 4 * PAGE, &mut mem).unwrap();
+    assert!(mem.all(&c, 0));
+    assert_eq!(mem.zeroed.len(), 1, "clean since the free: no second zeroing");
+    let _ = x;
+    // without the scrub the same first grant zeroes (`zeroing_is_lazy_and_only_what_is_granted`)
+    let mut a = Palloc::EMPTY;
+    assert_eq!(a.mark_scrubbed(), Err(Error::BadArena), "not configured");
+}
+
 #[test]
 fn a_freed_block_reads_zero_and_comes_back_zero_to_the_next_owner() {
     let mut a = fresh(1 << 20);

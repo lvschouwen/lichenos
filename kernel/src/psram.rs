@@ -91,10 +91,15 @@ pub fn up() -> Result<psram::Info, &'static str> {
     if rc != 0 {
         return Err("map");
     }
-    if info.ecc {
+    let scrubbed = info.ecc;
+    if scrubbed {
         scrub()?;
     }
     with(|a| a.configure(EXEC_ARENA, DATA_ARENA)).map_err(|_| "arenas")?;
+    if scrubbed {
+        // every arena page is zero on the chip and in no cache: the first grants need no zeroing (#940)
+        with(|a| a.mark_scrubbed()).map_err(|_| "arenas")?;
+    }
     UP.store(true, core::sync::atomic::Ordering::Release);
     Ok(info)
 }
