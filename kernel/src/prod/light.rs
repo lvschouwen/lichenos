@@ -1,12 +1,20 @@
-//! The backlight settings' consumer (#825): `kcore::backlight` fed by the stored values at boot, by every SET and by
+//! The backlight settings' consumer (#825) and the status LED (#949): `kcore::backlight` fed by the stored values at boot, by every SET and by
 //! key activity. The PWM is the C6's (its GPIO15 and GPIO10), reached over the C6 link (`c6::prodlink`); this module
 //! owns what the levels should be and logs each change.
 use super::system;
 use crate::global::Global;
 use crate::kprintln;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use lichen_kcore::backlight::{Backlight, Levels, Swallow};
 use lichen_kcore::input::KeyEvent;
+use lichen_kcore::led::Led;
 use lichen_kcore::pocketlock::{goes_on, PocketLock};
+
+/// The status LED (#949) on the badge: GPIO51, lit high.
+const LED_PIN: u32 = 51;
+/// Some process holds a notice (`systemsvc`), and the pin is driven high.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+static LED_LIT: AtomicBool = AtomicBool::new(false);
 
 struct Light {
     model: Backlight,
@@ -16,6 +24,7 @@ struct Light {
     swallow: Swallow,
     /// The pocket lock (#863): engaged by the hand key that wakes a screen the timeout put out.
     lock: PocketLock,
+    led: Led,
 }
 
 static LIGHT: Global<Light> = Global::new(Light {
@@ -24,6 +33,7 @@ static LIGHT: Global<Light> = Global::new(Light {
     last: None,
     swallow: Swallow::new(),
     lock: PocketLock::new(),
+    led: Led::new(),
 });
 
 fn now_ms() -> u32 {
@@ -45,6 +55,7 @@ pub(super) fn changed(key: &str, value: &[u8]) {
         if l.model.set(key, value) {
             l.model.touch(now_ms());
         }
+        l.led.set(key, value);
     });
 }
 
@@ -73,6 +84,29 @@ pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
 /// Whether the pocket lock is on and how far the unlocking hold has got, for LOCK_STATE.
 pub(super) fn lock_state() -> (bool, u8) {
     with(|l| (l.lock.locked(), l.lock.progress(now_ms())))
+}
+
+pub(super) fn unread(any: bool) {
+    UNREAD.store(any, Relaxed);
+}
+
+/// Dark now, whatever there is to say: the badge is going to sleep.
+pub(super) fn led_off() {
+    LED_LIT.store(false, Relaxed);
+    crate::platform::hw::gpio::output(LED_PIN, false);
+}
+
+/// The LED's turn: the pin is written only when its level changes.
+fn status_led() {
+    #[cfg(feature = "c6-mgr")]
+    let updating = crate::p4up::writing() || crate::c6::writing();
+    #[cfg(not(feature = "c6-mgr"))]
+    let updating = false;
+    let down = super::poweroff::book().booked().is_some();
+    let lit = with(|l| l.led.lit(UNREAD.load(Relaxed), updating, down, now_ms()));
+    if LED_LIT.swap(lit, Relaxed) != lit {
+        crate::platform::hw::gpio::output(LED_PIN, lit);
+    }
 }
 
 /// Whether the clock screensaver is on, for SCREEN_STATE.
@@ -113,6 +147,7 @@ pub(super) fn poll() {
         with(|l| l.loaded = true);
     }
     screensaver();
+    status_led();
     let want = with(|l| {
         let want = l.model.wanted(now_ms());
         if l.last != Some(want) {

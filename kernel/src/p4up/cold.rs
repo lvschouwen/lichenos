@@ -500,6 +500,8 @@ pub(crate) fn busy() -> bool {
 /// One serve pass.
 pub(super) fn poll() {
     let Some(u) = up() else { return };
+    let writing = matches!(u.s.phase, Phase::Writing | Phase::Verify | Phase::Pairing { .. });
+    super::WRITING.store(writing, core::sync::atomic::Ordering::Relaxed);
     match u.s.phase {
         Phase::Idle | Phase::Manifest => {}
         // the app's install goes on to the C6 pair; the words' install waits for `p4up c6`

@@ -27,7 +27,7 @@ pub enum KeyClass {
 /// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
 /// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
 /// separate from write protection: radio keys are read-only for everyone yet may still be secret.
-pub const PUBLIC_KEYS: [&str; 12] = [
+pub const PUBLIC_KEYS: [&str; 13] = [
     "radio.airplane",
     "radio.wifi",
     "radio.lora",
@@ -40,6 +40,7 @@ pub const PUBLIC_KEYS: [&str; 12] = [
     "time.zone",
     "input.pocket_lock",
     "display.screensaver",
+    "display.status_led",
 ];
 
 pub const fn key_class(key: &str) -> KeyClass {

@@ -67,6 +67,8 @@ pub trait Host {
     fn saving(&self) -> bool {
         false
     }
+    /// Whether any process holds a notice now (#880): told after every change, for the status LED (#949).
+    fn notices_changed(&mut self, _any: bool) {}
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
@@ -518,6 +520,7 @@ impl<H: Host> Services for SystemSvc<H> {
 
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         self.notices.conn_closed(c.conn);
+        self.host.notices_changed(!self.notices.is_empty());
     }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}
@@ -566,7 +569,10 @@ impl<H: Host> SystemSvc<H> {
             }
             // the notices are keyed by the caller's kernel-attested pid and connection, which `serve` does not take
             let served = match req {
-                Request::NotifySet { count } => self.notices.set(c.pid, c.conn, count).map(|()| Reply::NotifySet),
+                Request::NotifySet { count } => self.notices.set(c.pid, c.conn, count).map(|()| {
+                    self.host.notices_changed(!self.notices.is_empty());
+                    Reply::NotifySet
+                }),
                 Request::NotifyGet { index } => self.notices.get(index).map(Reply::Notice).ok_or(err::ENOENT),
                 _ => self.serve(c.pid, req, &mut val),
             };

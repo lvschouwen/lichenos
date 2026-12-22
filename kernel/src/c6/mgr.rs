@@ -116,6 +116,7 @@ pub(super) fn step() {
         // (this function's one caller) touches it, one pass at a time, and no other reference to it is live.
         a => unsafe { &mut *(a as *mut Work) },
     };
+    super::WRITING.store(cold::running(), Relaxed);
     let now = now_us();
     if let Some(a) = w.s.first.take() {
         begin(w, a, now);

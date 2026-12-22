@@ -48,6 +48,7 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `display.timeout`     | seconds, `0` = never      | `60`    | screen dims for the last 10 s (at most half), then both lights off |
 | `input.pocket_lock`   | `0` or `1`                | `0`     | the key that wakes a dark screen locks the badge; hold Esc and Backspace to unlock |
 | `display.screensaver` | `0` or `1`                | `0`     | a clock covers an idle screen at the dim level (rule below); the next key ends it and does nothing else |
+| `display.status_led`  | `0` or `1`                | `1`     | the blue LED (GPIO51): a short pulse every 3 s for unread notices, a fast blink while an update is written; dark in power-off and sleep |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
 | `radio.*`             | `0` or `1`, read-only     | `0`     | none yet                                                      |

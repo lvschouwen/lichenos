@@ -12,6 +12,15 @@
 //! system ops (`start_sd`, `status`, `abort_install`) start it.
 mod cold;
 
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// An update is being written (slot, verify or C6 pair), for the status LED (#949): resident, set by the cold poll.
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn writing() -> bool {
+    WRITING.load(Relaxed)
+}
+
 /// The version this image is built as, as bytes an update can find in the verified image (#886: the signed version must
 /// equal it; `tools/sign_update.py` reads it from the image). `poll` reads it so the linker keeps it.
 pub static VERSION_RECORD: [u8; lichen_kcore::updsig::VERSION_RECORD_LEN] =

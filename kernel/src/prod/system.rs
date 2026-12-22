@@ -112,6 +112,9 @@ impl Host for Badge {
     fn lock_state(&mut self) -> Option<(bool, u8)> {
         Some(super::light::lock_state())
     }
+    fn notices_changed(&mut self, any: bool) {
+        super::light::unread(any);
+    }
     fn saving(&self) -> bool {
         super::light::saving()
     }
@@ -282,7 +285,7 @@ crate::kcold_fn!(3, __kcold_entry_3, cold_call(c: *const ConnInfo, buf: *mut [u8
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn load_backlight(s: &mut SystemSvc<Badge>) {
     let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
-    for key in backlight::KEYS {
+    for key in backlight::KEYS.into_iter().chain([lichen_kcore::led::KEY]) {
         if let Some(n) = s.stored(key, &mut v) {
             super::light::changed(key, &v[..n]);
         }
