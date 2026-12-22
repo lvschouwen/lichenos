@@ -154,3 +154,41 @@ fn the_device_says_at_the_start_of_a_session_that_it_knows_parameters_and_takes_
     r.until("the new session's status", 600, |r| params_events(r).len() >= 4);
     assert_eq!(params_events(&r).last().unwrap(), &(Ok(()), RadioParams::DEFAULT));
 }
+
+/// The C6 says once per session, as its first body, that it knows parameters; the kernel attaches the slots only after the
+/// link is up (#936).
+#[test]
+fn the_report_that_arrives_before_the_slots_are_attached_is_delivered_once_they_are() {
+    use lichen_link::lora::RadioParams;
+    let mut r = Rig::without_slots();
+    r.until("the link up", 500, |r| r.h.is_up());
+    r.run(300);
+    r.attach();
+    r.run(20);
+    assert_eq!(params_events(&r), [(Ok(()), RadioParams::DEFAULT)]);
+    assert!(
+        r.events.iter().filter(|e| matches!(e, HostEvent::LoraParams { .. })).all(HostEvent::is_lora),
+        "the kernel routes it to the radio service"
+    );
+    // the second session, slots in place: its report comes once, as before
+    r.s.reset_c6(50);
+    r.until("the link down", 6000, |r| !r.h.is_up());
+    r.until("the link up again", 6000, |r| r.h.is_up());
+    r.run(300);
+    assert_eq!(params_events(&r).len(), 2);
+}
+
+#[test]
+fn a_report_of_a_session_that_ended_before_the_slots_is_not_delivered() {
+    let mut r = Rig::without_slots();
+    r.until("the link up", 500, |r| r.h.is_up());
+    r.run(300);
+    r.s.reset_c6(8000);
+    r.until("the link down", 6000, |r| !r.h.is_up());
+    r.attach();
+    r.run(20);
+    assert_eq!(params_events(&r), [], "nothing of the session that ended");
+    r.until("the link up again", 12_000, |r| r.h.is_up());
+    r.run(300);
+    assert_eq!(params_events(&r).len(), 1, "the new session's own");
+}

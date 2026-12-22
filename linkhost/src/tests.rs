@@ -210,10 +210,19 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let mut h = Session::new(0x1234_5678);
+        let mut r = Rig::without_slots();
+        r.attach();
+        r
+    }
+
+    /// As the kernel starts: the slots come only once the channel is agreed.
+    fn without_slots() -> Rig {
+        Rig { s: Slave::new(), h: Session::new(0x1234_5678), events: Vec::new() }
+    }
+
+    fn attach(&mut self) {
         // the kernel's PSRAM block, here a leaked box
-        h.lora_attach(Box::leak(Box::new(Slots::new())));
-        Rig { s: Slave::new(), h, events: Vec::new() }
+        self.h.lora_attach(Box::leak(Box::new(Slots::new())));
     }
 
     fn step(&mut self) {

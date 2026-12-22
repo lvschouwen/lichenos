@@ -166,9 +166,7 @@ fn on_event(n: &mut Net, e: HostEvent) {
             }
         }
         #[cfg(feature = "c6-mgr")]
-        e @ (HostEvent::LoraAck { .. } | HostEvent::LoraDone { .. } | HostEvent::LoraAirtime(_)) => {
-            super::cold::lora::on_event(e)
-        }
+        e if e.is_lora() => super::cold::lora::on_event(e),
         _ => {}
     }
 }

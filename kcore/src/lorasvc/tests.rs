@@ -635,3 +635,16 @@ fn a_taken_preset_not_yet_written_outlives_the_link_and_beats_the_stored_one() {
     assert_eq!(s.peek_params(), Some(SF11));
     assert_eq!(s.save_due(10_000), Some(SF11));
 }
+
+/// A later session's report can be dispatched before the kernel has seen the link return (#936).
+#[test]
+fn a_report_that_comes_before_the_session_is_started_still_gets_the_saved_preset_applied() {
+    let mut s = ready();
+    s.set_link(false);
+    assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::Report);
+    s.set_link(true);
+    s.session_started(1_000, Some(SF11));
+    assert_eq!(s.peek_params(), Some(SF11));
+    s.took_params();
+    assert_eq!(s.on_params(Ok(()), SF11), ParamsOutcome::Boot(Ok(())));
+}

@@ -5,9 +5,10 @@
 //!
 //! **The slots are not the session's.** A frame is 255 bytes each way, and the session lives in the kernel's internal SRAM
 //! where every byte counts: the kernel gives it a block of its own PSRAM ([`Slots`], all-zero is empty) with
-//! [`Session::lora_attach`], and until then the channel takes nothing (requests are `Busy`, heard frames are dropped).
+//! [`Session::lora_attach`], and until then the channel takes nothing (requests are `Busy`, heard frames are dropped), except that a parameter
+//! report is kept.
 use super::{HostEvent, ReqError, Results, Session, Stats};
-use lichen_link::lora::{Class, Event, Prio, RadioMode, RadioParams, Request, BODY_MAX, FRAME_MAX};
+use lichen_link::lora::{Class, Event, ParamsRefusal, Prio, RadioMode, RadioParams, Request, BODY_MAX, FRAME_MAX};
 use lichen_link::Channel;
 
 /// What the channel holds. All-zero is a valid empty one: the kernel takes it from a zeroed PSRAM block.
@@ -32,6 +33,9 @@ impl Slots {
     }
 }
 
+/// A PARAMS_STATUS kept for the slots' arrival: how the last PARAMS ended and what is in force.
+pub(super) type Report = (Result<(), ParamsRefusal>, RadioParams);
+
 /// A heard frame, borrowed from the session's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heard<'a> {
@@ -40,16 +44,33 @@ pub struct Heard<'a> {
     pub frame: &'a [u8],
 }
 
+impl HostEvent {
+    /// The radio service's events: the kernel hands it each of these (#936: the parameter report was once left out).
+    pub fn is_lora(&self) -> bool {
+        matches!(
+            self,
+            HostEvent::LoraAck { .. }
+                | HostEvent::LoraDone { .. }
+                | HostEvent::LoraAirtime(_)
+                | HostEvent::LoraParams { .. }
+        )
+    }
+}
+
 impl Session {
     /// The device agreed to the LoRa channel in this session.
     pub fn lora_on(&self) -> bool {
         self.link.caps() & Channel::Lora.cap() != 0
     }
 
-    /// Give the channel its slots, once. Whoever calls keeps no other reference to them.
+    /// Give the channel its slots, once. Whoever calls keeps no other reference to them. A parameter report that came before
+    /// them follows as an event: the device says it once per session, often before the caller has seen the link up (#936).
     pub fn lora_attach(&mut self, slots: &'static mut Slots) {
         if self.lora.is_none() {
             self.lora = Some(slots);
+            if let Some((status, params)) = self.lora_early.take() {
+                self.res.push(HostEvent::LoraParams { status, params });
+            }
         }
     }
 
@@ -125,6 +146,7 @@ impl Session {
     }
 
     pub(super) fn lora_reset(&mut self) {
+        self.lora_early = None;
         if let Some(l) = self.lora.as_deref_mut() {
             l.tx_len = 0;
             l.rx_len = 0;
@@ -161,9 +183,19 @@ impl Session {
 
 /// A body from the device. True: the credit goes back now (false for a kept frame): a heard frame is copied into the slot (a second one while
 /// it is taken is dropped and counted, the ring above keeps the newest), the rest become events.
-pub(super) fn on_body(lora: Option<&mut Slots>, stats: &mut Stats, res: &mut Results, payload: &[u8]) -> bool {
+pub(super) fn on_body(
+    lora: Option<&mut Slots>,
+    early: &mut Option<Report>,
+    stats: &mut Stats,
+    res: &mut Results,
+    payload: &[u8],
+) -> bool {
     let Some(lora) = lora else {
-        // no slots yet: nothing is kept, the credit goes back
+        // no slots yet: only the parameter report is kept (it does not come again), the credit goes back
+        if let Ok(Event::Params { status, params }) = Event::decode(payload) {
+            *early = Some((status, params));
+            return true;
+        }
         stats.lora_dropped = stats.lora_dropped.saturating_add(1);
         return true;
     };

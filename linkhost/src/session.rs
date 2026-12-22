@@ -412,6 +412,9 @@ pub struct Session {
     /// The LoRa channel's frame slots, in the kernel's PSRAM (`lora_attach`): a few bytes here, not 0.5 KB of SRAM.
     #[cfg(feature = "lora")]
     lora: Option<&'static mut lora::Slots>,
+    /// This session's parameter report while there are no slots yet (`lora_attach` hands it on).
+    #[cfg(feature = "lora")]
+    lora_early: Option<lora::Report>,
     #[cfg(feature = "wifi-scan")]
     scan_ask: bool,
     #[cfg(feature = "wifi-scan")]
@@ -539,6 +542,8 @@ impl Session {
             }
             #[cfg(feature = "lora")]
             f!((*dst).lora).write(None);
+            #[cfg(feature = "lora")]
+            f!((*dst).lora_early).write(None);
             #[cfg(feature = "wifi-scan")]
             {
                 f!((*dst).scan_ask).write(false);
@@ -582,6 +587,8 @@ impl Session {
             net_rx_len: 0,
             #[cfg(feature = "lora")]
             lora: None,
+            #[cfg(feature = "lora")]
+            lora_early: None,
             #[cfg(feature = "wifi-scan")]
             scan_ask: false,
             #[cfg(feature = "wifi-scan")]
@@ -1067,7 +1074,13 @@ impl Session {
             #[cfg(feature = "lora")]
             Event::Data { channel: Channel::Lora, payload } => {
                 // field by field: `payload` borrows the receive buffer
-                if lora::on_body(self.lora.as_deref_mut(), &mut self.stats, &mut self.res, payload) {
+                if lora::on_body(
+                    self.lora.as_deref_mut(),
+                    &mut self.lora_early,
+                    &mut self.stats,
+                    &mut self.res,
+                    payload,
+                ) {
                     let _ = self.link.grant(Channel::Lora, 1);
                 }
             }
