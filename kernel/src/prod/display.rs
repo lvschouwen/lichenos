@@ -233,13 +233,13 @@ mod cold {
         Some(src)
     }
 
-    /// The double-buffer ring (#632, compositor image): FB0's slack holds the ring, every item on FB0; scan-out starts in
-    /// list mode from it. The compositor flips by rewriting the ring (`ScanoutBuf::write_ring`).
+    /// The double-buffer ring (#632): every item on FB0; scan-out starts in list mode from it. The ring is in internal
+    /// SRAM (#917: the engine cannot fetch list items from PSRAM under the ECC). The compositor flips by rewriting it
+    /// (`ScanoutBuf::write_ring`).
     fn ring(fb: &mut ScanoutBuf) -> Option<video::Source> {
         let a = fb.addr();
-        // SAFETY: PSRAM is up (`claim`), the slack holds nothing but the ring, and no DMA reads the region yet.
-        unsafe { fb.write_ring(a) };
-        if crate::dma::fb_writeback(fb, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_err() {
+        // SAFETY: core 0 at boot, no DMA reads the ring yet.
+        if !unsafe { fb.write_ring(a) } {
             kcheck!("disp.fb", Fail, "the scan-out ring was not written back");
             return None;
         }
@@ -636,12 +636,11 @@ fn stop_bench(saved_ldo: (u32, u32)) {
     );
 }
 
-/// Rewrite the scan-out ring so every item points at `addr` (a framebuffer's address) and write it back to PSRAM. True when
-/// the write-back succeeded: the engine then reads `addr` on every frame from the next one.
+/// Rewrite the scan-out ring so every item points at `addr` (a framebuffer's address) and write it back from the cache.
+/// True when the write-back succeeded: the engine then reads `addr` on every frame from the next one.
 fn ring_to(fb0: &mut ScanoutBuf, addr: FbAddr) -> bool {
-    // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
-    unsafe { fb0.write_ring(addr) };
-    crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
+    // SAFETY: core 0 (the display service).
+    unsafe { fb0.write_ring(addr) }
 }
 
 /// Queue the flip to buffer `b` (#790): write back `span` (offset, bytes, whole cache lines inside the frame) of it, then

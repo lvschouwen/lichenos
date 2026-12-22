@@ -214,9 +214,9 @@ impl Source {
     pub const fn items(&self) -> u32 {
         self.items
     }
-    /// List mode from `fb`'s ring (#632; `ScanoutBuf::write_ring` wrote it and the kernel wrote it back).
+    /// List mode from the ring (#632, internal SRAM since #917; `ScanoutBuf::write_ring` wrote it back), first frame `fb`.
     pub fn ring(fb: &crate::dma::ScanoutBuf) -> Source {
-        Source { lli: fb.addr().get() + crate::dma::LLI_OFF, ..Source::from(fb) }
+        Source { lli: crate::dma::ring_base(), ..Source::from(fb) }
     }
     /// `a`'s byte offset inside this source's frame (SAR read while the engine runs on it); None outside it.
     pub fn offset_of(&self, a: crate::dma::FbAddr) -> Option<u32> {

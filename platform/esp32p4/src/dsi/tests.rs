@@ -1079,11 +1079,11 @@ fn a_ring_item_is_a_valid_not_last_frame_into_the_bridge() {
 #[test]
 fn a_ring_source_programs_list_mode_and_its_first_item_only() {
     let mut f = Fake::new();
-    let src = video::Source::ring_for_test(0x4801_0000, 0x4801_0000 + crate::dma::LLI_OFF);
+    let src = video::Source::ring_for_test(0x4801_0000, 0x4FF2_0000);
     let r = up(&mut f, src, &mut |_| {});
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(f.regs[&video::CH0_CFG0] & 0xF, video::CFG0_LIST);
-    assert_eq!(f.regs[&video::CH0_LLP0], (0x4801_0000 + crate::dma::LLI_OFF) | 1);
+    assert_eq!(f.regs[&video::CH0_LLP0], 0x4FF2_0000 | 1);
     assert!(f.wrote(video::CH0_SAR0).is_empty(), "SAR comes from the item, never written");
     assert!(f.wrote(video::CH0_BLOCK_TS0).is_empty());
 }

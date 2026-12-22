@@ -22,9 +22,10 @@ VIEW = re.compile(r"\.\s*(region_words|draw_parts|write_ring|read_pixels)\s*\(",
 VIEW_CALLS = {
     "kernel/src/dma.rs": {"draw_parts": 1},  # frame_mut
     # paint, before scan-out; the ring (#632) written once at boot, before scan-out; and the display service's flip (#790,
-    # `ring_to`: the ring in FB0's slack, never a frame pixel; flip and the #795 restore after an uncertain flip share it)
+    # `ring_to`: the ring in internal SRAM since #917, never a frame pixel; flip and the #795 restore after an uncertain
+    # flip share it)
     "kernel/src/prod/display.rs": {"region_words": 1, "draw_parts": 1, "write_ring": 2},
-    # #632: the flip (`point`, the ring in FB0's slack, never a frame pixel) and the two read-only correctness checks
+    # #632: the flip (`point`, the ring in internal SRAM since #917, never a frame pixel) and the two read-only checks
     "kernel/src/prod/compositor.rs": {"write_ring": 1, "read_pixels": 2},
     # #917: read-only chip reads of one row each, right after `drop_lines` wrote the row back and dropped it, so every
     # read fills its line from the chip (the uncached alias cannot be read under the MSPI ECC): gfxbench's frame CRC and

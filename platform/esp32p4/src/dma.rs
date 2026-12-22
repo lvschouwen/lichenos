@@ -181,17 +181,27 @@ fn core0() -> bool {
     }
 }
 
-/// Where a framebuffer's scan-out ring starts (#632): the first bytes of the region's slack after the frame,
-/// never scanned out, 128-byte aligned like the frame.
-pub const LLI_OFF: u32 = FRAME_BYTES;
-const _: () = assert!(LLI_OFF.is_multiple_of(64));
-/// Items in the double-buffer scan-out ring (#632), all in FB0's slack from `LLI_OFF`: item k goes on to item k + 1,
-/// the last back to the first, so eight frames pass between two fetches of the same item. Nothing re-arms the ring:
-/// the engine leaves its items valid (bench ac783b6a); it is written only to flip.
+/// Items in the double-buffer scan-out ring (#632): item k goes on to item k + 1, the last back to the first, so eight
+/// frames pass between two fetches of the same item. Nothing re-arms the ring: the engine leaves its items valid (bench
+/// ac783b6a); it is written only to flip.
 pub const RING: u32 = 8;
-/// The ring's bytes from `LLI_OFF`.
+/// The ring's bytes.
 pub const RING_BYTES: u32 = RING * crate::dsi::video::LLI_BYTES;
-const _: () = assert!(LLI_OFF + RING_BYTES <= 0x10_0000, "the ring does not fit the slack");
+
+/// The ring's memory: internal SRAM (L2MEM, kernel bss), 64-byte aligned items, as IDF keeps DW-GDMA list items
+/// (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`). It sat in FB0's slack in PSRAM until #917: under the MSPI ECC the engine's
+/// list-item fetch from PSRAM reads an item whose valid bit is clear (`SHADOWREG_OR_LLI_INVALID_ERR`, CH0_INTSTATUS
+/// 0x2000 on the bench, no block moved), the fetch being no whole 16-byte ECC group read. 512 bytes of SRAM.
+#[repr(C, align(64))]
+struct RingMem(core::cell::UnsafeCell<[u32; (RING_BYTES / 4) as usize]>);
+// SAFETY: written only through `ScanoutBuf::write_ring` (`&mut` of the one FB0 buffer, core 0) and read by the DMA.
+unsafe impl Sync for RingMem {}
+static RING_MEM: RingMem = RingMem(core::cell::UnsafeCell::new([0; (RING_BYTES / 4) as usize]));
+
+/// The ring's first item, the address the engine's LLP takes (list mode, #632).
+pub fn ring_base() -> u32 {
+    RING_MEM.0.get() as usize as u32
+}
 
 /// Item `k` of the ring at `base` (its first item's address): a frame from `src`, then item k + 1 (the last item
 /// back to the first).
@@ -376,23 +386,25 @@ impl ScanoutBuf {
             n
         }
     }
-    /// Write the double-buffer ring (#632) into this buffer's slack: `RING` items, each a frame from the buffer at `src`
-    /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle. Through the cached alias: the caller writes
-    /// `[LLI_OFF, LLI_OFF + RING_BYTES)` back. Rewriting it is the flip (and the re-arm): the engine fetches each item
-    /// from memory at a frame's end, so the next frame after the write-back comes from `src`.
+    /// Write the double-buffer ring (#632, `RING_MEM` in internal SRAM): `RING` items, each a frame from the buffer at `src`
+    /// (`addr()` of a `ScanoutBuf`), valid, chained in a circle, then written back from the L1 data cache so the engine
+    /// reads them. Rewriting it is the flip (and the re-arm): the engine fetches each item from memory at a frame's end,
+    /// so the next frame after the write-back comes from `src`. False when the write-back timed out. Called on FB0's
+    /// buffer only (`&mut`: one writer).
     ///
     /// # Safety
-    /// PSRAM is up and the region mapped; the slack holds only the ring.
-    pub unsafe fn write_ring(&mut self, src: FbAddr) {
+    /// Core 0 (the cache sync registers' one caller).
+    pub unsafe fn write_ring(&mut self, src: FbAddr) -> bool {
         unsafe {
-            let item = crate::dsi::video::LLI_BYTES;
+            let base = ring_base();
+            let p = base as *mut u32;
             for k in 0..RING {
-                let w = ring_item(self.addr + LLI_OFF, k, src.0);
-                let p = (self.addr + LLI_OFF + k * item) as *mut u32;
+                let w = ring_item(base, k, src.0);
                 for (i, v) in w.iter().enumerate() {
-                    core::ptr::write_volatile(p.add(i), *v);
+                    core::ptr::write_volatile(p.add((k * 16) as usize + i), *v);
                 }
             }
+            crate::psram::map::cache_writeback(base as usize, RING_BYTES as usize) == 0
         }
     }
     /// One frame, `FRAME_BYTES` (720x720x2): the scan-out transfer length. Never the region (review-684 L2).
@@ -624,10 +636,10 @@ mod tests {
         assert!(claim_from(&f, 1).is_none());
     }
 
-    /// #632: the ring is a circle of `RING` items in FB0's slack, each a whole frame from the given buffer.
+    /// #632: the ring is a circle of `RING` items, each a whole frame from the given buffer.
     #[test]
     fn the_ring_is_a_circle_of_frames_from_one_buffer() {
-        let base = 0x4801_0000 + LLI_OFF;
+        let base = 0x4FF2_0000;
         for k in 0..RING {
             let w = ring_item(base, k, 0x4812_0000);
             assert_eq!(w[0], 0x4812_0000);

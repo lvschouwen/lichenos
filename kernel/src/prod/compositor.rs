@@ -2,7 +2,7 @@
 //! their owners composited into the back framebuffer and flipped to the glass. The logic is lichen-gfx's `Compositor`
 //! and `Flip` (host-tested); this file owns the surfaces' memory, the two framebuffers and the flip.
 //!
-//! Double-buffered over a scan-out ring: the DW-GDMA runs in list mode over `RING` items in FB0's slack (set up by
+//! Double-buffered over a scan-out ring: the DW-GDMA runs in list mode over `RING` items in internal SRAM (#917) (set up by
 //! `display::ring`). A running channel's registers cannot be written (M-4), but the items are memory the engine
 //! fetches at each frame's end, so a flip is "rewrite every item's source and write them back": the frame after the
 //! next item fetch comes from the new buffer. The flip has landed when the engine's live source address (SAR, read
@@ -375,9 +375,8 @@ impl<C: Canvas> Canvas for Timed<'_, C> {
 
 /// Point the ring at buffer `b` and write it back; false when the write-back failed.
 fn point(fb0: &mut ScanoutBuf, target: hw::dma::FbAddr) -> bool {
-    // SAFETY: PSRAM is up (the display is), and FB0's slack holds only the ring.
-    unsafe { fb0.write_ring(target) };
-    crate::dma::fb_writeback(fb0, hw::dma::LLI_OFF, hw::dma::RING_BYTES).is_ok()
+    // SAFETY: core 0 (the compositor's poll).
+    unsafe { fb0.write_ring(target) }
 }
 
 /// Step 1: land a pending flip. None with the display not up. No re-arm: the engine leaves the ring's items valid
