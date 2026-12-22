@@ -117,12 +117,24 @@ pub(super) fn saving() -> bool {
     with(|l| l.model.saving())
 }
 
-/// The clock's turn (#948): when it comes on, Home is raised and draws it, the same way as for the pocket lock.
+/// The clock's turn (#948): the resident half is only the deadline, once a window; the rest is cold.
 fn screensaver() {
-    let frames = super::dispsvc::frames_shown();
-    if with(|l| l.model.saver_step(now_ms(), l.lock.locked(), frames)) {
-        kprintln!("kernel: screensaver on");
-        super::dispsvc::request_reclaim();
+    if with(|l| l.model.saver_due(now_ms())) {
+        // nothing before the cold code is installed
+        let _ = screensaver_cold();
+    }
+}
+
+crate::kcold_fn!(20, __kcold_entry_20, screensaver_cold() -> () { cold::screensaver() });
+
+/// When the clock comes on, Home is raised and draws it, the same way as for the pocket lock.
+mod cold {
+    pub(super) fn screensaver() {
+        let frames = super::super::dispsvc::frames_shown();
+        if super::with(|l| l.model.saver_step(super::now_ms(), l.lock.locked(), frames)) {
+            crate::kprintln!("kernel: screensaver on");
+            super::super::dispsvc::request_reclaim();
+        }
     }
 }
 

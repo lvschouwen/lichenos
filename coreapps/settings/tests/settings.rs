@@ -309,13 +309,14 @@ fn the_pocket_lock_row_is_a_toggle_that_is_off_and_stored_as_a_number() {
 }
 
 #[test]
-fn the_screensaver_row_is_a_public_toggle_that_is_off_until_chosen() {
+fn the_screensaver_row_is_a_public_toggle_that_is_on_until_switched_off() {
     let i = DEFS.iter().position(|d| d.key == "display.screensaver").unwrap();
-    assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 0));
+    assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 1));
+    assert!(DEFS[i].label.contains("30 s to 5 min"), "the row says when the clock comes");
     assert!(lichen_abi_public("display.screensaver"));
     let mut s = Settings::new(MemStore::new());
-    assert_eq!(s.change(i, Dir::Up, true), Ok(1));
-    assert_eq!(get(s.store(), "display.screensaver").as_deref(), Some("1"));
+    assert_eq!(s.change(i, Dir::Up, true), Ok(0));
+    assert_eq!(get(s.store(), "display.screensaver").as_deref(), Some("0"));
 }
 
 #[test]
