@@ -89,11 +89,16 @@ impl Streamed {
 
     /// The same part written header last (#938, review-938 M1): its first sector erased first, the rest of the part
     /// streamed, the first sector last (`stage_writes`' order for a kernel slot), then the ROM's MD5 of the whole part
-    /// against `p.md5`. `head` and `rest` are the CRC-32 of the first `min(len, SECTOR)` bytes and of the rest, from a
-    /// read of the source before (the caller's): each phase's last block is withheld on a mismatch. A cut or a failure
-    /// before the last phase leaves a range whose first sector is erased, which no stage boots.
-    pub fn head_last(p: Part, head: u32, rest: u32) -> Result<Streamed, RomError> {
-        Streamed::new(p).map(|s| Streamed(s.0, Some([head, rest])))
+    /// against `p.md5`. Only a part `PreRead` read and matched can be streamed so; each phase's last block is withheld
+    /// when its bytes differ from that read's. A cut or a failure before the last phase leaves the first sector erased,
+    /// which no stage boots. A failure inside the last phase can leave the first sector's earlier blocks (its header)
+    /// written: the install record then sends the next boot to the ROM check before any release, and the C6's stage
+    /// checks the image's SHA-256.
+    pub fn head_last(p: Part, read: Checked) -> Result<Streamed, RomError> {
+        if read.part != p {
+            return Err(RomError::BadArg);
+        }
+        Streamed::new(p).map(|s| Streamed(s.0, Some(read.crcs)))
     }
 
     pub fn part(&self) -> Part {
@@ -113,4 +118,49 @@ impl Streamed {
 pub fn stage_writes(len: u32) -> [(u32, u32, bool); 3] {
     let head = len.min(SECTOR);
     [(0, SECTOR, true), (SECTOR, len.saturating_sub(SECTOR), false), (0, head, false)]
+}
+
+/// A part read whole from its source and matched against its description; only `PreRead::finish` makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checked {
+    part: Part,
+    /// CRC-32 of the first `min(len, SECTOR)` bytes and of the rest: the header-last stream's two phases.
+    crcs: [u32; 2],
+}
+
+/// The read of a part before anything is erased for it (#938, review-938 HIGH-1 a and M1): feed its bytes in order, in
+/// chunks of any size, then `finish` with the MD5 the caller took of the same bytes (kcore has no MD5).
+#[derive(Debug, Clone)]
+pub struct PreRead {
+    check: PartCheck,
+    crcs: [u32; 2],
+    pos: u32,
+}
+
+impl PreRead {
+    pub fn new(part: Part) -> PreRead {
+        PreRead { check: PartCheck::new(part), crcs: [0; 2], pos: 0 }
+    }
+
+    /// The bytes fed so far.
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.check.update(bytes);
+        let head = (SECTOR.saturating_sub(self.pos) as usize).min(bytes.len());
+        self.crcs[0] = crc32(self.crcs[0], &bytes[..head]);
+        self.crcs[1] = crc32(self.crcs[1], &bytes[head..]);
+        self.pos = self.pos.saturating_add(bytes.len() as u32);
+    }
+
+    /// Length, geometry, CRC-32 (`PartCheck`) and MD5: the MD5 too, as a body made to match a CRC must not pass.
+    pub fn finish(self, md5: [u8; 16]) -> Result<Checked, RomError> {
+        let part = self.check.finish()?.part();
+        if md5 != part.md5 {
+            return Err(RomError::Md5Mismatch);
+        }
+        Ok(Checked { part, crcs: self.crcs })
+    }
 }

@@ -350,7 +350,7 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
 pub(crate) fn start_sd(manifest: &str, image: &str, c6: &str) -> Result<(), lichen_abi::Errno> {
     use lichen_abi::err;
     let u = alloc().map_err(|_| err::EAGAIN)?;
-    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() {
+    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() || c6::install_running() {
         return Err(err::EBUSY);
     }
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
@@ -490,6 +490,11 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
         progress,
         reason,
     }
+}
+
+/// An update is under way, from the manifest read on: the C6 card repair waits (review-938b L5).
+pub(crate) fn busy() -> bool {
+    up().is_some_and(|u| !matches!(u.s.phase, Phase::Idle))
 }
 
 /// One serve pass.
@@ -708,8 +713,8 @@ fn blank(slot: u8) -> Result<(), &'static str> {
 fn pair(u: &mut Up, src: InstallSource<'_>) -> Result<(), &'static str> {
     let Phase::Written { sha8, fw_id } = u.s.phase else { return Err("not_written") };
     let _ = c6::install_result(); // an older install's outcome is not this one's
-                                  // the C6 stage's and image's signed hashes go with the install: the stage is checked before its first erase, the image
-                                  // as it streams (a mismatch fails the install, so no TRIAL)
+                                  // the C6 stage's and image's signed hashes go with the install, both checked before its first erase (a mismatch
+                                  // fails the install, so no TRIAL)
     let v = u.s.active.ok_or("no_manifest")?;
     c6::install_start(src, Some((v.stage(), v.c6())))?;
     u.s.phase = Phase::Pairing { sha8, fw_id };

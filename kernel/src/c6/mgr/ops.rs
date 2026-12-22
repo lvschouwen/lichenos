@@ -129,8 +129,8 @@ pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
         Action::WriteStage { part, rescue } => stage_begin(w, part, rescue),
         Action::Stream(p) => {
             // a repair writes the slot header last (review-938 M1), with the CRCs its pre-read found
-            let s = match w.s.inst.split {
-                Some([head, rest]) => Streamed::head_last(p, head, rest),
+            let s = match w.s.inst.read {
+                Some(read) => Streamed::head_last(p, read),
                 None => Streamed::new(p),
             };
             let s = match s {

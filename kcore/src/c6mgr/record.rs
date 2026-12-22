@@ -17,16 +17,19 @@
 //! | 16 | 1 | good_pending: 1 when this P4 wrote a TRIAL selector the C6 GOOD record has not followed yet (A/B, #734) |
 //! | 17 | 1 | stage: 1 when bytes 18..40 name the stage this P4 last wrote (#734), else 0 and they are 0 |
 //! | 18 | 1 | that stage's link major (it boots every pair of that major) |
-//! | 19 | 1 | card: 1 when bytes 40..44 name a fw_id whose repair from the card began and did not verify (#938), else 0 |
+//! | 19 | 1 | card: tries of the fw_id in bytes 40..44 whose repair from the card began and did not verify (#938), else 0 |
 //! | 20 | 4 | that stage's length |
 //! | 24 | 16 | that stage's MD5 (what the ROM's SPI_FLASH_MD5 gives for C6 0..length) |
 //! | 40 | 4 | that fw_id (0 when byte 19 is 0) |
 //! | 44 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..44 |
 //!
-//! The card marker (#938): the manager's own repair from the card sets it in the record it writes before the erase,
-//! and only a verified repair of that fw_id drops it; every other record keeps it. A boot after a repair that failed
-//! past its erase (a bundle whose body does not match its header, a cut) therefore puts c6rec back and does not try the
-//! card again for that fw_id: once per fw_id, never an erase on every boot.
+//! The card marker (#938): the manager's own repair from the card counts a try in the record it writes before the
+//! erase, so a cut counts too. A content failure past the erase (`part_crc`, `md5`, ...) raises it to
+//! `SESSIONS_PER_FW` in a second write; anything else (a cut, a read error, a timeout) leaves the next boot a try. At
+//! `SESSIONS_PER_FW` the card is not tried for that fw_id again: never an erase on every boot. Only a verified repair
+//! of that fw_id, or one that ended before its erase, takes tries back; every other record keeps them (the sessions
+//! above start over at each clean record, so they cannot bound this). A version 4 record written when byte 19 was a
+//! flag reads as one try. One fw_id is held: another pair's card repair starts its own count.
 //!
 //! The stage field (review-734 M1): an install that rewrites the C6's one stage records it here before the write, so
 //! the boot check accepts it for every pair of its link major (a rollback, the old pair's ROM check) instead of
@@ -70,8 +73,8 @@ pub struct Record {
     /// a cut between the P4's GOOD and the C6's leaves TRIAL, and the next boot finishes it).
     pub good_pending: bool,
     pub stage: Option<Stage>,
-    /// The fw_id whose repair from the card began and did not verify (#938): no card repair for it again.
-    pub card_failed: Option<u32>,
+    /// The fw_id whose repair from the card began and did not verify, and how often (#938, `c6mgr::Manager::auto_repair`).
+    pub card_tries: Option<(u32, u8)>,
 }
 
 impl Record {
@@ -94,8 +97,8 @@ impl Record {
             b[20..24].copy_from_slice(&st.len.to_le_bytes());
             b[24..40].copy_from_slice(&st.md5);
         }
-        if let Some(fw) = self.card_failed {
-            b[19] = 1;
+        if let Some((fw, tries)) = self.card_tries {
+            b[19] = tries;
             b[40..44].copy_from_slice(&fw.to_le_bytes());
         }
         let crc = crc32(0, &b[..CRC_AT]);
@@ -117,7 +120,7 @@ impl Record {
             total: b[11],
             good_pending: b[16] == 1,
             stage: (b[17] == 1).then_some(Stage { len: w(20), md5, link_major: b[18] }),
-            card_failed: (b[19] == 1).then(|| w(40)),
+            card_tries: (b[19] != 0).then(|| (w(40), b[19])),
         };
         // only the canonical bytes of what was read: magic, version, CRC, flags of 0 or 1, unused fields 0
         (r.encode() == *b).then_some(r)
@@ -162,14 +165,32 @@ mod tests {
             total: 2,
             good_pending: true,
             stage: Some(st),
-            card_failed: None,
+            card_tries: None,
         };
         assert_eq!(Record::parse(&r.encode()), Some(r));
         let clean = Record { stage: None, install: Install::Clean, ..r };
         assert_eq!(Record::parse(&clean.encode()), Some(clean));
         assert!(clean.encode()[17..44].iter().all(|&b| b == 0));
-        let marked = Record { card_failed: Some(0xCF56_7B09), ..r };
+        let marked = Record { card_tries: Some((0xCF56_7B09, 3)), ..r };
         assert_eq!(Record::parse(&marked.encode()), Some(marked));
+        // records already in flash (version 4 as #938 first wrote it): no mark, and a mark, read as one try
+        let base = Record {
+            seq: 9,
+            install: Install::Installing,
+            fw_id: 0xC0C0,
+            sessions: 1,
+            total: 2,
+            good_pending: true,
+            stage: None,
+            card_tries: None,
+        };
+        let mut old = [0u8; LEN];
+        old[..18].copy_from_slice(&[0x4C, 0x43, 0x36, 0x52, 9, 0, 0, 0, 4, 1, 1, 2, 0xC0, 0xC0, 0, 0, 1, 0]);
+        old[44..].copy_from_slice(&[0x33, 0x84, 0x4C, 0x67]);
+        assert_eq!(Record::parse(&old), Some(base));
+        old[19] = 1;
+        old[40..].copy_from_slice(&[0x09, 0x7B, 0x56, 0xCF, 0xF5, 0xF9, 0x51, 0x00]);
+        assert_eq!(Record::parse(&old), Some(Record { card_tries: Some((0xCF56_7B09, 1)), ..base }));
         for rec in [r, marked] {
             for i in 0..LEN {
                 let mut b = rec.encode();

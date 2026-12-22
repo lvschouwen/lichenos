@@ -28,7 +28,7 @@ use boot_core::{c6, c6img, c6man, c6sel, layout, md5::Md5};
 use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
-use lichen_kcore::c6rom::{Part, PartCheck};
+use lichen_kcore::c6rom::{Checked, Part, PreRead};
 #[cfg(feature = "dev-c6up")]
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
@@ -58,7 +58,7 @@ enum Step {
     Idle,
     Scan,
     Header,
-    /// A repair's read of the whole kernel part before the first erase (review-938 HIGH-1 a).
+    /// A repair's read of the whole kernel part before the first erase (`PreRead`, review-938 HIGH-1 a).
     Check,
     Stream,
 }
@@ -66,18 +66,8 @@ enum Step {
 /// Bytes of the kernel part a pass hashes during `Step::Check` (three hashes; the serve loop stays responsive).
 const CHECK_CHUNK: u32 = 32 * 1024;
 
-/// A repair's read of the kernel part before anything is erased (review-938 HIGH-1 a): the whole part against the
-/// manifest (`PartCheck`: length and CRC-32; and the MD5), and the CRC-32 of its first sector and of the rest, which
-/// the header-last stream checks each phase against (`c6rom::Streamed::head_last`, M1).
-pub(in crate::c6) struct Check {
-    pos: u32,
-    part: PartCheck,
-    md5: Md5,
-    crcs: [u32; 2],
-}
-
-/// What a signed update (#866) holds the C6 install to: the stage's signed hash (checked before the install's first
-/// erase, from the bundle's first window) and the kernel part's, hashed as the stream delivers it.
+/// What a signed update (#866) holds the C6 install to: the stage's signed hash (from the bundle's first window) and
+/// the kernel part's (fed by the pre-read), both checked before the install's first erase.
 pub(in crate::c6) struct SigCheck {
     stage: Image,
     kernel: StreamCheck,
@@ -113,13 +103,11 @@ pub(in crate::c6) struct Inst {
     pub(super) sig: Option<SigCheck>,
     /// The manager's own repair from the card (#938, `auto`): its lines are the manager's log, not a word's replies.
     auto: bool,
-    /// Where the kernel part's data starts in the bundle.
-    pub(super) data_at: u32,
-    /// A repair's pre-read (`Step::Check`) while it runs.
-    check: Option<Check>,
-    /// A repair's CRCs of the kernel part's first sector and of the rest, from the pre-read: `ops` streams it header
-    /// last (M1). None: one stream (an install into the other slot).
-    pub(super) split: Option<[u32; 2]>,
+    /// A repair's pre-read (`Step::Check`) while it runs, and the MD5 of what it read.
+    check: Option<(PreRead, Md5)>,
+    /// What the pre-read matched: `ops` streams a repair header last with it (M1). None: one stream (an install into
+    /// the other slot).
+    pub(super) read: Option<Checked>,
 }
 
 impl Inst {
@@ -146,9 +134,8 @@ impl Inst {
             failed: None,
             sig: None,
             auto: false,
-            data_at: 0,
             check: None,
-            split: None,
+            read: None,
         }
     }
 }
@@ -231,8 +218,18 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn may_install_other() -> Result<(), &'static str> {
     let w = work().ok_or("no_manager")?;
+    // a card repair in its pre-read holds windows while the manager still rests (review-938b L5)
+    if w.s.inst.src.is_some() {
+        return Err("busy");
+    }
     let own = w.s.mgr.target().ok_or("no_target")?.slot;
     w.s.mgr.may_install(1 - own)
+}
+
+/// An install runs (the card repair included): the updater does not start beside it, from its manifest read on.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(crate) fn running() -> bool {
+    work().is_some_and(|w| w.s.inst.src.is_some())
 }
 
 /// The last install's outcome, once (the fw_id and C6 slot it wrote, or why not); None while one runs or none ended.
@@ -302,6 +299,11 @@ fn say(auto: bool, a: core::fmt::Arguments<'_>) {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn auto(w: &mut Work, now: u64) {
     if w.s.inst.src.is_some() || queue().window_open() || !stage_ready() {
+        return;
+    }
+    // nor beside a P4 update, from its manifest read to its end (asked before `auto_repair` spends the boot's one try)
+    #[cfg(all(feature = "esp32p4", not(feature = "check")))]
+    if crate::p4up::busy() {
         return;
     }
     // without the fs service by `AUTO_FS_US` the start below ends at once (`nofs`)
@@ -409,30 +411,37 @@ fn header(w: &mut Work, now: u64) {
     if let Err(e) = c6mgr::matches(&t, fw_id, part(c6::STAGE_AT, &s), part(t.kernel.offset, &k)) {
         return end(w, Err(e));
     }
-    // the new stage, in case the install has to rewrite the C6's (it is ahead of the kernel, in this first window)
-    if let Some(sig) = &w.s.inst.sig {
-        // the signed stage hash is checked before the install can erase anything
-        let b = held.get(s.data_offset as usize..(s.data_offset + s.len) as usize).unwrap_or(&[]);
-        if let Err(e) = sig.stage.matches(b.len() as u32, &lichen_kcore::sha::sha256_parts(&[b])) {
-            return end(w, Err(e.name()));
-        }
-    }
+    // the new stage, in case the install has to rewrite the C6's (it is ahead of the kernel, in this first window):
+    // checked here, before the install can erase anything (the kernel slot comes first, review-938b M1)
     let stage = super::ops::stage(w);
-    match held.get(s.data_offset as usize..(s.data_offset + s.len) as usize) {
-        Some(b) if b.len() <= stage.len() => stage[..b.len()].copy_from_slice(b),
-        _ => return end(w, Err("stage_window")),
+    let body = held.get(s.data_offset as usize..(s.data_offset + s.len) as usize);
+    let Some(body) = body.filter(|b| b.len() <= stage.len()) else { return end(w, Err("stage_window")) };
+    if let Err(e) = stage_body(w.s.inst.sig.as_ref(), t.stage, body) {
+        return end(w, Err(e));
     }
+    stage[..body.len()].copy_from_slice(body);
     w.s.inst.feed = Feed::new(k.data_offset, k.len);
     w.s.inst.feed.set_window(Some((0, len)));
-    w.s.inst.data_at = k.data_offset;
     // a repair rewrites the working slot, and a signed install's kernel hash is checked: either reads the kernel part
     // whole before anything is erased (the signed hash then before the erase too, review-938 HIGH-1 a)
     if w.s.inst.sig.is_some() || w.s.mgr.target().is_some_and(|own| own.slot == t.slot) {
-        let part = PartCheck::new(t.kernel);
-        (w.s.inst.step, w.s.inst.check) = (Step::Check, Some(Check { pos: 0, part, md5: Md5::new(), crcs: [0; 2] }));
+        (w.s.inst.step, w.s.inst.check) = (Step::Check, Some((PreRead::new(t.kernel), Md5::new())));
         return check(w, now);
     }
     start_install(w, now);
+}
+
+/// The bundle's stage against the signed hash (a signed install's) and against the manifest.
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn stage_body(sig: Option<&SigCheck>, part: Part, body: &[u8]) -> Result<(), &'static str> {
+    if let Some(sig) = sig {
+        sig.stage.matches(body.len() as u32, &lichen_kcore::sha::sha256_parts(&[body])).map_err(|e| e.name())?;
+    }
+    let (mut read, mut md5) = (PreRead::new(part), Md5::new());
+    read.update(body);
+    md5.update(body);
+    read.finish(md5.finalize()).map(|_| ()).map_err(|_| "stage_body")
 }
 
 /// The manager's install of the install's target, the bundle checked as far as it can be before an erase.
@@ -451,15 +460,15 @@ fn start_install(w: &mut Work, now: u64) {
 }
 
 /// A repair's pre-read (review-938 HIGH-1 a): the kernel part's bytes from the windows in order, `CHECK_CHUNK` a pass,
-/// through `PartCheck` against the manifest the header matched, and into the first sector's and the rest's CRC-32,
-/// which the header-last stream checks (M1). A body that does not match ends the repair before anything is erased.
+/// into `PreRead` against the manifest the header matched. A body that does not match ends the repair before anything
+/// is erased.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn check(w: &mut Work, now: u64) {
     if let Err(e) = arrival(w, now) {
         return end(w, Err(e));
     }
     let Some(k) = w.s.inst.target.map(|t| t.kernel) else { return end(w, Err("no_target")) };
-    let Some(pos) = w.s.inst.check.as_ref().map(|c| c.pos) else { return end(w, Err("check")) };
+    let Some(pos) = w.s.inst.check.as_ref().map(|(r, _)| r.pos()) else { return end(w, Err("check")) };
     if pos == k.len {
         return check_end(w, now);
     }
@@ -490,28 +499,20 @@ fn check(w: &mut Work, now: u64) {
     if let Some(sig) = w.s.inst.sig.as_mut() {
         sig.feed(pos, bytes);
     }
-    let Some(c) = w.s.inst.check.as_mut() else { return };
-    c.part.update(bytes);
-    c.md5.update(bytes);
-    // the first sector's CRC and the rest's, split where the header-last stream splits them
-    let head = (c6sel::SECTOR.saturating_sub(pos) as usize).min(bytes.len());
-    c.crcs[0] = lichen_kcore::c6rom::crc32(c.crcs[0], &bytes[..head]);
-    c.crcs[1] = lichen_kcore::c6rom::crc32(c.crcs[1], &bytes[head..]);
-    c.pos += bytes.len() as u32;
+    let Some((read, md5)) = w.s.inst.check.as_mut() else { return };
+    read.update(bytes);
+    md5.update(bytes);
 }
 
 /// The pre-read is complete: the part as the manifest names it, or the repair ends with nothing erased.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn check_end(w: &mut Work, now: u64) {
-    let (Some(c), Some(t)) = (w.s.inst.check.take(), w.s.inst.target) else { return end(w, Err("check")) };
-    // the MD5 too, not only the CRC (a body made to match a CRC must not reach the slot either)
-    if c.part.finish().is_err() || c.md5.finalize() != t.kernel.md5 {
-        return end(w, Err("kernel_body"));
-    }
+    let Some((read, md5)) = w.s.inst.check.take() else { return end(w, Err("check")) };
+    let Ok(read) = read.finish(md5.finalize()) else { return end(w, Err("kernel_body")) };
     if let Err(e) = sig_final(w) {
         return end(w, Err(e));
     }
-    w.s.inst.split = Some(c.crcs);
+    w.s.inst.read = Some(read);
     // the stream starts from the part's first window again
     if queue().window().is_some() {
         queue().release();

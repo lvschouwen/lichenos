@@ -107,7 +107,7 @@ fn a_card_repair_that_failed_past_its_erase_is_not_tried_again() {
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
     m.auto_over();
     assert_eq!((m.diag().state, s.slots[0]), (State::Held, Cell::Torn));
-    assert_eq!(s.record().and_then(|(_, r)| r.card_failed), Some(T), "marked before the erase");
+    assert_eq!(tries(&s), Some((T, SESSIONS_PER_FW)), "a content failure blocks the card at once");
     // the next boot: c6rec back in the slot and released, the mark kept, no card repair
     s.new_boot();
     let mut m = Manager::new(s.record());
@@ -115,7 +115,7 @@ fn a_card_repair_that_failed_past_its_erase_is_not_tried_again() {
     let a = s.start(&mut m);
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);
     assert_eq!((running(&s), m.diag().rescue), (Some((R, 0)), true), "released onto c6rec");
-    assert_eq!(s.record().and_then(|(_, r)| r.card_failed), Some(T), "the boot's c6rec session keeps the mark");
+    assert_eq!(tries(&s), Some((T, SESSIONS_PER_FW)), "the boot's c6rec session keeps the mark");
     assert_eq!(m.gate(), Gate::Closed(Closed::Rescue), "nothing to wait for");
     assert_eq!(m.auto_repair(), Some(Err("card_failed")));
     assert_eq!(m.auto_repair(), None, "said once");
@@ -123,7 +123,22 @@ fn a_card_repair_that_failed_past_its_erase_is_not_tried_again() {
     let a = m.install(t).unwrap();
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);
     assert_eq!((running(&s), m.diag().up), (Some((T, 0)), Up::Done));
-    assert_eq!(s.record().and_then(|(_, r)| r.card_failed), None);
+    assert_eq!(tries(&s), None);
+}
+
+/// A `c6up` that fails before its erase does not give a blocked card another go.
+#[test]
+fn a_manual_repair_that_failed_early_keeps_the_card_blocked() {
+    let mut s = torn_pair();
+    assert!(boot_repair(&mut s, Card::Fails("md5")));
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    let a = s.start(&mut m);
+    drive(&mut m, &mut s, a, MAX);
+    s.rom_fail_left = 2;
+    let a = m.install(target_fw(0, T)).unwrap();
+    drive(&mut m, &mut s, a, MAX);
+    assert_eq!((m.diag().up, tries(&s)), (Up::Failed, Some((T, SESSIONS_PER_FW))));
 }
 
 /// A card repair that ends before its erase (a ROM that never answers) changed nothing on the C6: no mark, so the
@@ -137,7 +152,7 @@ fn a_card_repair_that_ended_before_its_erase_leaves_no_mark() {
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);
     m.auto_over();
     assert_eq!((m.diag().up_reason, running(&s)), (Some("sync"), Some((R, 0))));
-    assert_eq!(s.record().and_then(|(_, r)| r.card_failed), None);
+    assert_eq!(tries(&s), None);
     // a record write that fails: nothing erased, no mark in memory either (a later record would persist it)
     let (mut s, mut m) = on_rescue(true, true);
     let t = target_fw(0, m.auto_repair().unwrap().unwrap());
@@ -148,7 +163,211 @@ fn a_card_repair_that_ended_before_its_erase_leaves_no_mark() {
     assert_eq!(m.diag().up_reason, Some("record"));
     s.record_fail = false;
     let a = m.install(t).unwrap();
-    assert!(matches!(a, Action::WriteRecord { record, .. } if record.card_failed.is_none()), "{a:?}");
+    assert!(matches!(a, Action::WriteRecord { record, .. } if record.card_tries.is_none()), "{a:?}");
+}
+
+fn tries(s: &Sim) -> Option<(u32, u8)> {
+    s.record().and_then(|(_, r)| r.card_tries)
+}
+
+/// How a boot's card repair goes: it succeeds, its stream fails with a reason, or the power is cut in the stream.
+#[derive(Clone, Copy, Debug)]
+enum Card {
+    Good,
+    Fails(&'static str),
+    Cut,
+}
+
+/// One boot: the boot check (which must end with c6rec or the pair released), then the card repair if it comes. True
+/// when the card was tried (the slot erased).
+fn boot_repair(s: &mut Sim, card: Card) -> bool {
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    assert_eq!(drive(&mut m, s, a, MAX), Action::Idle);
+    assert_eq!((running(s), m.diag().rescue), (Some((R, 0)), true), "{card:?}: on c6rec");
+    let t = match m.auto_repair() {
+        Some(Ok(fw)) => target_fw(0, fw),
+        r => {
+            assert_eq!(r, Some(Err("card_failed")), "{card:?}");
+            return false;
+        }
+    };
+    let mut a = m.install(t).unwrap();
+    match card {
+        Card::Cut => {
+            while !matches!(a, Action::Stream(_)) {
+                let ev = s.exec(a).unwrap();
+                a = m.next(ev);
+            }
+            s.partial(a);
+        }
+        Card::Fails(why) => {
+            (s.write_fail_left, s.stream_err) = (1, why);
+            assert_eq!(drive(&mut m, s, a, MAX), Action::Hold);
+        }
+        Card::Good => assert_eq!(drive(&mut m, s, a, MAX), Action::Idle),
+    }
+    true
+}
+
+/// The C6 stages a card repair starts from: the pair's own, and c6rec's (the repair then rewrites it after the kernel).
+const STAGES: [u8; 2] = [STAGE_OK, STAGE_REC];
+
+fn torn_pair() -> Sim {
+    staged(STAGE_OK)
+}
+
+fn staged(stage: u8) -> Sim {
+    let mut s = Sim::new(Cell::Whole(R), Cell::Whole(O), Some(0), 0);
+    s.stage = Cell::Whole(u32::from(stage));
+    s
+}
+
+/// review-938b M2: a cut, a read error or a timeout does not block the card: the next boot tries again, up to
+/// `SESSIONS_PER_FW` tries of one fw_id, then never again. Each boot in between ends on c6rec.
+#[test]
+fn a_cut_or_a_read_error_retries_and_a_bad_card_cannot_loop() {
+    let fails = [
+        Card::Cut,
+        Card::Fails("sd_read"),
+        Card::Fails("sd_timeout"),
+        Card::Fails("rom_timeout"),
+        Card::Fails("short"),
+    ];
+    for (card, stage) in fails.into_iter().flat_map(|c| STAGES.map(|s| (c, s))) {
+        let mut s = staged(stage);
+        for n in 1..=SESSIONS_PER_FW {
+            assert!(boot_repair(&mut s, card), "{card:?}: try {n}");
+            assert_eq!(tries(&s), Some((T, n)), "{card:?}");
+        }
+        for _ in 0..5 {
+            assert!(!boot_repair(&mut s, card), "{card:?}: no erase after the bound");
+        }
+        // and one that goes well before the bound drops the count
+        let mut s = staged(stage);
+        assert!(boot_repair(&mut s, card));
+        assert!(boot_repair(&mut s, Card::Good));
+        assert_eq!((tries(&s), s.slots[0]), (None, Cell::Whole(T)), "{card:?}");
+    }
+}
+
+/// A content failure past the erase (the bytes written are not the manifest's) blocks the card after one try.
+#[test]
+fn a_content_failure_blocks_the_card_at_once() {
+    for why in ["md5", "part_crc", "part_changed"] {
+        let mut s = torn_pair();
+        assert!(boot_repair(&mut s, Card::Fails(why)));
+        assert_eq!(tries(&s), Some((T, SESSIONS_PER_FW)), "{why}");
+        for _ in 0..3 {
+            assert!(!boot_repair(&mut s, Card::Good), "{why}: not tried again");
+        }
+    }
+}
+
+/// The stage rewritten after the kernel reads back wrong (`stage_md5`): content too, the card blocked at once. A stage
+/// write that fails is not: tried again.
+#[test]
+fn a_stage_that_reads_back_wrong_blocks_the_card_and_a_failed_stage_write_does_not() {
+    let mut s = staged(STAGE_REC);
+    s.stage_miswrite = true;
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    drive(&mut m, &mut s, a, MAX);
+    let t = target_fw(0, m.auto_repair().unwrap().unwrap());
+    let a = m.install(t).unwrap();
+    assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
+    assert_eq!((m.diag().up_reason, tries(&s)), (Some("stage_md5"), Some((T, SESSIONS_PER_FW))));
+    assert_the_boot_check_alone_restores_the_pair(&mut s);
+
+    let mut s = staged(STAGE_REC);
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    drive(&mut m, &mut s, a, MAX);
+    let t = target_fw(0, m.auto_repair().unwrap().unwrap());
+    let mut a = m.install(t).unwrap();
+    while !matches!(a, Action::WriteStage { .. }) {
+        let ev = s.exec(a).unwrap();
+        a = m.next(ev);
+    }
+    s.write_fail_left = 1;
+    assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
+    assert_eq!(tries(&s), Some((T, 1)));
+    assert_the_boot_check_alone_restores_the_pair(&mut s);
+}
+
+/// The kernel is in its slot already: the next boot's check puts a stage back and the pair runs, no card needed.
+fn assert_the_boot_check_alone_restores_the_pair(s: &mut Sim) {
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    assert_eq!(drive(&mut m, s, a, MAX), Action::Idle);
+    assert_eq!((running(s), m.diag().rescue, m.auto_repair()), (Some((T, 0)), false, None));
+}
+
+/// A power cut at every action of the repairing boot, the write of a content failure's mark included: the next boots
+/// converge on c6rec or the pair, the record not installing, and the card is never tried more than the bound.
+#[test]
+fn a_cut_at_any_step_of_the_card_repair_converges() {
+    for (bad, stage) in [None, Some("md5")].into_iter().flat_map(|b| STAGES.map(|s| (b, s))) {
+        for cut in 0.. {
+            let mut s = staged(stage);
+            s.new_boot();
+            let mut m = Manager::new(s.record());
+            m.arm_auto();
+            let a = s.start(&mut m);
+            drive(&mut m, &mut s, a, MAX);
+            let t = target_fw(0, m.auto_repair().unwrap().unwrap());
+            if let Some(why) = bad {
+                (s.write_fail_left, s.stream_err) = (1, why);
+            }
+            let mut a = m.install(t).unwrap();
+            let mut n = 0;
+            while n < cut {
+                let Some(ev) = s.exec(a) else { break };
+                a = m.next(ev);
+                n += 1;
+            }
+            let over = n < cut;
+            if !over {
+                s.partial(a);
+            }
+            (s.write_fail_left, s.stream_err) = (0, "md5");
+            let mut erases = 0;
+            for _ in 0..6 {
+                s.new_boot();
+                let mut m = Manager::new(s.record());
+                m.arm_auto();
+                let a = s.start(&mut m);
+                assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle, "{bad:?} cut {cut}");
+                if let Some(Ok(fw)) = m.auto_repair() {
+                    erases += 1;
+                    if let Some(why) = bad {
+                        (s.write_fail_left, s.stream_err) = (1, why);
+                    }
+                    let a = m.install(target_fw(0, fw)).unwrap();
+                    drive(&mut m, &mut s, a, MAX);
+                }
+            }
+            s.new_boot();
+            let mut m = Manager::new(s.record());
+            let a = s.start(&mut m);
+            assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle, "{bad:?} cut {cut}");
+            let fw = running(&s).map(|(fw, _)| fw);
+            assert!(fw == Some(R) || (bad.is_none() && fw == Some(T)), "{bad:?} cut {cut}: {fw:?}");
+            assert!(s.record().is_none_or(|(_, r)| !r.installing()), "{bad:?} cut {cut}");
+            assert!(erases < SESSIONS_PER_FW, "{bad:?} cut {cut}: {erases} more tries");
+            if over {
+                break;
+            }
+        }
+    }
 }
 
 fn running(s: &Sim) -> Option<(u32, u8)> {

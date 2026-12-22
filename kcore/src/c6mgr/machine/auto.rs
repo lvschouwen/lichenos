@@ -8,12 +8,14 @@
 //! Once per boot, whatever the outcome: a missing file, a mismatch or a failed write leaves the C6 on c6rec with the
 //! reason on the console, and nothing retries before the next boot. The kernel reads the whole kernel part once and
 //! checks it against the manifest before the first erase, so a bundle whose body does not match its header costs a read,
-//! never an erase. A repair that fails past its erase anyway (a cut, a write that does not verify) leaves its fw_id in the
-//! install record (`Record::card_failed`): the next boots put c6rec back and never try the card for that fw_id again,
-//! until a verified repair (`c6up`) clears it. While the repair is still to come or runs, the P4's GOOD gate waits for
+//! never an erase. A repair that fails past its erase anyway is counted in the install record (`Record::card_tries`):
+//! after content that does not verify, the next boots put c6rec back and never try the card for that fw_id again; after
+//! a cut, a read error or a timeout they try again, `SESSIONS_PER_FW` times in all. Only a verified repair (`c6up`)
+//! clears it. While the repair is still to come or runs, the P4's GOOD gate waits for
 //! it instead of closing on c6rec.
 use super::{Manager, Phase};
 use crate::c6mgr::plan::Target;
+use crate::c6mgr::SESSIONS_PER_FW;
 
 /// Where the repair stands this boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,8 +53,8 @@ impl Manager {
 
     /// At rest on c6rec with a pair of its own and the repair allowed (`may_install`): the pair's fw_id, whose bundle
     /// the kernel fetches from the card (`card_path`) and repairs the working slot with (`install`), once per boot. None while not at rest on c6rec;
-    /// Some(Err) once when it will not come this boot (`card_failed`: an earlier card repair of this fw_id failed past
-    /// its erase; or `may_install`'s refusal).
+    /// Some(Err) once when it will not come this boot (`card_failed`: the card's tries of this fw_id are used up; or
+    /// `may_install`'s refusal).
     pub fn auto_repair(&mut self) -> Option<Result<u32, &'static str>> {
         if self.auto != Auto::Armed || self.phase != Phase::Running || !self.diag.rescue {
             return None;
@@ -64,7 +66,7 @@ impl Manager {
     }
 
     fn auto_refusal(&self, t: &Target) -> Option<&'static str> {
-        if self.card_failed == Some(t.fw_id) {
+        if self.card.is_some_and(|(fw, n)| fw == t.fw_id && n >= SESSIONS_PER_FW) {
             return Some("card_failed");
         }
         self.may_install(t.slot).err()

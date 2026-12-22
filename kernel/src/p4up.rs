@@ -19,7 +19,7 @@ pub static VERSION_RECORD: [u8; lichen_kcore::updsig::VERSION_RECORD_LEN] =
 
 #[cfg(feature = "dev-p4up")]
 pub(crate) use cold::word;
-pub(crate) use cold::{abort_install, manifest_arrived, start_sd, status};
+pub(crate) use cold::{abort_install, busy, manifest_arrived, start_sd, status};
 
 // The one cold entry: resident trampoline, everything behind it in KCOLD.
 crate::kcold_fn!(16, __kcold_entry_16, p4up_cold() -> () { cold::poll() });

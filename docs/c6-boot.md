@@ -84,18 +84,24 @@ on `c6rec` although the booted P4 slot names a full image (a P4 slot written wit
 gets it back without a console word. The manager reads `/sys/c6/<fw_id>.c6img` (the manifest's fw_id, 8 lower-case hex
 digits; the system tree on the LittleFS partition, which the Files role never writes) and runs the same repair as
 `c6up sd`. Before anything is erased, the bundle header must match the manifest inside the verified P4 slot (length,
-CRC-32 and MD5 of stage and kernel), and the whole kernel part is read once from the card and checked against the same
-CRC-32 and MD5: a body that does not match its header ends the repair (`kernel_body`) with nothing erased. Every repair
+CRC-32 and MD5 of stage and kernel), the stage's bytes (in the first window) are checked against them (`stage_body`),
+and the whole kernel part is read once from the card and checked against the same CRC-32 and MD5 (`kernel_body`): a
+body that does not match its header ends the repair with nothing erased. Every repair
 (the card's and `c6up`'s) writes the slot header last (`c6rom::Streamed::head_last`): the slot's first sector erased,
 the rest streamed, the first sector last, each phase's bytes against the CRC the pre-read found, then the ROM's MD5 of
-the whole part against the manifest, so a failed or cut write never leaves a slot whose first sector starts an image.
+the whole part against the manifest. A write that fails or is cut before the last phase leaves the first sector
+erased. Inside the last phase it can leave the sector's first blocks, the image header among them: the install record
+then sends the next boot to the ROM check before any release, and the C6's stage checks the image's SHA-256.
 
 Once per boot, whatever the outcome; a missing file (`no_file`), a mismatch or a failed write is logged as
-`c6mgr: repair err reason=<reason>` and nothing retries before the next boot. A repair that fails past its
-erase (a write that does not verify, a cut) leaves its fw_id in the install record (record version 4, the card
-marker; an older record reads as none, as at version 3): the C6 is held for that boot, the next boot puts c6rec back and releases it, and the card is not tried again
-for that fw_id (`c6mgr: repair err reason=card_failed`) until a verified repair (`c6up sd`) clears the marker.
-The install record's session bounds hold across boots as for any repair. Without the fs service 30 s after boot it ends
+`c6mgr: repair err reason=<reason>` and nothing retries before the next boot. A repair that fails past its erase
+holds the C6 for that boot; the next boot puts c6rec back and releases it. The install record counts the card's tries
+of that fw_id (record version 4, the card marker), written before the erase: a content failure (`part_crc`, `md5`,
+`part_changed`, `stage_md5`) blocks the card for that fw_id at once, anything else (a power cut, a read error, a
+timeout) is tried again on a later boot, 3 times in all (`SESSIONS_PER_FW`). A blocked card answers
+`c6mgr: repair err reason=card_failed` until a verified repair (`c6up sd`) clears the marker. The card repair and a
+P4 update exclude each other: the repair waits while an update is under way, and an update is refused (`busy`) while
+the repair runs. Without the fs service 30 s after boot it ends
 with `nofs` for the boot. A repair that ends after `GATE_MS` (a stalled card window) costs a trial its GOOD this boot
 (`Timeout`, fail closed). While the repair is still to come or runs, a trial's GOOD gate waits for it (inside
 `GATE_MS`); a repaired pair proves itself and opens it. Bench deploys that write a P4 slot directly put the pair's

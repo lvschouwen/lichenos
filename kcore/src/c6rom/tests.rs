@@ -1063,11 +1063,10 @@ fn a_head_last_stream_writes_the_first_sector_last() {
     let mut rom = Fake::new();
     rom.flash[0x40_0000..0x40_4000].fill(0x00); // an old image
     let part: Vec<u8> = (0..9000u32).map(|i| (i * 13) as u8).collect();
-    let (head, rest) = (crc32(0, &part[..0x1000]), crc32(0, &part[0x1000..]));
     let p = Part { offset: 0x40_0000, len: part.len() as u32, crc32: crc32(0, &part), md5: md5(&part) };
     let mut s = Session::new(115_200);
     info(&mut s, &mut rom);
-    let job = Job::Stream(Streamed::head_last(p, head, rest).unwrap());
+    let job = Job::Stream(Streamed::head_last(p, pre_read(p, &part)).unwrap());
     let mut io = Windowed { part: part.clone(), avail: part.len(), waits: 0 };
     assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Done(Outcome::Written));
     assert_eq!(&rom.flash[0x40_0000..0x40_0000 + part.len()], &part[..]);
@@ -1083,19 +1082,56 @@ fn a_head_last_stream_writes_the_first_sector_last() {
     rom.flash[0x40_0000..0x40_4000].fill(0x00);
     let mut s = Session::new(115_200);
     info(&mut s, &mut rom);
-    let job = Job::Stream(Streamed::head_last(p, head, rest ^ 1).unwrap());
-    let mut io = Windowed { part: part.clone(), avail: part.len(), waits: 0 };
+    let job = Job::Stream(Streamed::head_last(p, pre_read(p, &part)).unwrap());
+    // the second read differs in the rest
+    let mut other = part.clone();
+    other[0x1800] ^= 1;
+    let mut io = Windowed { part: other, avail: part.len(), waits: 0 };
     assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Failed(RomError::PartCrc));
     assert!(rom.flash[0x40_0000..0x40_1000].iter().all(|&b| b == 0xFF), "no first sector");
     // one sector or less: erased first, then written, then the MD5
     let small = vec![0x3C; 2048];
     let p = Part { offset: 0x40_0000, len: 2048, crc32: crc32(0, &small), md5: md5(&small) };
-    let job = Job::Stream(Streamed::head_last(p, p.crc32, 0).unwrap());
+    let job = Job::Stream(Streamed::head_last(p, pre_read(p, &small)).unwrap());
     let mut io = Windowed { part: small.clone(), avail: 2048, waits: 0 };
     let n = rom.ops.len();
     assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Done(Outcome::Written));
     assert_eq!(&rom.flash[0x40_0000..0x40_0800], &small[..]);
     assert_eq!(rom.ops[n..], [0x02, 0x02, 0x03, 0x03, 0x13]);
+}
+
+/// `bytes` read before the erase, as the kernel does it (the MD5 is the caller's).
+fn pre_read(p: Part, bytes: &[u8]) -> Checked {
+    let mut r = PreRead::new(p);
+    r.update(bytes);
+    r.finish(md5(bytes)).unwrap()
+}
+
+/// #938 (review-938b M1, L4): a body that does not match its description gives nothing to stream with, whatever the
+/// chunking; the CRCs split at the first sector.
+#[test]
+fn the_pre_read_refuses_a_bad_body_and_splits_at_the_first_sector() {
+    let part: Vec<u8> = (0..9000u32).map(|i| (i * 7) as u8).collect();
+    let p = Part { offset: 0x40_0000, len: 9000, crc32: crc32(0, &part), md5: md5(&part) };
+    let whole = pre_read(p, &part);
+    for n in [1, 1000, 0x1000, 0x1001, 8999] {
+        let mut r = PreRead::new(p);
+        part.chunks(n).for_each(|c| r.update(c));
+        assert_eq!((r.pos(), r.finish(p.md5)), (9000, Ok(whole)), "chunks of {n}");
+    }
+    let read = |bytes: &[u8], digest| {
+        let mut r = PreRead::new(p);
+        r.update(bytes);
+        r.finish(digest)
+    };
+    let mut bad = part.clone();
+    bad[5000] ^= 1;
+    assert_eq!(read(&bad, md5(&bad)), Err(RomError::PartCrc));
+    assert_eq!(read(&part, md5(&bad)), Err(RomError::Md5Mismatch));
+    assert_eq!(read(&part[..8996], p.md5), Err(RomError::PartLength));
+    // a read of one part never streams another
+    let other = Part { offset: 0x50_0000, ..p };
+    assert_eq!(Streamed::head_last(other, whole), Err(RomError::BadArg));
 }
 
 /// One round of `drive`: a poll, the request bytes to the fake, its replies back.

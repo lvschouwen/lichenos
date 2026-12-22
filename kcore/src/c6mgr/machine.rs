@@ -289,6 +289,8 @@ enum Phase {
     UpStageMd5,
     UpOwnMd5,
     UpStageClear,
+    /// A card repair failed on its content: the mark that blocks the card is written before the hold (#938).
+    UpCardMark,
     UpRelease,
 }
 
@@ -333,8 +335,9 @@ pub struct Manager {
     forget_stage: bool,
     /// The repair from the card (#938, `auto`): armed by a kernel that can read it, once per boot.
     auto: Auto,
-    /// The fw_id whose card repair began and did not verify (the record's marker, #938): every record written carries it.
-    card_failed: Option<u32>,
+    /// The fw_id whose card repair began and did not verify, and how often (the record's marker, #938): every record
+    /// written carries it.
+    card: Option<(u32, u8)>,
     diag: Diag,
 }
 
@@ -392,7 +395,7 @@ impl Manager {
             up_stage: false,
             forget_stage: false,
             auto: Auto::Off,
-            card_failed: rec.and_then(|(_, r)| r.card_failed),
+            card: rec.and_then(|(_, r)| r.card_tries),
             diag,
         }
     }
@@ -491,6 +494,7 @@ impl Manager {
             (Phase::UpStageMd5, Event::Md5(r)) => self.on_up_stage_md5(r),
             (Phase::UpOwnMd5, Event::Md5(r)) => self.on_up_own_md5(r),
             (Phase::UpStageClear, Event::Record(ok)) => self.on_up_stage_clear(ok),
+            (Phase::UpCardMark, Event::Record(ok)) => self.on_up_card_mark(ok),
             (Phase::UpRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
@@ -912,8 +916,8 @@ impl Manager {
         good_pending: bool,
     ) -> Record {
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let (stage, card_failed) = (self.rec_stage(), self.card_failed);
-        Record { seq, install, fw_id, sessions, total, good_pending, stage, card_failed }
+        let (stage, card_tries) = (self.rec_stage(), self.card);
+        Record { seq, install, fw_id, sessions, total, good_pending, stage, card_tries }
     }
 
     /// Write `record` into the sector not in use, as `phase`'s action.

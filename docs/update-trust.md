@@ -46,6 +46,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 ## Known limits (for the reviewer)
 - A signed C6 install reads its kernel part twice (the check before the erase, then the stream); bytes that change on
   the card between the two fail the stream's CRC or the ROM's MD5 after the erase, and never become the pair's TRIAL.
+  The signed SHA-256 covers the first read only; the second is held by CRC-32 and the ROM's MD5 against the C6 manifest
+  inside the signed P4 image. Getting other bytes past both needs an MD5 second preimage: accepted (review-938b L2).
 - The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in the sys-dev-net image (#909; the p4up update words are in sys-dev-prod).
 - App packages (#516) need an app-scoped key policy: a separate issue.
 

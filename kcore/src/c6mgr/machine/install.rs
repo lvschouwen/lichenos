@@ -90,9 +90,10 @@ impl Manager {
             return Err("exhausted");
         }
         let good_pending = self.rec.is_some_and(|(_, r)| r.good_pending);
-        // the card repair marks its fw_id before anything is erased; only its verified end drops the mark (#938)
+        // the card repair counts its try before anything is erased, so that a cut counts too (#938)
         if self.auto_running() {
-            self.card_failed = Some(t.fw_id);
+            let tries = self.card.filter(|&(fw, _)| fw == t.fw_id).map_or(0, |(_, n)| n);
+            self.card = Some((t.fw_id, tries.saturating_add(1)));
         }
         let record = self.record(Install::Installing, t.fw_id, (used + 1, total + 1), good_pending);
         self.diag.link_up = false;
@@ -102,10 +103,8 @@ impl Manager {
     pub(super) fn on_up_record(&mut self, ok: bool) -> Action {
         let Action::WriteRecord { sector, record } = self.pending else { return self.up_end(Err("record")) };
         if !ok {
-            // nothing erased: the C6 goes back to c6rec as it was, and the card marker this attempt set goes too
-            if self.auto_running() {
-                self.card_failed = None;
-            }
+            // nothing erased: the C6 goes back to c6rec as it was, and the try counted for this attempt goes too
+            self.card_untry();
             self.up_repair = false;
             return self.up_end(Err("record"));
         }
@@ -339,10 +338,12 @@ impl Manager {
         }
         let erased = core::mem::take(&mut self.up_erased);
         self.up_stage = false;
-        // the card marker (#938): a verified repair of its fw_id drops it, and so does one that ended before its erase
-        // (nothing on the C6 changed: the next boot may try the card again)
-        if repair && (r.is_ok() || !erased) && self.target.is_some_and(|t| self.card_failed == Some(t.fw_id)) {
-            self.card_failed = None;
+        // the card marker (#938): a verified repair of its fw_id drops it; the card's own repair that ended before its
+        // erase takes its try back (nothing on the C6 changed)
+        if repair && r.is_ok() && self.target.is_some_and(|t| self.card.is_some_and(|(fw, _)| fw == t.fw_id)) {
+            self.card = None;
+        } else if repair && !erased {
+            self.card_untry();
         }
         match (repair, r) {
             // the full image is back in the working slot: the record cleared, then the release rule's confirm
@@ -351,6 +352,8 @@ impl Manager {
                 (self.rescue_in_slot, self.diag.written) = (false, self.diag.written.saturating_add(1));
                 self.clear()
             }
+            // the card's bytes are wrong past the erase: the card is blocked first, then held as below
+            (true, Err(e)) if erased && self.auto_running() && card_content(e) => self.card_block(e),
             // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back. Its own erase, not
             // the boot's: c6rec may have been written this very boot (`erased` is boot-wide)
             (_, Err(e)) if erased => self.refused(e),
@@ -359,4 +362,34 @@ impl Manager {
             (false, _) => self.go(Phase::UpRelease, Action::Release),
         }
     }
+
+    /// Take back the try `up_record` counted: this attempt of the card's ended with nothing erased.
+    fn card_untry(&mut self) {
+        let Some(t) = self.target.filter(|_| self.auto_running()) else { return };
+        if let Some((fw, n)) = self.card.filter(|&(fw, _)| fw == t.fw_id) {
+            self.card = (n > 1).then(|| (fw, n - 1));
+        }
+    }
+
+    /// The record again with the card blocked for the fw_id being repaired. A write that fails leaves the count, which
+    /// still bounds the tries.
+    fn card_block(&mut self, why: &'static str) -> Action {
+        let Some((_, r)) = self.rec else { return self.refused(why) };
+        self.card = Some((r.fw_id, SESSIONS_PER_FW));
+        let record = self.record(r.install, r.fw_id, (r.sessions, r.total), r.good_pending);
+        self.put(Phase::UpCardMark, record)
+    }
+
+    pub(super) fn on_up_card_mark(&mut self, ok: bool) -> Action {
+        if let (true, Action::WriteRecord { sector, record }) = (ok, self.pending) {
+            self.rec = Some((sector, record));
+        }
+        self.refused(self.diag.up_reason.unwrap_or("install"))
+    }
+}
+
+/// A failure that says the image's bytes are not the manifest's (the ROM's MD5, a second read of the card that differs
+/// from the first): the card is at fault. Anything else (a cut, a read error, a timeout) may go well next time.
+fn card_content(why: &str) -> bool {
+    matches!(why, "part_crc" | "md5" | "part_changed" | "stage_md5")
 }
