@@ -27,8 +27,12 @@
 use crate::global::Global;
 use crate::kreplyln;
 use crate::platform::hw;
-use lichen_abi::msg::{decode, encode, MSG_MAX};
-use lichen_abi::svc::system::{Reply, Request};
+#[cfg(feature = "dev-clock")]
+use lichen_abi::msg::decode;
+use lichen_abi::msg::{encode, MSG_MAX};
+#[cfg(feature = "dev-clock")]
+use lichen_abi::svc::system::Reply;
+use lichen_abi::svc::system::{setting_reply, Request};
 use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
 use lichen_kcore::input::{KeyEvent, Origin, Queue, Raw};
 use lichen_kcore::ipc::{ConnInfo, SvcOut};
@@ -192,12 +196,12 @@ fn command(line: &str) {
     let c = ConnInfo { conn: 0, client: 0, pid: 0, badge: 0, caps };
     let out = crate::prod::system::call(&c, &mut buf, n);
     match out {
-        SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]) {
-            Ok((_, Ok(Reply::Setting { value }))) => {
+        SvcOut::Reply { len, .. } => match setting_reply(&buf[..len as usize]) {
+            Ok(Ok(Some(value))) => {
                 let v = core::str::from_utf8(value).unwrap_or("<binary>");
                 kreplyln!("setting {verb} key={key} caps={caps:#x} value={v}");
             }
-            Ok((_, Ok(Reply::SettingSet))) => kreplyln!("setting {verb} key={key} caps={caps:#x} ok"),
+            Ok(Ok(None)) => kreplyln!("setting {verb} key={key} caps={caps:#x} ok"),
             _ => kreplyln!("setting {verb} key={key} caps={caps:#x} err=reply"),
         },
         SvcOut::Fail(e) => kreplyln!("setting {verb} key={key} caps={caps:#x} err={e}"),

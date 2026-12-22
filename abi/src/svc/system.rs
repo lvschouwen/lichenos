@@ -5,7 +5,7 @@
 //! they are for system apps (`SETTINGS_WRITE`, outside the SD ceiling): a scan entry names a neighbour's SSID, and JOIN
 //! carries a passphrase from the app to the kernel, which keeps it in RAM for the session and never logs it.
 use super::{id, payload, pkginstall, updater};
-use crate::msg::Kind;
+use crate::msg::{Header, Kind, HEADER_LEN};
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
 
 pub const VERSION: u8 = 1;
@@ -907,11 +907,94 @@ fn get_time(r: &mut Reader<'_>) -> WireResult<TimeInfo> {
 }
 payload!(Reply<'a>, id::SYSTEM, VERSION_MIN, VERSION, Kind::Reply);
 
+/// The reply to SETTING_GET (`Some(value)`) or SETTING_SET (`None`), or its error status. For a caller that only asks
+/// about settings: `msg::decode::<Reply>` carries every reply's layout (3.9 KB of the kernel's cold code, #944). It
+/// agrees with that on every setting reply and refuses any other one.
+// inline: the code lands in the caller's section (the kernel's cold one), not in its resident text
+#[inline(always)]
+pub fn setting_reply(buf: &[u8]) -> WireResult<Result<Option<&[u8]>, i32>> {
+    let h = Header::peek(buf)?;
+    if h.service != id::SYSTEM || h.kind != Kind::Reply {
+        return Err(WireError::Header);
+    }
+    if !(VERSION_MIN..=VERSION).contains(&h.version) {
+        return Err(WireError::Version);
+    }
+    if h.status != 0 {
+        return Ok(Err(h.status));
+    }
+    let mut r = Reader::new(&buf[HEADER_LEN..]);
+    let value = match h.op {
+        op::SETTING_GET => Some(r.bytes(VALUE_MAX)?),
+        op::SETTING_SET => None,
+        _ => return Err(WireError::UnknownOp),
+    };
+    r.finish()?;
+    Ok(Ok(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::msg::{encode, MSG_MAX};
     use crate::testkit::check_payload;
+
+    /// What the full decoder says of a setting reply, in `setting_reply`'s terms.
+    fn by_decode(buf: &[u8]) -> Result<Option<&[u8]>, i32> {
+        match crate::msg::decode::<Reply>(buf).unwrap().1 {
+            Ok(Reply::Setting { value }) => Ok(Some(value)),
+            Ok(Reply::SettingSet) => Ok(None),
+            Ok(other) => panic!("not a setting reply: {other:?}"),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[test]
+    fn setting_reply_agrees_with_the_full_decode() {
+        let mut buf = [0u8; MSG_MAX];
+        let full = [7u8; VALUE_MAX];
+        let replies = [
+            Reply::Setting { value: b"" },
+            Reply::Setting { value: b"80" },
+            Reply::Setting { value: &full },
+            Reply::SettingSet,
+        ];
+        for reply in replies {
+            let n = encode(&reply, 1, &mut buf).unwrap();
+            assert_eq!(setting_reply(&buf[..n]), Ok(by_decode(&buf[..n])), "{reply:?}");
+        }
+        let mut errors = 0;
+        for op in [op::SETTING_GET, op::SETTING_SET] {
+            let req =
+                Header { service: id::SYSTEM, version: VERSION, kind: Kind::Request, op, len: 0, txn: 1, status: 0 };
+            for code in (-4096isize..0).filter(|&c| crate::err::is_code(c)) {
+                let n = crate::msg::encode_error(&req, code, &mut buf).unwrap();
+                assert_eq!(setting_reply(&buf[..n]), Ok(by_decode(&buf[..n])), "op {op} code {code}");
+                errors += 1;
+            }
+        }
+        assert!(errors > 0);
+    }
+
+    #[test]
+    fn setting_reply_refuses_short_and_wrong_replies() {
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&Reply::Setting { value: b"80" }, 1, &mut buf).unwrap();
+        for cut in 0..n {
+            assert!(setting_reply(&buf[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(setting_reply(&buf[..n + 1]).is_err(), "a trailing byte");
+        let n = encode(&Reply::Logged, 1, &mut buf).unwrap();
+        assert_eq!(setting_reply(&buf[..n]), Err(WireError::UnknownOp));
+        let n = encode(&Request::SettingGet { key: "k" }, 1, &mut buf).unwrap();
+        assert_eq!(setting_reply(&buf[..n]), Err(WireError::Header), "a request is no reply");
+        let n = encode(&Reply::SettingSet, 1, &mut buf).unwrap();
+        buf[0] ^= 1; // another service
+        assert_eq!(setting_reply(&buf[..n]), Err(WireError::Header));
+        buf[0] ^= 1;
+        buf[2] = VERSION + 1;
+        assert_eq!(setting_reply(&buf[..n]), Err(WireError::Version));
+    }
 
     #[test]
     fn fuzz_requests() {
