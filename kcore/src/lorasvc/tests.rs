@@ -424,3 +424,171 @@ mod wire {
         assert!(n <= 8192, "{n}");
     }
 }
+
+// ---- the radio parameters (#936) ----
+
+const DEFAULT: Params = Params { freq_khz: 869_618, bw_hz: 62_500, sf: 7, cr: 5, tx_dbm: 22 };
+const SF11: Params = Params { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 14 };
+
+fn info(s: &mut LoraSvc) -> ParamsInfo {
+    match s.handle(1, 0, &Request::GetParams) {
+        Ok(Reply::Params(i)) => i,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn nothing_is_known_until_the_c6_says_it_knows_parameters_and_then_asking_is_allowed() {
+    let mut s = ready();
+    assert_eq!(
+        info(&mut s),
+        ParamsInfo { known: false, pending: false, last: ParamsLast::None, params: Params::default() }
+    );
+    assert_eq!(
+        s.handle(1, TX, &Request::SetParams(SF11)),
+        Err(err::EAGAIN),
+        "an older C6 never reports: not yet, not ever"
+    );
+    // the C6's report at the start of the session
+    assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::Report);
+    assert_eq!(info(&mut s), ParamsInfo { known: true, pending: false, last: ParamsLast::None, params: DEFAULT });
+    assert_eq!(s.params_known(), Some(DEFAULT));
+}
+
+#[test]
+fn choosing_a_preset_needs_the_capability_and_the_link_and_one_request_at_a_time() {
+    let mut s = LoraSvc::new();
+    assert_eq!(s.handle(1, TX, &Request::SetParams(SF11)), Err(err::ENODEV), "no link");
+    let mut s = ready();
+    s.on_params(Ok(()), DEFAULT);
+    assert_eq!(s.handle(1, 0, &Request::SetParams(SF11)), Err(err::EPERM), "the preset is what the badge transmits");
+    assert_eq!(s.handle(1, TX, &Request::SetParams(SF11)), Ok(Reply::ParamsQueued));
+    assert_eq!(s.handle(2, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY), "one is out");
+    assert!(info(&mut s).pending);
+}
+
+#[test]
+fn the_driver_sends_the_request_once_and_the_c6s_answer_ends_it() {
+    let mut s = ready();
+    s.on_params(Ok(()), DEFAULT);
+    s.handle(1, TX, &Request::SetParams(SF11)).unwrap();
+    assert_eq!(s.peek_params(), Some(SF11));
+    s.took_params();
+    assert_eq!(s.peek_params(), None, "sent once");
+    assert!(info(&mut s).pending, "pending until the C6 answers");
+    assert_eq!(s.on_params(Ok(()), SF11), ParamsOutcome::App(Ok(())), "taken: the caller saves it");
+    assert_eq!(info(&mut s), ParamsInfo { known: true, pending: false, last: ParamsLast::Taken, params: SF11 });
+    // a refusal leaves the old ones in force and names why
+    s.handle(1, TX, &Request::SetParams(DEFAULT)).unwrap();
+    s.took_params();
+    assert_eq!(s.on_params(Err(ParamsRefusal::Busy), SF11), ParamsOutcome::App(Err(ParamsRefusal::Busy)));
+    assert_eq!(
+        info(&mut s),
+        ParamsInfo { known: true, pending: false, last: ParamsLast::Refused(ParamsRefusal::Busy), params: SF11 }
+    );
+}
+
+#[test]
+fn a_request_the_driver_cannot_send_or_a_link_that_goes_down_ends_refused() {
+    let mut s = ready();
+    s.on_params(Ok(()), DEFAULT);
+    s.handle(1, TX, &Request::SetParams(Params { freq_khz: 910_525, ..DEFAULT })).unwrap();
+    s.refuse_params(ParamsRefusal::Band);
+    assert_eq!(info(&mut s).last, ParamsLast::Refused(ParamsRefusal::Band));
+    s.handle(1, TX, &Request::SetParams(SF11)).unwrap();
+    s.took_params();
+    s.set_link(false);
+    let i = info(&mut s);
+    assert_eq!((i.known, i.pending, i.last), (false, false, ParamsLast::Refused(ParamsRefusal::Lost)));
+    assert_eq!(s.params_known(), None, "the next session starts at the C6's default again");
+}
+
+// ---- the saved preset at the start of a session (#936) ----
+
+/// A service that someone holds, with the link up and a session started at `t` with `saved`.
+fn started(saved: Option<Params>, t: u32) -> LoraSvc {
+    let mut s = LoraSvc::new();
+    s.set_link(true);
+    s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 36_000 });
+    s.session_started(t, saved);
+    // somebody holds the service: the radio is wanted
+    s.handle(1, 0, &Request::Info).unwrap();
+    s.hold(0);
+    s
+}
+
+#[test]
+fn the_saved_preset_is_sent_after_the_c6_reports_and_only_then_does_the_radio_listen() {
+    let mut s = started(Some(SF11), 1_000);
+    assert!(!s.wants_rx(), "kept from listening while the saved preset is not applied");
+    assert_eq!(s.handle(1, 0, &Request::TxStatus { id: 1 }), Err(err::ENOENT));
+    assert_eq!(s.peek_params(), None, "the C6 has not said it knows parameters yet");
+    // the session's own report: default in force, not what was saved
+    assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::Report);
+    assert!(!s.wants_rx());
+    assert_eq!(s.peek_params(), Some(SF11), "now the saved preset goes");
+    s.took_params();
+    assert_eq!(s.peek_params(), None, "once");
+    assert!(!s.wants_rx(), "still waiting for the answer");
+    assert_eq!(s.on_params(Ok(()), SF11), ParamsOutcome::Boot(Ok(())));
+    assert!(s.wants_rx(), "applied: now the radio listens");
+    assert_eq!(info(&mut s).last, ParamsLast::None, "the app's own last answer is untouched");
+}
+
+#[test]
+fn a_c6_that_never_reports_keeps_the_default_and_the_radio_listens_after_the_deadline() {
+    let mut s = started(Some(SF11), 1_000);
+    assert!(!s.tick(1_000 + BOOT_WAIT_MS - 1) && !s.wants_rx());
+    assert!(s.tick(1_000 + BOOT_WAIT_MS), "the glue is told it gave up");
+    assert!(s.wants_rx());
+    assert_eq!(s.peek_params(), None, "nothing is sent to a device that never said it knows parameters");
+    assert!(!s.tick(1_000 + BOOT_WAIT_MS + 1), "said once");
+}
+
+#[test]
+fn a_saved_preset_the_c6_refuses_leaves_the_default_and_the_radio_listens() {
+    let mut s = started(Some(SF11), 0);
+    s.on_params(Ok(()), DEFAULT);
+    s.took_params();
+    assert_eq!(s.on_params(Err(ParamsRefusal::Band), DEFAULT), ParamsOutcome::Boot(Err(ParamsRefusal::Band)));
+    assert!(s.wants_rx());
+    assert_eq!(s.params_known(), Some(DEFAULT));
+}
+
+#[test]
+fn nothing_saved_or_the_saved_one_already_in_force_means_no_wait() {
+    let s = started(None, 0);
+    assert!(s.wants_rx(), "nothing saved: the radio listens at once");
+    let mut s = started(Some(DEFAULT), 0);
+    assert!(!s.wants_rx(), "until the C6 has reported what it runs");
+    s.on_params(Ok(()), DEFAULT);
+    assert!(s.wants_rx() && s.peek_params().is_none(), "it already runs the saved preset: nothing to send");
+}
+
+#[test]
+fn an_app_cannot_ask_for_a_preset_while_the_saved_one_is_being_applied() {
+    let mut s = started(Some(SF11), 0);
+    s.on_params(Ok(()), DEFAULT);
+    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
+    s.took_params();
+    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
+    s.on_params(Ok(()), SF11);
+    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Ok(Reply::ParamsQueued), "after: allowed");
+    s.took_params();
+    // the app's answer is handed out for saving exactly once
+    assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::App(Ok(())));
+    assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::Report, "a repeat is nobody's request");
+}
+
+#[test]
+fn a_transmit_during_the_wait_is_again_not_gone_and_the_link_down_ends_the_wait() {
+    let mut s = started(Some(SF11), 0);
+    s.set_link(false);
+    s.set_link(true);
+    s.on_status(Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
+    // no session started yet after the link came back: nothing is held
+    assert!(s.wants_rx());
+    let mut s = started(Some(SF11), 0);
+    s.on_status(Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
+    assert_eq!(s.handle(1, TX, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[1] }), Err(err::EAGAIN));
+}

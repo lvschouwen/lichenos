@@ -226,6 +226,8 @@ byte its kind, fields little endian, no padding, consumed exactly (bytes left ov
 | 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged) |
 | 0x83 | RX             | device to host | rssi i16 dBm, snr_q4 i8, len u8 (1..=255), frame |
 | 0x84 | AIRTIME_STATUS | device to host | state u8 (0 off, 1 ready, 2 fault), region_cap_pm u16, window_s u16, class 0 (used_ms u32, left_ms u32), class 1 (used_ms u32, left_ms u32): 22 bytes with the kind |
+| 4    | PARAMS         | host to device | freq_khz u32, bw_hz u32, sf u8, cr u8 (5..=8 for 4/5..4/8), tx_dbm i8 (#936, appended) |
+| 0x85 | PARAMS_STATUS  | device to host | status u8 (0 in force; 1 band, 2 range, 3 busy), then the parameters in force as in PARAMS (#936, appended) |
 
 The device decides: a TX out of policy (unknown class or priority, bulk while it is off, an empty or oversize frame) is
 refused whatever the host checked, a frame that does not fit the airtime left is refused before it is queued, a full queue
@@ -234,6 +236,12 @@ bulk class an OTA transfer would use. The device sends AIRTIME_STATUS on AIRTIME
 The device boots and resets into radio mode Off, returns to Off when the session ends or the host is lost, and refuses (and
 counts) every TX while Off; the host asserts its mode in each session. There is no transmit mode. A RADIO body the device cannot read
 (an unknown mode) means Off.
+**Radio parameters (#936).** The device starts every session at the default (869618 kHz, 62.5 kHz, SF7, CR 4/5, 22 dBm) and
+sends one PARAMS_STATUS first in the session: that is how a host learns that this device knows PARAMS (an older device drops
+kind 4 as an unknown kind and never sends kind 0x85, so a host that has not seen one does not send PARAMS). PARAMS is checked
+on the device against the band plan (the whole channel inside the 869.4 to 869.65 MHz sub-band the 10 % cap is for), the
+bandwidths 62.5, 125 and 250 kHz, SF 7 to 12, CR 4/5 to 4/8 and 2 to 22 dBm; it is refused `busy` while a frame is queued
+or on air, and the answer always carries the parameters in force. The meter is never reset by a change.
 A queued frame that is then dropped is reported by a second TX_ACK (off or failed). After a reset the device's airtime
 meter counts the hour's share as used and earns it back by the minute.
 

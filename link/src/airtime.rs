@@ -229,14 +229,24 @@ pub struct LoraParams {
     pub preamble: u8,
 }
 
-/// The mesh: 62.5 kHz, SF7, CR 4/5, 16 preamble symbols (869.618 MHz).
-pub const MESH_PARAMS: LoraParams = LoraParams { sf: 7, bw_hz: 62_500, cr: 1, preamble: 16 };
+/// Preamble symbols of the mesh, whatever the preset.
+pub const PREAMBLE: u8 = 16;
 
-/// Time on air in microseconds of a `len` byte frame (explicit header, CRC on, low data rate optimisation from SF11 at
-/// 125 kHz and below), by the Semtech formula.
+/// The mesh: 62.5 kHz, SF7, CR 4/5, 16 preamble symbols (869.618 MHz).
+pub const MESH_PARAMS: LoraParams = LoraParams { sf: 7, bw_hz: 62_500, cr: 1, preamble: PREAMBLE };
+
+/// Whether the symbol time (2^SF / BW) is over 16 ms, where the SX1262 needs its low data rate optimisation (Semtech AN1200.13,
+/// and RadioLib's automatic rule). The airtime formula and the chip's modulation word both use this one answer, so what the
+/// meter charges is what the chip sends: SF10 at 62.5 kHz (16.4 ms) and SF12 at 250 kHz are in, SF11 at 250 kHz (8.2 ms) is out.
+pub const fn low_data_rate(sf: u8, bw_hz: u32) -> bool {
+    (1u64 << sf) * 1000 > 16 * bw_hz as u64
+}
+
+/// Time on air in microseconds of a `len` byte frame (explicit header, CRC on, low data rate optimisation by
+/// [`low_data_rate`]), by the Semtech formula.
 pub fn frame_airtime_us(len: usize, p: &LoraParams) -> u32 {
     let sf = i64::from(p.sf);
-    let de = i64::from(p.sf >= 11 && p.bw_hz <= 125_000);
+    let de = i64::from(low_data_rate(p.sf, p.bw_hz));
     let num = 8 * len as i64 - 4 * sf + 28 + 16;
     let den = 4 * (sf - 2 * de).max(1);
     let blocks = if num <= 0 { 0 } else { (num + den - 1) / den };

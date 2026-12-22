@@ -13,6 +13,12 @@
 //! - **Radio mode:** receive while an app holds the service (and airplane mode is off), else off; there is no transmit mode.
 //!   The C6 starts every session off, so the mode is asserted at link-up, when it changes and every `METER_MS` (the answer is
 //!   the meter's status).
+//! - **Radio parameters (#936):** an app's `SET_PARAMS` waits in the service; this glue checks it against the band plan again
+//!   (the C6 does it in earnest) and sends it as a PARAMS body when the link is up and the C6 has said it knows them. A preset the
+//!   C6 took is saved (`kernel.lora.preset` in the settings log, from the serve pass, never from inside the session's event
+//!   dispatch) and sent again at every link-up before the radio listens (every C6 session starts at the default): the
+//!   sequencing is `lichen_kcore::lorasvc`'s (host-tested), this glue loads, sends and saves. A saved preset the C6 now
+//!   refuses leaves the default in force and is logged. The mesh default is stored as nothing.
 //! - **Pace:** one frame each way per serve pass. The link is polled at
 //!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
 use crate::kprintln;
@@ -40,6 +46,13 @@ static WAS_UP: AtomicBool = AtomicBool::new(false);
 static PTR: AtomicUsize = AtomicUsize::new(0);
 /// The last radio state logged (0 off, 1 ready, 2 fault, 0xFF none yet): a change is one line.
 static LOGGED: AtomicU32 = AtomicU32::new(0xFF);
+
+/// The settings key the preset the C6 took is kept under (kernel-owned: no app reads or writes it).
+const PRESET_KEY: &str = "kernel.lora.preset";
+/// A preset the C6 took for an app is saved from the serve pass: `on_event` runs inside the session's dispatch (a deep stack)
+/// and must not write the settings log. Packed as `pack` says; `SAVE_DUE` says the words are fresh.
+static TO_SAVE: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static SAVE_DUE: AtomicBool = AtomicBool::new(false);
 
 /// What the kernel's one PSRAM block holds.
 #[repr(C)]
@@ -136,6 +149,57 @@ fn refusal(r: link::TxRefusal) -> abi::Refusal {
     }
 }
 
+fn params_to_link(p: abi::Params) -> link::RadioParams {
+    link::RadioParams { freq_khz: p.freq_khz, bw_hz: p.bw_hz, sf: p.sf, cr: p.cr, tx_dbm: p.tx_dbm }
+}
+
+fn params_from_link(p: link::RadioParams) -> abi::Params {
+    abi::Params { freq_khz: p.freq_khz, bw_hz: p.bw_hz, sf: p.sf, cr: p.cr, tx_dbm: p.tx_dbm }
+}
+
+fn params_refusal(r: link::ParamsRefusal) -> abi::ParamsRefusal {
+    match r {
+        link::ParamsRefusal::Band => abi::ParamsRefusal::Band,
+        link::ParamsRefusal::Range => abi::ParamsRefusal::Range,
+        link::ParamsRefusal::Busy => abi::ParamsRefusal::Busy,
+    }
+}
+
+/// The saved preset, as the service wants it: None when nothing is saved or it is not valid today.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn load_saved() -> Option<abi::Params> {
+    let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
+    let n = crate::prod::system::stored_kernel(PRESET_KEY, &mut v)?;
+    link::RadioParams::from_saved(&v[..n]).map(params_from_link)
+}
+
+fn pack(p: &link::RadioParams) -> [u32; 3] {
+    [p.freq_khz, p.bw_hz, u32::from(p.sf) | u32::from(p.cr) << 8 | u32::from(p.tx_dbm.to_le_bytes()[0]) << 16]
+}
+
+fn unpack(w: [u32; 3]) -> link::RadioParams {
+    link::RadioParams {
+        freq_khz: w[0],
+        bw_hz: w[1],
+        sf: w[2] as u8,
+        cr: (w[2] >> 8) as u8,
+        tx_dbm: i8::from_le_bytes([(w[2] >> 16) as u8]),
+    }
+}
+
+/// Keeps what the C6 took: the default is stored as nothing.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn save_preset(p: &link::RadioParams) {
+    let ok = if *p == link::RadioParams::DEFAULT {
+        crate::prod::system::save_kernel(PRESET_KEY, &[])
+    } else {
+        crate::prod::system::save_kernel(PRESET_KEY, &p.to_saved())
+    };
+    if !ok {
+        kprintln!("lora: preset not saved");
+    }
+}
+
 fn state(s: link::RadioState) -> abi::RadioState {
     match s {
         link::RadioState::Off => abi::RadioState::Off,
@@ -167,6 +231,31 @@ pub fn on_event(e: HostEvent) {
                 left_ms: a.mesh.left_ms,
             });
         }
+        HostEvent::LoraParams { status, params } => {
+            use lichen_kcore::lorasvc::ParamsOutcome;
+            let (what, ok) = match svc.on_params(status.map_err(params_refusal), params_from_link(params)) {
+                ParamsOutcome::Report => return,
+                ParamsOutcome::Boot(r) => ("saved", r.is_ok()),
+                ParamsOutcome::App(r) => ("asked", r.is_ok()),
+            };
+            // one line for every outcome (cold code is nearly full in the dev images): the parameters in force after it
+            kprintln!(
+                "lora: {what} preset {}: {} kHz, {} Hz, SF{}, CR 4/{}, {} dBm in force",
+                if ok { "taken" } else { "refused" },
+                params.freq_khz,
+                params.bw_hz,
+                params.sf,
+                params.cr,
+                params.tx_dbm
+            );
+            if ok && what == "asked" {
+                // saved from the serve pass (`pump`), not from here: this runs inside the session's dispatch
+                for (slot, w) in TO_SAVE.iter().zip(pack(&params)) {
+                    slot.store(w, Relaxed);
+                }
+                SAVE_DUE.store(true, Relaxed);
+            }
+        }
         _ => {}
     }
 }
@@ -184,10 +273,17 @@ pub fn pump(s: &mut Session, now_ms: u32) {
     svc.set_link(up);
     if up != WAS_UP.swap(up, Relaxed) && up {
         ASK.store(true, Relaxed);
+        svc.session_started(now_ms, load_saved());
     }
     if !up {
         LOGGED.store(0xFF, Relaxed);
         return;
+    }
+    if svc.tick(now_ms) {
+        kprintln!("lora: no answer to the saved preset");
+    }
+    if SAVE_DUE.swap(false, Relaxed) {
+        save_preset(&unpack([TO_SAVE[0].load(Relaxed), TO_SAVE[1].load(Relaxed), TO_SAVE[2].load(Relaxed)]));
     }
     let mut moved = false;
     if let Some(h) = s.lora_take() {
@@ -207,6 +303,18 @@ pub fn pump(s: &mut Session, now_ms: u32) {
             SENT_RX.store(rx, Relaxed);
             LAST_METER.store(now_ms, Relaxed);
             moved = true;
+        }
+    } else if let Some(p) = svc.peek_params() {
+        // the saved preset at the start of a session, or an app's request: the kernel mirrors the C6's check to answer at
+        // once; the C6 decides in earnest
+        match params_to_link(p).check() {
+            Err(r) => svc.refuse_params(params_refusal(r)),
+            Ok(()) => {
+                if s.lora_params(params_to_link(p)).is_ok() {
+                    svc.took_params();
+                    moved = true;
+                }
+            }
         }
     } else if let Some(t) = svc.peek_tx() {
         let (id, n) = (t.id, t.frame().len());

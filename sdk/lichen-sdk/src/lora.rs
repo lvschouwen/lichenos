@@ -11,7 +11,9 @@ use crate::abi::svc::lora::{Reply, Request, CHUNK};
 use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
-pub use crate::abi::svc::lora::{Info, Prio, RadioState, Refusal, TxState, FRAME_MAX};
+pub use crate::abi::svc::lora::{
+    Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, TxState, FRAME_MAX,
+};
 
 /// A frame heard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,27 @@ impl<O: Os> Lora<O> {
         Err(Error::PROTO)
     }
 
+    /// Asks for other radio parameters (a preset): needs `LORA` (`PERM` otherwise, since the preset is what the badge
+    /// transmits). Only queues the request: `NODEV` without the link, `AGAIN` until the C6 has said it knows parameters, `BUSY`
+    /// while an earlier request is out. The outcome is in `params()` once `pending` is false; the C6 refuses a channel outside
+    /// the band plan and a change while a frame is queued or on air.
+    pub fn set_params(&mut self, p: Params) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::SetParams(p), &mut b)? {
+            Reply::ParamsQueued => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// The parameters in force, whether the C6 knows parameters at all, and how the last `set_params` ended.
+    pub fn params(&mut self) -> Result<ParamsInfo> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::GetParams, &mut b)? {
+            Reply::Params(i) => Ok(i),
+            _ => Err(Error::PROTO),
+        }
+    }
+
     /// What became of a queued frame.
     pub fn tx_status(&mut self, id: u16) -> Result<TxState> {
         let mut b = [0; MSG_MAX];
@@ -106,6 +129,40 @@ mod tests {
     use core::cell::RefCell;
     use std::rc::Rc;
     use std::vec::Vec;
+
+    #[test]
+    fn a_preset_is_asked_for_and_its_outcome_read_back() {
+        let os = MockOs::new();
+        let asked: Rc<RefCell<Vec<Params>>> = Rc::default();
+        let a2 = asked.clone();
+        os.serve(id::LORA, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::SetParams(p) => {
+                    a2.borrow_mut().push(p);
+                    reply(&h, &Reply::ParamsQueued, None)
+                }
+                Request::GetParams => reply(
+                    &h,
+                    &Reply::Params(ParamsInfo {
+                        known: true,
+                        pending: false,
+                        last: ParamsLast::Refused(ParamsRefusal::Band),
+                        params: Params { freq_khz: 869_618, bw_hz: 62_500, sf: 7, cr: 5, tx_dbm: 22 },
+                    }),
+                    None,
+                ),
+                _ => error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        let mut l = Lora::connect(&os).unwrap();
+        let want = Params { freq_khz: 910_525, bw_hz: 62_500, sf: 7, cr: 5, tx_dbm: 22 };
+        l.set_params(want).unwrap();
+        assert_eq!(asked.borrow().as_slice(), [want]);
+        let i = l.params().unwrap();
+        assert_eq!((i.known, i.pending, i.last), (true, false, ParamsLast::Refused(ParamsRefusal::Band)));
+        assert_eq!(i.params.freq_khz, 869_618, "what is in force, not what was refused");
+    }
 
     #[test]
     fn a_long_frame_goes_in_two_parts_and_the_last_reply_names_it() {
@@ -215,6 +272,7 @@ mod tests {
                 Request::Tx { .. } => error(&h, crate::abi::err::EPERM),
                 Request::TxStatus { .. } => reply(&h, &Reply::TxStatus(TxState::Refused(Refusal::Airtime)), None),
                 Request::Rx { .. } => error(&h, crate::abi::err::ENODEV),
+                Request::SetParams(_) | Request::GetParams => error(&h, crate::abi::err::ENOSYS),
             }
         });
         let mut l = Lora::connect(&os).unwrap();

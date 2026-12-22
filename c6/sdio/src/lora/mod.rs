@@ -16,9 +16,10 @@
 //! credit goes back (when the ack is built), so one slot holds it and no queue can overflow. Frames heard, TX_DONE and the
 //! meter's status are separate bounded queues; a heard frame is dropped (counted) when the queue is full.
 use crate::fifo::Fifo;
-use lichen_link::airtime::{DEFAULT_DUTY_PM, MESH_PARAMS, Meter, Policy, REGION_CAP_PM, Refuse, frame_airtime_us};
+use lichen_link::airtime::{DEFAULT_DUTY_PM, Meter, Policy, REGION_CAP_PM, Refuse, frame_airtime_us};
 use lichen_link::lora::{
-    BODY_MAX, Bad, Class, Event, FRAME_MAX, L_RADIO, L_TX, RadioMode, RadioState, Request, TxRefusal,
+    BODY_MAX, Bad, Class, Event, FRAME_MAX, L_RADIO, L_TX, ParamsRefusal, RadioMode, RadioParams, RadioState, Request,
+    TxRefusal,
 };
 
 /// Accepted frames waiting for the radio thread.
@@ -62,6 +63,7 @@ pub enum Pick {
     Failed,
     Done,
     Heard,
+    Params,
     Airtime,
 }
 
@@ -82,6 +84,15 @@ pub struct LoraPath {
     failed: Fifo<(u16, TxRefusal), FAILS>,
     heard: Fifo<Heard, HEARD>,
     airtime_owed: bool,
+    /// The radio parameters in force (#936): what every later frame is charged at and what the chip is to run. Every session
+    /// starts with the default; a host's PARAMS replaces them once the band plan and the allowed sets agree.
+    params: RadioParams,
+    /// The chip still runs other parameters: the radio thread reconfigures it (`params_change`), and until it has, no frame
+    /// is handed out (`next_job`), so a frame is never sent with the parameters it was not charged for.
+    params_dirty: bool,
+    /// PARAMS_STATUS is owed to the host, and how the last PARAMS ended.
+    params_owed: bool,
+    params_status: Result<(), ParamsRefusal>,
     /// The device's monotonic clock as of the last `tick`: the meter's ledgers are minutes of it.
     now_ms: u64,
     /// The clock at the first `tick`: the meter's zero.
@@ -119,6 +130,11 @@ impl LoraPath {
             failed: Fifo::new(),
             heard: Fifo::new(),
             airtime_owed: false,
+            params: RadioParams::DEFAULT,
+            params_dirty: false,
+            // the session's first body: tells the host that this device knows PARAMS
+            params_owed: true,
+            params_status: Ok(()),
             base_ms: None,
             now_ms: 0,
             dropped: 0,
@@ -149,6 +165,10 @@ impl LoraPath {
             }
             Ok(Request::Radio { mode }) => {
                 self.set_mode(mode);
+                true
+            }
+            Ok(Request::Params(p)) => {
+                self.set_params(p);
                 true
             }
             Ok(Request::Tx { seq, class, frame, .. }) => {
@@ -185,7 +205,7 @@ impl LoraPath {
         if self.jobs.is_full() {
             return Err(TxRefusal::Busy);
         }
-        let cost_us = frame_airtime_us(frame.len(), &MESH_PARAMS);
+        let cost_us = frame_airtime_us(frame.len(), &self.params.airtime());
         self.meter.try_spend(class, cost_us, self.now_ms).map_err(refusal)?;
         let mut job = Job { seq, class, cost_us, len: frame.len() as u8, data: [0; FRAME_MAX] };
         if let Some(d) = job.data.get_mut(..frame.len()) {
@@ -199,6 +219,40 @@ impl LoraPath {
         Ok(())
     }
 
+    /// A host's PARAMS (#936): checked here whatever the host checked. Refused while a frame is queued or on air (its cost
+    /// was charged at the old parameters); otherwise taken, and the answer says what is in force either way. The meter is
+    /// not touched: a change buys no airtime.
+    fn set_params(&mut self, p: RadioParams) {
+        self.params_owed = true;
+        self.params_status = if !self.jobs.is_empty() || self.inflight.is_some() {
+            Err(ParamsRefusal::Busy)
+        } else {
+            p.check().map(|()| {
+                if p != self.params {
+                    self.params = p;
+                    self.params_dirty = true;
+                    // what was heard at the old parameters says nothing now
+                    self.heard.clear();
+                }
+            })
+        };
+    }
+
+    /// The parameters in force.
+    pub fn params(&self) -> RadioParams {
+        self.params
+    }
+
+    /// For the radio thread: the parameters the chip must be set to, when it is not set to them yet.
+    pub fn params_change(&self) -> Option<RadioParams> {
+        self.params_dirty.then_some(self.params)
+    }
+
+    /// The radio thread set the chip to `params()` (a bring-up does as well).
+    pub fn params_applied(&mut self) {
+        self.params_dirty = false;
+    }
+
     /// The host is gone or a new session began: nothing it asked for is still wanted. What was charged and never sent goes back.
     pub fn session_reset(&mut self) {
         self.ack = None;
@@ -208,6 +262,14 @@ impl LoraPath {
         self.mode = RadioMode::Off;
         // the new session has not seen the radio's state: it is owed (a radio that was `Ready` before the link came up)
         self.airtime_owed = true;
+        // and every session starts at the default parameters: the host asks again for what it wants (a chip that runs
+        // others is brought back by the radio thread before the next frame)
+        self.params_owed = true;
+        self.params_status = Ok(());
+        if self.params != RadioParams::DEFAULT {
+            self.params = RadioParams::DEFAULT;
+            self.params_dirty = true;
+        }
         // nobody is left to tell
         self.refund_jobs();
         self.failed.clear();
@@ -281,7 +343,7 @@ impl LoraPath {
 
     /// The next frame to send, if the radio is `Ready` and idle. One at a time: it stays in flight until `job_done`.
     pub fn next_job(&mut self) -> Option<Job> {
-        if !self.on_air_allowed() || self.inflight.is_some() {
+        if !self.on_air_allowed() || self.inflight.is_some() || self.params_dirty {
             return None;
         }
         let j = self.jobs.pop()?;
@@ -344,6 +406,7 @@ impl LoraPath {
             || !self.failed.is_empty()
             || !self.done.is_empty()
             || !self.heard.is_empty()
+            || self.params_owed
             || self.airtime_owed
     }
 
@@ -362,6 +425,10 @@ impl LoraPath {
         if let Some(h) = self.heard.peek() {
             let frame = h.data.get(..usize::from(h.len))?;
             return Event::Rx { rssi_dbm: h.rssi_dbm, snr_q4: h.snr_q4, frame }.encode(out).map(|n| (Pick::Heard, n));
+        }
+        if self.params_owed {
+            let (status, params) = (self.params_status, self.params);
+            return Event::Params { status, params }.encode(out).map(|n| (Pick::Params, n));
         }
         if self.airtime_owed {
             let st = self.meter.status(self.reported(), self.now_ms);
@@ -383,6 +450,7 @@ impl LoraPath {
             Pick::Heard => {
                 self.heard.pop();
             }
+            Pick::Params => self.params_owed = false,
             Pick::Airtime => self.airtime_owed = false,
         }
         false

@@ -8,10 +8,12 @@
 //! | 1    | TX             | host to device | seq u16, class u8, prio u8, len u8 (1..=255), frame                     |
 //! | 2    | AIRTIME_REQ    | host to device | nothing                                                                 |
 //! | 3    | RADIO          | host to device | mode u8 (0 off, 1 receive)                                              |
+//! | 4    | PARAMS         | host to device | [`RadioParams`]: freq_khz u32, bw_hz u32, sf u8, cr u8 (5..=8), tx_dbm i8 (#936)  |
 //! | 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued, else a [`TxRefusal`])                     |
 //! | 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged for the frame)          |
 //! | 0x83 | RX             | device to host | rssi i16 (dBm), snr_q4 i8, len u8 (1..=255), frame                      |
 //! | 0x84 | AIRTIME_STATUS | device to host | state u8, region_cap_pm u16, window_s u16, class 0 and class 1 (used_ms u32, left_ms u32 each) |
+//! | 0x85 | PARAMS_STATUS  | device to host | status u8 (0 in force, else a [`ParamsRefusal`]), the [`RadioParams`] now in force (#936) |
 //!
 //! **Who decides.** The device. A TX that is out of policy (a class or priority it does not know, a bulk class while bulk is
 //! off, an empty or oversize frame) is refused `Policy`/`TooLong` whatever the host's own checks said; a frame that does not
@@ -29,6 +31,15 @@
 //! **Class and priority.** Class 0 is ordinary mesh traffic and is never starved by class 1, the bulk class that an OTA
 //! transfer would use. Priority orders frames inside the device's queue (1 messages, 2 paths, 3 adverts: smaller first).
 //! The device sends AIRTIME_STATUS on AIRTIME_REQ and after every TX_DONE.
+//!
+//! **Radio parameters (#936).** The device boots, and starts every session, with the mesh default ([`RadioParams::DEFAULT`]); the
+//! host asks for another with PARAMS and the device answers PARAMS_STATUS with the parameters in force: the new ones when it
+//! took them, the old ones and the reason when it did not. The device also sends PARAMS_STATUS once at the start of every
+//! session, so a host learns that this device knows PARAMS (**an older device never sends it and drops PARAMS as an unknown
+//! kind, so a host that has not seen a PARAMS_STATUS in the session does not send PARAMS**). The device checks every PARAMS
+//! against the band plan ([`BANDS`]) and the allowed bandwidths, spreading factors, coding rates and powers, refuses while a
+//! frame is queued or on air (`Busy`: their cost was charged at the old parameters), and charges every later frame at the
+//! parameters in force. The meter is never reset by a change.
 
 // Every index below follows a length check on the same body (`rest.len() == ...`), and the fuzz tests run every kind.
 #![allow(clippy::indexing_slicing)]
@@ -36,16 +47,142 @@
 pub const L_TX: u8 = 1;
 pub const L_AIRTIME_REQ: u8 = 2;
 pub const L_RADIO: u8 = 3;
+pub const L_PARAMS: u8 = 4;
 pub const L_TX_ACK: u8 = 0x81;
 pub const L_TX_DONE: u8 = 0x82;
 pub const L_RX: u8 = 0x83;
 pub const L_AIRTIME_STATUS: u8 = 0x84;
+pub const L_PARAMS_STATUS: u8 = 0x85;
 
 /// A MeshCore frame is at most this long on air.
 pub const FRAME_MAX: usize = 255;
 /// The longest body (a TX or an RX with the longest frame).
 pub const BODY_MAX: usize = 6 + FRAME_MAX;
 pub const AIRTIME_STATUS_LEN: usize = 22;
+/// The bytes of a [`RadioParams`] on the wire.
+pub const PARAMS_LEN: usize = 11;
+
+/// One radio configuration of the mesh (#936). The preamble (16 symbols), the sync word and the explicit header are the mesh's
+/// and are not parameters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RadioParams {
+    /// The carrier, in kHz (whole kHz: 869_618 is 869.618 MHz).
+    pub freq_khz: u32,
+    pub bw_hz: u32,
+    /// Spreading factor.
+    pub sf: u8,
+    /// Coding rate as the denominator: 5 is 4/5 ... 8 is 4/8.
+    pub cr: u8,
+    pub tx_dbm: i8,
+}
+
+impl RadioParams {
+    /// What the mesh ran on before presets, and what every device boot and session starts with: 869.618 MHz, 62.5 kHz, SF7,
+    /// CR 4/5, 22 dBm.
+    pub const DEFAULT: RadioParams = RadioParams { freq_khz: 869_618, bw_hz: 62_500, sf: 7, cr: 5, tx_dbm: 22 };
+
+    /// The airtime formula's view of these parameters (preamble 16, the coding rate as its `denominator - 4`).
+    pub const fn airtime(&self) -> crate::airtime::LoraParams {
+        crate::airtime::LoraParams {
+            sf: self.sf,
+            bw_hz: self.bw_hz,
+            cr: self.cr.saturating_sub(4),
+            preamble: crate::airtime::PREAMBLE,
+        }
+    }
+
+    /// Whether these parameters may be used on air here; the device's check, which the host mirrors only to refuse early.
+    pub fn check(&self) -> Result<(), ParamsRefusal> {
+        if !ALLOWED_BW.contains(&self.bw_hz) || !(SF_MIN..=SF_MAX).contains(&self.sf) || !(5..=8).contains(&self.cr) {
+            return Err(ParamsRefusal::Range);
+        }
+        if !(TX_DBM_MIN..=TX_DBM_MAX).contains(&self.tx_dbm) {
+            return Err(ParamsRefusal::Range);
+        }
+        // the whole channel, not only its centre, inside one band
+        let centre = u64::from(self.freq_khz).saturating_mul(1000);
+        let half = u64::from(self.bw_hz) / 2;
+        let (lo, hi) = (centre.saturating_sub(half), centre.saturating_add(half));
+        if BANDS.iter().any(|b| lo >= u64::from(b.low_hz) && hi <= u64::from(b.high_hz)) {
+            Ok(())
+        } else {
+            Err(ParamsRefusal::Band)
+        }
+    }
+
+    /// The bytes the kernel keeps a chosen preset as (the wire layout without its kind byte).
+    pub fn to_saved(&self) -> [u8; PARAMS_LEN] {
+        let mut b = [0u8; PARAMS_LEN];
+        let _ = self.encode(&mut b, 0);
+        b
+    }
+
+    /// A saved preset, as long as it is still one the band plan allows: damaged bytes, a wrong length or a preset from a plan
+    /// that has since narrowed are `None`, and the mesh default is used.
+    pub fn from_saved(b: &[u8]) -> Option<RadioParams> {
+        let p = RadioParams::decode(b.try_into().ok()?);
+        p.check().ok()?;
+        Some(p)
+    }
+
+    fn encode(&self, out: &mut [u8], at: usize) -> Option<usize> {
+        let n = put(out, at, &self.freq_khz.to_le_bytes())?;
+        let n = put(out, n, &self.bw_hz.to_le_bytes())?;
+        put(out, n, &[self.sf, self.cr, self.tx_dbm.to_le_bytes()[0]])
+    }
+
+    fn decode(b: &[u8; PARAMS_LEN]) -> RadioParams {
+        RadioParams {
+            freq_khz: u32le(b),
+            bw_hz: u32le(&b[4..]),
+            sf: b[8],
+            cr: b[9],
+            tx_dbm: i8::from_le_bytes([b[10]]),
+        }
+    }
+}
+
+/// A band the device may transmit in: the channel (centre plus and minus half the bandwidth) must lie inside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Band {
+    pub low_hz: u32,
+    pub high_hz: u32,
+}
+
+/// The band plan: the one sub-band the airtime meter's cap is defined for (`airtime::REGION_CAP_PM`, 10 %: 869.4 to 869.65 MHz).
+/// Every European MeshCore preset sits inside it. A band is added here together with its own cap and the meter that
+/// applies it, not before: the meter has one cap.
+pub const BANDS: [Band; 1] = [Band { low_hz: 869_400_000, high_hz: 869_650_000 }];
+/// Bandwidths allowed: those that fit the sub-band.
+pub const ALLOWED_BW: [u32; 3] = [62_500, 125_000, 250_000];
+pub const SF_MIN: u8 = 7;
+pub const SF_MAX: u8 = 12;
+/// The SX1262's high power PA reaches 22 dBm; 2 is the lowest the badge uses.
+pub const TX_DBM_MIN: i8 = 2;
+pub const TX_DBM_MAX: i8 = 22;
+
+/// Why the device kept the old parameters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ParamsRefusal {
+    /// The channel is not inside a band of the plan.
+    Band = 1,
+    /// A bandwidth, spreading factor, coding rate or power outside the allowed set.
+    Range = 2,
+    /// A frame is queued or on air: ask again when it is out.
+    Busy = 3,
+}
+
+impl ParamsRefusal {
+    pub const fn from_u8(n: u8) -> Option<ParamsRefusal> {
+        match n {
+            1 => Some(ParamsRefusal::Band),
+            2 => Some(ParamsRefusal::Range),
+            3 => Some(ParamsRefusal::Busy),
+            _ => None,
+        }
+    }
+}
 
 /// What a frame is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,18 +320,42 @@ impl RadioMode {
 /// What the host sends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Request<'a> {
-    Tx { seq: u16, class: Class, prio: Prio, frame: &'a [u8] },
+    Tx {
+        seq: u16,
+        class: Class,
+        prio: Prio,
+        frame: &'a [u8],
+    },
     AirtimeReq,
-    Radio { mode: RadioMode },
+    Radio {
+        mode: RadioMode,
+    },
+    /// Use these radio parameters (#936); the answer is `Event::Params`.
+    Params(RadioParams),
 }
 
 /// What the device sends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event<'a> {
-    TxAck { seq: u16, status: Result<(), TxRefusal> },
-    TxDone { seq: u16, airtime_us: u32 },
-    Rx { rssi_dbm: i16, snr_q4: i8, frame: &'a [u8] },
+    TxAck {
+        seq: u16,
+        status: Result<(), TxRefusal>,
+    },
+    TxDone {
+        seq: u16,
+        airtime_us: u32,
+    },
+    Rx {
+        rssi_dbm: i16,
+        snr_q4: i8,
+        frame: &'a [u8],
+    },
     Airtime(AirtimeStatus),
+    /// The parameters in force, and whether the last PARAMS took (`Ok`) or why not.
+    Params {
+        status: Result<(), ParamsRefusal>,
+        params: RadioParams,
+    },
 }
 
 fn put(out: &mut [u8], at: usize, b: &[u8]) -> Option<usize> {
@@ -209,6 +370,10 @@ impl Request<'_> {
         match *self {
             Request::AirtimeReq => put(out, 0, &[L_AIRTIME_REQ]),
             Request::Radio { mode } => put(out, 0, &[L_RADIO, mode as u8]),
+            Request::Params(p) => {
+                let n = put(out, 0, &[L_PARAMS])?;
+                p.encode(out, n)
+            }
             Request::Tx { seq, class, prio, frame } => {
                 if frame.is_empty() || frame.len() > FRAME_MAX {
                     return None;
@@ -242,6 +407,10 @@ impl<'a> Request<'a> {
             L_RADIO => {
                 let [mode] = rest else { return Err(Bad::Length) };
                 Ok(Request::Radio { mode: RadioMode::from_u8(*mode).ok_or(Bad::Value)? })
+            }
+            L_PARAMS => {
+                let b: &[u8; PARAMS_LEN] = rest.try_into().map_err(|_| Bad::Length)?;
+                Ok(Request::Params(RadioParams::decode(b)))
             }
             L_TX => {
                 let [s0, s1, class, prio, len, frame @ ..] = rest else { return Err(Bad::Length) };
@@ -292,6 +461,10 @@ impl Event<'_> {
                 let n = put(out, n, &a.bulk.used_ms.to_le_bytes())?;
                 put(out, n, &a.bulk.left_ms.to_le_bytes())
             }
+            Event::Params { status, params } => {
+                let n = put(out, 0, &[L_PARAMS_STATUS, status.err().map_or(0, |r| r as u8)])?;
+                params.encode(out, n)
+            }
         }
     }
 }
@@ -339,6 +512,15 @@ impl<'a> Event<'a> {
                     mesh: ClassAirtime { used_ms: u32le(&rest[5..]), left_ms: u32le(&rest[9..]) },
                     bulk: ClassAirtime { used_ms: u32le(&rest[13..]), left_ms: u32le(&rest[17..]) },
                 }))
+            }
+            L_PARAMS_STATUS => {
+                let [st, p @ ..] = rest else { return Err(Bad::Length) };
+                let p: &[u8; PARAMS_LEN] = p.try_into().map_err(|_| Bad::Length)?;
+                let status = match *st {
+                    0 => Ok(()),
+                    n => Err(ParamsRefusal::from_u8(n).ok_or(Bad::Value)?),
+                };
+                Ok(Event::Params { status, params: RadioParams::decode(p) })
             }
             _ => Err(Bad::UnknownKind),
         }
@@ -402,6 +584,78 @@ mod tests {
     }
 
     #[test]
+    fn radio_parameters_round_trip_with_the_documented_layout() {
+        let p = RadioParams { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 8, tx_dbm: -3 };
+        let b = enc_req(&Request::Params(p));
+        // kind 4, 869525 = 0x000D_4495, 250000 = 0x0003_D090, sf, cr, power as a signed byte
+        assert_eq!(b, [4, 0x95, 0x44, 0x0D, 0, 0x90, 0xD0, 0x03, 0, 11, 8, 0xFD]);
+        assert_eq!(Request::decode(&b), Ok(Request::Params(p)));
+        let e = Event::Params { status: Err(ParamsRefusal::Busy), params: RadioParams::DEFAULT };
+        let b = enc_ev(&e);
+        assert_eq!((b[0], b[1], b.len()), (0x85, 3, 2 + PARAMS_LEN));
+        assert_eq!(Event::decode(&b), Ok(e));
+        let ok = Event::Params { status: Ok(()), params: p };
+        assert_eq!(Event::decode(&enc_ev(&ok)), Ok(ok));
+        // the layout a body must have, exactly
+        assert_eq!(Request::decode(&[4, 1, 2, 3]), Err(Bad::Length));
+        assert_eq!(Request::decode(&[4; 13]), Err(Bad::Length), "trailing bytes");
+        assert_eq!(Event::decode(&[0x85, 0, 1]), Err(Bad::Length));
+        assert_eq!(Event::decode(&[0x85, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Err(Bad::Value), "an unknown refusal");
+    }
+
+    #[test]
+    fn a_saved_preset_comes_back_only_while_it_is_valid() {
+        let p = RadioParams { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 14 };
+        assert_eq!(RadioParams::from_saved(&p.to_saved()), Some(p));
+        assert_eq!(RadioParams::from_saved(&p.to_saved()[..10]), None, "a short value");
+        assert_eq!(RadioParams::from_saved(&[0; 12]), None, "a long one");
+        assert_eq!(RadioParams::from_saved(&[0xFF; PARAMS_LEN]), None, "garbage");
+        let out = RadioParams { freq_khz: 910_525, ..p };
+        assert_eq!(RadioParams::from_saved(&out.to_saved()), None, "outside the plan today");
+        assert_eq!(RadioParams::from_saved(&RadioParams::DEFAULT.to_saved()), Some(RadioParams::DEFAULT));
+    }
+
+    #[test]
+    fn the_default_is_the_mesh_and_every_european_preset_is_inside_the_band_plan() {
+        assert_eq!(RadioParams::DEFAULT.check(), Ok(()));
+        assert_eq!(RadioParams::DEFAULT.airtime().sf, crate::airtime::MESH_PARAMS.sf);
+        assert_eq!(RadioParams::DEFAULT.airtime().bw_hz, crate::airtime::MESH_PARAMS.bw_hz);
+        assert_eq!(RadioParams::DEFAULT.airtime().cr, crate::airtime::MESH_PARAMS.cr);
+        // MeshCore's suggested settings for the Netherlands, EU/UK, the Czech Republic, Switzerland and the old EU/UK entry
+        for (f, bw, sf, cr) in
+            [(869_618, 62_500, 7, 5), (869_618, 62_500, 8, 8), (869_432, 62_500, 7, 5), (869_525, 250_000, 11, 5)]
+        {
+            let p = RadioParams { freq_khz: f, bw_hz: bw, sf, cr, tx_dbm: 22 };
+            assert_eq!(p.check(), Ok(()), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_outside_the_plan_or_the_allowed_sets_is_refused_by_kind() {
+        let d = RadioParams::DEFAULT;
+        // another band: the USA, 868.1 (a 1 % sub-band), the edge of the sub-band with the channel over it
+        for f in [910_525, 868_100, 869_300, 869_700, 0, u32::MAX] {
+            assert_eq!(RadioParams { freq_khz: f, ..d }.check(), Err(ParamsRefusal::Band), "{f}");
+        }
+        // the channel's own width counts: 869.65 as a centre is out, and so is a wide channel at the edge
+        assert_eq!(RadioParams { freq_khz: 869_650, ..d }.check(), Err(ParamsRefusal::Band));
+        assert_eq!(RadioParams { freq_khz: 869_618, bw_hz: 125_000, ..d }.check(), Err(ParamsRefusal::Band));
+        assert_eq!(RadioParams { freq_khz: 869_525, bw_hz: 250_000, ..d }.check(), Ok(()), "exactly the sub-band");
+        for bad in [
+            RadioParams { bw_hz: 500_000, ..d },
+            RadioParams { bw_hz: 0, ..d },
+            RadioParams { sf: 6, ..d },
+            RadioParams { sf: 13, ..d },
+            RadioParams { cr: 4, ..d },
+            RadioParams { cr: 9, ..d },
+            RadioParams { tx_dbm: 23, ..d },
+            RadioParams { tx_dbm: 1, ..d },
+        ] {
+            assert_eq!(bad.check(), Err(ParamsRefusal::Range), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn what_does_not_fit_the_layout_is_refused_whatever_the_kind() {
         assert_eq!(Request::decode(&[]), Err(Bad::Empty));
         assert_eq!(Request::decode(&[9]), Err(Bad::UnknownKind));
@@ -454,7 +708,7 @@ mod tests {
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     if i == 0 {
-                        [1, 2, 0x81, 0x82, 0x83, 0x84][(seed >> 16) as usize % 6]
+                        [1, 2, 4, 0x81, 0x82, 0x83, 0x84, 0x85][(seed >> 16) as usize % 8]
                     } else {
                         (seed >> 16) as u8
                     }
@@ -475,7 +729,7 @@ mod tests {
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     if i == 0 {
-                        [1, 0x81, 0x83][(seed >> 16) as usize % 3]
+                        [1, 0x81, 0x83, 4, 0x85][(seed >> 16) as usize % 5]
                     } else {
                         (seed >> 18) as u8 % 4
                     }

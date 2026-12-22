@@ -27,3 +27,10 @@ radio-no-mode | 03 | refuse Length
 radio-unknown-mode | 0302 | refuse Value
 radio-trailing-byte | 030100 | refuse Length
 tx-ack-failed | 81040006 | TX_ACK seq=4 Err(Failed)
+params-default | 04f2440d0024f40000070516 | PARAMS freq_khz=869618 bw_hz=62500 sf=7 cr=5 tx_dbm=22
+params-eu-sf11 | 0495440d0090d003000b050e | PARAMS freq_khz=869525 bw_hz=250000 sf=11 cr=5 tx_dbm=14
+params-short | 04010203 | refuse Length
+params-trailing-byte | 04f2440d0024f4000007051600 | refuse Length
+params-status-taken | 8500f2440d0024f40000070516 | PARAMS_STATUS Ok(()) freq_khz=869618 bw_hz=62500 sf=7 cr=5 tx_dbm=22
+params-status-busy | 8503f2440d0024f40000070516 | PARAMS_STATUS Err(Busy) freq_khz=869618 bw_hz=62500 sf=7 cr=5 tx_dbm=22
+params-status-unknown-refusal | 8509f2440d0024f40000070516 | refuse Value

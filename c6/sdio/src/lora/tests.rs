@@ -1,5 +1,6 @@
 use super::*;
-use lichen_link::lora::{AIRTIME_STATUS_LEN, Prio};
+use lichen_link::airtime::MESH_PARAMS;
+use lichen_link::lora::{AIRTIME_STATUS_LEN, ParamsRefusal, Prio, RadioParams};
 
 fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
     let mut b = [0u8; BODY_MAX];
@@ -14,11 +15,30 @@ fn ready() -> LoraPath {
     p.tick(3_600_000);
     p.set_state(RadioState::Ready);
     assert!(p.from_host(&[L_RADIO, RadioMode::Rx as u8]), "a mode is not answered by an ack: credit back at once");
+    drain_params(&mut p);
     p
 }
 
-/// The next body, decoded, and consumed.
+/// Takes the parameters' status off the queue when it is the next body.
+fn drain_params(p: &mut LoraPath) {
+    let mut out = [0u8; BODY_MAX];
+    if let Some((Pick::Params, _)) = p.peek(&mut out) {
+        p.sent(Pick::Params);
+    }
+}
+
+/// The next body, decoded, and consumed. The parameters' status (#936) is skipped: the tests of the other bodies do not care
+/// that one comes first in a session, and `params_*` tests below read it with `next_any`.
 fn next(p: &mut LoraPath) -> Option<(Pick, std::vec::Vec<u8>)> {
+    loop {
+        let (pick, body) = next_any(p)?;
+        if pick != Pick::Params {
+            return Some((pick, body));
+        }
+    }
+}
+
+fn next_any(p: &mut LoraPath) -> Option<(Pick, std::vec::Vec<u8>)> {
     let mut out = [0u8; BODY_MAX];
     let (pick, n) = p.peek(&mut out)?;
     p.sent(pick);
@@ -136,6 +156,7 @@ fn the_radio_going_off_drops_what_was_queued_and_gives_the_airtime_back() {
     assert!(p.next_job().is_none(), "a frame accepted while the radio was on is not sent after it went off");
     p.set_state(RadioState::Ready);
     assert_eq!(ack_of_failed(&mut p), (1, TxRefusal::Off), "the host is told the frame was dropped");
+    drain_params(&mut p);
     let mut out = [0u8; BODY_MAX];
     let (pick, n) = p.peek(&mut out).unwrap();
     assert_eq!(pick, Pick::Airtime);
@@ -193,6 +214,9 @@ fn a_new_session_forgets_what_the_old_one_asked() {
     assert!(p.next_job().is_none());
     let mut out = [0u8; BODY_MAX];
     let (pick, _) = p.peek(&mut out).expect("the new session is told where the radio stands");
+    assert_eq!(pick, Pick::Params, "first that this device knows PARAMS");
+    p.sent(pick);
+    let (pick, _) = p.peek(&mut out).expect("then where the radio stands");
     assert_eq!(pick, Pick::Airtime);
     p.sent(pick);
     assert!(p.peek(&mut out).is_none());
@@ -222,6 +246,7 @@ fn a_mode_of_off_drops_what_was_queued_and_a_new_session_starts_off() {
     assert!(p.next_job().is_none(), "what was dropped does not come back");
     p.session_reset();
     assert_eq!(p.mode(), RadioMode::Off);
+    drain_params(&mut p);
     let mut out = [0u8; BODY_MAX];
     let (_, n) = p.peek(&mut out).unwrap();
     let Event::Airtime(a) = Event::decode(&out[..n]).unwrap() else { panic!() };
@@ -334,4 +359,118 @@ fn the_outcome_of_a_frame_in_flight_when_the_session_ended_reaches_nobody() {
         assert!(!picks.contains(&Pick::Failed) && !picks.contains(&Pick::Ack), "{lost}: {picks:?}");
         let _ = &mut out;
     }
+}
+
+// ---- the radio parameters (#936) ----
+
+fn params_body(p: RadioParams) -> ([u8; BODY_MAX], usize) {
+    let mut b = [0u8; BODY_MAX];
+    let n = Request::Params(p).encode(&mut b).unwrap();
+    (b, n)
+}
+
+fn sf11() -> RadioParams {
+    RadioParams { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 14 }
+}
+
+/// The status the device owes, decoded.
+fn params_status(p: &mut LoraPath) -> (Result<(), ParamsRefusal>, RadioParams) {
+    // other bodies (a frame's report) may come first
+    let body = loop {
+        let (pick, body) = next_any(p).expect("a status is owed");
+        if pick == Pick::Params {
+            break body;
+        }
+    };
+    match Event::decode(&body).unwrap() {
+        Event::Params { status, params } => (status, params),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn a_session_starts_with_its_default_and_says_it_knows_parameters() {
+    let mut p = LoraPath::new();
+    assert_eq!(params_status(&mut p), (Ok(()), RadioParams::DEFAULT));
+    assert!(p.params_change().is_none());
+}
+
+#[test]
+fn a_preset_inside_the_plan_is_taken_charged_at_and_the_chip_follows_before_any_frame() {
+    let mut p = ready();
+    let (b, n) = params_body(sf11());
+    assert!(p.from_host(&b[..n]), "a parameters body is answered by an event, the credit goes back at once");
+    assert_eq!(params_status(&mut p), (Ok(()), sf11()));
+    assert_eq!(p.params_change(), Some(sf11()), "the radio thread is to reconfigure");
+    // a frame asked for now is charged at the new parameters, and waits for the chip
+    let (b, n) = tx_body(1, Class::Mesh, &[7; 50]);
+    p.from_host(&b[..n]);
+    let _ = ack_of(&mut p);
+    assert!(p.next_job().is_none(), "no frame leaves with parameters the chip does not run yet");
+    p.params_applied();
+    let job = p.next_job().expect("now it goes");
+    assert_eq!(job.cost_us, frame_airtime_us(50, &sf11().airtime()));
+    assert!(job.cost_us > 3 * frame_airtime_us(50, &MESH_PARAMS), "SF11 at 250 kHz is much longer than the default");
+}
+
+#[test]
+fn a_refused_preset_changes_nothing_and_the_answer_names_why_and_what_is_in_force() {
+    let mut p = ready();
+    for (want, bad) in [
+        (ParamsRefusal::Band, RadioParams { freq_khz: 910_525, ..RadioParams::DEFAULT }),
+        (ParamsRefusal::Range, RadioParams { sf: 13, ..RadioParams::DEFAULT }),
+        (ParamsRefusal::Range, RadioParams { bw_hz: 500_000, ..RadioParams::DEFAULT }),
+        (ParamsRefusal::Range, RadioParams { tx_dbm: 30, ..RadioParams::DEFAULT }),
+    ] {
+        let (b, n) = params_body(bad);
+        p.from_host(&b[..n]);
+        assert_eq!(params_status(&mut p), (Err(want), RadioParams::DEFAULT), "{bad:?}");
+        assert!(p.params_change().is_none());
+    }
+}
+
+#[test]
+fn a_change_while_a_frame_is_queued_or_on_air_is_busy() {
+    let mut p = ready();
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 50]);
+    p.from_host(&b[..n]);
+    let _ = ack_of(&mut p);
+    let (b, n) = params_body(sf11());
+    p.from_host(&b[..n]);
+    assert_eq!(params_status(&mut p), (Err(ParamsRefusal::Busy), RadioParams::DEFAULT), "queued");
+    let job = p.next_job().unwrap();
+    p.from_host(&b[..n]);
+    assert_eq!(params_status(&mut p), (Err(ParamsRefusal::Busy), RadioParams::DEFAULT), "on air");
+    assert_eq!(job.cost_us, frame_airtime_us(50, &MESH_PARAMS), "charged at what the chip ran");
+    p.job_done(true);
+    p.from_host(&b[..n]);
+    assert_eq!(params_status(&mut p).0, Ok(()), "out: now it may change");
+}
+
+#[test]
+fn a_change_buys_no_airtime_and_a_new_session_returns_to_the_default() {
+    let mut p = ready();
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 100]);
+    p.from_host(&b[..n]);
+    let _ = ack_of(&mut p);
+    let job = p.next_job().unwrap();
+    p.job_done(true);
+    let used_before = job.cost_us;
+    let (b, n) = params_body(sf11());
+    p.from_host(&b[..n]);
+    p.params_applied();
+    // the meter still holds what was sent
+    p.from_host(&[lichen_link::lora::L_AIRTIME_REQ]);
+    let mut seen = std::vec::Vec::new();
+    while let Some((pick, body)) = next_any(&mut p) {
+        if pick == Pick::Airtime {
+            seen.push(body);
+        }
+    }
+    let Event::Airtime(a) = Event::decode(seen.last().unwrap()).unwrap() else { panic!() };
+    assert_eq!(u64::from(a.mesh.used_ms), u64::from(used_before) / 1000);
+    // a new session: the default again, and the chip is to follow
+    p.session_reset();
+    assert_eq!(p.params(), RadioParams::DEFAULT);
+    assert_eq!(p.params_change(), Some(RadioParams::DEFAULT));
 }

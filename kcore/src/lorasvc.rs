@@ -17,9 +17,15 @@ use lichen_abi::err;
 use lichen_abi::manifest::permits;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
-use lichen_abi::svc::lora::{op, Info, Prio, RadioState, Refusal, Reply, Request, TxState, CHUNK, FRAME_MAX};
+use lichen_abi::svc::lora::{
+    op, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request, TxState, CHUNK,
+    FRAME_MAX,
+};
 use lichen_abi::wire::{WireEnum, WireError};
 
+/// How long a session's radio is kept from listening while the saved preset is applied (#936): a C6 that does not answer in
+/// that time keeps the default and the radio listens.
+pub const BOOT_WAIT_MS: u32 = 3_000;
 pub const RXQ: usize = 16;
 pub const TXQ: usize = 4;
 pub const STATUSES: usize = 16;
@@ -113,6 +119,8 @@ pub struct LoraSvc {
     next_id: u16,
     statuses: [Status; STATUSES],
     status_next: usize,
+    /// The parameters an app asked for, valid while `params_want`.
+    wanted: Params,
     link_up: bool,
     /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them, at most 32: see its assert): the radio receives only
     /// while there is one.
@@ -120,6 +128,34 @@ pub struct LoraSvc {
     airplane: bool,
     /// Receive was just wanted and the C6 has not reported since: a TX is `EAGAIN`, not `ENODEV`.
     awaiting: bool,
+    /// The radio parameters in force as the C6 last reported them (#936), and whether it has reported in this session: an
+    /// older C6 never does, so `params` means nothing until `params_known`.
+    params: Params,
+    params_known: bool,
+    /// An app's `SET_PARAMS` waits for the driver to send it (`want`) or for the C6's answer (`sent`).
+    params_want: bool,
+    params_sent: bool,
+    /// How the last request ended: 0 none yet, 1 taken, 2 + a `ParamsRefusal`.
+    params_last: u8,
+    /// The preset saved from an earlier session, to be applied at the start of this one (`saved_valid`), the step of that
+    /// (0 to do, 1 sent and awaited, 2 done: the zero value of a fresh service has nothing saved, so nothing to do), when the
+    /// session started and the last clock the service was given.
+    saved: Params,
+    saved_valid: bool,
+    boot: u8,
+    boot_since: u32,
+    now_ms: u32,
+}
+
+/// What a PARAMS_STATUS from the C6 was, for the kernel's glue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParamsOutcome {
+    /// The session's own report, or one nobody here asked for.
+    Report,
+    /// The answer to the saved preset sent at the start of the session.
+    Boot(Result<(), ParamsRefusal>),
+    /// The answer to an app's `SET_PARAMS`: a preset the C6 took (`Ok`) is the one to save, once.
+    App(Result<(), ParamsRefusal>),
 }
 
 impl Default for LoraSvc {
@@ -143,10 +179,21 @@ impl LoraSvc {
             next_id: 1,
             statuses: [NO_STATUS; STATUSES],
             status_next: 0,
+            wanted: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
             link_up: false,
             holders: 0,
             airplane: false,
             awaiting: false,
+            params: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
+            params_known: false,
+            params_want: false,
+            params_sent: false,
+            params_last: 0,
+            saved: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
+            saved_valid: false,
+            boot: 0,
+            boot_since: 0,
+            now_ms: 0,
         }
     }
 
@@ -155,7 +202,7 @@ impl LoraSvc {
     /// Whether the radio should receive (`Radio { mode: Rx }`): somebody holds the service and airplane mode is off.
     /// There is no transmit mode: a frame is its own request.
     pub fn wants_rx(&self) -> bool {
-        self.holders != 0 && !self.airplane
+        self.holders != 0 && !self.airplane && !self.boot_holds()
     }
 
     /// Airplane mode. Nothing calls this yet: `radio.airplane` has no writer and no consumer in the kernel.
@@ -200,7 +247,119 @@ impl LoraSvc {
             self.info = OFF;
             self.awaiting = false;
             self.fail_pending();
+            // the next session starts again at the C6's default, and a request that was out is lost with it
+            self.params_known = false;
+            self.refuse_params(ParamsRefusal::Lost);
+            self.boot_end();
         }
+    }
+
+    // ---- the saved preset at the start of a session (#936) ----
+
+    /// The link came up: this session starts at the C6's default. `saved` is the preset kept from before (None: the default),
+    /// to be applied before the radio listens, for at most `BOOT_WAIT_MS`.
+    pub fn session_started(&mut self, now_ms: u32, saved: Option<Params>) {
+        self.now_ms = now_ms;
+        self.boot_since = now_ms;
+        self.boot = 0;
+        if let Some(p) = saved {
+            self.saved = p;
+        }
+        self.saved_valid = saved.is_some();
+        self.boot_settle();
+    }
+
+    /// The clock, once per pass. True when the wait for the saved preset just ran out (the glue logs it).
+    pub fn tick(&mut self, now_ms: u32) -> bool {
+        self.now_ms = now_ms;
+        if self.boot != 2 && now_ms.wrapping_sub(self.boot_since) >= BOOT_WAIT_MS {
+            let had = self.saved_valid;
+            self.boot_end();
+            return had;
+        }
+        false
+    }
+
+    /// The radio is kept from listening until the saved preset has been applied or given up on.
+    fn boot_holds(&self) -> bool {
+        self.boot != 2 && self.saved_valid
+    }
+
+    fn boot_end(&mut self) {
+        self.change_holding(|s| s.boot = 2);
+    }
+
+    /// Nothing saved, or what is saved is what the C6 runs: nothing to apply.
+    fn boot_settle(&mut self) {
+        if self.boot == 0 && (!self.saved_valid || (self.params_known && self.saved == self.params)) {
+            self.boot_end();
+        }
+    }
+
+    /// The saved preset is to be sent now: the C6 has reported, and runs something else.
+    fn boot_wants_send(&self) -> bool {
+        self.boot == 0 && self.saved_valid && self.params_known && self.saved != self.params
+    }
+
+    // ---- the radio parameters (#936) ----
+
+    /// The parameters an app asked for, which the driver is to send to the C6 (until `took_params`).
+    pub fn peek_params(&self) -> Option<Params> {
+        if self.boot_wants_send() {
+            return Some(self.saved);
+        }
+        (self.params_want && !self.params_sent).then_some(self.wanted)
+    }
+
+    /// The driver sent it: the C6's answer ends the request.
+    pub fn took_params(&mut self) {
+        if self.boot_wants_send() {
+            self.boot = 1;
+        } else if self.params_want {
+            self.params_sent = true;
+        }
+    }
+
+    /// The driver cannot send it (the values fail the band plan the kernel mirrors): the request ends refused.
+    pub fn refuse_params(&mut self, why: ParamsRefusal) {
+        if self.boot_wants_send() || self.boot == 1 {
+            // the saved preset cannot go: the default stays, and the radio listens
+            self.boot_end();
+        } else if self.params_want {
+            self.params_want = false;
+            self.params_sent = false;
+            self.params_last = 2 + why as u8;
+        }
+    }
+
+    /// PARAMS_STATUS from the C6: the parameters in force now, and what it answered. The first one of a session is the report
+    /// that tells the kernel the C6 knows parameters; it can end the wait for the saved preset (nothing to apply), or start it.
+    pub fn on_params(&mut self, status: Result<(), ParamsRefusal>, params: Params) -> ParamsOutcome {
+        self.params = params;
+        self.params_known = true;
+        if self.boot == 1 {
+            // the saved preset's answer, whatever it was: the radio listens now
+            self.boot_end();
+            return ParamsOutcome::Boot(status);
+        }
+        let outcome = if self.params_sent {
+            self.params_want = false;
+            self.params_sent = false;
+            self.params_last = match status {
+                Ok(()) => 1,
+                Err(r) => 2 + r as u8,
+            };
+            ParamsOutcome::App(status)
+        } else {
+            ParamsOutcome::Report
+        };
+        self.boot_settle();
+        outcome
+    }
+
+    /// Whether the C6 has reported its parameters in this session, and what they are.
+    pub fn params_known(&self) -> Option<Params> {
+        self.params_known.then_some(self.params)
     }
 
     /// Everything queued or pending is refused `Off`: the radio is not available, and the C6 has no body that says a frame it
@@ -296,7 +455,7 @@ impl LoraSvc {
     fn ready(&self) -> Result<(), isize> {
         match self.info.state {
             RadioState::Ready => Ok(()),
-            RadioState::Off if self.awaiting => Err(err::EAGAIN),
+            RadioState::Off if self.awaiting || self.boot_holds() => Err(err::EAGAIN),
             RadioState::Off => Err(err::ENODEV),
             RadioState::Fault => Err(err::EIO),
         }
@@ -309,6 +468,8 @@ impl LoraSvc {
             Request::Tx { .. } => op::TX,
             Request::Rx { .. } => op::RX,
             Request::TxStatus { .. } => op::TX_STATUS,
+            Request::SetParams(_) => op::SET_PARAMS,
+            Request::GetParams => op::GET_PARAMS,
         };
         permits(out_caps, id::LORA, o, None)?;
         match *req {
@@ -319,7 +480,37 @@ impl LoraSvc {
                 let s = self.statuses.iter().find(|s| s.used && s.id == id).ok_or(err::ENOENT)?;
                 Ok(Reply::TxStatus(s.state()))
             }
+            Request::SetParams(p) => self.set_params(p),
+            Request::GetParams => Ok(Reply::Params(ParamsInfo {
+                known: self.params_known,
+                pending: self.params_want,
+                last: match self.params_last {
+                    0 => ParamsLast::None,
+                    1 => ParamsLast::Taken,
+                    n => ParamsLast::Refused(ParamsRefusal::from_u8(n - 2).unwrap_or(ParamsRefusal::Lost)),
+                },
+                params: self.params,
+            })),
         }
+    }
+
+    /// `SET_PARAMS`: queued for the driver, one at a time. The C6 decides; the kernel only mirrors its check to answer early.
+    fn set_params(&mut self, p: Params) -> Result<Reply<'static>, isize> {
+        if !self.link_up {
+            return Err(err::ENODEV);
+        }
+        // the C6 has not said it knows parameters: just up, or too old to
+        if !self.params_known {
+            return Err(err::EAGAIN);
+        }
+        // the saved preset is being applied (the radio has not started listening): the same one-at-a-time rule
+        if self.params_want || self.boot_holds() {
+            return Err(err::EBUSY);
+        }
+        self.wanted = p;
+        self.params_want = true;
+        self.params_sent = false;
+        Ok(Reply::ParamsQueued)
     }
 
     fn tx_part(&mut self, pid: u32, prio: Prio, total: u8, off: u8, part: &[u8]) -> Result<Reply<'static>, isize> {

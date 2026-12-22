@@ -301,6 +301,20 @@ pub(super) fn save_publishers(
     with(|s| s.save_publishers(old, store).is_ok())
 }
 
+/// A kernel-owned value from the settings log (`kernel.` keys), for the kernel's own use: None when unset or unreadable.
+#[cfg(feature = "c6-mgr")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(crate) fn stored_kernel(key: &str, out: &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize> {
+    with(|s| s.stored(key, out))
+}
+
+/// Saves a kernel-owned value in the settings log (empty deletes it). False when the log refused.
+#[cfg(feature = "c6-mgr")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(crate) fn save_kernel(key: &str, value: &[u8]) -> bool {
+    with(|s| s.save_kernel(key, value).is_ok())
+}
+
 /// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.
 #[cfg(feature = "blk")]
 pub(super) fn apply_stored() -> bool {

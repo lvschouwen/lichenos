@@ -21,6 +21,13 @@
 //! with their own `after`. Nothing blocks: no frame is `EAGAIN`. Errors: `ENODEV` (no radio or it is off), `EAGAIN`,
 //! `EINVAL`, `EPERM`, `EBUSY` (the transmit queue is full).
 //!
+//! **Radio parameters (#936).** `SET_PARAMS` (needs `cap::LORA`, like sending: what the badge transmits changes) asks the C6 for
+//! another preset (carrier, bandwidth, spreading factor, coding rate, power); the C6 checks it against the band plan and the
+//! allowed sets and refuses while a frame is queued or on air. The call only queues the request (`ParamsQueued`); the C6's
+//! answer is read with `GET_PARAMS` (`pending` while it is out, then `last`). `SET_PARAMS` is `ENODEV` without the link,
+//! `EAGAIN` until the C6 has said it knows parameters (a device that predates them never does: `GET_PARAMS` keeps saying
+//! `known: false`) and `EBUSY` while an earlier request is out. The kernel saves a preset the C6 took and asks for it again at every boot.
+//!
 //! **The radio listens while somebody holds the service:** from a connection's first request until it closes (airplane mode
 //! wins). `TX` right after the first request may answer `EAGAIN` while the radio is being turned on: ask again.
 use super::{id, payload};
@@ -40,7 +47,11 @@ pub mod op {
     pub const TX: u16 = 2;
     pub const RX: u16 = 3;
     pub const TX_STATUS: u16 = 4;
-    pub const LAST: u16 = 4;
+    /// Ask for other radio parameters (#936); append-only, an older kernel answers it as an unknown op.
+    pub const SET_PARAMS: u16 = 5;
+    /// The parameters in force and how the last request ended (#936).
+    pub const GET_PARAMS: u16 = 6;
+    pub const LAST: u16 = 6;
 }
 
 wire_enum! {
@@ -73,6 +84,66 @@ wire_enum! {
         /// Accepted, then not sent: the radio failed or the transmission was cut off.
         Failed = 6,
     }
+}
+
+wire_enum! {
+    /// Why the C6 (or the kernel before it) kept the old parameters (`lichen_link::lora::ParamsRefusal`, plus the kernel's own).
+    pub enum ParamsRefusal {
+        /// The channel is not inside a band of the plan.
+        Band = 1,
+        /// A bandwidth, spreading factor, coding rate or power outside the allowed set.
+        Range = 2,
+        /// A frame is queued or on air: ask again.
+        Busy = 3,
+        /// The link to the C6 went down before it answered.
+        Lost = 4,
+    }
+}
+
+/// One radio configuration: the carrier in kHz, the bandwidth in Hz, the spreading factor, the coding rate as its denominator
+/// (5 is 4/5 ... 8 is 4/8) and the power in dBm. Wire: freq_khz u32, bw_hz u32, sf u8, cr u8, tx_dbm i8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Params {
+    pub freq_khz: u32,
+    pub bw_hz: u32,
+    pub sf: u8,
+    pub cr: u8,
+    pub tx_dbm: i8,
+}
+
+impl Params {
+    fn put(&self, w: &mut Writer) -> WireResult<()> {
+        w.u32(self.freq_khz)?;
+        w.u32(self.bw_hz)?;
+        w.u8(self.sf)?;
+        w.u8(self.cr)?;
+        w.i8(self.tx_dbm)
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        Ok(Params { freq_khz: r.u32()?, bw_hz: r.u32()?, sf: r.u8()?, cr: r.u8()?, tx_dbm: r.i8()? })
+    }
+}
+
+/// How the last `SET_PARAMS` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamsLast {
+    /// Nothing was asked since the kernel started.
+    None,
+    /// The C6 took them: they are in force.
+    Taken,
+    Refused(ParamsRefusal),
+}
+
+/// `GET_PARAMS`' answer. Wire: known bool, pending bool, last u8 (0 none, 1 taken, 2 + refusal), the parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamsInfo {
+    /// The C6 reported its parameters in this session, so it knows `SET_PARAMS`; `params` is meaningful only then.
+    pub known: bool,
+    /// A request is out and not answered yet.
+    pub pending: bool,
+    pub last: ParamsLast,
+    /// The parameters in force.
+    pub params: Params,
 }
 
 /// Airtime of the ordinary mesh class in the current window, as the C6 reports it.
@@ -116,6 +187,8 @@ pub enum Request<'a> {
     TxStatus {
         id: u16,
     },
+    SetParams(Params),
+    GetParams,
 }
 
 fn part_ok(total: u8, off: u8, len: usize) -> WireResult<()> {
@@ -134,6 +207,8 @@ impl Request<'_> {
             Request::Tx { .. } => op::TX,
             Request::Rx { .. } => op::RX,
             Request::TxStatus { .. } => op::TX_STATUS,
+            Request::SetParams(_) => op::SET_PARAMS,
+            Request::GetParams => op::GET_PARAMS,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -151,6 +226,8 @@ impl Request<'_> {
                 w.u8(off)
             }
             Request::TxStatus { id } => w.u16(id),
+            Request::SetParams(p) => p.put(w),
+            Request::GetParams => Ok(()),
         }
     }
 }
@@ -168,6 +245,8 @@ impl<'a> Request<'a> {
             }
             op::RX => Request::Rx { after: r.u32()?, off: r.u8()? },
             op::TX_STATUS => Request::TxStatus { id: r.u16()? },
+            op::SET_PARAMS => Request::SetParams(Params::get(r)?),
+            op::GET_PARAMS => Request::GetParams,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -194,6 +273,9 @@ pub enum Reply<'a> {
         part: &'a [u8],
     },
     TxStatus(TxState),
+    /// `SET_PARAMS` was queued for the C6; read the outcome with `GET_PARAMS`.
+    ParamsQueued,
+    Params(ParamsInfo),
 }
 
 impl Reply<'_> {
@@ -203,6 +285,8 @@ impl Reply<'_> {
             Reply::TxMore | Reply::TxQueued { .. } => op::TX,
             Reply::Frame { .. } => op::RX,
             Reply::TxStatus(_) => op::TX_STATUS,
+            Reply::ParamsQueued => op::SET_PARAMS,
+            Reply::Params(_) => op::GET_PARAMS,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -240,6 +324,17 @@ impl Reply<'_> {
                     r.put(w)
                 }
             },
+            Reply::ParamsQueued => Ok(()),
+            Reply::Params(i) => {
+                w.bool(i.known)?;
+                w.bool(i.pending)?;
+                w.u8(match i.last {
+                    ParamsLast::None => 0,
+                    ParamsLast::Taken => 1,
+                    ParamsLast::Refused(r) => 2 + r as u8,
+                })?;
+                i.params.put(w)
+            }
         }
     }
 }
@@ -277,6 +372,16 @@ impl<'a> Reply<'a> {
                 2 => TxState::Refused(Refusal::get(r)?),
                 _ => return Err(WireError::BadValue),
             }),
+            op::SET_PARAMS => Reply::ParamsQueued,
+            op::GET_PARAMS => {
+                let (known, pending) = (r.bool()?, r.bool()?);
+                let last = match r.u8()? {
+                    0 => ParamsLast::None,
+                    1 => ParamsLast::Taken,
+                    n => ParamsLast::Refused(ParamsRefusal::from_u8(n - 2).ok_or(WireError::BadValue)?),
+                };
+                Reply::Params(ParamsInfo { known, pending, last, params: Params::get(r)? })
+            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -303,6 +408,8 @@ mod tests {
                 Request::Rx { after: 0, off: 0 },
                 Request::Rx { after: u32::MAX, off: 200 },
                 Request::TxStatus { id: 7 },
+                Request::SetParams(Params { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: -2 }),
+                Request::GetParams,
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]), "every op has a sample");
@@ -329,6 +436,25 @@ mod tests {
                 Reply::TxStatus(TxState::Pending),
                 Reply::TxStatus(TxState::Sent { airtime_us: 211_456 }),
                 Reply::TxStatus(TxState::Refused(Refusal::Airtime)),
+                Reply::ParamsQueued,
+                Reply::Params(ParamsInfo {
+                    known: true,
+                    pending: true,
+                    last: ParamsLast::Refused(ParamsRefusal::Busy),
+                    params: Params { freq_khz: 869_618, bw_hz: 62_500, sf: 7, cr: 5, tx_dbm: 22 },
+                }),
+                Reply::Params(ParamsInfo {
+                    known: false,
+                    pending: false,
+                    last: ParamsLast::None,
+                    params: Params::default()
+                }),
+                Reply::Params(ParamsInfo {
+                    known: true,
+                    pending: false,
+                    last: ParamsLast::Taken,
+                    params: Params::default()
+                }),
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]));
@@ -350,9 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn only_transmitting_needs_a_capability() {
+    fn only_transmitting_and_choosing_the_preset_need_a_capability() {
         use crate::manifest::{cap, op_needs, permits};
-        for o in [op::INFO, op::RX, op::TX_STATUS] {
+        assert_eq!(op_needs(id::LORA, op::SET_PARAMS), cap::LORA, "the preset is what the badge transmits");
+        assert_eq!(op_needs(id::LORA, op::GET_PARAMS), 0);
+        for o in [op::INFO, op::RX, op::TX_STATUS, op::GET_PARAMS] {
             assert_eq!(op_needs(id::LORA, o), 0, "op {o}");
         }
         assert_eq!(op_needs(id::LORA, op::TX), cap::LORA);

@@ -668,6 +668,9 @@ fn describe_lora(p: &[u8]) -> String {
             }
             Ok(Request::AirtimeReq) => "AIRTIME_REQ".into(),
             Ok(Request::Radio { mode }) => format!("RADIO mode={mode:?}"),
+            Ok(Request::Params(p)) => {
+                format!("PARAMS freq_khz={} bw_hz={} sf={} cr={} tx_dbm={}", p.freq_khz, p.bw_hz, p.sf, p.cr, p.tx_dbm)
+            }
             Err(e) => format!("refuse {e:?}"),
         }
     } else {
@@ -680,6 +683,10 @@ fn describe_lora(p: &[u8]) -> String {
             Ok(Event::Airtime(a)) => format!(
                 "AIRTIME_STATUS {:?} cap_pm={} window_s={} mesh={}/{} bulk={}/{}",
                 a.state, a.region_cap_pm, a.window_s, a.mesh.used_ms, a.mesh.left_ms, a.bulk.used_ms, a.bulk.left_ms
+            ),
+            Ok(Event::Params { status, params: p }) => format!(
+                "PARAMS_STATUS {status:?} freq_khz={} bw_hz={} sf={} cr={} tx_dbm={}",
+                p.freq_khz, p.bw_hz, p.sf, p.cr, p.tx_dbm
             ),
             Err(e) => format!("refuse {e:?}"),
         }
@@ -737,6 +744,17 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
         ("radio-unknown-mode", vec![3, 2]),
         ("radio-trailing-byte", vec![3, 1, 0]),
         ("tx-ack-failed", enc_e(Event::TxAck { seq: 4, status: Err(TxRefusal::Failed) })),
+        // #936, appended: the radio parameters
+        ("params-default", enc_r(Request::Params(RadioParams::DEFAULT))),
+        (
+            "params-eu-sf11",
+            enc_r(Request::Params(RadioParams { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 14 })),
+        ),
+        ("params-short", vec![4, 1, 2, 3]),
+        ("params-trailing-byte", vec![4, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 7, 5, 22, 0]),
+        ("params-status-taken", enc_e(Event::Params { status: Ok(()), params: RadioParams::DEFAULT })),
+        ("params-status-busy", enc_e(Event::Params { status: Err(ParamsRefusal::Busy), params: RadioParams::DEFAULT })),
+        ("params-status-unknown-refusal", vec![0x85, 9, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 7, 5, 22]),
     ];
     let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..8]), b.len()) } else { hex(b) };
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();

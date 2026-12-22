@@ -121,3 +121,36 @@ fn a_frame_the_radio_could_not_send_ends_as_a_refusal_not_as_pending() {
     r.until("the final answer", 300, |r| acks(r).len() == 2);
     assert_eq!(acks(&r), [(11, Ok(())), (11, Err(TxRefusal::Failed))]);
 }
+
+fn params_events(r: &Rig) -> Vec<(Result<(), lichen_link::lora::ParamsRefusal>, lichen_link::lora::RadioParams)> {
+    r.events
+        .iter()
+        .filter_map(|e| match e {
+            HostEvent::LoraParams { status, params } => Some((*status, *params)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_device_says_at_the_start_of_a_session_that_it_knows_parameters_and_takes_a_preset_across_the_link() {
+    use lichen_link::lora::{ParamsRefusal, RadioParams};
+    let mut r = Rig::up();
+    r.until("the session's own status", 300, |r| !params_events(r).is_empty());
+    assert_eq!(params_events(&r), [(Ok(()), RadioParams::DEFAULT)]);
+    let sf11 = RadioParams { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 14 };
+    r.h.lora_params(sf11).unwrap();
+    r.until("the answer", 300, |r| params_events(r).len() == 2);
+    assert_eq!(params_events(&r)[1], (Ok(()), sf11));
+    assert_eq!(r.s.eng.lora.params_change(), Some(sf11), "the radio thread is to follow");
+    // a channel outside the plan: the C6 refuses and says what is still in force
+    r.h.lora_params(RadioParams { freq_khz: 910_525, ..sf11 }).unwrap();
+    r.until("the refusal", 300, |r| params_events(r).len() == 3);
+    assert_eq!(params_events(&r)[2], (Err(ParamsRefusal::Band), sf11));
+    // a new session: the default again
+    r.s.reset_c6(50);
+    r.until("the link down", 6000, |r| !r.h.is_up());
+    r.until("the link up again", 6000, |r| r.h.is_up());
+    r.until("the new session's status", 600, |r| params_events(r).len() >= 4);
+    assert_eq!(params_events(&r).last().unwrap(), &(Ok(()), RadioParams::DEFAULT));
+}

@@ -149,7 +149,8 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
         (id::SENSOR, svc::sensor::op::CALIBRATE) => cap::SETTINGS_WRITE,
-        (id::LORA, svc::lora::op::TX) => cap::LORA,
+        // choosing the preset changes what the badge transmits, like sending does; the C6 still checks every value
+        (id::LORA, svc::lora::op::TX | svc::lora::op::SET_PARAMS) => cap::LORA,
         _ => 0,
     }
 }

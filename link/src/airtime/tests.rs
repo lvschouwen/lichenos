@@ -192,3 +192,15 @@ fn a_reset_device_earns_airtime_back_by_the_minute_and_reboots_gain_nothing() {
     }
     assert_eq!(sent, 36_000_000);
 }
+
+#[test]
+fn the_low_data_rate_rule_is_the_symbol_time_over_16_ms() {
+    // 2^SF / BW: 16.4 ms and 32.8 ms are in, 8.2 ms and 4.1 ms are out (the chip's modulation word uses the same rule)
+    assert!(low_data_rate(10, 62_500) && low_data_rate(12, 125_000) && low_data_rate(11, 125_000));
+    assert!(low_data_rate(12, 250_000), "4096 / 250 kHz is 16.4 ms");
+    assert!(!low_data_rate(11, 250_000) && !low_data_rate(9, 62_500) && !low_data_rate(7, 62_500));
+    // SF10 at 62.5 kHz is long: with the optimisation it costs more than the plain formula says
+    let with = frame_airtime_us(50, &LoraParams { sf: 10, bw_hz: 62_500, cr: 1, preamble: 16 });
+    let without = frame_airtime_us(50, &LoraParams { sf: 10, bw_hz: 125_000, cr: 1, preamble: 16 }) * 2;
+    assert!(with > without, "{with} against {without}");
+}

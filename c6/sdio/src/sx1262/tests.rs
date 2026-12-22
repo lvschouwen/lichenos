@@ -2,6 +2,7 @@
 //! edge of TXEN. Like the real one it raises BUSY a moment after NSS: what is clocked in before the driver waited that out is
 //! ignored. Nothing here touches a radio.
 use super::*;
+use std::vec;
 use std::vec::Vec;
 
 #[derive(Default)]
@@ -290,7 +291,7 @@ fn a_chip_that_reads_back_wrong_is_a_fault() {
         }
         fn delay_us(&mut self, _: u64) {}
     }
-    assert_eq!(bring_up(&mut Deaf), Err(Fault));
+    assert_eq!(bring_up(&mut Deaf, &RadioParams::DEFAULT), Err(Fault));
 }
 
 #[test]
@@ -366,10 +367,10 @@ fn a_command_error_or_a_device_error_after_bring_up_is_a_fault_and_nothing_is_se
     // command status 3 (timeout), 4 (processing error), 5 (failed to execute); PLL lock and image calibration errors
     for (status, errors) in [(3u8 << 1, 0u16), (4 << 1, 0), (5 << 1, 0), (0, 0x0040), (0, 0x0010)] {
         let mut c = Chip { status, errors, ..Chip::default() };
-        assert_eq!(bring_up(&mut c), Err(Fault), "status {status:#x} errors {errors:#x}");
+        assert_eq!(bring_up(&mut c, &RadioParams::DEFAULT), Err(Fault), "status {status:#x} errors {errors:#x}");
         assert_eq!(c.count(SET_TX), 0);
     }
-    assert_eq!(bring_up(&mut Chip { status: 0x22, ..Chip::default() }), Ok(()));
+    assert_eq!(bring_up(&mut Chip { status: 0x22, ..Chip::default() }, &RadioParams::DEFAULT), Ok(()));
 }
 
 #[test]
@@ -383,4 +384,110 @@ fn a_frame_that_went_on_air_with_dio1_unseen_is_not_reported_failed_at_the_deadl
     s.step(&mut c, &mut p, 10_000_000);
     let seen = owed(&mut p);
     assert!(!seen.iter().any(|m| m.contains("Failed")), "{seen:?}");
+}
+
+// ---- the radio parameters (#936) ----
+
+fn ask_params(p: &mut Direct, params: RadioParams) {
+    let mut b = [0u8; lichen_link::lora::BODY_MAX];
+    let n = lichen_link::lora::Request::Params(params).encode(&mut b).unwrap();
+    p.0.from_host(&b[..n]);
+}
+
+fn preset(freq_khz: u32, bw_hz: u32, sf: u8, cr: u8) -> RadioParams {
+    RadioParams { freq_khz, bw_hz, sf, cr, tx_dbm: 22 }
+}
+
+#[test]
+fn the_frequency_word_is_exact_integers_and_the_default_is_the_constant() {
+    assert_eq!(frf(869_618), FRF);
+    assert_eq!(frf(869_525), ((869_525_000u64 << 25) / 32_000_000) as u32);
+    assert_eq!(frf(869_432), ((869_432_000u64 << 25) / 32_000_000) as u32);
+}
+
+#[test]
+fn a_chosen_preset_reconfigures_the_chip_in_standby_sending_nothing_and_a_frame_goes_only_after() {
+    for (params, word) in [
+        // (carrier, bandwidth, SF, CR) -> the SetModulation bytes: SF, bandwidth code, CR - 4, low data rate optimisation
+        (preset(869_618, 62_500, 8, 8), [8, 0x03, 4, 0]),
+        (preset(869_432, 62_500, 7, 5), [7, 0x03, 1, 0]),
+        (preset(869_618, 62_500, 10, 5), [10, 0x03, 1, 1]),
+        (preset(869_525, 250_000, 11, 5), [11, 0x05, 1, 0]),
+        (preset(869_525, 250_000, 12, 6), [12, 0x05, 2, 1]),
+    ] {
+        let (mut c, mut p, mut s) = listening();
+        let before = c.log.len();
+        ask_params(&mut p, params);
+        s.step(&mut c, &mut p, 1_000);
+        let new: Vec<_> = c.log[before..].to_vec();
+        let [f3, f2, f1, f0] = frf(params.freq_khz).to_be_bytes();
+        assert_eq!(new[0], [SET_STANDBY, 0], "{params:?}: standby first");
+        assert!(new.contains(&vec![SET_RF_FREQUENCY, f3, f2, f1, f0]), "{params:?}");
+        assert!(new.contains(&vec![SET_MODULATION, word[0], word[1], word[2], word[3]]), "{params:?}: {new:?}");
+        assert!(new.contains(&vec![SET_TX_PARAMS, 22, 0x04]));
+        assert_eq!(new.last().unwrap(), &[SET_RX, 0xFF, 0xFF, 0xFF], "receiving again");
+        assert_eq!((c.count(SET_TX), c.txen), (0, false), "{params:?}: the reconfiguration sent nothing");
+        assert!(p.0.params_change().is_none());
+        // a frame asked for now is charged at the new parameters and goes after the chip runs them
+        queue(&mut p, 1, b"hi");
+        s.step(&mut c, &mut p, 2_000);
+        assert_eq!((c.count(SET_TX), c.txen), (1, true));
+    }
+}
+
+#[test]
+fn a_frame_queued_with_the_change_goes_after_the_chip_follows_in_the_same_pass() {
+    let (mut c, mut p, mut s) = listening();
+    let before = c.log.len();
+    ask_params(&mut p, preset(869_525, 250_000, 11, 5));
+    queue(&mut p, 1, b"hi");
+    // the radio thread's next pass: reconfigure first, then the job (which `next_job` held back until then)
+    s.step(&mut c, &mut p, 1_000);
+    let new = &c.log[before..];
+    let at = |op: u8| new.iter().position(|l| l[0] == op).unwrap();
+    assert!(at(SET_RF_FREQUENCY) < at(SET_MODULATION) && at(SET_MODULATION) < at(SET_TX), "{new:?}");
+}
+
+#[test]
+fn the_power_of_a_preset_reaches_the_chip() {
+    let (mut c, mut p, mut s) = listening();
+    ask_params(&mut p, RadioParams { tx_dbm: 14, ..RadioParams::DEFAULT });
+    s.step(&mut c, &mut p, 1_000);
+    assert!(c.log.iter().rev().any(|l| l == &[SET_TX_PARAMS, 14, 0x04]));
+}
+
+#[test]
+fn a_refused_preset_does_not_touch_the_chip() {
+    let (mut c, mut p, mut s) = listening();
+    let before = c.log.len();
+    ask_params(&mut p, preset(910_525, 62_500, 7, 5));
+    s.step(&mut c, &mut p, 1_000);
+    assert_eq!(c.log.len(), before, "not one command for a channel outside the plan");
+}
+
+#[test]
+fn a_change_asked_while_a_frame_is_on_air_is_refused_and_the_chip_is_left_alone() {
+    let (mut c, mut p, mut s) = listening();
+    queue(&mut p, 1, &[1; 50]);
+    s.step(&mut c, &mut p, 1_000);
+    assert!(c.txen);
+    let before = c.log.len();
+    ask_params(&mut p, preset(869_525, 250_000, 11, 5));
+    s.step(&mut c, &mut p, 1_500);
+    assert_eq!(c.log.len(), before);
+    assert!(c.txen && p.0.params() == RadioParams::DEFAULT);
+}
+
+#[test]
+fn a_chip_brought_up_again_runs_the_parameters_in_force_not_the_default() {
+    let (mut c, mut p, mut s) = listening();
+    ask_params(&mut p, preset(869_525, 250_000, 11, 5));
+    s.step(&mut c, &mut p, 1_000);
+    // a fault, a reset, and the retry brings the chip up with the chosen preset
+    s.fault(&mut c, &mut p, 2_000);
+    assert_eq!(p.0.state(), RadioState::Fault);
+    let n = c.log.len();
+    s.step(&mut c, &mut p, 2_000 + RETRY_US + 1);
+    let new = &c.log[n..];
+    assert!(new.contains(&vec![SET_MODULATION, 11, 0x05, 1, 0]), "{new:?}");
 }

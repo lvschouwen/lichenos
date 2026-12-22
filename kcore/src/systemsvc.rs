@@ -302,6 +302,22 @@ impl<H: Host> SystemSvc<H> {
         st
     }
 
+    /// Saves a kernel-owned value (a `kernel.` key, empty `value` deletes it): the radio preset the C6 took (#936). No caller
+    /// can read or write these keys through the service; this and `stored` are the only ways in.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn save_kernel(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
+        if !kernel_key(key) {
+            return Err(err::EINVAL);
+        }
+        self.store()?;
+        let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
+        let r = s.set(h.flash(), key, value);
+        if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
+            self.store = None;
+        }
+        r.map_err(store_errno)
+    }
+
     /// A stored value for the kernel's own use at boot (no caller, no caps): None when unset or unreadable.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn stored(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Option<usize> {

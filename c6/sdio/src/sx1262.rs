@@ -6,17 +6,33 @@
 //! meter allowed. Bring-up and receiving never issue SetTx and never raise TXEN; TXEN is high only between SetTx and the end
 //! of that frame, and every end (done, timeout, fault, mode off) lowers it.
 //!
-//! **On-air settings, which must not change** (MeshCore's, shared with every peer): 869.618 MHz, 62.5 kHz, SF7, CR 4/5,
-//! sync word 0x12, preamble 16, explicit header, CRC, 22 dBm. Board: crystal (no TCXO), DC-DC, over-current 140 mA, boosted
+//! **On-air settings.** The mesh's are shared with every peer, so most are fixed: sync word 0x12, preamble 16, explicit header,
+//! CRC. The carrier, bandwidth, spreading factor, coding rate and power are the [`RadioParams`] in force (#936): 869.618 MHz,
+//! 62.5 kHz, SF7, CR 4/5, 22 dBm until the host asks for a preset the band plan allows; a change reconfigures the chip in
+//! standby from the receiving state only, never while a frame is queued or on air. Board: crystal (no TCXO), DC-DC, over-current 140 mA, boosted
 //! receive gain, TXEN on a GPIO (DIO2 is not the RF switch), BUSY and DIO1 wired. Register and command numbers: the SX1261/2
 //! datasheet (chapters 9, 13 and the known limitations of chapter 15).
 use crate::lora::{Job, LoraPath};
-use lichen_link::airtime::{MESH_PARAMS, frame_airtime_us};
-use lichen_link::lora::{FRAME_MAX, RadioMode, RadioState};
+use lichen_link::airtime::{PREAMBLE, frame_airtime_us, low_data_rate};
+use lichen_link::lora::{FRAME_MAX, RadioMode, RadioParams, RadioState};
 
-/// The synthesizer word for 869.618 MHz (32 MHz / 2^25 per step), computed exactly in integers (#637, the rule carried over
-/// from #370: floats drift).
-pub const FRF: u32 = ((869_618_000u64 << 25) / 32_000_000) as u32;
+/// The synthesizer word for a carrier in kHz (32 MHz / 2^25 per step), computed exactly in integers (#637, the rule carried
+/// over from #370: floats drift). The band plan keeps the carrier under 1 GHz, so the word fits 32 bits.
+pub const fn frf(freq_khz: u32) -> u32 {
+    (((freq_khz as u64 * 1000) << 25) / 32_000_000) as u32
+}
+/// The word of the default carrier, 869.618 MHz.
+pub const FRF: u32 = (((869_618_000u64) << 25) / 32_000_000) as u32;
+
+/// The chip's bandwidth code, `None` for a bandwidth this driver does not set.
+fn bandwidth_code(bw_hz: u32) -> Option<u8> {
+    match bw_hz {
+        62_500 => Some(0x03),
+        125_000 => Some(0x04),
+        250_000 => Some(0x05),
+        _ => None,
+    }
+}
 const SYNC_WORD: [u8; 2] = [0x14, 0x24];
 
 const SET_SLEEP: u8 = 0x84;
@@ -143,7 +159,28 @@ fn clear_irq<B: Bus>(b: &mut B) -> Result<(), Fault> {
 
 /// Preamble 16, explicit header, `len` bytes, CRC on, standard IQ.
 fn packet_params<B: Bus>(b: &mut B, len: u8) -> Result<(), Fault> {
-    cmd(b, &[SET_PACKET, 0, MESH_PARAMS.preamble, 0, len, 1, 0])
+    cmd(b, &[SET_PACKET, 0, PREAMBLE, 0, len, 1, 0])
+}
+
+/// The carrier, the modulation and the power of `p`: the three things a preset changes. The chip must be in standby.
+fn apply_params<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
+    let bw = bandwidth_code(p.bw_hz).ok_or(Fault)?;
+    let [f3, f2, f1, f0] = frf(p.freq_khz).to_be_bytes();
+    cmd(b, &[SET_RF_FREQUENCY, f3, f2, f1, f0])?;
+    // the spreading factor, the bandwidth code, the coding rate (denominator minus 4) and the low data rate optimisation
+    // (the same rule the airtime meter charges by)
+    cmd(b, &[SET_MODULATION, p.sf, bw, p.cr.saturating_sub(4), u8::from(low_data_rate(p.sf, p.bw_hz))])?;
+    // the power of the high power PA (set up in `bring_up` for its +22 dBm maximum), ramp 200 us
+    cmd(b, &[SET_TX_PARAMS, p.tx_dbm.to_le_bytes()[0], 0x04])
+}
+
+/// Moves a chip that is up to new parameters: standby, the three settings, and back to continuous receive. Sends nothing.
+pub fn reconfigure<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
+    b.txen(false);
+    cmd(b, &[SET_STANDBY, 0])?;
+    apply_params(b, p)?;
+    check_errors(b)?;
+    listen(b)
 }
 
 /// Reset and put to sleep: at boot, for a chip a reset C6 left receiving or sending. Sends nothing.
@@ -154,8 +191,8 @@ pub fn quiet<B: Bus>(b: &mut B) -> Result<(), Fault> {
     cmd(b, &[SET_SLEEP, 0])
 }
 
-/// Reset and configure, leaving the chip in standby. Sends nothing.
-pub fn bring_up<B: Bus>(b: &mut B) -> Result<(), Fault> {
+/// Reset and configure for `p`, leaving the chip in standby. Sends nothing.
+pub fn bring_up<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
     b.reset();
     b.txen(false);
     cmd(b, &[SET_STANDBY, 0])?;
@@ -164,17 +201,13 @@ pub fn bring_up<B: Bus>(b: &mut B) -> Result<(), Fault> {
     cmd(b, &[CALIBRATE, 0x7F])?;
     cmd(b, &[CALIBRATE_IMAGE, 0xD7, 0xDB])?;
     cmd(b, &[SET_PACKET_TYPE, 1])?;
-    let [f3, f2, f1, f0] = FRF.to_be_bytes();
-    cmd(b, &[SET_RF_FREQUENCY, f3, f2, f1, f0])?;
     cmd(b, &[SET_BUFFER_BASE, 0, 0])?;
-    // SF7, 62.5 kHz (code 3), CR 4/5 (code 1), no low data rate optimisation
-    cmd(b, &[SET_MODULATION, MESH_PARAMS.sf, 0x03, MESH_PARAMS.cr, 0])?;
     packet_params(b, u8::MAX)?;
     let [h, l] = REG_SYNC_WORD.to_be_bytes();
     cmd(b, &[WRITE_REGISTER, h, l, SYNC_WORD[0], SYNC_WORD[1]])?;
-    // the SX1262's PA at 22 dBm, ramp 200 us, over-current 140 mA
+    // the SX1262's high power PA, built for +22 dBm (the power itself is `apply_params`), ramp 200 us, over-current 140 mA
     cmd(b, &[SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01])?;
-    cmd(b, &[SET_TX_PARAMS, 22, 0x04])?;
+    apply_params(b, p)?;
     write_reg(b, REG_OCP, 0x38)?;
     // known limitations: PA clamping (15.2), IQ polarity for standard IQ (15.4), modulation quality below 500 kHz (15.1)
     set_bits(b, REG_TX_CLAMP, 0x1E)?;
@@ -272,6 +305,8 @@ enum St {
 
 pub struct Service {
     st: St,
+    /// What the chip runs: the airtime of a frame (the limit of its transmission) follows it.
+    cur: RadioParams,
     retry_at_us: u64,
     /// Frames heard and dropped (CRC, header, no CRC), and faults seen, for the console.
     pub bad_rx: u32,
@@ -287,7 +322,7 @@ impl Default for Service {
 
 impl Service {
     pub const fn new() -> Service {
-        Service { st: St::Down, retry_at_us: 0, bad_rx: 0, faults: 0, buf: [0; FRAME_MAX] }
+        Service { st: St::Down, cur: RadioParams::DEFAULT, retry_at_us: 0, bad_rx: 0, faults: 0, buf: [0; FRAME_MAX] }
     }
 
     /// Put the chip to sleep and leave it there: at boot (a chip a reset C6 left receiving) and whenever the mode is off.
@@ -340,8 +375,12 @@ impl Service {
                 if now_us < self.retry_at_us {
                     return Ok(());
                 }
-                bring_up(b)?;
+                // the parameters in force now, which may have changed while the chip slept or faulted
+                let p = port.path(|p| p.params());
+                bring_up(b, &p)?;
                 listen(b)?;
+                self.cur = p;
+                port.path(LoraPath::params_applied);
                 self.st = St::Rx;
                 port.path(|p| p.set_state(RadioState::Ready));
                 Ok(())
@@ -350,6 +389,12 @@ impl Service {
             St::Rx => {
                 if b.dio1() {
                     self.receive(b, port)?;
+                }
+                // a preset the host chose: the chip follows before any frame is handed out (`next_job` waits for it)
+                if let Some(p) = port.path(|p| p.params_change()) {
+                    reconfigure(b, &p)?;
+                    self.cur = p;
+                    port.path(LoraPath::params_applied);
                 }
                 match port.path(LoraPath::next_job) {
                     Some(job) => self.start(b, port, &job, now_us),
@@ -360,7 +405,7 @@ impl Service {
     }
 
     fn start<B: Bus, P: Port>(&mut self, b: &mut B, port: &mut P, job: &Job, now_us: u64) -> Result<(), Fault> {
-        let air = u64::from(frame_airtime_us(job.frame().len(), &MESH_PARAMS));
+        let air = u64::from(frame_airtime_us(job.frame().len(), &self.cur.airtime()));
         let limit = air.saturating_mul(2).saturating_add(100_000);
         if let Err(f) = transmit(b, job.frame(), limit) {
             // SetTx never went out: nothing was on air

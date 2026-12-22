@@ -152,6 +152,13 @@ pub enum HostEvent {
     },
     #[cfg(feature = "lora")]
     LoraAirtime(lichen_link::lora::AirtimeStatus),
+    /// The C6's radio parameters in force and whether the last PARAMS took (#936). The first one of a session also says the
+    /// device knows parameters.
+    #[cfg(feature = "lora")]
+    LoraParams {
+        status: Result<(), lichen_link::lora::ParamsRefusal>,
+        params: lichen_link::lora::RadioParams,
+    },
     /// A scan finished (`Session::scan`): `Done` with the list, or refused (`Busy` during a join, `Fault`).
     #[cfg(feature = "wifi-scan")]
     WifiScan(ScanStatus),

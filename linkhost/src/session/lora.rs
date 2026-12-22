@@ -7,7 +7,7 @@
 //! where every byte counts: the kernel gives it a block of its own PSRAM ([`Slots`], all-zero is empty) with
 //! [`Session::lora_attach`], and until then the channel takes nothing (requests are `Busy`, heard frames are dropped).
 use super::{HostEvent, ReqError, Results, Session, Stats};
-use lichen_link::lora::{Class, Event, Prio, RadioMode, Request, BODY_MAX, FRAME_MAX};
+use lichen_link::lora::{Class, Event, Prio, RadioMode, RadioParams, Request, BODY_MAX, FRAME_MAX};
 use lichen_link::Channel;
 
 /// What the channel holds. All-zero is a valid empty one: the kernel takes it from a zeroed PSRAM block.
@@ -78,6 +78,17 @@ impl Session {
             return Err(ReqError::Busy);
         }
         l.tx_len = Request::Radio { mode }.encode(&mut l.tx).ok_or(ReqError::TooLong)?;
+        Ok(())
+    }
+
+    /// Ask the device for other radio parameters (#936). Only when it said it knows them (a `HostEvent::LoraParams` in this
+    /// session): an older device drops the body unread. The answer is `HostEvent::LoraParams`.
+    pub fn lora_params(&mut self, params: RadioParams) -> Result<(), ReqError> {
+        let l = self.lora.as_deref_mut().ok_or(ReqError::Busy)?;
+        if l.tx_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        l.tx_len = Request::Params(params).encode(&mut l.tx).ok_or(ReqError::TooLong)?;
         Ok(())
     }
 
@@ -173,6 +184,7 @@ pub(super) fn on_body(lora: Option<&mut Slots>, stats: &mut Stats, res: &mut Res
         Ok(Event::TxAck { seq, status }) => res.push(HostEvent::LoraAck { seq, status }),
         Ok(Event::TxDone { seq, airtime_us }) => res.push(HostEvent::LoraDone { seq, airtime_us }),
         Ok(Event::Airtime(a)) => res.push(HostEvent::LoraAirtime(a)),
+        Ok(Event::Params { status, params }) => res.push(HostEvent::LoraParams { status, params }),
         Err(_) => stats.lora_bad = stats.lora_bad.saturating_add(1),
     }
     true
