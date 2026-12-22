@@ -255,6 +255,9 @@ refuse_subjects = ["wip"]   # tools/gate/prepush.sh refuses subjects starting wi
 dir = ".claude/worktrees"
 prefix = "wt-"
 max = 4
+# The bench's own detached checkouts, never a lane's: bench-build (firmware-bench builds the requested SHA there) and
+# bench-src (tools/agent-bench-install.sh). Yard hands them to nobody and does not call them unfinished work.
+scratch = ["~/.local/state/lichen-orch/bench-build", "~/.local/state/lichen-orch/bench-src"]
 # Ignored build output that may go with a slot (nothing else ignored ever goes). `legacy` v2 build dirs stay out on
 # purpose: ORCHESTRATION.md says the owner deletes them by hand once their lane is merged.
 disposable = ["target/**", "boot/target/**", "c6/target/**", "sdk/target/**", "sdk/examples/target/**", "coreapps/target/**", "bench/target/**", "**/__pycache__/**"]
