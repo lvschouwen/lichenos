@@ -115,6 +115,11 @@ pub const CH0_ERRORS: u32 = 0x3FE0;
 pub const BLOCK_DONE: u32 = 1 << 0;
 /// `int_clr0`: write 1 to clear a status bit.
 pub const CH0_INT_CLR0: usize = CH0 + 0x98;
+/// `DMAC_CHn_BLK_TFR_RESUMEREQ0` (write-only, bit 0): after an invalid list item the engine halts the channel and waits
+/// for this before it fetches the item again (ESP32-P4 TRM 7.5).
+pub const CH0_BLK_TFR_RESUMEREQ0: usize = CH0 + 0x48;
+/// CH0_INT_ST0's `SHADOWREG_OR_LLI_INVALID_ERR` (bit 13): the engine fetched a list item whose valid bit was clear.
+pub const LLI_INVALID: u32 = 1 << 13;
 
 /// The bridge's write port (`MIPI_DSI_BRG_MEM_BASE`): the fixed destination, a peripheral endpoint, not a buffer.
 pub const BRIDGE_FIFO: u32 = 0x5010_5000;

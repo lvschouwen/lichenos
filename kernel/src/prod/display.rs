@@ -575,6 +575,19 @@ pub fn poll() {
                 );
             }
         }
+        watch::Verdict::Resume => {
+            watch::resume(&mut Board);
+            // the first one this boot, then every 16th: a ring that keeps running out says so without flooding the log
+            if watch.resumed % 16 == 1 {
+                kcheck!(
+                    "disp.health",
+                    Info,
+                    "list item invalid at sample {} (the ring ran out: a core-0 stall over ~0.5 s): re-armed and resumed, {} so far",
+                    watch.samples,
+                    watch.resumed
+                );
+            }
+        }
         watch::Verdict::Underrun { first: true } => {
             kcheck!("disp.health", Info, "underrun latched at sample {} (later ones counted only)", watch.samples)
         }

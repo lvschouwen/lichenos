@@ -12,8 +12,8 @@
 //! 16 ms frame), and a stall is only one that held through that window in `STALLS_TO_DEAD` consecutive polls.
 use super::video::{Stop, StopVia};
 use super::video::{
-    BLOCK_DONE, BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_ERRORS, CH0_INT_CLR0, CH0_INT_ST0,
-    CH0_STATUS0, GDMA_CHEN0,
+    BLOCK_DONE, BRG_FIFO_FLOW_STATUS, BRG_INT_CLR, BRG_INT_RAW, BRG_UNDERRUN, CH0_BLK_TFR_RESUMEREQ0, CH0_ERRORS,
+    CH0_INT_CLR0, CH0_INT_ST0, CH0_STATUS0, GDMA_CHEN0, LLI_INVALID,
 };
 use super::{panel, poll, unwind, Hw, Step, DONE_VIDEO_MODE_US};
 
@@ -26,6 +26,10 @@ pub const PERIOD_US: u64 = 500_000;
 pub const CONFIRM_US: u64 = 20_000;
 /// Consecutive polls whose stall held through the whole `CONFIRM_US` window before the engine counts as dead.
 pub const STALLS_TO_DEAD: u32 = 2;
+/// Resumes after an invalid list item in consecutive samples before the engine counts as dead (#917, review-917b M4):
+/// a ring that core 0 did not re-arm in time (a stall longer than the ring, about 0.5 s) recovers with one resume; an
+/// item that is invalid again right after a re-arm is a fault, not a stall.
+pub const RESUMES_TO_DEAD: u32 = 3;
 
 /// One sample of the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +101,9 @@ pub enum Verdict {
         first: bool,
     },
     Dead(Dead),
+    /// The engine halted on an invalid list item and nothing else went wrong: the caller re-arms the ring and resumes
+    /// the channel (`resume`), and scan-out goes on (#917, review-917b M4).
+    Resume,
 }
 
 /// The watch's state between samples (pure: host-tested).
@@ -110,10 +117,13 @@ pub struct Watch {
     pub suspects: u32,
     pub underruns: u32,
     pub samples: u32,
+    /// Resumes after an invalid list item: in a row (reset by a sample without one), and since boot.
+    pub resumes: u32,
+    pub resumed: u32,
 }
 impl Watch {
     pub const fn new(saved_ldo: (u32, u32)) -> Watch {
-        Watch { saved_ldo, last: None, stalls: 0, suspects: 0, underruns: 0, samples: 0 }
+        Watch { saved_ldo, last: None, stalls: 0, suspects: 0, underruns: 0, samples: 0, resumes: 0, resumed: 0 }
     }
     /// Judge one sample. `still` (normally `watch::still` on the hardware) runs only for a suspect: a sample whose
     /// block progress and FIFO depth both equal the previous sample's.
@@ -123,9 +133,18 @@ impl Watch {
         if s.chen & 1 == 0 {
             return Verdict::Dead(Dead::Disabled);
         }
+        if s.dma_st & CH0_ERRORS == LLI_INVALID {
+            self.resumes += 1;
+            if self.resumes > RESUMES_TO_DEAD {
+                return Verdict::Dead(Dead::DmaError(s.dma_st));
+            }
+            self.resumed += 1;
+            return Verdict::Resume;
+        }
         if s.dma_st & CH0_ERRORS != 0 {
             return Verdict::Dead(Dead::DmaError(s.dma_st));
         }
+        self.resumes = 0;
         let suspect = !s.done && prev.is_some_and(|p| p.status == s.status && p.depth == s.depth);
         self.suspects += suspect as u32;
         self.stalls = if suspect && still() { self.stalls + 1 } else { 0 };
@@ -138,6 +157,15 @@ impl Watch {
         }
         Verdict::Ok
     }
+}
+
+/// After `Verdict::Resume`: the ring's items valid again (`Hw::rearm_ring`), the invalid-item status cleared, then the
+/// resume request, after which the engine fetches the item again (ESP32-P4 TRM 7.5) and scan-out goes on where it
+/// halted. In that order: an item fetched before the re-arm landed would halt the channel again.
+pub fn resume(hw: &mut impl Hw) {
+    hw.rearm_ring();
+    hw.write(CH0_INT_CLR0, LLI_INVALID);
+    hw.write(CH0_BLK_TFR_RESUMEREQ0, 1);
 }
 
 /// What a teardown did.
@@ -213,6 +241,60 @@ mod tests {
             assert_eq!(w.judge(Sample { done: true, ..at(129_599, 3) }, STILL), Verdict::Ok);
         }
         assert_eq!((w.suspects, w.stalls), (0, 0));
+    }
+
+    /// #917, review-917b M4: an invalid list item alone (the ring not re-armed in time) is resumed, not torn down; a
+    /// healthy sample resets the run; an item still invalid after `RESUMES_TO_DEAD` resumes in a row is dead, and so
+    /// is the invalid bit together with any other error.
+    #[test]
+    fn an_invalid_list_item_alone_is_resumed_until_it_keeps_coming_back() {
+        let bad = Sample { dma_st: LLI_INVALID, ..at(1, 1) };
+        let mut w = Watch::new((0, 0));
+        for _ in 0..RESUMES_TO_DEAD {
+            assert_eq!(w.judge(bad, STILL), Verdict::Resume);
+        }
+        assert_eq!(w.judge(at(5_000, 2), MOVED), Verdict::Ok, "scan-out went on");
+        assert_eq!(w.resumes, 0, "a healthy sample resets the run");
+        for _ in 0..RESUMES_TO_DEAD {
+            assert_eq!(w.judge(bad, STILL), Verdict::Resume);
+        }
+        assert_eq!(w.judge(bad, STILL), Verdict::Dead(Dead::DmaError(LLI_INVALID)));
+        assert_eq!(w.resumed, 2 * RESUMES_TO_DEAD);
+        let mut w = Watch::new((0, 0));
+        let both = LLI_INVALID | (1 << 5);
+        assert_eq!(w.judge(Sample { dma_st: both, ..at(1, 1) }, STILL), Verdict::Dead(Dead::DmaError(both)));
+        let mut w = Watch::new((0, 0));
+        let off = Sample { chen: 0x100, ..bad };
+        assert_eq!(w.judge(off, STILL), Verdict::Dead(Dead::Disabled), "a disabled channel is not resumed");
+    }
+
+    /// `resume` re-arms the ring first, then clears the invalid-item status, then asks the engine to fetch again.
+    #[test]
+    fn resume_rearms_then_clears_then_requests() {
+        extern crate std;
+        #[derive(Default)]
+        struct Log(std::vec::Vec<(usize, u32)>);
+        impl Hw for Log {
+            fn read(&mut self, _: usize) -> u32 {
+                0
+            }
+            fn write(&mut self, a: usize, v: u32) {
+                self.0.push((a, v));
+            }
+            fn now_us(&mut self) -> Option<u64> {
+                Some(0)
+            }
+            fn gpio_out(&mut self, _: u32, _: bool) {}
+            fn gpio_in(&mut self, _: u32) -> bool {
+                false
+            }
+            fn rearm_ring(&mut self) {
+                self.0.push((0, 0));
+            }
+        }
+        let mut l = Log::default();
+        resume(&mut l);
+        assert_eq!(l.0, [(0, 0), (CH0_INT_CLR0, LLI_INVALID), (CH0_BLK_TFR_RESUMEREQ0, 1)]);
     }
 
     #[test]
