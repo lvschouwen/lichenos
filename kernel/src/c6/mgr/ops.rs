@@ -9,7 +9,7 @@ use boot_core::flash::FlashRead;
 use boot_core::{bootstate as bs, c6, c6sel, layout, md5::Md5};
 use lichen_kcore::c6mgr::{record, Action, Event};
 use lichen_kcore::c6rom::{
-    crc32 as crc32_chain, stage_writes, Io, Job, Outcome, Part, PartCheck, Poll, RomError, Streamed,
+    crc32 as crc32_chain, stage_writes, Io, Job, Outcome, Part, PartCheck, Poll, RomError, Streamed, Verified,
 };
 use lichen_kcore::sysdata;
 
@@ -117,13 +117,23 @@ pub(super) fn begin(w: &mut Work, a: Action, now: u64) -> Option<Event> {
             let state = if trial { c6sel::State::Trial } else { c6sel::State::Good };
             let (at, rec) = c6sel::write_next(sel_reads(w), slot, state, w.s.mgr.slot_fw_id());
             w.s.rec = rec;
-            let part = Part { offset: at, len: rec.len() as u32, crc32: crc(&rec), md5: Md5::digest(&rec) };
-            w.s.op = Op::Write { part, src: Src::Rec, pos: 0, chk: None, sent: false };
-            None
+            // checked here at once (the record is in RAM), then sent from it
+            match checked_write(at, rec.len() as u32, Some(&rec)) {
+                Ok(v) => {
+                    let part = v.part();
+                    start_job(w, Job::Write(v), Op::Write { part, src: Src::Rec, pos: 0, chk: None, sent: true })
+                }
+                Err(e) => Some(Event::Done(Err(reason(e)))),
+            }
         }
         Action::WriteStage { part, rescue } => stage_begin(w, part, rescue),
         Action::Stream(p) => {
-            let s = match Streamed::new(p) {
+            // a repair writes the slot header last (review-938 M1), with the CRCs its pre-read found
+            let s = match w.s.inst.split {
+                Some([head, rest]) => Streamed::head_last(p, head, rest),
+                None => Streamed::new(p),
+            };
+            let s = match s {
                 Ok(s) => s,
                 Err(e) => return Some(Event::Done(Err(reason(e)))),
             };
@@ -396,36 +406,35 @@ fn stage_next(w: &mut Work, part: Part, mut i: usize) -> Option<Event> {
         i += 1;
     }
     let Some(&(off, len, blank)) = writes.get(i) else { return Some(Event::Done(Ok(()))) };
-    let (mut c, mut md5) = (0u32, Md5::new());
-    let mut check = |d: &[u8]| {
-        c = crc32_chain(c, d);
-        md5.update(d);
-    };
     let buf = stage(w);
-    if blank {
-        let ff = [0xFFu8; 256];
-        for _ in 0..len / 256 {
-            check(&ff);
-        }
-    } else {
-        check(&buf[off as usize..(off + len) as usize]);
-    }
-    let p = Part { offset: off, len, crc32: c, md5: md5.finalize() };
-    let mut pc = PartCheck::new(p);
-    if blank {
-        let ff = [0xFFu8; 256];
-        for _ in 0..len / 256 {
-            pc.update(&ff);
-        }
-    } else {
-        pc.update(&buf[off as usize..(off + len) as usize]);
-    }
-    let v = match pc.finish() {
+    let v = match checked_write(off, len, (!blank).then(|| &buf[off as usize..(off + len) as usize])) {
         Ok(v) => v,
         Err(e) => return Some(Event::Done(Err(reason(e)))),
     };
     w.s.op = Op::Stage { part, i };
     start_job(w, Job::Write(v), Op::Stage { part, i })
+}
+
+/// A `Job::Write` of `len` bytes at C6 flash `off`: `data`, or 0xFF (None: the range blanked), hashed for the ROM's MD5
+/// and passed through `PartCheck`. One copy for the stage's writes and a repair's blanked head sector.
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn checked_write(off: u32, len: u32, data: Option<&[u8]>) -> Result<Verified, RomError> {
+    let ff = [0xFFu8; 256];
+    let (d, n) = match data {
+        Some(d) => (d, 1),
+        None => (&ff[..], len / 256),
+    };
+    let (mut c, mut md5) = (0u32, Md5::new());
+    for _ in 0..n {
+        c = crc32_chain(c, d);
+        md5.update(d);
+    }
+    let mut pc = PartCheck::new(Part { offset: off, len, crc32: c, md5: md5.finalize() });
+    for _ in 0..n {
+        pc.update(d);
+    }
+    pc.finish()
 }
 
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
@@ -454,7 +463,7 @@ fn check_poll(w: &mut Work) -> Option<Event> {
         return None;
     };
     let c = chk.get_or_insert_with(|| PartCheck::new(part));
-    match feed(Src::Flash(at), &w.s.rec, &part, pos, c) {
+    match feed(at, &part, pos, c) {
         Err(e) => Some(Event::Parts(Err(e))),
         Ok(false) => None,
         Ok(true) => match chk.take().map(PartCheck::finish) {
@@ -483,8 +492,9 @@ fn write_poll(w: &mut Work) -> Option<Event> {
             p => settled(w, p).map(|e| Event::Done(Err(e))),
         };
     }
+    let Src::Flash(at) = src else { return Some(Event::Done(Err("bad_job"))) };
     let c = chk.get_or_insert_with(|| PartCheck::new(part));
-    match feed(src, &w.s.rec, &part, pos, c) {
+    match feed(at, &part, pos, c) {
         Err(e) => Some(Event::Done(Err(e))),
         Ok(false) => None,
         Ok(true) => {
@@ -502,22 +512,17 @@ fn write_poll(w: &mut Work) -> Option<Event> {
     }
 }
 
-/// Up to `CHECK_PER_PASS` more of `part`'s bytes from `src` into `c`; Ok(true) once all of them went in.
-fn feed(src: Src, rec: &[u8], part: &Part, pos: &mut u32, c: &mut PartCheck) -> Result<bool, &'static str> {
+/// Up to `CHECK_PER_PASS` more of `part`'s bytes from the P4's flash at `at` into `c`; Ok(true) once all of them went in.
+fn feed(at: u32, part: &Part, pos: &mut u32, c: &mut PartCheck) -> Result<bool, &'static str> {
     let end = (*pos + CHECK_PER_PASS).min(part.len);
-    match src {
-        Src::Rec => c.update(rec.get(*pos as usize..end as usize).ok_or("bad_job")?),
-        Src::Flash(at) => {
-            let mut f = SpiFlash::take().ok_or("flash_busy")?;
-            let mut buf = [0u8; 256]; // a small frame: this runs at the deepest point of the manager's pass
-            let mut x = *pos;
-            while x < end {
-                let n = (end - x).min(buf.len() as u32) as usize;
-                f.read(at + x, &mut buf[..n]).map_err(|_| "flash_read")?;
-                c.update(&buf[..n]);
-                x += n as u32;
-            }
-        }
+    let mut f = SpiFlash::take().ok_or("flash_busy")?;
+    let mut buf = [0u8; 256]; // a small frame: this runs at the deepest point of the manager's pass
+    let mut x = *pos;
+    while x < end {
+        let n = (end - x).min(buf.len() as u32) as usize;
+        f.read(at + x, &mut buf[..n]).map_err(|_| "flash_read")?;
+        c.update(&buf[..n]);
+        x += n as u32;
     }
     *pos = end;
     Ok(end == part.len)
@@ -563,10 +568,6 @@ fn part_of(r: &lichen_kcore::c6mgr::Rescue, i: usize) -> Part {
     } else {
         r.kernel
     }
-}
-
-fn crc(b: &[u8]) -> u32 {
-    boot_core::crc::crc32_le(0, b)
 }
 
 fn rescue_reason(e: RomError) -> &'static str {
@@ -638,10 +639,8 @@ impl Io for RomIo<'_> {
             RomIo::Stream { staging, inst } => match inst.feed.range(offset, buf.len() as u32) {
                 Ok(r) => match staging.get(r) {
                     Some(b) if b.len() == buf.len() => {
+                        // a signed install's hash was fed and checked by its pre-read (`cold::check`)
                         buf.copy_from_slice(b);
-                        if let Some(sig) = inst.sig.as_mut() {
-                            sig.feed(offset, b);
-                        }
                         true
                     }
                     _ => false,

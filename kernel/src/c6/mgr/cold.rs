@@ -24,11 +24,11 @@ use super::{begin, slot_name, Work, WORK};
 use crate::platform::hw::flash::SpiFlash;
 use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
 use crate::{kprintln, kreplyln};
-use boot_core::{c6, c6img, c6man, c6sel, layout};
+use boot_core::{c6, c6img, c6man, c6sel, layout, md5::Md5};
 use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
-use lichen_kcore::c6rom::Part;
+use lichen_kcore::c6rom::{Part, PartCheck};
 #[cfg(feature = "dev-c6up")]
 use lichen_kcore::c6upcmd::{self, C6Up};
 use lichen_kcore::ingress::Refusal;
@@ -38,8 +38,10 @@ use lichen_kcore::updsig::{Image, StreamCheck};
 const UPLOAD_IDLE_US: u64 = 30_000_000;
 /// A card window fs has not delivered in this long ends the install too (an fs that stopped answering).
 const SD_IDLE_US: u64 = 60_000_000;
-/// The card repair (#938) waits this long after boot for the fs service, then gives up for the boot: well inside the
-/// GOOD gate's `c6gate::GATE_MS`, which a repair (about 12 s from the card) must also fit in.
+/// How long after boot the card repair (#938) waits for the fs service before it ends with `nofs` for the boot. Not a
+/// bound that keeps the repair inside the GOOD gate's `c6gate::GATE_MS` (90 s from boot): a repair that starts here
+/// and meets a window that stalls up to `SD_IDLE_US`, then about 12 s of writing, ends after it (about 102 s); the
+/// trial then gets no GOOD this boot (`Closed::Timeout`, fail closed), and the repair goes on (review-938 L2).
 const AUTO_FS_US: u64 = 30_000_000;
 /// How often an asked window may go away without arriving before the install ends.
 const WINDOW_TRIES: u8 = 3;
@@ -56,7 +58,22 @@ enum Step {
     Idle,
     Scan,
     Header,
+    /// A repair's read of the whole kernel part before the first erase (review-938 HIGH-1 a).
+    Check,
     Stream,
+}
+
+/// Bytes of the kernel part a pass hashes during `Step::Check` (three hashes; the serve loop stays responsive).
+const CHECK_CHUNK: u32 = 32 * 1024;
+
+/// A repair's read of the kernel part before anything is erased (review-938 HIGH-1 a): the whole part against the
+/// manifest (`PartCheck`: length and CRC-32; and the MD5), and the CRC-32 of its first sector and of the rest, which
+/// the header-last stream checks each phase against (`c6rom::Streamed::head_last`, M1).
+pub(in crate::c6) struct Check {
+    pos: u32,
+    part: PartCheck,
+    md5: Md5,
+    crcs: [u32; 2],
 }
 
 /// What a signed update (#866) holds the C6 install to: the stage's signed hash (checked before the install's first
@@ -96,9 +113,23 @@ pub(in crate::c6) struct Inst {
     pub(super) sig: Option<SigCheck>,
     /// The manager's own repair from the card (#938, `auto`): its lines are the manager's log, not a word's replies.
     auto: bool,
+    /// Where the kernel part's data starts in the bundle.
+    pub(super) data_at: u32,
+    /// A repair's pre-read (`Step::Check`) while it runs.
+    check: Option<Check>,
+    /// A repair's CRCs of the kernel part's first sector and of the rest, from the pre-read: `ops` streams it header
+    /// last (M1). None: one stream (an install into the other slot).
+    pub(super) split: Option<[u32; 2]>,
 }
 
 impl Inst {
+    /// Back to `new` (one copy of the reset for `open` and `end`).
+    #[inline(never)]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn reset(&mut self) {
+        *self = Inst::new();
+    }
+
     pub(super) const fn new() -> Inst {
         Inst {
             src: None,
@@ -115,6 +146,9 @@ impl Inst {
             failed: None,
             sig: None,
             auto: false,
+            data_at: 0,
+            check: None,
+            split: None,
         }
     }
 }
@@ -238,19 +272,28 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
         return Err("notready");
     }
     let auto = core::mem::take(&mut w.s.inst.auto);
-    w.s.inst = Inst::new();
+    w.s.inst.reset();
     (w.s.inst.src, w.s.inst.auto) = (Some(src), auto);
     if d.rescue {
         // the working pair runs c6rec: its own image goes back into its own slot (the manager's repair), no scan
         (w.s.inst.target, w.s.inst.step) = (Some(own), Step::Header);
-        if !auto {
-            kreplyln!("c6up begin slot={} repair", slot_name(own.slot));
-        }
     } else {
         w.s.inst.step = Step::Scan;
-        kreplyln!("c6up begin slot={}", slot_name(1 - own.slot));
     }
+    let slot = if d.rescue { own.slot } else { 1 - own.slot };
+    say(auto, format_args!("begin slot={}{}", slot_name(slot), if d.rescue { " repair" } else { "" }));
     Ok(())
+}
+
+/// One line of an install: a `c6up` word's reply, or the manager's log for its own repair from the card (`auto`).
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn say(auto: bool, a: core::fmt::Arguments<'_>) {
+    if auto {
+        kprintln!("c6mgr: repair {a}");
+    } else {
+        kreplyln!("c6up {a}");
+    }
 }
 
 /// The manager's own repair from the card (#938, `c6mgr::Manager::auto_repair`): at rest on c6rec, once the card and
@@ -261,25 +304,23 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     if w.s.inst.src.is_some() || queue().window_open() || !stage_ready() {
         return;
     }
+    // without the fs service by `AUTO_FS_US` the start below ends at once (`nofs`)
     let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
     if !fs_up && now < AUTO_FS_US {
         return;
     }
-    let Some(t) = w.s.mgr.auto_repair() else { return };
-    if !fs_up {
-        // no card service this boot: the gate closes on c6rec as it did before the repair existed
-        w.s.mgr.auto_over();
-        kprintln!("c6mgr: no card: no repair, the C6 stays on c6rec");
-        return;
-    }
-    let path = c6mgr::card_path(t.fw_id);
-    let path = core::str::from_utf8(&path).unwrap_or("");
-    kprintln!("c6mgr: c6rec: repair slot={} from {path}", slot_name(t.slot));
-    w.s.inst.auto = true;
-    if let Err(e) = sd_source(path).and_then(|src| open(w, src)) {
+    let Some(r) = w.s.mgr.auto_repair() else { return };
+    let r = r.and_then(|fw| {
+        let path = c6mgr::card_path(fw);
+        let path = core::str::from_utf8(&path).unwrap_or("");
+        w.s.inst.auto = true;
+        sd_source(path).and_then(|src| open(w, src))
+    });
+    // a refusal (`card_failed`, `nofs`, ...): the C6 stays on c6rec, the gate decides
+    if let Err(e) = r {
         w.s.inst.auto = false;
         w.s.mgr.auto_over();
-        kprintln!("c6mgr: repair not started: {e}; the C6 stays on c6rec");
+        say(true, format_args!("err reason={e}"));
     }
 }
 
@@ -305,6 +346,7 @@ pub(super) fn poll(w: &mut Work, now: u64) {
         }
         Step::Scan => scan(w),
         Step::Header => header(w, now),
+        Step::Check => check(w, now),
         Step::Stream => stream(w, now),
     }
 }
@@ -382,18 +424,100 @@ fn header(w: &mut Work, now: u64) {
     }
     w.s.inst.feed = Feed::new(k.data_offset, k.len);
     w.s.inst.feed.set_window(Some((0, len)));
+    w.s.inst.data_at = k.data_offset;
+    // a repair rewrites the working slot, and a signed install's kernel hash is checked: either reads the kernel part
+    // whole before anything is erased (the signed hash then before the erase too, review-938 HIGH-1 a)
+    if w.s.inst.sig.is_some() || w.s.mgr.target().is_some_and(|own| own.slot == t.slot) {
+        let part = PartCheck::new(t.kernel);
+        (w.s.inst.step, w.s.inst.check) = (Step::Check, Some(Check { pos: 0, part, md5: Md5::new(), crcs: [0; 2] }));
+        return check(w, now);
+    }
+    start_install(w, now);
+}
+
+/// The manager's install of the install's target, the bundle checked as far as it can be before an erase.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn start_install(w: &mut Work, now: u64) {
+    let Some(t) = w.s.inst.target else { return end(w, Err("no_target")) };
+    let len = t.kernel.len;
     match w.s.mgr.install(t) {
         Ok(a) => {
             w.s.inst.step = Step::Stream;
-            if w.s.inst.auto {
-                kprintln!("c6mgr: repair writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
-            } else {
-                kreplyln!("c6up writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
-            }
+            say(w.s.inst.auto, format_args!("writing fw={:08x} slot={} len={len}", t.fw_id, slot_name(t.slot)));
             begin(w, a, now);
         }
         Err(e) => end(w, Err(e)),
     }
+}
+
+/// A repair's pre-read (review-938 HIGH-1 a): the kernel part's bytes from the windows in order, `CHECK_CHUNK` a pass,
+/// through `PartCheck` against the manifest the header matched, and into the first sector's and the rest's CRC-32,
+/// which the header-last stream checks (M1). A body that does not match ends the repair before anything is erased.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn check(w: &mut Work, now: u64) {
+    if let Err(e) = arrival(w, now) {
+        return end(w, Err(e));
+    }
+    let Some(k) = w.s.inst.target.map(|t| t.kernel) else { return end(w, Err("no_target")) };
+    let Some(pos) = w.s.inst.check.as_ref().map(|c| c.pos) else { return end(w, Err("check")) };
+    if pos == k.len {
+        return check_end(w, now);
+    }
+    // the part's next bytes through the install's own feed (`header` set it to the kernel part)
+    let held = queue().window();
+    w.s.inst.feed.set_window(held);
+    let n = (k.len - pos).min(CHECK_CHUNK);
+    let bytes = match w.s.inst.feed.range(pos, n) {
+        Ok(r) => staging().get(r).unwrap_or(&[]),
+        // the window that holds them is still to come: the held one goes back, the next is asked for
+        Err(at) => {
+            if w.s.inst.asked.is_none() {
+                if held.is_some_and(|(h, _)| h == at) {
+                    return end(w, Err("short"));
+                }
+                if held.is_some() {
+                    queue().release();
+                }
+                ask(w, at, now);
+            }
+            return;
+        }
+    };
+    if bytes.is_empty() {
+        return end(w, Err("check_window"));
+    }
+    // the signed kernel hash, in order: the pre-read is its only feed
+    if let Some(sig) = w.s.inst.sig.as_mut() {
+        sig.feed(pos, bytes);
+    }
+    let Some(c) = w.s.inst.check.as_mut() else { return };
+    c.part.update(bytes);
+    c.md5.update(bytes);
+    // the first sector's CRC and the rest's, split where the header-last stream splits them
+    let head = (c6sel::SECTOR.saturating_sub(pos) as usize).min(bytes.len());
+    c.crcs[0] = lichen_kcore::c6rom::crc32(c.crcs[0], &bytes[..head]);
+    c.crcs[1] = lichen_kcore::c6rom::crc32(c.crcs[1], &bytes[head..]);
+    c.pos += bytes.len() as u32;
+}
+
+/// The pre-read is complete: the part as the manifest names it, or the repair ends with nothing erased.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn check_end(w: &mut Work, now: u64) {
+    let (Some(c), Some(t)) = (w.s.inst.check.take(), w.s.inst.target) else { return end(w, Err("check")) };
+    // the MD5 too, not only the CRC (a body made to match a CRC must not reach the slot either)
+    if c.part.finish().is_err() || c.md5.finalize() != t.kernel.md5 {
+        return end(w, Err("kernel_body"));
+    }
+    if let Err(e) = sig_final(w) {
+        return end(w, Err(e));
+    }
+    w.s.inst.split = Some(c.crcs);
+    // the stream starts from the part's first window again
+    if queue().window().is_some() {
+        queue().release();
+    }
+    w.s.inst.feed.set_window(None);
+    start_install(w, now);
 }
 
 /// The stream: the window it waits for, until the manager's install is over.
@@ -422,8 +546,9 @@ fn stream(w: &mut Work, now: u64) {
     }
 }
 
-/// A signed install's last check: the kernel part the stream delivered is the signed image (#866). A mismatch fails the
-/// install's result, so the updater never sets TRIAL for it.
+/// A signed install's kernel check: the kernel part the pre-read delivered is the signed image (#866), checked before
+/// the erase (`check_end`). A mismatch ends the install with nothing erased, so the updater never sets TRIAL for it.
+/// The stream's own end finds it taken: Ok.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn sig_final(w: &mut Work) -> Result<(), &'static str> {
     match w.s.inst.sig.take() {
@@ -521,25 +646,22 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
     // fs is still writing this install's window: it lands held later, and the idle pass releases it then
     let orphan = q.window_open();
     let auto = w.s.inst.auto;
-    w.s.inst = Inst::new();
+    w.s.inst.reset();
     w.s.inst.orphan = orphan;
-    w.s.inst.result = Some(match (r, t) {
-        (Ok(()), Some(t)) => Ok((t.fw_id, t.slot)),
-        (Ok(()), None) => Err("no_target"),
-        (Err(e), _) => Err(e),
-    });
+    // the card repair is the manager's own: its end is no outcome of the updater's or a word's (`result`)
     if auto {
         w.s.mgr.auto_over();
-        match r {
-            Ok(()) => kprintln!("c6mgr: repair from the card done"),
-            Err(e) => kprintln!("c6mgr: repair from the card failed: {e}; the C6 stays on c6rec"),
-        }
-        return;
+    } else {
+        w.s.inst.result = Some(match (r, t) {
+            (Ok(()), Some(t)) => Ok((t.fw_id, t.slot)),
+            (Ok(()), None) => Err("no_target"),
+            (Err(e), _) => Err(e),
+        });
     }
     match (r, t) {
-        (Ok(()), Some(t)) => kreplyln!("c6up ok fw={:08x} slot={}", t.fw_id, slot_name(t.slot)),
-        (Ok(()), None) => kreplyln!("c6up ok"),
-        (Err(e), _) => kreplyln!("c6up err reason={e}"),
+        (Ok(()), Some(t)) => say(auto, format_args!("ok fw={:08x} slot={}", t.fw_id, slot_name(t.slot))),
+        (Ok(()), None) => say(auto, format_args!("err reason=no_target")),
+        (Err(e), _) => say(auto, format_args!("err reason={e}")),
     }
 }
 
@@ -549,6 +671,7 @@ fn step_name(s: Step) -> &'static str {
         Step::Idle => "idle",
         Step::Scan => "scan",
         Step::Header => "header",
+        Step::Check => "check",
         Step::Stream => "stream",
     }
 }

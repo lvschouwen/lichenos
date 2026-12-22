@@ -77,18 +77,31 @@ impl PartCheck {
 /// never booted: the caller's rule (the manager streams only into a C6 slot the selector does not name, and the
 /// selector moves there only after the ROM's MD5 matched the paired P4 slot's manifest). `new` is the only maker.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Streamed(Part);
+pub struct Streamed(Part, Option<[u32; 2]>);
 
 impl Streamed {
     pub fn new(p: Part) -> Result<Streamed, RomError> {
         if !p.offset.is_multiple_of(SECTOR) || p.len == 0 || !p.len.is_multiple_of(4) || !in_flash(p.offset, p.len) {
             return Err(RomError::BadArg);
         }
-        Ok(Streamed(p))
+        Ok(Streamed(p, None))
+    }
+
+    /// The same part written header last (#938, review-938 M1): its first sector erased first, the rest of the part
+    /// streamed, the first sector last (`stage_writes`' order for a kernel slot), then the ROM's MD5 of the whole part
+    /// against `p.md5`. `head` and `rest` are the CRC-32 of the first `min(len, SECTOR)` bytes and of the rest, from a
+    /// read of the source before (the caller's): each phase's last block is withheld on a mismatch. A cut or a failure
+    /// before the last phase leaves a range whose first sector is erased, which no stage boots.
+    pub fn head_last(p: Part, head: u32, rest: u32) -> Result<Streamed, RomError> {
+        Streamed::new(p).map(|s| Streamed(s.0, Some([head, rest])))
     }
 
     pub fn part(&self) -> Part {
         self.0
+    }
+
+    pub(super) fn crcs(&self) -> Option<[u32; 2]> {
+        self.1
     }
 }
 

@@ -40,11 +40,12 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 3. The slot's read-back must hash to the signed length and SHA-256 before sector 0 (the header) is programmed; the
    image's own C6 manifest link major must equal the signed one (`sig_link_major`).
 4. The C6 stage's signed hash is checked from the bundle's first window before the install's first erase (`sig_hash`);
-   the C6 image's is computed as it streams and a mismatch fails the install's result, so TRIAL is never set.
+   the C6 image's from a read of the whole kernel part before the first erase too (#938, `cold::check`): a mismatch
+   ends the install with nothing erased, so TRIAL is never set.
 
 ## Known limits (for the reviewer)
-- A validly signed manifest followed by wrong C6 image bytes still erases the inactive C6 slot before the stream hash can
-  fail (the image is streamed, not staged); it never becomes the pair's TRIAL.
+- A signed C6 install reads its kernel part twice (the check before the erase, then the stream); bytes that change on
+  the card between the two fail the stream's CRC or the ROM's MD5 after the erase, and never become the pair's TRIAL.
 - The sys-dev `c6up sd|usb` words start a C6 install without a manifest (bench recovery); they exist only in the sys-dev-net image (#909; the p4up update words are in sys-dev-prod).
 - App packages (#516) need an app-scoped key policy: a separate issue.
 

@@ -1055,6 +1055,49 @@ fn a_streamed_part_with_the_wrong_bytes_is_never_finished() {
     }
 }
 
+/// #938 (review-938 M1): a head-last stream erases the first sector before anything is written, writes the rest, the
+/// first sector last, then checks the whole part's MD5; the first sector stays erased when a phase before the last
+/// fails, and a part of one sector or less is erased and written once.
+#[test]
+fn a_head_last_stream_writes_the_first_sector_last() {
+    let mut rom = Fake::new();
+    rom.flash[0x40_0000..0x40_4000].fill(0x00); // an old image
+    let part: Vec<u8> = (0..9000u32).map(|i| (i * 13) as u8).collect();
+    let (head, rest) = (crc32(0, &part[..0x1000]), crc32(0, &part[0x1000..]));
+    let p = Part { offset: 0x40_0000, len: part.len() as u32, crc32: crc32(0, &part), md5: md5(&part) };
+    let mut s = Session::new(115_200);
+    info(&mut s, &mut rom);
+    let job = Job::Stream(Streamed::head_last(p, head, rest).unwrap());
+    let mut io = Windowed { part: part.clone(), avail: part.len(), waits: 0 };
+    assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Done(Outcome::Written));
+    assert_eq!(&rom.flash[0x40_0000..0x40_0000 + part.len()], &part[..]);
+    // attach, params; the first sector erased; the rest (5 blocks); the first sector (4 blocks); the whole part's MD5
+    let mut want = vec![0x0D, 0x0B, 0x02, 0x02];
+    want.extend([0x03; 5]);
+    want.push(0x02);
+    want.extend([0x03; 4]);
+    want.push(0x13);
+    assert_eq!(rom.ops[3..], want[..]);
+    // the rest's bytes do not match its CRC: its last block is withheld and the first sector stays erased
+    let mut rom = Fake::new();
+    rom.flash[0x40_0000..0x40_4000].fill(0x00);
+    let mut s = Session::new(115_200);
+    info(&mut s, &mut rom);
+    let job = Job::Stream(Streamed::head_last(p, head, rest ^ 1).unwrap());
+    let mut io = Windowed { part: part.clone(), avail: part.len(), waits: 0 };
+    assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Failed(RomError::PartCrc));
+    assert!(rom.flash[0x40_0000..0x40_1000].iter().all(|&b| b == 0xFF), "no first sector");
+    // one sector or less: erased first, then written, then the MD5
+    let small = vec![0x3C; 2048];
+    let p = Part { offset: 0x40_0000, len: 2048, crc32: crc32(0, &small), md5: md5(&small) };
+    let job = Job::Stream(Streamed::head_last(p, p.crc32, 0).unwrap());
+    let mut io = Windowed { part: small.clone(), avail: 2048, waits: 0 };
+    let n = rom.ops.len();
+    assert_eq!(run_io(&mut s, &mut rom, job, &mut io), Poll::Done(Outcome::Written));
+    assert_eq!(&rom.flash[0x40_0000..0x40_0800], &small[..]);
+    assert_eq!(rom.ops[n..], [0x02, 0x02, 0x03, 0x03, 0x13]);
+}
+
 /// One round of `drive`: a poll, the request bytes to the fake, its replies back.
 fn drive_once(s: &mut Session, rom: &mut Fake, now: &mut u64, io: &mut dyn Io) -> Poll {
     let p = s.poll(*now, io);

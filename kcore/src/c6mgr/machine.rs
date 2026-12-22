@@ -333,6 +333,8 @@ pub struct Manager {
     forget_stage: bool,
     /// The repair from the card (#938, `auto`): armed by a kernel that can read it, once per boot.
     auto: Auto,
+    /// The fw_id whose card repair began and did not verify (the record's marker, #938): every record written carries it.
+    card_failed: Option<u32>,
     diag: Diag,
 }
 
@@ -390,6 +392,7 @@ impl Manager {
             up_stage: false,
             forget_stage: false,
             auto: Auto::Off,
+            card_failed: rec.and_then(|(_, r)| r.card_failed),
             diag,
         }
     }
@@ -778,18 +781,10 @@ impl Manager {
     /// held) by the next boot, which goes straight to the ROM check.
     fn write_begin(&mut self) -> Action {
         let Some(t) = self.target else { return self.refused("no_target") };
-        let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record = Record {
-            seq,
-            install: Install::Installing,
-            fw_id: t.fw_id,
-            sessions: self.session,
-            total: self.total,
-            good_pending: self.rec.is_some_and(|(_, r)| r.good_pending),
-            stage: self.rec_stage(),
-        };
+        let good_pending = self.rec.is_some_and(|(_, r)| r.good_pending);
+        let record = self.record(Install::Installing, t.fw_id, (self.session, self.total), good_pending);
         self.diag.state = State::Installing;
-        self.go(Phase::Begin, Action::WriteRecord { sector: next_sector(self.rec), record })
+        self.put(Phase::Begin, record)
     }
 
     fn on_begin(&mut self, ok: bool) -> Action {
@@ -903,17 +898,27 @@ impl Manager {
 
     fn clear(&mut self) -> Action {
         let Some(t) = self.target else { return self.refused("no_target") };
+        let record = self.record(Install::Clean, t.fw_id, (0, 0), self.diag.good_due);
+        self.put(Phase::Clear, record)
+    }
+
+    /// A record of this boot's state (the next seq, the recorded stage, the card marker every record carries, #938).
+    #[inline(never)]
+    pub(super) fn record(
+        &self,
+        install: Install,
+        fw_id: u32,
+        (sessions, total): (u8, u8),
+        good_pending: bool,
+    ) -> Record {
         let seq = self.rec.map_or(1, |(_, r)| r.seq.wrapping_add(1));
-        let record = Record {
-            seq,
-            install: Install::Clean,
-            fw_id: t.fw_id,
-            sessions: 0,
-            total: 0,
-            good_pending: self.diag.good_due,
-            stage: self.rec_stage(),
-        };
-        self.go(Phase::Clear, Action::WriteRecord { sector: next_sector(self.rec), record })
+        let (stage, card_failed) = (self.rec_stage(), self.card_failed);
+        Record { seq, install, fw_id, sessions, total, good_pending, stage, card_failed }
+    }
+
+    /// Write `record` into the sector not in use, as `phase`'s action.
+    fn put(&mut self, phase: Phase, record: Record) -> Action {
+        self.go(phase, Action::WriteRecord { sector: next_sector(self.rec), record })
     }
 
     /// A failed clear leaves the record set: the C6 still runs (everything verified this boot), and the next boot
@@ -1045,9 +1050,8 @@ impl Manager {
         let Some(t) = self.target else { return self.good_end(Some("no_target")) };
         match self.rec {
             Some((_, r)) if r.good_pending => {
-                let stage = self.rec_stage();
-                let record = Record { seq: r.seq.wrapping_add(1), good_pending: false, fw_id: t.fw_id, stage, ..r };
-                self.go(Phase::GoodRecord, Action::WriteRecord { sector: next_sector(self.rec), record })
+                let record = self.record(r.install, t.fw_id, (r.sessions, r.total), false);
+                self.put(Phase::GoodRecord, record)
             }
             _ => self.good_end(None),
         }

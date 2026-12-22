@@ -25,6 +25,12 @@ use wire::{in_flash, seal_flash_data, DATA_HDR, HDR, ROM_INVALID_RECV_MSG};
 
 /// SYNC attempts before `Info` gives up (the ROM may still be printing its boot text after the reset).
 const SYNC_TRIES: u8 = 10;
+/// A write's phases (`Session::phase`): in one pass; or head last (`Streamed::head_last`): the first sector erased, the
+/// rest written, the first sector written.
+const ONE: u8 = 0;
+const BLANK: u8 = 1;
+const REST: u8 = 2;
+const HEAD: u8 = 3;
 /// Frames that are not the awaited reply (the extra SYNC replies, noise) tolerated per command.
 const MAX_STRAY: u16 = 100;
 
@@ -187,6 +193,12 @@ pub struct Session {
     crc: u32,
     /// The write is a `Stream`: a CRC mismatch is the source's (`PartCrc`), not a change since a check.
     streamed: bool,
+    /// A head-last stream's CRCs (head sector, rest) and the write's phase (`ONE` for a write in one pass).
+    head_last: [u32; 2],
+    phase: u8,
+    /// The range of the part the current FLASH_BEGIN covers, from the part's start.
+    lo: u32,
+    hi: u32,
     new_baud: u32,
     pos: u32,
     block_end: u32,
@@ -229,6 +241,10 @@ impl Session {
             crc_want: 0,
             crc: 0,
             streamed: false,
+            head_last: [0; 2],
+            phase: ONE,
+            lo: 0,
+            hi: 0,
             new_baud: 0,
             pos: 0,
             block_end: 0,
@@ -270,6 +286,10 @@ impl Session {
             crc_want,
             crc,
             streamed,
+            head_last,
+            phase,
+            lo,
+            hi,
             new_baud,
             pos,
             block_end,
@@ -297,7 +317,7 @@ impl Session {
             verified,
         } = self;
         (*kind, *step, *addr, *len, *md5, *crc_want, *crc, *new_baud) = (None, Step::Sync, 0, 0, [0; 16], 0, 0, 0);
-        *streamed = false;
+        (*streamed, *head_last, *phase, *lo, *hi) = (false, [0; 2], ONE, 0, 0);
         (*pos, *block_end, *seq, *erased) = (0, 0, 0, 0);
         *info = ChipInfo { magic: 0, flags: 0, crypt_cnt: 0, key_purposes: [0; 7], chip_id: 0, api_version: 0 };
         (*raw_len, *tx_at, *tx_active, *esc_pending, *waiting, *issued) = (0, 0, false, None, None, false);
@@ -351,8 +371,8 @@ impl Session {
             Job::Read { addr, len } if in_flash(addr, len) => self.set_range(Kind::Read, addr, len, Step::BlockMd5),
             // `PartCheck::finish` checked the geometry: sector-aligned, whole words (the ROM path pads to 4 B before
             // the erase and the MD5), inside the 8 MB
-            Job::Write(v) => self.set_write(v.part(), false),
-            Job::Stream(s) => self.set_write(s.part(), true),
+            Job::Write(v) => self.set_write(v.part(), false, None),
+            Job::Stream(s) => self.set_write(s.part(), true, s.crcs()),
             Job::FlashEnd => (Kind::End, Step::End),
             _ => return Err(RomError::BadArg),
         };
@@ -367,9 +387,27 @@ impl Session {
         Ok(())
     }
 
-    fn set_write(&mut self, p: Part, streamed: bool) -> (Kind, Step) {
-        (self.md5, self.crc_want, self.crc, self.streamed) = (p.md5, p.crc32, 0, streamed);
-        self.set_range(Kind::Write, p.offset, p.len, Step::Begin)
+    fn set_write(&mut self, p: Part, streamed: bool, head_last: Option<[u32; 2]>) -> (Kind, Step) {
+        (self.md5, self.streamed) = (p.md5, streamed);
+        (self.head_last, self.phase) = match head_last {
+            Some(c) => (c, BLANK),
+            None => ([p.crc32; 2], ONE),
+        };
+        let r = self.set_range(Kind::Write, p.offset, p.len, Step::Begin);
+        self.enter();
+        r
+    }
+
+    /// The current phase's range, CRC and position (a write in one pass: the whole part, the part's CRC).
+    fn enter(&mut self) {
+        let head = self.len.min(SECTOR);
+        (self.lo, self.hi) = match self.phase {
+            ONE => (0, self.len),
+            REST => (head, self.len),
+            _ => (0, head),
+        };
+        self.crc_want = self.head_last[usize::from(self.phase == REST)];
+        (self.crc, self.pos, self.seq) = (0, self.lo, 0);
     }
 
     fn set_range(&mut self, kind: Kind, addr: u32, len: u32, first: Step) -> (Kind, Step) {
@@ -524,7 +562,9 @@ impl Session {
             Step::Md5 | Step::Verify => (Cmd::SpiFlashMd5 { addr: self.addr, size: self.len }, self.len),
             Step::BlockMd5 => (Cmd::SpiFlashMd5 { addr: self.pos, size: MD5_BLOCK }, MD5_BLOCK),
             Step::ReadChunk => (Cmd::ReadFlashSlow { addr: self.pos, len: self.chunk() }, 0),
-            Step::Begin => (Cmd::FlashBegin { offset: self.addr, size: self.len }, self.len),
+            Step::Begin => {
+                (Cmd::FlashBegin { offset: self.addr + self.lo, size: self.hi - self.lo }, self.hi - self.lo)
+            }
             Step::Data => return self.issue_data(now, io),
             Step::End => (Cmd::FlashEnd, 0),
         };
@@ -535,7 +575,7 @@ impl Session {
 
     /// The next FLASH_DATA block, read from the source straight into the request buffer, once it is there.
     fn issue_data(&mut self, now: u64, io: &mut dyn Io) -> Result<bool, RomError> {
-        let n = (self.len - self.pos).min(BLOCK as u32) as usize;
+        let n = (self.hi - self.pos).min(BLOCK as u32) as usize;
         if !io.ready(self.pos, n as u32) {
             return Ok(false);
         }
@@ -545,7 +585,7 @@ impl Session {
         }
         // the source is read twice (check, then write): a change in between is caught before the last block goes out
         self.crc = crc32(self.crc, data);
-        if self.pos + n as u32 == self.len && self.crc != self.crc_want {
+        if self.pos + n as u32 == self.hi && self.crc != self.crc_want {
             return Err(if self.streamed { RomError::PartCrc } else { RomError::PartChanged });
         }
         let len = seal_flash_data(&mut self.raw, self.seq, n);
@@ -675,13 +715,22 @@ impl Session {
         match self.step {
             Step::Begin => {
                 self.reply_data(Op::FlashBegin)?;
-                self.step = Step::Data;
+                if self.phase == BLANK {
+                    // the first sector is erased: from here on no stage boots the range until the last phase
+                    self.phase = if self.len > SECTOR { REST } else { HEAD };
+                    self.enter();
+                } else {
+                    self.step = Step::Data;
+                }
             }
             Step::Data => {
                 self.reply_data(Op::FlashData)?;
-                self.pos = (self.pos + BLOCK as u32).min(self.len);
+                self.pos = (self.pos + BLOCK as u32).min(self.hi);
                 self.seq += 1;
-                if self.pos >= self.len {
+                if self.pos >= self.hi && self.phase == REST {
+                    (self.phase, self.step) = (HEAD, Step::Begin);
+                    self.enter();
+                } else if self.pos >= self.hi {
                     self.step = Step::Verify;
                 }
             }

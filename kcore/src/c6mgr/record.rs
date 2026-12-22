@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | 0 | 4 | magic `LC6R` |
 //! | 4 | 4 | seq (the higher valid seq wins; sector 0 on a tie) |
-//! | 8 | 1 | version (3) |
+//! | 8 | 1 | version (4) |
 //! | 9 | 1 | install: 0 clean, 1 installing |
 //! | 10 | 1 | sessions used for fw_id (installing only; 0 when clean) |
 //! | 11 | 1 | sessions used across fw_ids since the last clean record (installing only; 0 when clean) |
@@ -17,10 +17,16 @@
 //! | 16 | 1 | good_pending: 1 when this P4 wrote a TRIAL selector the C6 GOOD record has not followed yet (A/B, #734) |
 //! | 17 | 1 | stage: 1 when bytes 18..40 name the stage this P4 last wrote (#734), else 0 and they are 0 |
 //! | 18 | 1 | that stage's link major (it boots every pair of that major) |
-//! | 19 | 1 | reserved, 0 |
+//! | 19 | 1 | card: 1 when bytes 40..44 name a fw_id whose repair from the card began and did not verify (#938), else 0 |
 //! | 20 | 4 | that stage's length |
 //! | 24 | 16 | that stage's MD5 (what the ROM's SPI_FLASH_MD5 gives for C6 0..length) |
-//! | 40 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..40 |
+//! | 40 | 4 | that fw_id (0 when byte 19 is 0) |
+//! | 44 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..44 |
+//!
+//! The card marker (#938): the manager's own repair from the card sets it in the record it writes before the erase,
+//! and only a verified repair of that fw_id drops it; every other record keeps it. A boot after a repair that failed
+//! past its erase (a bundle whose body does not match its header, a cut) therefore puts c6rec back and does not try the
+//! card again for that fw_id: once per fw_id, never an erase on every boot.
 //!
 //! The stage field (review-734 M1): an install that rewrites the C6's one stage records it here before the write, so
 //! the boot check accepts it for every pair of its link major (a rollback, the old pair's ROM check) instead of
@@ -30,11 +36,12 @@
 use crate::c6rom::crc32;
 
 pub const MAGIC: u32 = 0x5236_434C; // "LC6R" little-endian
-/// 3 (#734 stage update): bytes 17..40 are the recorded stage. An older record reads as none (a development badge, no
-/// migration): the next boot's ROM check, if one runs, finds the C6 as it is.
-pub const VERSION: u8 = 3;
-pub const LEN: usize = 44;
-const CRC_AT: usize = 40;
+/// 4 (#938): bytes 19 and 40..44 are the card marker; 3 (#734 stage update): bytes 17..40 are the recorded stage. An
+/// older record reads as none (a development badge, no migration): the next boot's ROM check, if one runs, finds the C6
+/// as it is.
+pub const VERSION: u8 = 4;
+pub const LEN: usize = 48;
+const CRC_AT: usize = 44;
 
 /// The stage this P4 last wrote and verified on the C6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +70,8 @@ pub struct Record {
     /// a cut between the P4's GOOD and the C6's leaves TRIAL, and the next boot finishes it).
     pub good_pending: bool,
     pub stage: Option<Stage>,
+    /// The fw_id whose repair from the card began and did not verify (#938): no card repair for it again.
+    pub card_failed: Option<u32>,
 }
 
 impl Record {
@@ -85,6 +94,10 @@ impl Record {
             b[20..24].copy_from_slice(&st.len.to_le_bytes());
             b[24..40].copy_from_slice(&st.md5);
         }
+        if let Some(fw) = self.card_failed {
+            b[19] = 1;
+            b[40..44].copy_from_slice(&fw.to_le_bytes());
+        }
         let crc = crc32(0, &b[..CRC_AT]);
         b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
         b
@@ -92,40 +105,22 @@ impl Record {
 
     /// A record from a sector's first bytes, or None for an erased, torn or foreign one.
     pub fn parse(b: &[u8]) -> Option<Record> {
-        let b = b.get(..LEN)?;
+        let b: &[u8; LEN] = b.first_chunk()?;
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        if w(0) != MAGIC
-            || b[8] != VERSION
-            || b[16] > 1
-            || b[17] > 1
-            || b[19] != 0
-            || w(CRC_AT) != crc32(0, &b[..CRC_AT])
-        {
-            return None;
-        }
-        let stage = match b[17] {
-            1 => {
-                let mut md5 = [0u8; 16];
-                md5.copy_from_slice(&b[24..40]);
-                Some(Stage { len: w(20), md5, link_major: b[18] })
-            }
-            _ if b[18..40].iter().any(|&x| x != 0) => return None,
-            _ => None,
-        };
-        let install = match b[9] {
-            0 => Install::Clean,
-            1 => Install::Installing,
-            _ => return None,
-        };
-        Some(Record {
+        let mut md5 = [0u8; 16];
+        md5.copy_from_slice(&b[24..40]);
+        let r = Record {
             seq: w(4),
-            install,
+            install: if b[9] == 1 { Install::Installing } else { Install::Clean },
             fw_id: w(12),
             sessions: b[10],
             total: b[11],
             good_pending: b[16] == 1,
-            stage,
-        })
+            stage: (b[17] == 1).then_some(Stage { len: w(20), md5, link_major: b[18] }),
+            card_failed: (b[19] == 1).then(|| w(40)),
+        };
+        // only the canonical bytes of what was read: magic, version, CRC, flags of 0 or 1, unused fields 0
+        (r.encode() == *b).then_some(r)
     }
 
     pub fn installing(&self) -> bool {
@@ -167,15 +162,20 @@ mod tests {
             total: 2,
             good_pending: true,
             stage: Some(st),
+            card_failed: None,
         };
         assert_eq!(Record::parse(&r.encode()), Some(r));
         let clean = Record { stage: None, install: Install::Clean, ..r };
         assert_eq!(Record::parse(&clean.encode()), Some(clean));
-        assert!(clean.encode()[17..40].iter().all(|&b| b == 0));
-        for i in 0..LEN {
-            let mut b = r.encode();
-            b[i] ^= 0x10;
-            assert_eq!(Record::parse(&b), None, "byte {i}");
+        assert!(clean.encode()[17..44].iter().all(|&b| b == 0));
+        let marked = Record { card_failed: Some(0xCF56_7B09), ..r };
+        assert_eq!(Record::parse(&marked.encode()), Some(marked));
+        for rec in [r, marked] {
+            for i in 0..LEN {
+                let mut b = rec.encode();
+                b[i] ^= 0x10;
+                assert_eq!(Record::parse(&b), None, "byte {i}");
+            }
         }
     }
 }

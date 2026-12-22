@@ -16,7 +16,7 @@
 //!
 //! - **Full-image install** (`cold`, #734): a C6 bundle from the card or a USB upload into the C6 slot the other P4
 //!   slot pairs with (`Manager::install`), started by the `c6up` dev words.
-//! - **Repair from the card** (`cold::auto`, #938): at rest on c6rec, the working pair's bundle from `/c6/<fw_id>.c6img`,
+//! - **Repair from the card** (`cold::auto`, #938): at rest on c6rec, the working pair's bundle from `/sys/c6/<fw_id>.c6img`,
 //!   once per boot; the GOOD gate waits for it.
 //!
 //! Hold keeps the C6 in its ROM loader, not in reset: EN low would hold the keyboard controller (same net) in reset too.
