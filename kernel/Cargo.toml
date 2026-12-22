@@ -120,7 +120,7 @@ dev-wifi = ["sys-dev", "c6-mgr"]
 # images with the prod bundle (sys-dev-prod, sys-dev-net).
 dev-screen = ["sys-dev"]
 # #944: rarely used words that sys-dev-prod has no KCOLD for. dev-pkgapp: `pkg app info|remove|forget` (needs the card).
-# dev-clock: the `time` words. sys-dev-net: dev-pkgapp. sys-dev: dev-clock (it has no card).
+# dev-clock: the `time` words. sys-dev-net: both (the one dev image with Wi-Fi, for SNTP, #872). sys-dev: dev-clock (no card).
 dev-pkgapp = ["sys-dev", "blk"]
 dev-clock = ["sys-dev"]
 # The #797 service-kill dev command (the system bench images, never prod): the `svckill <service id>` console line ends the
