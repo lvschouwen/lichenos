@@ -23,6 +23,7 @@ implicitly or destroys user data (#832, #836).
 - Console, OTA or on-air sends outside the main session (`lichen-bench` skill). All physical badge access, RAM-only loads included, belongs to the single current bench owner: main, or the bench teammate holding the `tools/agent-bench.sh` claim (#726, which also holds the yard lease `badge`; no backups, no restore of an older image). Wait 75 s after a reboot.
 - Write or burn any eFuse (espefuse burn-*, Secure Boot or flash-encryption options, eFuse-controller writes) without Lucas's explicit permission for that write. Reading a summary is fine.
 
+## Working setup
 - Dev loop (#808): one sccache for every worktree (`~/.cargo/config.toml` `build.rustc-wrapper`; bin crates are not cacheable); `lichen-bench image-size|image-diff <elf>` (regions, headroom, top symbols), `lichen-bench decode-crash <log>` (exact ELF by the banner's build id; `build.sh` archives kernel ELFs in `~/.local/state/lichen-elfs`, newest 5 ids).
 - Yard (#901) owns builds, gate evidence, work items, slots, integration and the bench lease; `yard.toml` is its configuration (main registers it with `yard project add`).
   Run tasks as `tools/managed.sh <task> [args]` (`gate`, `affected`, `image-esp32p4`, ...): `yard run` when this repository is
