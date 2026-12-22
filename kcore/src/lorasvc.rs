@@ -145,7 +145,16 @@ pub struct LoraSvc {
     boot: u8,
     boot_since: u32,
     now_ms: u32,
+    /// `saved` holds a preset the C6 took for an app and `save_due` has not handed out yet; when it last handed one out
+    /// (`saved_once`: the clock may be anything at the first).
+    unsaved_due: bool,
+    saved_once: bool,
+    saved_at: u32,
 }
+
+/// The least time between two presets handed out for saving: an app asking for one after another must not wear the settings
+/// flash. The first goes at once, and the last asked for is always the one saved.
+const SAVE_EVERY_MS: u32 = 10_000;
 
 /// What a PARAMS_STATUS from the C6 was, for the kernel's glue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,7 +163,7 @@ pub enum ParamsOutcome {
     Report,
     /// The answer to the saved preset sent at the start of the session.
     Boot(Result<(), ParamsRefusal>),
-    /// The answer to an app's `SET_PARAMS`: a preset the C6 took (`Ok`) is the one to save, once.
+    /// The answer to an app's `SET_PARAMS`: a preset the C6 took (`Ok`) is kept for `save_due`.
     App(Result<(), ParamsRefusal>),
 }
 
@@ -194,6 +203,9 @@ impl LoraSvc {
             boot: 0,
             boot_since: 0,
             now_ms: 0,
+            unsaved_due: false,
+            saved_once: false,
+            saved_at: 0,
         }
     }
 
@@ -257,8 +269,9 @@ impl LoraSvc {
     // ---- the saved preset at the start of a session (#936) ----
 
     /// The link came up: this session starts at the C6's default. `saved` is the preset kept from before (None: the default),
-    /// to be applied before the radio listens, for at most `BOOT_WAIT_MS`.
+    /// to be applied before the radio listens, for at most `BOOT_WAIT_MS`. One taken but not yet written is newer than `saved`.
     pub fn session_started(&mut self, now_ms: u32, saved: Option<Params>) {
+        let saved = if self.unsaved_due { Some(self.saved) } else { saved };
         self.now_ms = now_ms;
         self.boot_since = now_ms;
         self.boot = 0;
@@ -349,12 +362,28 @@ impl LoraSvc {
                 Ok(()) => 1,
                 Err(r) => 2 + r as u8,
             };
+            if status.is_ok() {
+                self.saved = params;
+                self.unsaved_due = true;
+            }
             ParamsOutcome::App(status)
         } else {
             ParamsOutcome::Report
         };
         self.boot_settle();
         outcome
+    }
+
+    /// The preset to write now, once: the latest the C6 took for an app, no sooner than `SAVE_EVERY_MS` after the last one.
+    /// The link may be down.
+    pub fn save_due(&mut self, now_ms: u32) -> Option<Params> {
+        if !self.unsaved_due || (self.saved_once && now_ms.wrapping_sub(self.saved_at) < SAVE_EVERY_MS) {
+            return None;
+        }
+        self.unsaved_due = false;
+        self.saved_once = true;
+        self.saved_at = now_ms;
+        Some(self.saved)
     }
 
     /// Whether the C6 has reported its parameters in this session, and what they are.

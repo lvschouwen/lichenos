@@ -39,6 +39,7 @@ pub fn may_use(caps: u32) -> Line {
     for (bit, word) in [
         (cap::NET, "network"),
         (cap::LORA, "LoRa radio"),
+        (cap::LORA_CONFIG, "radio settings"),
         (cap::APP_SECRETS, "stored secrets"),
         (cap::BACKGROUND, "background"),
         (cap::SPAWN, "other apps"),

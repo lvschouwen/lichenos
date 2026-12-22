@@ -248,9 +248,13 @@ impl LoraPath {
         self.params_dirty.then_some(self.params)
     }
 
-    /// The radio thread set the chip to `params()` (a bring-up does as well).
-    pub fn params_applied(&mut self) {
-        self.params_dirty = false;
+    /// The radio thread set the chip to `applied` (a bring-up does as well). The chip is in step only when those are still the
+    /// parameters in force: a PARAMS that arrived while the thread was busy with the previous ones (the host's request
+    /// runs beside the radio thread) leaves the flag set, and the next pass applies the newer ones.
+    pub fn params_applied(&mut self, applied: RadioParams) {
+        if applied == self.params {
+            self.params_dirty = false;
+        }
     }
 
     /// The host is gone or a new session began: nothing it asked for is still wanted. What was charged and never sent goes back.

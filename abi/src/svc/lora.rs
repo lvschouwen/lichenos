@@ -21,7 +21,7 @@
 //! with their own `after`. Nothing blocks: no frame is `EAGAIN`. Errors: `ENODEV` (no radio or it is off), `EAGAIN`,
 //! `EINVAL`, `EPERM`, `EBUSY` (the transmit queue is full).
 //!
-//! **Radio parameters (#936).** `SET_PARAMS` (needs `cap::LORA`, like sending: what the badge transmits changes) asks the C6 for
+//! **Radio parameters (#936).** `SET_PARAMS` (needs `cap::LORA_CONFIG`, its own capability: the preset is for every app and the next boot) asks the C6 for
 //! another preset (carrier, bandwidth, spreading factor, coding rate, power); the C6 checks it against the band plan and the
 //! allowed sets and refuses while a frame is queued or on air. The call only queues the request (`ParamsQueued`); the C6's
 //! answer is read with `GET_PARAMS` (`pending` while it is out, then `last`). `SET_PARAMS` is `ENODEV` without the link,
@@ -478,7 +478,14 @@ mod tests {
     #[test]
     fn only_transmitting_and_choosing_the_preset_need_a_capability() {
         use crate::manifest::{cap, op_needs, permits};
-        assert_eq!(op_needs(id::LORA, op::SET_PARAMS), cap::LORA, "the preset is what the badge transmits");
+        assert_eq!(op_needs(id::LORA, op::SET_PARAMS), cap::LORA_CONFIG, "the preset has its own capability");
+        assert_ne!(cap::LORA, cap::LORA_CONFIG);
+        assert_eq!(
+            permits(cap::LORA, id::LORA, op::SET_PARAMS, None),
+            Err(crate::err::EPERM),
+            "sending is not retuning"
+        );
+        assert_eq!(permits(cap::SD_CEILING, id::LORA, op::SET_PARAMS, None), Ok(()), "an SD app may hold it");
         assert_eq!(op_needs(id::LORA, op::GET_PARAMS), 0);
         for o in [op::INFO, op::RX, op::TX_STATUS, op::GET_PARAMS] {
             assert_eq!(op_needs(id::LORA, o), 0, "op {o}");

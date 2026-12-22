@@ -1,7 +1,7 @@
 //! The radio service (lora, service 16, #637): MeshCore frames to and from the LoRa radio. An app hands the service a frame
 //! and a priority and takes the frames it heard; whether a frame may go on air is the C6's policy (region cap, airplane
 //! mode), reported back as a refusal. Sending needs the `LORA` capability (inside the SD ceiling: an ordinary SD app may ask for it, the user approves at install); listening and
-//! reading the airtime need none.
+//! reading the airtime need none. Choosing the radio preset needs `LORA_CONFIG`.
 //!
 //! Frames are up to 255 bytes and a message holds 240, so this client sends and receives them in parts; the caller never
 //! sees that. Nothing waits: no frame heard is `AGAIN`, a radio that is off `NODEV`, a full transmit queue `BUSY`.
@@ -65,8 +65,8 @@ impl<O: Os> Lora<O> {
         Err(Error::PROTO)
     }
 
-    /// Asks for other radio parameters (a preset): needs `LORA` (`PERM` otherwise, since the preset is what the badge
-    /// transmits). Only queues the request: `NODEV` without the link, `AGAIN` until the C6 has said it knows parameters, `BUSY`
+    /// Asks for other radio parameters (a preset): needs `LORA_CONFIG` (`PERM` otherwise: the preset is for every app and
+    /// the next boot). Only queues the request: `NODEV` without the link, `AGAIN` until the C6 has said it knows parameters, `BUSY`
     /// while an earlier request is out. The outcome is in `params()` once `pending` is false; the C6 refuses a channel outside
     /// the band plan and a change while a frame is queued or on air.
     pub fn set_params(&mut self, p: Params) -> Result<()> {

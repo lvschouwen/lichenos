@@ -3,6 +3,8 @@ use super::*;
 use lichen_abi::manifest::cap;
 
 const TX: u32 = cap::LORA;
+/// The preset's capability (#936): sending does not retune.
+const CONFIG: u32 = cap::LORA_CONFIG;
 
 fn ready() -> LoraSvc {
     let mut s = LoraSvc::new();
@@ -445,7 +447,7 @@ fn nothing_is_known_until_the_c6_says_it_knows_parameters_and_then_asking_is_all
         ParamsInfo { known: false, pending: false, last: ParamsLast::None, params: Params::default() }
     );
     assert_eq!(
-        s.handle(1, TX, &Request::SetParams(SF11)),
+        s.handle(1, CONFIG, &Request::SetParams(SF11)),
         Err(err::EAGAIN),
         "an older C6 never reports: not yet, not ever"
     );
@@ -458,12 +460,13 @@ fn nothing_is_known_until_the_c6_says_it_knows_parameters_and_then_asking_is_all
 #[test]
 fn choosing_a_preset_needs_the_capability_and_the_link_and_one_request_at_a_time() {
     let mut s = LoraSvc::new();
-    assert_eq!(s.handle(1, TX, &Request::SetParams(SF11)), Err(err::ENODEV), "no link");
+    assert_eq!(s.handle(1, CONFIG, &Request::SetParams(SF11)), Err(err::ENODEV), "no link");
     let mut s = ready();
     s.on_params(Ok(()), DEFAULT);
     assert_eq!(s.handle(1, 0, &Request::SetParams(SF11)), Err(err::EPERM), "the preset is what the badge transmits");
-    assert_eq!(s.handle(1, TX, &Request::SetParams(SF11)), Ok(Reply::ParamsQueued));
-    assert_eq!(s.handle(2, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY), "one is out");
+    assert_eq!(s.handle(1, TX, &Request::SetParams(SF11)), Err(err::EPERM), "sending is not retuning");
+    assert_eq!(s.handle(1, CONFIG, &Request::SetParams(SF11)), Ok(Reply::ParamsQueued));
+    assert_eq!(s.handle(2, CONFIG, &Request::SetParams(DEFAULT)), Err(err::EBUSY), "one is out");
     assert!(info(&mut s).pending);
 }
 
@@ -471,7 +474,7 @@ fn choosing_a_preset_needs_the_capability_and_the_link_and_one_request_at_a_time
 fn the_driver_sends_the_request_once_and_the_c6s_answer_ends_it() {
     let mut s = ready();
     s.on_params(Ok(()), DEFAULT);
-    s.handle(1, TX, &Request::SetParams(SF11)).unwrap();
+    s.handle(1, CONFIG, &Request::SetParams(SF11)).unwrap();
     assert_eq!(s.peek_params(), Some(SF11));
     s.took_params();
     assert_eq!(s.peek_params(), None, "sent once");
@@ -479,7 +482,7 @@ fn the_driver_sends_the_request_once_and_the_c6s_answer_ends_it() {
     assert_eq!(s.on_params(Ok(()), SF11), ParamsOutcome::App(Ok(())), "taken: the caller saves it");
     assert_eq!(info(&mut s), ParamsInfo { known: true, pending: false, last: ParamsLast::Taken, params: SF11 });
     // a refusal leaves the old ones in force and names why
-    s.handle(1, TX, &Request::SetParams(DEFAULT)).unwrap();
+    s.handle(1, CONFIG, &Request::SetParams(DEFAULT)).unwrap();
     s.took_params();
     assert_eq!(s.on_params(Err(ParamsRefusal::Busy), SF11), ParamsOutcome::App(Err(ParamsRefusal::Busy)));
     assert_eq!(
@@ -492,10 +495,10 @@ fn the_driver_sends_the_request_once_and_the_c6s_answer_ends_it() {
 fn a_request_the_driver_cannot_send_or_a_link_that_goes_down_ends_refused() {
     let mut s = ready();
     s.on_params(Ok(()), DEFAULT);
-    s.handle(1, TX, &Request::SetParams(Params { freq_khz: 910_525, ..DEFAULT })).unwrap();
+    s.handle(1, CONFIG, &Request::SetParams(Params { freq_khz: 910_525, ..DEFAULT })).unwrap();
     s.refuse_params(ParamsRefusal::Band);
     assert_eq!(info(&mut s).last, ParamsLast::Refused(ParamsRefusal::Band));
-    s.handle(1, TX, &Request::SetParams(SF11)).unwrap();
+    s.handle(1, CONFIG, &Request::SetParams(SF11)).unwrap();
     s.took_params();
     s.set_link(false);
     let i = info(&mut s);
@@ -569,11 +572,11 @@ fn nothing_saved_or_the_saved_one_already_in_force_means_no_wait() {
 fn an_app_cannot_ask_for_a_preset_while_the_saved_one_is_being_applied() {
     let mut s = started(Some(SF11), 0);
     s.on_params(Ok(()), DEFAULT);
-    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
+    assert_eq!(s.handle(1, CONFIG, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
     s.took_params();
-    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
+    assert_eq!(s.handle(1, CONFIG, &Request::SetParams(DEFAULT)), Err(err::EBUSY));
     s.on_params(Ok(()), SF11);
-    assert_eq!(s.handle(1, TX, &Request::SetParams(DEFAULT)), Ok(Reply::ParamsQueued), "after: allowed");
+    assert_eq!(s.handle(1, CONFIG, &Request::SetParams(DEFAULT)), Ok(Reply::ParamsQueued), "after: allowed");
     s.took_params();
     // the app's answer is handed out for saving exactly once
     assert_eq!(s.on_params(Ok(()), DEFAULT), ParamsOutcome::App(Ok(())));
@@ -591,4 +594,44 @@ fn a_transmit_during_the_wait_is_again_not_gone_and_the_link_down_ends_the_wait(
     let mut s = started(Some(SF11), 0);
     s.on_status(Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 });
     assert_eq!(s.handle(1, TX, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[1] }), Err(err::EAGAIN));
+}
+
+/// An app's request for `p`, sent and taken by the C6.
+fn take(s: &mut LoraSvc, p: Params) {
+    s.handle(1, CONFIG, &Request::SetParams(p)).unwrap();
+    s.took_params();
+    s.on_params(Ok(()), p);
+}
+
+#[test]
+fn presets_asked_one_after_another_are_written_at_a_bounded_rate_and_the_last_one_is_kept() {
+    let mut s = ready();
+    s.on_params(Ok(()), DEFAULT);
+    assert_eq!(s.save_due(0), None, "a report is nothing to save");
+    take(&mut s, SF11);
+    assert_eq!(s.save_due(500), Some(SF11), "the first goes at once");
+    take(&mut s, DEFAULT);
+    take(&mut s, SF11);
+    let other = Params { sf: 9, ..SF11 };
+    take(&mut s, other);
+    assert_eq!(s.save_due(600), None);
+    assert_eq!(s.save_due(10_499), None);
+    assert_eq!(s.save_due(10_500), Some(other), "one write, the last asked for");
+    assert_eq!(s.save_due(60_000), None, "once");
+}
+
+#[test]
+fn a_taken_preset_not_yet_written_outlives_the_link_and_beats_the_stored_one() {
+    let mut s = ready();
+    s.on_params(Ok(()), DEFAULT);
+    take(&mut s, DEFAULT);
+    assert_eq!(s.save_due(0), Some(DEFAULT));
+    take(&mut s, SF11);
+    s.set_link(false);
+    s.set_link(true);
+    // the store still holds the default: the newer one is what this session applies
+    s.session_started(1000, None);
+    s.on_params(Ok(()), DEFAULT);
+    assert_eq!(s.peek_params(), Some(SF11));
+    assert_eq!(s.save_due(10_000), Some(SF11));
 }

@@ -81,10 +81,15 @@ pub mod cap {
     /// system LOG_READ (#863): the kernel log's history, which holds other apps' log lines and the boot record. Outside
     /// `SD_CEILING`: only a system app from flash (the Logs core app) can hold it.
     pub const LOGS: u32 = 1 << 15;
-    pub const ALL: u32 = (1 << 16) - 1;
+    /// lora SET_PARAMS (#936): choosing the radio preset (carrier, bandwidth, spreading factor, coding rate, power) for every app
+    /// and for the next boot. Separate from `LORA` (sending a frame): an app that may transmit does not thereby retune the
+    /// radio. Inside `SD_CEILING`: MeshCore asks for it and the user approves it at install, named in the consent. The C6
+    /// still checks every value against its band plan.
+    pub const LORA_CONFIG: u32 = 1 << 16;
+    pub const ALL: u32 = (1 << 17) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
-    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | BACKGROUND;
+    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | BACKGROUND;
 }
 
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
@@ -149,8 +154,9 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
         (id::SENSOR, svc::sensor::op::CALIBRATE) => cap::SETTINGS_WRITE,
-        // choosing the preset changes what the badge transmits, like sending does; the C6 still checks every value
-        (id::LORA, svc::lora::op::TX | svc::lora::op::SET_PARAMS) => cap::LORA,
+        (id::LORA, svc::lora::op::TX) => cap::LORA,
+        // choosing the preset changes what the badge transmits for every app and the next boot: its own capability
+        (id::LORA, svc::lora::op::SET_PARAMS) => cap::LORA_CONFIG,
         _ => 0,
     }
 }
@@ -607,7 +613,7 @@ mod tests {
         for parent_asked in 0..=cap::ALL {
             let parent = effective_caps(parent_asked, Origin::Sd);
             // the child side is bitwise (every cap is one bit): each single bit, none and all stand for every combination
-            for child_asked in (0..15).map(|b| 1u32 << b).chain([0, cap::ALL]) {
+            for child_asked in (0..cap::ALL.count_ones()).map(|b| 1u32 << b).chain([0, cap::ALL]) {
                 assert_eq!(spawn_caps(parent, child_asked, Origin::Sd) & privileged, 0);
                 // a system image is refused outright; even if a kernel skipped that, the parent mask still holds
                 assert_eq!(may_spawn(Origin::Sd, Origin::System), Err(err::EPERM));

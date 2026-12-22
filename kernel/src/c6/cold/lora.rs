@@ -5,7 +5,7 @@
 //!   is on at all; a P4 that asks is refused by name. This glue is a courier: it sends class 0 only (the session has no way to
 //!   name another), takes a frame from the service only when the link is up and the C6 agreed to the channel, and sends it
 //!   as it came: no payload or key is ever logged (ids, lengths and state changes only).
-//! - **Who:** any app holding `cap::LORA` may send (the service checks the connection's attested caps); listening and the meter
+//! - **Who:** any app holding `cap::LORA` may send and one holding `cap::LORA_CONFIG` may choose the preset (the service checks the connection's attested caps); listening and the meter
 //!   need none. The service state is not an app's: it lives in one kernel PSRAM block.
 //! - **Memory:** `LoraSvc` (about 6.5 KB: a receive ring, four assemblies, the transmit queue and the status table) and the
 //!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
@@ -16,7 +16,7 @@
 //! - **Radio parameters (#936):** an app's `SET_PARAMS` waits in the service; this glue checks it against the band plan again
 //!   (the C6 does it in earnest) and sends it as a PARAMS body when the link is up and the C6 has said it knows them. A preset the
 //!   C6 took is saved (`kernel.lora.preset` in the settings log, from the serve pass, never from inside the session's event
-//!   dispatch) and sent again at every link-up before the radio listens (every C6 session starts at the default): the
+//!   dispatch, and at a bounded rate) and sent again at every link-up before the radio listens (every C6 session starts at the default): the
 //!   sequencing is `lichen_kcore::lorasvc`'s (host-tested), this glue loads, sends and saves. A saved preset the C6 now
 //!   refuses leaves the default in force and is logged. The mesh default is stored as nothing.
 //! - **Pace:** one frame each way per serve pass. The link is polled at
@@ -49,11 +49,6 @@ static LOGGED: AtomicU32 = AtomicU32::new(0xFF);
 
 /// The settings key the preset the C6 took is kept under (kernel-owned: no app reads or writes it).
 const PRESET_KEY: &str = "kernel.lora.preset";
-/// A preset the C6 took for an app is saved from the serve pass: `on_event` runs inside the session's dispatch (a deep stack)
-/// and must not write the settings log. Packed as `pack` says; `SAVE_DUE` says the words are fresh.
-static TO_SAVE: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
-static SAVE_DUE: AtomicBool = AtomicBool::new(false);
-
 /// What the kernel's one PSRAM block holds.
 #[repr(C)]
 struct Block {
@@ -173,20 +168,6 @@ fn load_saved() -> Option<abi::Params> {
     link::RadioParams::from_saved(&v[..n]).map(params_from_link)
 }
 
-fn pack(p: &link::RadioParams) -> [u32; 3] {
-    [p.freq_khz, p.bw_hz, u32::from(p.sf) | u32::from(p.cr) << 8 | u32::from(p.tx_dbm.to_le_bytes()[0]) << 16]
-}
-
-fn unpack(w: [u32; 3]) -> link::RadioParams {
-    link::RadioParams {
-        freq_khz: w[0],
-        bw_hz: w[1],
-        sf: w[2] as u8,
-        cr: (w[2] >> 8) as u8,
-        tx_dbm: i8::from_le_bytes([(w[2] >> 16) as u8]),
-    }
-}
-
 /// Keeps what the C6 took: the default is stored as nothing.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn save_preset(p: &link::RadioParams) {
@@ -248,13 +229,6 @@ pub fn on_event(e: HostEvent) {
                 params.cr,
                 params.tx_dbm
             );
-            if ok && what == "asked" {
-                // saved from the serve pass (`pump`), not from here: this runs inside the session's dispatch
-                for (slot, w) in TO_SAVE.iter().zip(pack(&params)) {
-                    slot.store(w, Relaxed);
-                }
-                SAVE_DUE.store(true, Relaxed);
-            }
         }
         _ => {}
     }
@@ -269,6 +243,11 @@ pub fn pump(s: &mut Session, now_ms: u32) {
     }
     let Some(svc) = svc() else { return };
     attach(s);
+    // here and not in `on_event`, which runs inside the session's dispatch (a deep stack); before the link check, so a
+    // preset taken just before the link drops is still written
+    if let Some(p) = svc.save_due(now_ms) {
+        save_preset(&params_to_link(p));
+    }
     let up = s.is_up() && s.lora_on();
     svc.set_link(up);
     if up != WAS_UP.swap(up, Relaxed) && up {
@@ -281,9 +260,6 @@ pub fn pump(s: &mut Session, now_ms: u32) {
     }
     if svc.tick(now_ms) {
         kprintln!("lora: no answer to the saved preset");
-    }
-    if SAVE_DUE.swap(false, Relaxed) {
-        save_preset(&unpack([TO_SAVE[0].load(Relaxed), TO_SAVE[1].load(Relaxed), TO_SAVE[2].load(Relaxed)]));
     }
     let mut moved = false;
     if let Some(h) = s.lora_take() {

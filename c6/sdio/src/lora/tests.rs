@@ -407,7 +407,7 @@ fn a_preset_inside_the_plan_is_taken_charged_at_and_the_chip_follows_before_any_
     p.from_host(&b[..n]);
     let _ = ack_of(&mut p);
     assert!(p.next_job().is_none(), "no frame leaves with parameters the chip does not run yet");
-    p.params_applied();
+    p.params_applied(sf11());
     let job = p.next_job().expect("now it goes");
     assert_eq!(job.cost_us, frame_airtime_us(50, &sf11().airtime()));
     assert!(job.cost_us > 3 * frame_airtime_us(50, &MESH_PARAMS), "SF11 at 250 kHz is much longer than the default");
@@ -458,7 +458,7 @@ fn a_change_buys_no_airtime_and_a_new_session_returns_to_the_default() {
     let used_before = job.cost_us;
     let (b, n) = params_body(sf11());
     p.from_host(&b[..n]);
-    p.params_applied();
+    p.params_applied(sf11());
     // the meter still holds what was sent
     p.from_host(&[lichen_link::lora::L_AIRTIME_REQ]);
     let mut seen = std::vec::Vec::new();
@@ -473,4 +473,30 @@ fn a_change_buys_no_airtime_and_a_new_session_returns_to_the_default() {
     p.session_reset();
     assert_eq!(p.params(), RadioParams::DEFAULT);
     assert_eq!(p.params_change(), Some(RadioParams::DEFAULT));
+}
+
+#[test]
+fn a_second_preset_that_arrives_while_the_first_is_being_applied_is_not_forgotten() {
+    let mut p = ready();
+    let p1 = sf11();
+    let p2 = RadioParams { freq_khz: 869_432, bw_hz: 62_500, sf: 8, cr: 8, tx_dbm: 22 };
+    let (b, n) = params_body(p1);
+    p.from_host(&b[..n]);
+    // the radio thread takes P1 and starts on the chip...
+    let taking = p.params_change().unwrap();
+    assert_eq!(taking, p1);
+    // ...and the host's P2 arrives before it is done (nothing is queued or on air: it is accepted)
+    let (b, n) = params_body(p2);
+    p.from_host(&b[..n]);
+    assert_eq!(params_status(&mut p).1, p2, "the newest is in force");
+    // the thread finishes P1: the chip is not in step, the flag stays
+    p.params_applied(taking);
+    assert_eq!(p.params_change(), Some(p2), "the next pass applies P2");
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 20]);
+    p.from_host(&b[..n]);
+    let _ = ack_of(&mut p);
+    assert!(p.next_job().is_none(), "no frame is handed out while the chip runs P1 and the meter charged P2");
+    p.params_applied(p2);
+    assert!(p.params_change().is_none());
+    assert_eq!(p.next_job().unwrap().cost_us, frame_airtime_us(20, &p2.airtime()));
 }

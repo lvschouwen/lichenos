@@ -90,6 +90,11 @@ fn rows_and_details_are_in_words() {
     assert_eq!(d[3].as_str(), "May use: network, LoRa radio");
     assert_eq!(d[4].as_str(), "Memory: 1024 KiB, graphics 256 KiB");
     assert_eq!(text::may_use(0).as_str(), "May use: nothing extra");
+    // every right an SD app can hold fits the line, and retuning the radio is named apart from using it (#936)
+    assert_eq!(
+        text::may_use(cap::SD_CEILING).as_str(),
+        "May use: network, LoRa radio, radio settings, stored secrets, background, other apps"
+    );
     for (h, word) in [
         (Health::Unregistered, "not signed"),
         (Health::Torn, "incomplete"),

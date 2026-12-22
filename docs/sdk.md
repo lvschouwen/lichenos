@@ -158,7 +158,7 @@ meet it. The bench fps row is open.
 
 ## lora (#637): the radio
 
-`lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
+`lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. Choosing the radio preset (`set_params`) needs its own `LORA_CONFIG`, also inside the ceiling. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
 
 ## Packaging an app for install (#875)
 The badge installs a signed package, `app.pkg`: a package manifest (title, icon, publisher id, minimum ABI, the ELF's length and SHA-256; the name and version are the ELF manifest's own), the publisher's Ed25519 signature, then the ELF. From an app's own directory:

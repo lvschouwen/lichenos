@@ -380,7 +380,7 @@ impl Service {
                 bring_up(b, &p)?;
                 listen(b)?;
                 self.cur = p;
-                port.path(LoraPath::params_applied);
+                port.path(|path| path.params_applied(p));
                 self.st = St::Rx;
                 port.path(|p| p.set_state(RadioState::Ready));
                 Ok(())
@@ -394,7 +394,7 @@ impl Service {
                 if let Some(p) = port.path(|p| p.params_change()) {
                     reconfigure(b, &p)?;
                     self.cur = p;
-                    port.path(LoraPath::params_applied);
+                    port.path(|path| path.params_applied(p));
                 }
                 match port.path(LoraPath::next_job) {
                     Some(job) => self.start(b, port, &job, now_us),
