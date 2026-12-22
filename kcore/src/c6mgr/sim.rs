@@ -142,8 +142,6 @@ pub struct Sim {
     pub write_fail_left: u32,
     /// The reason a failed stream gives.
     pub stream_err: &'static str,
-    /// A stage write that reports success and leaves other bytes (its MD5 check then fails).
-    pub stage_miswrite: bool,
     // this boot (the oracles' view)
     pub written: bool,
     pub verified: [bool; 3],
@@ -180,7 +178,6 @@ impl Sim {
             rom_fail_left: 0,
             write_fail_left: 0,
             stream_err: "md5",
-            stage_miswrite: false,
             written: false,
             verified: [false; 3],
             boot_resets: 0,
@@ -451,9 +448,6 @@ impl Edges for Sim {
         }
         let gen_no = u32::from_le_bytes([p.md5[0], p.md5[1], p.md5[2], p.md5[3]]);
         self.stage = Cell::Whole(if rescue { u32::from(STAGE_REC) } else { gen_no });
-        if self.stage_miswrite && !rescue {
-            self.stage = Cell::Whole(u32::from(STAGE_OLD));
-        }
         self.verified[0] = true;
         Ok(())
     }

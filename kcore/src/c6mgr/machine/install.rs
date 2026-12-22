@@ -352,8 +352,6 @@ impl Manager {
                 (self.rescue_in_slot, self.diag.written) = (false, self.diag.written.saturating_add(1));
                 self.clear()
             }
-            // the card's bytes are wrong past the erase: the card is blocked first, then held as below
-            (true, Err(e)) if erased && self.auto_running() && card_content(e) => self.card_block(e),
             // a repair that erased the slot: held (the rule); the next boot's check puts c6rec back. Its own erase, not
             // the boot's: c6rec may have been written this very boot (`erased` is boot-wide)
             (_, Err(e)) if erased => self.refused(e),
@@ -370,26 +368,4 @@ impl Manager {
             self.card = (n > 1).then(|| (fw, n - 1));
         }
     }
-
-    /// The record again with the card blocked for the fw_id being repaired. A write that fails leaves the count, which
-    /// still bounds the tries.
-    fn card_block(&mut self, why: &'static str) -> Action {
-        let Some((_, r)) = self.rec else { return self.refused(why) };
-        self.card = Some((r.fw_id, SESSIONS_PER_FW));
-        let record = self.record(r.install, r.fw_id, (r.sessions, r.total), r.good_pending);
-        self.put(Phase::UpCardMark, record)
-    }
-
-    pub(super) fn on_up_card_mark(&mut self, ok: bool) -> Action {
-        if let (true, Action::WriteRecord { sector, record }) = (ok, self.pending) {
-            self.rec = Some((sector, record));
-        }
-        self.refused(self.diag.up_reason.unwrap_or("install"))
-    }
-}
-
-/// A failure that says the image's bytes are not the manifest's (the ROM's MD5, a second read of the card that differs
-/// from the first): the card is at fault. Anything else (a cut, a read error, a timeout) may go well next time.
-fn card_content(why: &str) -> bool {
-    matches!(why, "part_crc" | "md5" | "part_changed" | "stage_md5")
 }

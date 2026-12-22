@@ -289,8 +289,6 @@ enum Phase {
     UpStageMd5,
     UpOwnMd5,
     UpStageClear,
-    /// A card repair failed on its content: the mark that blocks the card is written before the hold (#938).
-    UpCardMark,
     UpRelease,
 }
 
@@ -494,7 +492,6 @@ impl Manager {
             (Phase::UpStageMd5, Event::Md5(r)) => self.on_up_stage_md5(r),
             (Phase::UpOwnMd5, Event::Md5(r)) => self.on_up_own_md5(r),
             (Phase::UpStageClear, Event::Record(ok)) => self.on_up_stage_clear(ok),
-            (Phase::UpCardMark, Event::Record(ok)) => self.on_up_card_mark(ok),
             (Phase::UpRelease, Event::Released) => self.go(Phase::ConfirmHello(self.diag.via), Action::Hello),
             _ => {
                 debug_assert!(false, "c6mgr: {ev:?} does not answer {:?}", self.pending);
@@ -902,6 +899,10 @@ impl Manager {
 
     fn clear(&mut self) -> Action {
         let Some(t) = self.target else { return self.refused("no_target") };
+        // the ROM check found the pair's own kernel in its slot: the card's tries for it are over (#938)
+        if !self.rescue_in_slot && self.verified & KERNEL != 0 && self.card.is_some_and(|(fw, _)| fw == t.fw_id) {
+            self.card = None;
+        }
         let record = self.record(Install::Clean, t.fw_id, (0, 0), self.diag.good_due);
         self.put(Phase::Clear, record)
     }

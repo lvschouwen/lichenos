@@ -24,11 +24,11 @@
 //! | 44 | 4 | crc32 (`c6rom::crc32(0, ..)`, zlib) over bytes 0..44 |
 //!
 //! The card marker (#938): the manager's own repair from the card counts a try in the record it writes before the
-//! erase, so a cut counts too. A content failure past the erase (`part_crc`, `md5`, ...) raises it to
-//! `SESSIONS_PER_FW` in a second write; anything else (a cut, a read error, a timeout) leaves the next boot a try. At
-//! `SESSIONS_PER_FW` the card is not tried for that fw_id again: never an erase on every boot. Only a verified repair
-//! of that fw_id, or one that ended before its erase, takes tries back; every other record keeps them (the sessions
-//! above start over at each clean record, so they cannot bound this). A version 4 record written when byte 19 was a
+//! erase, so a cut counts too. Every failure past the erase leaves the next boot a try: the pre-read had matched the
+//! file, so even a failed MD5 is most likely a glitch. At `SESSIONS_PER_FW` the card is not tried for that fw_id
+//! again: never an erase on every boot. A verified repair of that fw_id, or a ROM check that finds the pair's kernel in
+//! its slot, drops the count; a repair that ended before its erase takes its try back; every other record keeps it (the
+//! sessions above start over at each clean record, so they cannot bound this). A version 4 record written when byte 19 was a
 //! flag reads as one try. One fw_id is held: another pair's card repair starts its own count.
 //!
 //! The stage field (review-734 M1): an install that rewrites the C6's one stage records it here before the write, so

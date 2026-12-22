@@ -9,9 +9,8 @@
 //! reason on the console, and nothing retries before the next boot. The kernel reads the whole kernel part once and
 //! checks it against the manifest before the first erase, so a bundle whose body does not match its header costs a read,
 //! never an erase. A repair that fails past its erase anyway is counted in the install record (`Record::card_tries`):
-//! after content that does not verify, the next boots put c6rec back and never try the card for that fw_id again; after
-//! a cut, a read error or a timeout they try again, `SESSIONS_PER_FW` times in all. Only a verified repair (`c6up`)
-//! clears it. While the repair is still to come or runs, the P4's GOOD gate waits for
+//! whatever failed, later boots try again, `SESSIONS_PER_FW` times in all, then put c6rec back and never try the card
+//! for that fw_id again until a verified repair (`c6up`) or a boot check that finds the pair's kernel. While the repair is still to come or runs, the P4's GOOD gate waits for
 //! it instead of closing on c6rec.
 use super::{Manager, Phase};
 use crate::c6mgr::plan::Target;

@@ -96,10 +96,10 @@ then sends the next boot to the ROM check before any release, and the C6's stage
 Once per boot, whatever the outcome; a missing file (`no_file`), a mismatch or a failed write is logged as
 `c6mgr: repair err reason=<reason>` and nothing retries before the next boot. A repair that fails past its erase
 holds the C6 for that boot; the next boot puts c6rec back and releases it. The install record counts the card's tries
-of that fw_id (record version 4, the card marker), written before the erase: a content failure (`part_crc`, `md5`,
-`part_changed`, `stage_md5`) blocks the card for that fw_id at once, anything else (a power cut, a read error, a
-timeout) is tried again on a later boot, 3 times in all (`SESSIONS_PER_FW`). A blocked card answers
-`c6mgr: repair err reason=card_failed` until a verified repair (`c6up sd`) clears the marker. The card repair and a
+of that fw_id (record version 4, the card marker), written before the erase: whatever failed (a power cut, a read
+error, a timeout, an MD5 that does not match after the pre-read did) is tried again on a later boot, 3 times in all
+(`SESSIONS_PER_FW`). A card whose tries are used up answers `c6mgr: repair err reason=card_failed` until a verified
+repair (`c6up sd`), or a boot's ROM check that finds the pair's kernel in its slot, clears the count. The card repair and a
 P4 update exclude each other: the repair waits while an update is under way, and an update is refused (`busy`) while
 the repair runs. Without the fs service 30 s after boot it ends
 with `nofs` for the boot. A repair that ends after `GATE_MS` (a stalled card window) costs a trial its GOOD this boot
