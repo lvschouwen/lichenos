@@ -786,6 +786,7 @@ fn the_cover_goes_up_with_the_lock_shows_its_progress_and_hands_the_screen_back(
     assert!(draw(&mut h).is_some() && !h.covered());
     // an app is in front when the lock comes on: Home becomes visible and draws the cover
     h.frame(&mut Surface::new_panel(&mut vec![0u16; (N * N) as usize], N, N).unwrap(), Some(Key::Enter));
+    h.finish_launch(); // a card app's slow start is announced first, then done
     assert!(!h.visible(), "the child has the screen");
     h.platform().lock = Lock { locked: true, progress: 0 };
     h.poll_lock();
