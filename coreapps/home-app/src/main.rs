@@ -38,7 +38,8 @@ manifest!(SPEC);
 
 /// How often the SD card and battery are looked at again.
 const REFRESH_US: u64 = 2_000_000;
-/// How often the pocket lock is asked about (#863): a cover appears and its bar moves within a quarter second.
+/// How often the pocket lock and the screensaver are asked about (#863, #948): a cover appears, its bar moves and the
+/// clock goes within a quarter second.
 const LOCK_US: u64 = 250_000;
 /// While a hand-over is pending (the child has no surface yet, so gfx FOCUS is refused): look again soon.
 const RETRY_US: u64 = 100_000;
@@ -77,7 +78,7 @@ fn main(_: Args) -> Result<()> {
                 next_refresh = now + REFRESH_US;
             }
         }
-        home.poll_lock();
+        home.poll_cover();
         home.poll_child();
         home.poll_parked();
         for key in keys.iter() {

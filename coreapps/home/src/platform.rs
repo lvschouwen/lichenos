@@ -80,6 +80,10 @@ pub struct Radio {
 pub struct ClockFace {
     pub hour: u8,
     pub minute: u8,
+    /// The local date, for the clock screensaver (#948).
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
     /// The zone's abbreviation ("CEST", "UTC").
     pub abbr: Name,
 }
@@ -88,7 +92,9 @@ pub struct ClockFace {
 pub fn clock_face(utc_us: u64, tz: &str) -> ClockFace {
     let zone = Zone::parse(tz).or_else(|_| Zone::parse("UTC0")).expect("UTC0 is a valid zone");
     let l = zone.local(utc_us);
-    ClockFace { hour: l.time.hour, minute: l.time.minute, abbr: l.abbr }
+    let t = l.time;
+    let year = t.year.clamp(0, u16::MAX as i32) as u16;
+    ClockFace { hour: t.hour, minute: t.minute, year, month: t.month, day: t.day, abbr: l.abbr }
 }
 
 /// Why a launch failed, in the words the screen needs.
@@ -128,17 +134,23 @@ pub enum Child {
     Broken,
 }
 
-/// The pocket lock (#863) as Home draws it: on or off, and how far the unlocking hold (Esc and Backspace) has got.
+/// What the kernel says covers the screen: the pocket lock (#863), on or off with how far the unlocking hold (Esc and
+/// Backspace) has got, and the clock screensaver (#948).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Lock {
+pub struct Cover {
     pub locked: bool,
     pub progress: u8,
+    pub saver: bool,
 }
 
 pub trait Platform {
-    /// The pocket lock. A platform without one is never locked.
-    fn lock(&mut self) -> Lock {
-        Lock::default()
+    /// What covers the screen. A platform without a lock or a screensaver has nothing.
+    fn cover(&mut self) -> Cover {
+        Cover::default()
+    }
+    /// The notices waiting, summed over every app that left one (#880), for the clock.
+    fn unread(&mut self) -> u16 {
+        0
     }
     /// Refills `out` with the installed apps. Never fails: what cannot be read is left out.
     fn list_apps(&mut self, out: &mut AppList);
@@ -232,6 +244,15 @@ impl<O: Os> SdkPlatform<O> {
         c.call_plain::<_, proc::Reply>(req, &mut buf)
     }
 
+    /// The notices' counts summed: process `pid`'s, or everybody's.
+    fn notice_sum(&mut self, pid: Option<u32>) -> u16 {
+        let Some(sys) = self.system.as_mut() else { return 0 };
+        (0..lichen_sdk::abi::svc::system::NOTICES_MAX as u8)
+            .map_while(|i| sys.notice(i).ok())
+            .filter(|n| pid.is_none_or(|p| p == n.pid))
+            .fold(0, |sum, n| sum.saturating_add(n.count))
+    }
+
     /// The installed apps: only those that can start. A torn install, a removed app and a corrupt record are left out
     /// (the kernel would refuse the launch, `apps::launch`); an ELF placed by hand has no record and is listed.
     fn list_installed(fs: &mut Fs<O>, out: &mut AppList) {
@@ -249,11 +270,14 @@ impl<O: Os> SdkPlatform<O> {
 }
 
 impl<O: Os> Platform for SdkPlatform<O> {
-    fn lock(&mut self) -> Lock {
-        match self.system.as_mut().and_then(|s| s.lock_state().ok()) {
-            Some(l) => Lock { locked: l.locked, progress: l.progress },
-            None => Lock::default(),
+    fn cover(&mut self) -> Cover {
+        match self.system.as_mut().and_then(|s| s.screen_state().ok()) {
+            Some(c) => Cover { locked: c.locked, progress: c.progress, saver: c.saver },
+            None => Cover::default(),
         }
+    }
+    fn unread(&mut self) -> u16 {
+        self.notice_sum(None)
     }
     fn list_apps(&mut self, out: &mut AppList) {
         out.clear();
@@ -308,11 +332,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
     }
 
     fn notice(&mut self, pid: u32) -> u16 {
-        let Some(sys) = self.system.as_mut() else { return 0 };
-        (0..lichen_sdk::abi::svc::system::NOTICES_MAX as u8)
-            .map_while(|i| sys.notice(i).ok())
-            .find(|n| n.pid == pid)
-            .map_or(0, |n| n.count)
+        self.notice_sum(Some(pid))
     }
 
     fn stop(&mut self, pid: u32) -> Result<(), LaunchError> {

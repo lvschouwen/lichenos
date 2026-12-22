@@ -23,6 +23,15 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 static FOCUS: AtomicU32 = AtomicU32::new(0);
 /// Hold-Esc was seen by the input service: gfx takes it with RECLAIM and raises the shell (core 0 only, one writer).
 static RECLAIM: AtomicBool = AtomicBool::new(false);
+/// Flips taken since boot (wrapping): how busy the screen is, for the clock screensaver (#948). Core 0 only.
+#[cfg_attr(not(feature = "blk"), allow(dead_code))]
+static FLIPPED: AtomicU32 = AtomicU32::new(0);
+
+// read by `light`, which only the images with the card driver have
+#[cfg(feature = "blk")]
+pub(super) fn frames_shown() -> u32 {
+    FLIPPED.load(Relaxed)
+}
 
 /// The display service of this image: the compositor and graphics benches have their own display owner and no room
 /// for it (they sit at the load-ram limit).
@@ -51,7 +60,9 @@ impl Host for Board {
         WINDOW.set(buffer);
     }
     fn flip(&mut self, buffer: usize, span: (usize, usize)) -> Result<(), FlipError> {
-        display::flip(buffer, span)
+        display::flip(buffer, span).inspect(|_| {
+            FLIPPED.fetch_add(1, Relaxed);
+        })
     }
     fn scanning(&mut self, buffer: usize) -> bool {
         display::scanning(buffer)

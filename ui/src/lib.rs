@@ -16,6 +16,8 @@ mod surface;
 mod theme;
 mod ui;
 
+/// The palette's colour type, for a screen that draws on a `Surface` itself.
+pub use embedded_graphics::pixelcolor::Rgb565;
 pub use focus::{navigate, Key, NONE};
 pub use geom::Rect;
 pub use layout::{Grid, VStack};

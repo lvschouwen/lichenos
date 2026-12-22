@@ -308,6 +308,16 @@ fn the_pocket_lock_row_is_a_toggle_that_is_off_and_stored_as_a_number() {
     assert_eq!(lichen_settings::screen::value_text(i, 1).as_str(), "On");
 }
 
+#[test]
+fn the_screensaver_row_is_a_public_toggle_that_is_off_until_chosen() {
+    let i = DEFS.iter().position(|d| d.key == "display.screensaver").unwrap();
+    assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 0));
+    assert!(lichen_abi_public("display.screensaver"));
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.change(i, Dir::Up, true), Ok(1));
+    assert_eq!(get(s.store(), "display.screensaver").as_deref(), Some("1"));
+}
+
 fn lichen_abi_public(key: &str) -> bool {
     lichen_sdk::abi::svc::system::PUBLIC_KEYS.contains(&key)
 }

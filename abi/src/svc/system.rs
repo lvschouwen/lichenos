@@ -27,7 +27,7 @@ pub enum KeyClass {
 /// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
 /// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
 /// separate from write protection: radio keys are read-only for everyone yet may still be secret.
-pub const PUBLIC_KEYS: [&str; 11] = [
+pub const PUBLIC_KEYS: [&str; 12] = [
     "radio.airplane",
     "radio.wifi",
     "radio.lora",
@@ -39,6 +39,7 @@ pub const PUBLIC_KEYS: [&str; 11] = [
     "input.kbd_backlight",
     "time.zone",
     "input.pocket_lock",
+    "display.screensaver",
 ];
 
 pub const fn key_class(key: &str) -> KeyClass {
@@ -120,6 +121,9 @@ pub mod op {
     /// Whether the pocket lock is on and how far the unlocking hold has got (#863, `Reply::Lock`): any caller. Home
     /// polls it to draw the cover.
     pub const LOCK_STATE: u16 = 33;
+    /// What covers the screen (#863, #948, `Reply::Screen`): LOCK_STATE's two fields and whether the clock screensaver
+    /// is on. Any caller; Home polls it.
+    pub const SCREEN_STATE: u16 = 34;
 }
 
 /// How many processes may hold a notice at once.
@@ -506,6 +510,7 @@ pub enum Request<'a> {
         offset: u32,
     },
     LockState,
+    ScreenState,
 }
 
 impl<'a> Request<'a> {
@@ -522,6 +527,7 @@ impl<'a> Request<'a> {
             Request::NotifyGet { .. } => op::NOTIFY_GET,
             Request::LogRead { .. } => op::LOG_READ,
             Request::LockState => op::LOCK_STATE,
+            Request::ScreenState => op::SCREEN_STATE,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -548,7 +554,8 @@ impl<'a> Request<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus | Request::LockState => Ok(()),
+            Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus => Ok(()),
+            Request::LockState | Request::ScreenState => Ok(()),
             Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
             Request::Publishers { index } => w.u8(index),
             Request::PublisherRevoke { id } => w.raw(&id),
@@ -594,6 +601,7 @@ impl<'a> Request<'a> {
             op::PUBLISHERS => Request::Publishers { index: r.u8()? },
             op::LOG_READ => Request::LogRead { offset: r.u32()? },
             op::LOCK_STATE => Request::LockState,
+            op::SCREEN_STATE => Request::ScreenState,
             op::PUBLISHER_REVOKE => {
                 let mut id = [0u8; pkginstall::ID_LEN];
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
@@ -687,6 +695,12 @@ pub enum Reply<'a> {
         locked: bool,
         progress: u8,
     },
+    /// SCREEN_STATE: the pocket lock as in `Lock`, and the clock screensaver is on.
+    Screen {
+        locked: bool,
+        progress: u8,
+        saver: bool,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -703,6 +717,7 @@ impl<'a> Reply<'a> {
             Reply::Notice(_) => op::NOTIFY_GET,
             Reply::LogChunk { .. } => op::LOG_READ,
             Reply::Lock { .. } => op::LOCK_STATE,
+            Reply::Screen { .. } => op::SCREEN_STATE,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -740,6 +755,11 @@ impl<'a> Reply<'a> {
             Reply::Lock { locked, progress } => {
                 w.bool(locked)?;
                 w.u8(progress)
+            }
+            Reply::Screen { locked, progress, saver } => {
+                w.bool(locked)?;
+                w.u8(progress)?;
+                w.bool(saver)
             }
             Reply::LogChunk { at, total, data } => {
                 w.u32(at)?;
@@ -836,6 +856,7 @@ impl<'a> Reply<'a> {
             op::NOTIFY_SET => Reply::NotifySet,
             op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
             op::LOCK_STATE => Reply::Lock { locked: r.bool()?, progress: r.u8()? },
+            op::SCREEN_STATE => Reply::Screen { locked: r.bool()?, progress: r.u8()?, saver: r.bool()? },
             op::LOG_READ => Reply::LogChunk { at: r.u32()?, total: r.u32()?, data: r.bytes(LOG_CHUNK)? },
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
@@ -1122,6 +1143,21 @@ mod tests {
         );
         assert!(ops[op::LOCK_STATE as usize]);
         assert_eq!(crate::manifest::op_needs(id::SYSTEM, op::LOCK_STATE), 0);
+    }
+
+    #[test]
+    fn the_screen_state_op_round_trips_and_needs_no_cap() {
+        let ops = check_payload!(Request, &[Request::ScreenState]);
+        assert!(ops[op::SCREEN_STATE as usize]);
+        let ops = check_payload!(
+            Reply,
+            &[
+                Reply::Screen { locked: true, progress: 40, saver: false },
+                Reply::Screen { locked: false, progress: 0, saver: true }
+            ]
+        );
+        assert!(ops[op::SCREEN_STATE as usize]);
+        assert_eq!(crate::manifest::op_needs(id::SYSTEM, op::SCREEN_STATE), 0);
     }
 
     #[test]

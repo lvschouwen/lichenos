@@ -20,7 +20,8 @@ struct Fake {
     background: Vec<String>,
     counts: std::collections::BTreeMap<u32, u16>,
     ended: std::collections::BTreeMap<u32, Child>,
-    lock: lichen_home::platform::Lock,
+    lock: lichen_home::platform::Cover,
+    unread: u16,
 }
 
 impl Fake {
@@ -38,13 +39,17 @@ impl Fake {
             counts: Default::default(),
             ended: Default::default(),
             lock: Default::default(),
+            unread: 0,
         }
     }
 }
 
 impl Platform for Fake {
-    fn lock(&mut self) -> lichen_home::platform::Lock {
+    fn cover(&mut self) -> lichen_home::platform::Cover {
         self.lock
+    }
+    fn unread(&mut self) -> u16 {
+        self.unread
     }
     fn list_apps(&mut self, out: &mut AppList) {
         self.list_calls += 1;
@@ -779,7 +784,7 @@ fn raising_a_running_card_app_is_not_announced() {
 
 #[test]
 fn the_cover_goes_up_with_the_lock_shows_its_progress_and_hands_the_screen_back() {
-    use lichen_home::platform::Lock;
+    use lichen_home::platform::Cover;
     let mut h = Home::new(Fake::new(3));
     let mut px = vec![0u16; (N * N) as usize];
     let mut draw = |h: &mut Home<Fake>| {
@@ -791,18 +796,18 @@ fn the_cover_goes_up_with_the_lock_shows_its_progress_and_hands_the_screen_back(
     h.frame(&mut Surface::new_panel(&mut vec![0u16; (N * N) as usize], N, N).unwrap(), Some(Key::Enter));
     h.finish_launch(); // a card app's slow start is announced first, then done
     assert!(!h.visible(), "the child has the screen");
-    h.platform().lock = Lock { locked: true, progress: 0 };
-    h.poll_lock();
+    h.platform().lock = Cover { locked: true, progress: 0, saver: false };
+    h.poll_cover();
     assert!(h.covered() && h.visible());
     assert!(draw(&mut h).is_some(), "the cover paints");
-    h.platform().lock = Lock { locked: true, progress: 60 };
-    h.poll_lock();
+    h.platform().lock = Cover { locked: true, progress: 60, saver: false };
+    h.poll_cover();
     assert!(draw(&mut h).is_some(), "the bar moved");
-    h.poll_lock();
+    h.poll_cover();
     assert!(draw(&mut h).is_none(), "nothing changed, nothing repainted");
     // the lock opens: the cover goes and the app that was in front is raised again
-    h.platform().lock = Lock::default();
-    h.poll_lock();
+    h.platform().lock = Cover::default();
+    h.poll_cover();
     assert!(!h.covered() && !h.visible());
     let mut raised = Raise(Vec::new());
     h.sync_focus(&mut raised);
@@ -883,4 +888,134 @@ fn the_strip_is_cut_down_to_the_screen_never_through_the_page_marker() {
     // the low-priority parts go first: LoRa, then Wi-Fi
     let l = strip_fit(&full(Sd::Unreadable), 0, 2, None, AVAIL);
     assert!(!l.as_str().contains("LoRa") && l.as_str().ends_with("Page 1 of 2"), "{:?}", l.as_str());
+}
+
+const SAVER: lichen_home::platform::Cover = lichen_home::platform::Cover { locked: false, progress: 0, saver: true };
+
+fn draw_clock(h: &mut Home<Fake>, px: &mut [u16]) -> Option<lichen_ui::Rect> {
+    h.frame(&mut Surface::new_panel(px, N, N).unwrap(), None).damage
+}
+
+/// Home with card app `app0` in front of it.
+fn with_child_in_front(background: bool) -> Home<Fake> {
+    let mut f = Fake::new(3);
+    if background {
+        f.background = vec!["app0".into()];
+    }
+    let mut h = Home::new(f);
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    h.sync_focus(&mut Raise(Vec::new()));
+    assert!(!h.visible());
+    h
+}
+
+fn raised_after(h: &mut Home<Fake>) -> Vec<u32> {
+    let mut r = Raise(Vec::new());
+    h.sync_focus(&mut r);
+    r.0
+}
+
+#[test]
+fn the_screensaver_covers_an_app_and_gives_it_the_screen_back_without_parking_it() {
+    let mut h = with_child_in_front(true);
+    h.platform().lock = SAVER;
+    // the kernel's raise reaches Home as the focus, before the next poll
+    h.on_focus(true);
+    assert!(h.covered() && h.visible());
+    assert_eq!(h.parked(), None, "raised for the clock: the app is not put behind");
+    assert_eq!(h.notice(), "");
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert!(!h.covered() && !h.visible());
+    assert_eq!(raised_after(&mut h), [41]);
+    assert_eq!(h.child(), Some("app0"));
+}
+
+#[test]
+fn a_screensaver_over_home_leaves_home_in_front() {
+    // nothing runs
+    let mut h = Home::new(Fake::new(3));
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert!(h.visible() && raised_after(&mut h).is_empty());
+    // an app still runs but the person went back to Home: the clock does not bring the app forward
+    let mut h = with_child_in_front(false);
+    h.on_focus(true);
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert!(h.visible() && raised_after(&mut h).is_empty());
+}
+
+#[test]
+fn the_lock_goes_over_the_clock_and_the_app_still_comes_back_after_both() {
+    use lichen_home::platform::Cover;
+    let mut h = with_child_in_front(false);
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    let mut px = buf();
+    assert!(draw_clock(&mut h, &mut px).is_some());
+    h.platform().lock = Cover { locked: true, progress: 0, saver: false };
+    h.poll_cover();
+    assert!(draw_clock(&mut h, &mut px).is_some(), "the lock cover replaces the clock");
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert_eq!(raised_after(&mut h), [41]);
+}
+
+#[test]
+fn an_app_that_ends_under_the_screensaver_is_not_raised() {
+    let mut h = with_child_in_front(false);
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    h.platform().child = Child::Exited;
+    h.poll_child();
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert!(h.visible() && raised_after(&mut h).is_empty());
+    assert_eq!(h.notice(), "app0 ended.");
+}
+
+#[test]
+fn the_clock_repaints_only_on_a_change_and_shows_no_time_while_unset() {
+    use lichen_home::platform::clock_face;
+    let utc = 1_797_771_900_000_000;
+    let mut h = Home::new(Fake::new(3));
+    h.platform().lock = SAVER;
+    h.poll_cover();
+    let mut px = buf();
+    let whole = draw_clock(&mut h, &mut px).unwrap();
+    assert_eq!((whole.w, whole.h), (N as i32, N as i32));
+    let unset = px.clone();
+    assert!(draw_clock(&mut h, &mut px).is_none(), "nothing changed, nothing repainted");
+
+    h.platform().status.clock = Some(clock_face(utc, "UTC0"));
+    h.tick();
+    assert!(draw_clock(&mut h, &mut px).is_some());
+    assert_ne!(px, unset, "the time replaces the words");
+    let shown = px.clone();
+    h.platform().status.clock = Some(clock_face(utc + 1_000_000, "UTC0"));
+    h.tick();
+    assert!(draw_clock(&mut h, &mut px).is_none(), "the same minute");
+    h.platform().status.clock = Some(clock_face(utc + 60_000_000, "UTC0"));
+    h.tick();
+    assert!(draw_clock(&mut h, &mut px).is_some(), "the next minute");
+    assert_ne!(px, shown);
+
+    let without = px.clone();
+    h.platform().unread = 3;
+    h.tick();
+    assert!(draw_clock(&mut h, &mut px).is_some());
+    assert_ne!(px, without, "the count is on the screen");
+}
+
+#[test]
+fn the_clock_names_the_date() {
+    use lichen_home::platform::clock_face;
+    let t = clock_face(1_797_771_900_000_000, "CET-1CEST,M3.5.0,M10.5.0/3");
+    let line = lichen_home::clock::date(&t);
+    assert_eq!(line.as_str(), "20 DEC 2026");
 }
