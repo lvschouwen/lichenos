@@ -268,6 +268,10 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     if !stage_ready() {
         return Err("notready");
     }
+    // an install that reads the card keeps every writer off it until `end` (#951)
+    if matches!(src, Source::Sd { .. }) && queue().hold_card().is_err() {
+        return Err("fs_busy");
+    }
     let auto = core::mem::take(&mut w.s.inst.auto);
     w.s.inst.reset();
     (w.s.inst.src, w.s.inst.auto) = (Some(src), auto);
@@ -309,6 +313,10 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     // without the fs service by `AUTO_FS_US` the start below ends at once (`nofs`)
     let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
     if !fs_up && now < AUTO_FS_US {
+        return;
+    }
+    // not into an upload: the boot's one try waits until the slot has been quiet (#951)
+    if !queue().settled(now) {
         return;
     }
     let Some(r) = w.s.mgr.auto_repair() else { return };
@@ -641,6 +649,7 @@ fn stop(w: &mut Work, now: u64, why: &'static str) {
 fn end(w: &mut Work, r: Result<(), &'static str>) {
     let t = w.s.inst.target;
     let q = queue();
+    q.release_card();
     if !q.drop_window() && q.window().is_some() {
         q.release();
     }

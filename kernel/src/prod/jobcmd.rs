@@ -197,6 +197,10 @@ fn run(line: &str) -> Result<(), &'static str> {
         }
         // the kernel writes it itself: fs sees the damage at its next boot or probe
         FsCmd::Wipe(state) => {
+            // the one write that does not go through the job slot (#951)
+            if q.card_held() {
+                return Err("busy");
+            }
             match super::blkdrv::svc().wipe(state) {
                 Ok(()) => kreplyln!("fs wipe ok state={}", state_name(state)),
                 Err(e) => kreplyln!("fs wipe err errno={e}"),

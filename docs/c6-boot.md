@@ -101,7 +101,9 @@ error, a timeout, an MD5 that does not match after the pre-read did) is tried ag
 (`SESSIONS_PER_FW`). A card whose tries are used up answers `c6mgr: repair err reason=card_failed` until a verified
 repair (`c6up sd`), or a boot's ROM check that finds the pair's kernel in its slot, clears the count. The card repair and a
 P4 update exclude each other: the repair waits while an update is under way, and an update is refused (`busy`) while
-the repair runs. Without the fs service 30 s after boot it ends
+the repair runs. The card repair and `c6up sd` hold the card from start to end: a job that would change it (an upload, a
+remove, a format, an app install) is refused `busy` at once, and the repair starts only after the storage job slot has
+been quiet for 5 s, so it does not read a file between two pieces of its upload (#951). Without the fs service 30 s after boot it ends
 with `nofs` for the boot. A repair that ends after `GATE_MS` (a stalled card window) costs a trial its GOOD this boot
 (`Timeout`, fail closed). While the repair is still to come or runs, a trial's GOOD gate waits for it (inside
 `GATE_MS`); a repaired pair proves itself and opens it. Bench deploys that write a P4 slot directly put the pair's
