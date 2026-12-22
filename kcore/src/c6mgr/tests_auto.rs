@@ -296,6 +296,40 @@ fn a_pair_the_boot_check_finds_good_drops_the_cards_tries() {
     }
 }
 
+/// review-938b-delta L2: the stage is written but reads back wrong. The C6 is held with the try counted, and the next
+/// boot puts a working C6 back and may try the card again.
+#[test]
+fn a_stage_that_reads_back_wrong_is_held_and_counted() {
+    let mut s = staged(STAGE_REC);
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    drive(&mut m, &mut s, a, MAX);
+    let t = target_fw(0, m.auto_repair().unwrap().unwrap());
+    let mut a = m.install(t).unwrap();
+    while !matches!(a, Action::WriteStage { .. }) {
+        let ev = s.exec(a).unwrap();
+        a = m.next(ev);
+    }
+    let ev = s.exec(a).unwrap();
+    a = m.next(ev);
+    assert_eq!(a, Action::Md5(t.stage));
+    s.stage = Cell::Torn; // the write reported success
+    assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
+    m.auto_over();
+    assert_eq!((m.diag().up, m.diag().up_reason), (Up::Failed, Some("stage_md5")));
+    assert_eq!(tries(&s), Some((T, 1)));
+    assert!(s.record().is_some_and(|(_, r)| r.installing()), "the record stays set for the next boot");
+    s.new_boot();
+    let mut m = Manager::new(s.record());
+    m.arm_auto();
+    let a = s.start(&mut m);
+    assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);
+    assert!(matches!(s.stage, Cell::Whole(_)), "{:?}", s.stage);
+    assert!(running(&s).is_some());
+}
+
 /// A power cut at every action of the repairing boot, the stream failing or not: the next boots
 /// converge on c6rec or the pair, the record not installing, and the card is never tried more than the bound.
 #[test]
@@ -323,6 +357,8 @@ fn a_cut_at_any_step_of_the_card_repair_converges() {
             if !over {
                 s.partial(a);
             }
+            // the cut boot's own erase counts against the bound too
+            let first = u8::from(s.slots[0] != Cell::Whole(R));
             (s.write_fail_left, s.stream_err) = (0, "md5");
             let mut erases = 0;
             for _ in 0..6 {
@@ -347,7 +383,7 @@ fn a_cut_at_any_step_of_the_card_repair_converges() {
             let fw = running(&s).map(|(fw, _)| fw);
             assert!(fw == Some(R) || (bad.is_none() && fw == Some(T)), "{bad:?} cut {cut}: {fw:?}");
             assert!(s.record().is_none_or(|(_, r)| !r.installing()), "{bad:?} cut {cut}");
-            assert!(erases <= SESSIONS_PER_FW, "{bad:?} cut {cut}: {erases} more tries");
+            assert!(first + erases <= SESSIONS_PER_FW, "{bad:?} cut {cut}: {first} + {erases} erases");
             if over {
                 break;
             }
