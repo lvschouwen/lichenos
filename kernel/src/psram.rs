@@ -91,9 +91,50 @@ pub fn up() -> Result<psram::Info, &'static str> {
     if rc != 0 {
         return Err("map");
     }
+    if info.ecc {
+        scrub()?;
+    }
     with(|a| a.configure(EXEC_ARENA, DATA_ARENA)).map_err(|_| "arenas")?;
     UP.store(true, core::sync::atomic::Ordering::Release);
     Ok(info)
+}
+
+/// #940 (#917): every mapped PSRAM page written once through the cache, then written back and dropped, before anything
+/// uses PSRAM. With the ECC on, a byte nobody wrote since power-up has check bytes that do not match it: its first read
+/// (a cache line fill, also the fill before a first write) counts an ECC error, and a fill that meets an error may be
+/// slow. After this every check byte is valid, the error counter counts only real flips (its boot count is read and
+/// cleared here), and the first touches of fresh memory are ordinary fills. Zeros, so nothing of an earlier boot
+/// survives in PSRAM either. The excluded range is not mapped and is skipped. Fails closed: a sync that timed out or a
+/// set MSPI FIFO error flag keeps PSRAM down.
+fn scrub() -> Result<(), &'static str> {
+    let t0 = crate::timebase::now_us();
+    let mut written = 0;
+    for off in (0..map::MAPPED_BYTES).step_by(map::PAGE_BYTES) {
+        let Some(a) = map::cached_range(off, map::PAGE_BYTES) else { continue };
+        // SAFETY: a mapped page outside the hole (cached_range), core 0, before PSRAM has any user (no arena yet).
+        let rc = unsafe {
+            core::ptr::write_bytes(a as *mut u8, 0, map::PAGE_BYTES);
+            map::cache_writeback_invalidate(a, map::PAGE_BYTES)
+        };
+        if rc != 0 {
+            return Err("scrub write-back");
+        }
+        written += map::PAGE_BYTES;
+    }
+    if mspi_errors() != 0 {
+        return Err("scrub MSPI FIFO error");
+    }
+    // SAFETY: PSRAM is up with ECC; core 0, the counter's one reader (ecc_poll runs only once UP is set).
+    let counted = unsafe { hw::psram::regs::ecc_take() }.map_or(0, |(n, _, _)| n);
+    let us = crate::timebase::now_us() - t0;
+    kprintln!(
+        "psram: ECC scrub: {} KB written and written back in {} ms ({} KB/s); {counted} errors counted before it (63 = at \
+         least), cleared",
+        written / 1024,
+        us / 1000,
+        (written as u64 * 1_000_000 / us.max(1)) / 1024
+    );
+    Ok(())
 }
 
 /// The L2 line this image runs with: prod's 128 B (#701), or the ROM's 64 B in the gfx-bench comparison image.
