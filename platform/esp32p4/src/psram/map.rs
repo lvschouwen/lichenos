@@ -469,7 +469,15 @@ unsafe fn sync_display(range: Option<(u32, u32)>) -> Result<(), DisplaySync> {
     unsafe {
         core::arch::asm!("fence iorw, iorw", options(nostack))
     };
-    display_with(&mut Regs, &FLAGS, range, SYNC_SPINS)
+    let r = display_with(&mut Regs, &FLAGS, range, SYNC_SPINS);
+    // As in `sync` (review-917b L9): the caller's accesses after the write-back (the scan-out resume's register writes,
+    // which must see the re-armed ring in memory) are ordered after DONE was polled, not left to I/O ordering.
+    #[cfg(target_arch = "riscv32")]
+    // SAFETY: as in `sync`.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack))
+    };
+    r
 }
 
 /// Write dirty lines of `[addr, addr + len)` back to PSRAM, keeping them cached (IDF's patched `Cache_WriteBack_Addr`). Returns 0,
