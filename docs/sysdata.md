@@ -47,7 +47,7 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `display.brightness`  | percent, `0`..`100`       | `80`    | screen backlight; mapped onto the C6's 10..80 %, never off    |
 | `display.timeout`     | seconds, `0` = never      | `60`    | screen dims for the last 10 s (at most half), then both lights off |
 | `input.pocket_lock`   | `0` or `1`                | `0`     | the key that wakes a dark screen locks the badge; hold Esc and Backspace to unlock |
-| `display.screensaver` | `0` or `1`                | `0`     | a clock covers an idle screen at the dim level (rule below); the next key ends it and does nothing else |
+| `display.screensaver` | `0` or `1`                | `1`     | a clock covers an idle screen at the dim level (rule below); the next key ends it and does nothing else |
 | `display.status_led`  | `0` or `1`                | `1`     | the blue LED (GPIO51): a short pulse every 3 s for unread notices, a fast blink while an update is written; dark in power-off and sleep |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
@@ -57,12 +57,13 @@ The consumer is `kernel/src/prod/light.rs` over `kcore::backlight` (the images w
 accepted SET from the system service and logs each change of the wanted levels as
 `kernel: backlight: screen=<n> keyboard=<n>`. The levels reach the PWM over the C6 link (the C6 drives both lights).
 
-**The clock screensaver (#948).** With `display.screensaver` on, the clock comes on after half of `display.timeout`
-without a key, at the dim level, and the screen goes off at the timeout as before; with a timeout of never it comes on
-after 60 s and stays. A screen that shows 10 or more new frames in 2 s (a game, a video) counts as in use, and the
-clock never comes on under the pocket lock. The kernel raises Home, which draws it (`SCREEN_STATE`), and logs
-`kernel: screensaver on` / `off`. The key press that ends it is dropped with its release. Home then raises the app that
-was in front.
+**The clock screensaver (#948).** On unless `display.screensaver` is `0`. The clock comes on after half of
+`display.timeout` without a key, but never before 30 s, at the dim level, and the screen goes off at the timeout as
+before. When less than 10 s of clock would be left before that (timeouts under 40 s), there is no clock, only the dim
+tail. With a timeout of never it comes on after 5 min and stays. A screen that shows 10 or more new frames in 2 s (a
+game, a video) counts as in use, and the clock never comes on under the pocket lock. The kernel raises Home, which
+draws it (`SCREEN_STATE`), and logs `kernel: screensaver on` / `off`. The key press that ends it is dropped with its
+release. Home then raises the app that was in front.
 
 ## The system service (service 1)
 

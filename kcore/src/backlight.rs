@@ -8,7 +8,7 @@ pub const TIMEOUT: &str = "display.timeout";
 pub const KEYBOARD: &str = "input.kbd_backlight";
 /// The pocket lock (#863, `pocketlock`): `1` locks the badge when a key wakes a screen the timeout put out. Default off.
 pub const POCKET_LOCK: &str = "input.pocket_lock";
-/// The clock screensaver (#948): `1` puts a clock on an idle screen. Default off.
+/// The clock screensaver (#948): a clock on an idle screen. On unless `0`.
 pub const SCREENSAVER: &str = "display.screensaver";
 /// Every key this module reads.
 pub const KEYS: [&str; 5] = [BRIGHTNESS, TIMEOUT, KEYBOARD, POCKET_LOCK, SCREENSAVER];
@@ -23,20 +23,28 @@ pub const KEYBOARD_ON: u8 = 40;
 /// light is about to go, and the only one a person who looks away gets.
 pub const DIM_MS: u32 = 10_000;
 
-/// With a timeout of "never" the clock comes on after this long, and stays.
-pub const SAVER_NEVER_MS: u32 = 60_000;
+// When the clock comes on: after half of the screen-off timeout without a key, but
+/// never before this,
+pub const SAVER_MIN_IDLE_MS: u32 = 30_000;
+/// not at all when less than this would be left of it before the screen goes off (today's dim tail stays),
+pub const SAVER_MIN_SHOW_MS: u32 = 10_000;
+/// and with a timeout of "never" after this long, to stay.
+pub const SAVER_NEVER_MS: u32 = 300_000;
+
 /// A screen that shows at least `BUSY_FLIPS` new frames in a window of `BUSY_WINDOW_MS` is busy (a game, a video): that
 /// counts as use for the clock, which never covers it. A screen that updates once or twice a second stays below it.
 pub const BUSY_WINDOW_MS: u32 = 2_000;
 pub const BUSY_FLIPS: u32 = 10;
 
-/// How long without use until the clock comes on: half the timeout, so it shows for the other half.
-const fn saver_after(limit_ms: u32) -> u32 {
+/// How long without use until the clock comes on, for a timeout of `limit_ms` (0: never). None: the timeout is too
+/// short for a clock.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn saver_after(limit_ms: u32) -> Option<u32> {
     if limit_ms == 0 {
-        SAVER_NEVER_MS
-    } else {
-        limit_ms / 2
+        return Some(SAVER_NEVER_MS);
     }
+    let after = (limit_ms / 2).max(SAVER_MIN_IDLE_MS);
+    (limit_ms >= after + SAVER_MIN_SHOW_MS).then_some(after)
 }
 
 const DEFAULT_BRIGHTNESS: u8 = 80;
@@ -86,7 +94,7 @@ impl Backlight {
             pocket_lock: false,
             active_ms: 0,
             idle: false,
-            screensaver: false,
+            screensaver: true,
             saving: false,
             busy_ms: 0,
             window_ms: 0,
@@ -104,7 +112,7 @@ impl Backlight {
             KEYBOARD => self.keyboard = number(value, 1) == Some(1),
             POCKET_LOCK => self.pocket_lock = number(value, 1) == Some(1),
             SCREENSAVER => {
-                self.screensaver = number(value, 1) == Some(1);
+                self.screensaver = number(value, 1) != Some(0);
                 self.saving &= self.screensaver;
             }
             _ => return false,
@@ -117,10 +125,16 @@ impl Backlight {
         self.pocket_lock
     }
 
-    /// The clock's turn, on every pass: `frames` counts the frames the screen has shown (wrapping), `locked` is the
-    /// pocket lock, under which it never comes on. True when it came on just now.
+    /// Whether `saver_step` has something to do: once a window. The kernel's resident check before the cold call.
+    pub const fn saver_due(&self, now_ms: u32) -> bool {
+        now_ms.wrapping_sub(self.window_ms) >= BUSY_WINDOW_MS
+    }
+
+    /// The clock's turn: `frames` counts the frames the screen has shown (wrapping), `locked` is the pocket lock, under
+    /// which it never comes on. True when it came on just now.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn saver_step(&mut self, now_ms: u32, locked: bool, frames: u32) -> bool {
-        if now_ms.wrapping_sub(self.window_ms) >= BUSY_WINDOW_MS {
+        if self.saver_due(now_ms) {
             if frames.wrapping_sub(self.window_frames) >= BUSY_FLIPS {
                 self.busy_ms = now_ms;
             }
@@ -130,9 +144,12 @@ impl Backlight {
             return false;
         }
         let limit = self.timeout_s as u32 * 1000;
-        let quiet = now_ms.wrapping_sub(self.active_ms).min(now_ms.wrapping_sub(self.busy_ms));
-        // a screen the timeout is about to put out anyway is left to it
-        self.saving = quiet >= saver_after(limit) && (limit == 0 || now_ms.wrapping_sub(self.active_ms) < limit);
+        let Some(after) = saver_after(limit) else { return false };
+        let idle = now_ms.wrapping_sub(self.active_ms);
+        let quiet = idle.min(now_ms.wrapping_sub(self.busy_ms));
+        // `idle - quiet + after`: how long after the last key the clock's time came, however late this is asked
+        self.saving =
+            quiet >= after && (limit == 0 || (idle < limit && idle - quiet + after <= limit - SAVER_MIN_SHOW_MS));
         self.saving
     }
 
@@ -380,10 +397,32 @@ mod tests {
         b
     }
 
+    /// When the clock comes on with no key and a quiet screen, asked every `step` ms up to ten minutes.
+    fn comes_on(timeout: &[u8], step: u32) -> Option<u32> {
+        let mut b = saver(timeout);
+        (1..=600_000 / step).map(|i| i * step).find(|&t| {
+            b.wanted(t);
+            b.saver_step(t, false, 0)
+        })
+    }
+
     #[test]
-    fn the_clock_takes_the_second_half_of_the_timeout_at_the_dim_level() {
+    fn the_clock_comes_at_half_the_timeout_but_never_before_30_s_and_not_without_10_s_to_show() {
+        for short in [&b"15"[..], b"30", b"39"] {
+            assert_eq!(comes_on(short, 1), None, "{short:?}: the dim tail, as without the clock");
+        }
+        assert_eq!(comes_on(b"40", 1), Some(30_000), "the shortest timeout with room for it");
+        assert_eq!(comes_on(b"60", 1), Some(30_000));
+        assert_eq!(comes_on(b"61", 1), Some(30_500));
+        assert_eq!(comes_on(b"120", 1), Some(60_000));
+        assert_eq!(comes_on(b"0", 1), Some(300_000), "never: after 5 min");
+        // asked only now and then, as the kernel does, it is late by less than a window and never skipped for it
+        assert_eq!(comes_on(b"40", BUSY_WINDOW_MS - 1), Some(31_984));
+    }
+
+    #[test]
+    fn the_clock_stays_at_the_dim_level_until_the_screen_goes_off() {
         let mut b = saver(b"60");
-        assert!(!b.saver_step(29_999, false, 0));
         assert!(b.saver_step(30_000, false, 0), "came on");
         assert!(!b.saver_step(30_001, false, 0), "reported once");
         assert!(b.saving());
@@ -393,6 +432,18 @@ mod tests {
         assert!(b.dismiss(), "the waking key ends the clock");
         assert!(b.activity(61_000));
         assert_eq!(b.wanted(61_000).screen, 66);
+    }
+
+    #[test]
+    fn the_screensaver_is_on_until_stored_as_0() {
+        let mut b = Backlight::new();
+        b.activity(0);
+        assert!(b.saver_step(30_000, false, 0), "default on, default timeout 60 s");
+        for on in [&b"1"[..], b"", b"junk"] {
+            let mut b = saver(b"60");
+            b.set(SCREENSAVER, on);
+            assert!(b.saver_step(30_000, false, 0), "{on:?}");
+        }
     }
 
     #[test]
@@ -421,10 +472,9 @@ mod tests {
     }
 
     #[test]
-    fn never_shows_the_clock_after_a_minute_and_keeps_it() {
+    fn with_never_the_clock_stays() {
         let mut b = saver(b"0");
-        assert!(!b.saver_step(59_999, false, 0));
-        assert!(b.saver_step(60_000, false, 0));
+        assert!(b.saver_step(300_000, false, 0));
         assert_eq!(b.wanted(u32::MAX).screen, SCREEN_MIN);
     }
 
@@ -438,15 +488,17 @@ mod tests {
             ticking.saver_step(t, false, i * 2);
         }
         assert!(ticking.saving(), "a once-a-second update is not use");
-        // the video stops: the clock waits for half the timeout of quiet, but the screen-off timeout keeps its time
+        // the video stops after 25 s of a 60 s timeout: too little would be left of the clock, so it stays away
+        let mut late = saver(b"60");
+        for i in 1..=59u32 {
+            assert!(!late.saver_step(i * 1000, false, i.min(25) * 30), "{i} s");
+        }
+        // with never, it comes 5 min after the video stopped
         let mut paused = saver(b"0");
-        for i in 1..=100u32 {
-            paused.saver_step(i * 1000, false, i * 30);
+        for i in 1..=399u32 {
+            assert!(!paused.saver_step(i * 1000, false, i.min(100) * 30), "{i} s");
         }
-        for i in 101..160u32 {
-            assert!(!paused.saver_step(i * 1000, false, 3000), "{i} s");
-        }
-        assert!(paused.saver_step(162_000, false, 3000));
+        assert!(paused.saver_step(402_000, false, 3000));
     }
 
     #[test]

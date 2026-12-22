@@ -46,7 +46,7 @@ pub const DEFS: [Def; 11] = [
     Def { key: "time.zone", label: "Date and time", kind: Kind::Page, default: 0 },
     Def { key: "ui.theme", label: "Theme", kind: Kind::Choice(&THEMES), default: 0 },
     Def { key: "input.pocket_lock", label: "Pocket lock", kind: Kind::Toggle, default: 0 },
-    Def { key: "display.screensaver", label: "Clock screensaver", kind: Kind::Toggle, default: 0 },
+    Def { key: "display.screensaver", label: "Clock when idle (30 s to 5 min)", kind: Kind::Toggle, default: 1 },
     Def { key: "display.status_led", label: "Status LED", kind: Kind::Toggle, default: 1 },
 ];
 
