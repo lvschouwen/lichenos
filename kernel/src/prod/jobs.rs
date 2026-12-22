@@ -68,13 +68,13 @@ pub(crate) enum Why {
     #[cfg(feature = "sys-dev")]
     Install,
     /// `pkg app info`.
-    #[cfg(feature = "sys-dev")]
+    #[cfg(feature = "dev-pkgapp")]
     Info,
     /// `pkg app remove`: the tombstone is written from this record.
-    #[cfg(feature = "sys-dev")]
+    #[cfg(feature = "dev-pkgapp")]
     Remove,
     /// `pkg app forget`.
-    #[cfg(feature = "sys-dev")]
+    #[cfg(feature = "dev-pkgapp")]
     Forget,
     /// An install's old record (#864): read before the package.
     PkgRecord,

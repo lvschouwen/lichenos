@@ -388,7 +388,7 @@ guard_sys_dev_stays_out_of_every_other_image() {
   # The settings dev commands with their synthetic caps: their module's symbols (command is #[inline(never)], the parser
   # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
   # to grep). Prod proves the caps gate with a real manifest (#634).
-  sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|pkgcmd::|prod::jobcmd::|c6upcmd::|p4upcmd::|wificmd::|c6::mgr::cold::word|p4up::cold::word|c6::cold::wifi::word|prod::shot::|fbcap::'
+  sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|pkgcmd::|prod::jobcmd::|prod::pkgapp::|c6upcmd::|p4upcmd::|wificmd::|c6::mgr::cold::word|p4up::cold::word|c6::cold::wifi::word|prod::shot::|fbcap::'
   sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_pkg_cmd|bad_c6up_cmd|bad_p4up_cmd|bad_wifi_cmd'
   sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
   if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
@@ -439,6 +439,13 @@ guard_sys_dev_stays_out_of_every_other_image() {
   # #916: the `screen` capture is in sys-dev-prod only (its frame lines are format pieces; the symbols are the proof)
   if ! grep -Eq 'prod::shot::' <<<"$sdp_nm" || grep -Eq 'prod::shot::|fbcap::' <<<"$sdn_nm"; then
     echo "the screen capture (#916) is not in kernel-sys-dev-prod alone" >&2
+    exit 1
+  fi
+  # #944: `pkg app ...` is in sys-dev-net only and `time get|set` in sys-dev-net and sys-dev: sys-dev-prod has no KCOLD for
+  # them (`time lp` stays there). The `not_in_image` reply is a format piece, so the symbols are the proof.
+  if ! grep -Eq 'prod::pkgapp::' <<<"$sdn_nm" || ! grep -Eq 'sysdev::clock' <<<"$sdn_nm" || ! grep -Eq 'sysdev::clock' <<<"$sd_nm" \
+    || grep -Eq 'prod::pkgapp::|sysdev::clock' <<<"$sdp_nm" || ! grep -Eq 'sysdev::time_lp|sysdev::time' <<<"$sdp_nm"; then
+    echo "the app words or clock words (#944) are in the wrong dev image" >&2
     exit 1
   fi
   echo "sys-dev: only in kernel-sys-dev, kernel-sys-dev-prod and kernel-sys-dev-net"

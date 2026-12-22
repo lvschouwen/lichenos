@@ -152,6 +152,12 @@ pub(crate) mod jobcmd;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod jobs;
+/// The dev console's app words (#640): the one dev image that carries them (#944).
+#[cfg(all(
+    feature = "dev-pkgapp",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+mod pkgapp;
 /// The production install of an app package from the card (#863, #864), with the publisher trust question.
 #[cfg(all(
     feature = "blk",

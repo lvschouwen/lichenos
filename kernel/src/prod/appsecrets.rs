@@ -32,7 +32,7 @@ pub(crate) enum Cmd<'a> {
         wanted: bool,
         ok: &'a mut bool,
     },
-    #[cfg(feature = "sys-dev")]
+    #[cfg(feature = "dev-pkgapp")]
     Removed {
         app: &'a str,
     },
@@ -64,7 +64,7 @@ pub(super) fn installed(app: &str, publisher: [u8; 8], sha: &[u8; 32], wanted: b
 }
 
 /// The card app was removed: what it kept goes with it.
-#[cfg(feature = "sys-dev")]
+#[cfg(feature = "dev-pkgapp")]
 #[allow(dead_code)]
 pub(super) fn removed(app: &str) {
     run(Cmd::Removed { app });

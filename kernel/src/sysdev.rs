@@ -21,7 +21,7 @@
 //!
 //! #764: `time get` and `time set <unix s> manual|net|netauth [caps=<hex>]` (TIME_SET is `caps=200`); reply
 //! `time ok state=.. source=.. utc_s=.. unc_us=.. mono_us=..` (state and source as `abi::svc::system` numbers) or
-//! `time err errno=..`.
+//! `time err errno=..`. `get` and `set` are in a `dev-clock` image only (#944); the others answer `not_in_image`.
 #![cfg(feature = "sys-dev")]
 
 use crate::global::Global;
@@ -33,7 +33,9 @@ use lichen_kcore::console::{Feed, LineAssembler, LINE_MAX};
 use lichen_kcore::input::{KeyEvent, Origin, Queue, Raw};
 use lichen_kcore::ipc::{ConnInfo, SvcOut};
 use lichen_kcore::keycmd;
-use lichen_kcore::setcmd::{self, SetCmd, TimeCmd};
+#[cfg(feature = "dev-clock")]
+use lichen_kcore::setcmd::TimeCmd;
+use lichen_kcore::setcmd::{self, SetCmd};
 
 #[cfg(feature = "c6-dev")]
 compile_error!("sys-dev and c6-dev both read UART0: build them as separate images");
@@ -239,6 +241,22 @@ fn power(line: &str) {
 /// the bench sees both a refused setter and a permitted one. The reply names the monotonic clock beside it.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn time(line: &str) {
+    // `time lp` is a prefix test here, so an image without `dev-clock` links no parser for the rest (#944)
+    #[cfg(not(feature = "dev-clock"))]
+    match line {
+        "time lp" => time_lp(false),
+        "time lp arm" => time_lp(true),
+        _ => kreplyln!("time err reason=not_in_image"),
+    }
+    #[cfg(feature = "dev-clock")]
+    clock(line);
+}
+
+/// `time get|set` and `time lp` (`dev-clock`, #944).
+#[cfg(feature = "dev-clock")]
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn clock(line: &str) {
     let (req, caps) = match setcmd::parse_time(line) {
         Ok(TimeCmd::Lp { arm }) => return time_lp(arm),
         Ok(TimeCmd::Get) => (Request::TimeGet, 0),

@@ -383,7 +383,7 @@ else
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
-      kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi kernel-sys-dev-net kcold
+      kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-pkgapp,dev-clock kernel-sys-dev-net kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-net.bin" "$OUT/kernel-sys-dev-net.slot.bin" "$OUT/kernel-sys-dev-net.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-net.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-net.slot.bin") bytes)"
     SYSTABLE=$empty
@@ -499,7 +499,7 @@ else
     c6-link-bench)
       KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2) \
         kernel c6-link-bench esp32p4,c6-link-bench,kcold kernel-c6-link-bench kcold ;;
-    sys-dev) kernel sys-dev esp32p4,sys-dev,kcold kernel-sys-dev kcold ;;
+    sys-dev) kernel sys-dev esp32p4,sys-dev,kcold,dev-clock kernel-sys-dev kcold ;;
     kcold-bench) kernel kcold-bench esp32p4,kcold kernel-kcold-bench kcold ;;
     both) prod_image; checks ;;
     *) echo "unknown profile $2 (kcold-bench, prod, sys-dev-prod, check, probe-622, health-bench, crash-test, crash-test-late, display-bench, gfx-bench, c6-dev, compositor-bench, c6-link-bench, sys-dev, sys-bench, sys-bench-echo, sys-fs-bench, sys-home, ext-app, sd-absent, sd-init, sd-read, rng-dump, wifi-bench or sys-dev-net)" >&2; exit 2 ;;

@@ -38,7 +38,7 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
             let done = with_vault(|v| if *wanted { v.pin(app, *publisher, sha) } else { v.unpin(app) });
             **ok = done.is_ok();
         }
-        #[cfg(feature = "sys-dev")]
+        #[cfg(feature = "dev-pkgapp")]
         Cmd::Removed { app } => {
             if let Some(s) = session() {
                 s.purge_where(|o| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER);
