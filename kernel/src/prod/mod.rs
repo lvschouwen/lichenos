@@ -141,6 +141,7 @@ mod light {
         false
     }
     pub(super) fn unread(_: bool) {}
+    #[cfg(feature = "kcold")]
     pub(super) fn led_off() {}
 }
 /// The dev console's storage words (#836): dev images with the card.
