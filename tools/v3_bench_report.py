@@ -227,7 +227,7 @@ def verdict_prod(r: ProdReport) -> list:
 # and comes once, the rest repeat (`pool`, `memproc`, `proc`, `fault`).
 SCHEMA = {
     "ver": {"ver": ["kernel", "stage", "build"]},
-    "boot": {"boot": ["slot", "reset", "count"]},
+    "boot": {"boot": ["slot", "reset", "count", "apps", "degraded"]},
     "up": {"up": ["ms"]},
     "clk": {"clk": ["cpu_hz", "psram_hz"]},
     "ipc": {

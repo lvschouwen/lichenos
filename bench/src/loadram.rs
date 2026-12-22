@@ -133,29 +133,52 @@ pub struct SendReply {
 pub fn retry_ok(word: &str) -> bool {
     !matches!(
         word.split(' ').next(),
-        Some("run" | "kill" | "c6" | "c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "fs" | "wifi")
+        Some(
+            "run"
+                | "kill"
+                | "c6"
+                | "c6link"
+                | "svckill"
+                | "key"
+                | "keys"
+                | "power"
+                | "setting"
+                | "time"
+                | "fs"
+                | "wifi"
+        )
     )
 }
 
 /// The dev images' words (#794 `c6link`, #797 `svckill`, #809): answered by one line of their own, not the ok/err grammar.
-/// The helper frames that line as the reply (`LINE_REPLY` in capture.py).
+/// The helper frames that line as the reply (`line_prefixes` in capture.py).
 pub fn is_line_reply(word: &str) -> bool {
-    matches!(word.split(' ').next(), Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "time" | "fs"))
+    matches!(
+        word.split(' ').next(),
+        Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "time" | "fs" | "c6up" | "p4up" | "pkg")
+    )
 }
 
-/// The sys-dev words (#844, #848): `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`,
-/// `time` `time ...`, and a word the console cannot parse `err reason=<x>` (`SYSDEV_PREFIX` in capture.py).
-fn sysdev_prefix(word: &str) -> Option<&'static str> {
-    match word.split(' ').next()? {
-        "key" | "keys" => Some("key "),
-        "power" => Some("power "),
-        "setting" => Some("setting "),
+/// What a sys-dev word's reply line may start with (#844, #848), as capture.py frames it (`SYSDEV_PREFIX` and the
+/// `c6up` branch), or the bare `err reason=<x>` of a word the console cannot parse. None for `c6link` and `svckill`.
+fn sysdev_prefixes(word: &str) -> Option<&'static [&'static str]> {
+    let mut parts = word.split(' ');
+    Some(match parts.next()? {
+        "key" | "keys" => &["key "],
+        "power" => &["power "],
+        "setting" => &["setting "],
         // #764: `time ok|lp ...`, `time err errno=..`
-        "time" => Some("time "),
+        "time" => &["time "],
         // #836: `fs <verb> ok|err ...`; an upload's reply is its commit's
-        "fs" => Some("fs "),
-        _ => None,
-    }
+        "fs" => &["fs "],
+        // #640, #866: `p4up <what> ...`, an upload's reply its last line; `pkg ...`
+        "p4up" => &["p4up "],
+        "pkg" => &["pkg "],
+        // #734: an install's reply is its result line; `status` answers at once
+        "c6up" if parts.next() == Some("status") => &["c6up status ", "c6up err "],
+        "c6up" => &["c6up ok", "c6up err "],
+        _ => return None,
+    })
 }
 
 /// An `err` token ends a line reply as err (capture.py's LINE_ERR: `(^| )err[ =]`).
@@ -210,7 +233,7 @@ impl SendReply {
 pub fn reply_schema(word: &str) -> &'static [(&'static str, &'static [&'static str])] {
     match word.split(' ').next().unwrap_or("") {
         "ver" => &[("ver", &["kernel", "stage", "build"])],
-        "boot" => &[("boot", &["slot", "reset", "count"])],
+        "boot" => &[("boot", &["slot", "reset", "count", "apps", "degraded"])],
         "up" => &[("up", &["ms"])],
         "clk" => &[("clk", &["cpu_hz", "psram_hz"])],
         "ipc" => &[
@@ -261,8 +284,8 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
         // the helper framed exactly the reply line; an `err` token in it ends it as an err
         let l = lines.first()?;
         // a sys-dev word's reply must carry its prefix (or be the bare `err reason=`): anything else does not parse
-        if let Some(prefix) = sysdev_prefix(word)
-            && !l.starts_with(prefix)
+        if let Some(prefixes) = sysdev_prefixes(word)
+            && !prefixes.iter().any(|p| l.starts_with(p))
             && !l.starts_with("err reason=")
         {
             return None;
@@ -437,8 +460,58 @@ mod tests {
     /// What the helper prints for a console session (#660's reply grammar, the helper's markers).
     const SESSION: &str = "lichen-v3 abc platform esp32p4\nkernel ready\n\n--- send ver\nver\nI (9) app: tick n=1\n\
 ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build=abc\n\n--- got ok\n\n--- reply ver ok\n\
-\n--- send boot\nboot slot=1 reset=poweron count=3\nok\n\n--- got boot slot=1 reset=poweron count=3\n\n--- got ok\n\
+\n--- send boot\nboot slot=1 reset=poweron count=3 apps=all degraded=-\nok\n\n--- got boot slot=1 reset=poweron count=3 apps=all degraded=-\n\n--- got ok\n\
 \n--- reply boot ok\n";
+
+    /// #930, #931: replies as the kernel prints them today (`p4up err reason=busy` is from a bench log, the others from
+    /// the kernel's format strings and kcore's console test).
+    #[test]
+    fn todays_boot_install_and_wifi_replies_are_judged() {
+        let ok: [(&str, &[&str]); 13] = [
+            ("boot", &["boot slot=1 reset=poweron count=3 apps=all degraded=-", "ok"]),
+            ("boot", &["boot slot=1 reset=poweron count=3 apps=none degraded=safe", "ok"]),
+            ("c6up sd /c6/fw.c6img", &["c6up ok fw=0000abcd slot=b"]),
+            ("c6up status", &["c6up status step=idle state=running"]),
+            ("p4up put ab", &["p4up put have=40/168"]),
+            ("p4up verify", &["p4up verified key=0000000000000000 version=3 link=1 len=2048 sha8=00000000"]),
+            ("p4up sd /up/kernel.slot.bin", &["p4up begin slot=b len=2048"]),
+            ("p4up c6 upload 2048", &["p4up trial slot=b sha8=00000000 c6fw=0000abcd seq=2: reboot to try it"]),
+            ("p4up status", &["p4up status phase=idle slot=a taken=0/0"]),
+            ("pkg list", &["pkg publishers=0"]),
+            ("wifi status", &["wifi status state=2 rssi=-60 kind=none halted=false", "ok"]),
+            ("wifi list", &["wifi list n=0", "ok"]),
+            ("wifi join", &["wifi join sent=true", "ok"]),
+        ];
+        for (word, lines) in ok {
+            let r = pick_reply(word, lines).unwrap_or_else(|| panic!("{word}: {lines:?}"));
+            assert_eq!(r.err, None, "{word}");
+        }
+        let err = [
+            ("p4up sd /sys/c6/0000abcd.c6img", "p4up err reason=busy"),
+            ("c6up sd /c6/fw.c6img", "c6up err reason=busy"),
+            ("c6up status", "c6up err reason=no_manager"),
+            ("pkg add 00", "pkg add err reason=full"),
+            ("wifi scan", "err reason=busy"),
+        ];
+        for (word, line) in err {
+            assert!(pick_reply(word, &[line]).is_some_and(|r| r.err.is_some()), "{word}: {line}");
+        }
+        // an unknown reply never passes: another word's line, a half one, or the old `boot` without its new keys
+        let unknown: [(&str, &[&str]); 9] = [
+            ("boot", &["boot slot=1 reset=poweron count=3", "ok"]),
+            ("c6up sd /c6/fw.c6img", &["c6up begin slot=b"]),
+            ("c6up sd /c6/fw.c6img", &["p4up ok"]),
+            ("c6up status", &["c6up ok fw=0000abcd slot=b"]),
+            ("p4up verify", &["c6up ok fw=0000abcd slot=b"]),
+            ("p4up status", &["unknown command"]),
+            ("pkg list", &["pkgs=0"]),
+            ("wifi status", &["wifi status state=2 rssi=-60 kind=none halted=false"]),
+            ("wifi status", &["ok"]),
+        ];
+        for (word, lines) in unknown {
+            assert_eq!(pick_reply(word, lines), None, "{word}: {lines:?}");
+        }
+    }
 
     #[test]
     fn sysdev_line_replies_per_word_848() {

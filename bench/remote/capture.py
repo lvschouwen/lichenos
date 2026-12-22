@@ -241,7 +241,7 @@ def split_send(argv):
 # #660): per command, its record tags with their exact keys in order; the first tag is the head record.
 SCHEMA = {
     "ver": {"ver": ["kernel", "stage", "build"]},
-    "boot": {"boot": ["slot", "reset", "count"]},
+    "boot": {"boot": ["slot", "reset", "count", "apps", "degraded"]},
     "up": {"up": ["ms"]},
     "clk": {"clk": ["cpu_hz", "psram_hz"]},
     "ipc": {

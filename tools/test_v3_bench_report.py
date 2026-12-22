@@ -34,6 +34,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(r[1][1][0][1]["build"], "abc12345-dirty")
         self.assertEqual(r[2][1][0][1]["enabled"], "0")
 
+    def test_the_boot_reply_has_apps_and_degraded_931(self):
+        line = "boot slot=1 reset=poweron count=3 apps=none degraded=safe"
+        r = rep.parse_console(line + "\nok\n", ["boot"])
+        self.assertEqual((r[0][2], r[0][1][0][1]["degraded"]), ("ok", "safe"))
+        short = rep.parse_console("boot slot=1 reset=poweron count=3\nok\n", ["boot"])
+        self.assertEqual(short[0][2], "missing")
+
     def test_missing_terminator_and_missing_command(self):
         r = rep.parse_console("ipc sent=1 recv=1 dropped=0 syscalls=1\n", ["ipc", "up"])
         self.assertEqual([c[2] for c in r], ["missing", "missing"])

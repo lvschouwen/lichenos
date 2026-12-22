@@ -245,6 +245,14 @@ class PortRecorder:
 
 
 class SendTests(unittest.TestCase):
+    def test_the_boot_reply_has_apps_and_degraded_931(self):
+        reply = capture.Reply("boot")
+        self.assertIsNone(reply.feed("boot slot=1 reset=poweron count=3 apps=none degraded=safe"))
+        self.assertEqual(reply.feed("ok"), "ok")
+        short = capture.Reply("boot")
+        self.assertIsNone(short.feed("boot slot=1 reset=poweron count=3"))
+        self.assertIsNone(short.feed("ok"), "a reply without today's keys never passes")
+
     def test_a_c6_write_gives_back_the_prior_signal_handlers(self):
         """rev-733 L1: finish() restores what was installed before, not a hard-coded handler."""
         def mine(signum, frame):
@@ -283,7 +291,7 @@ class SendTests(unittest.TestCase):
 
     def test_one_command_at_a_time_each_after_the_reply_before(self):
         port, out = self.run_sends(["ver", "boot"], {"ver": b"ver kernel=a stage=b build=c\nok\n",
-                                                     "boot": b"boot slot=1 reset=poweron count=3\nok\n"})
+                                                     "boot": b"boot slot=1 reset=poweron count=3 apps=all degraded=-\nok\n"})
         self.assertEqual(port.written, b"ver\r\nboot\r\n")
         self.assertEqual(out.split("\n").count("--- reply ver ok"), 1)
         self.assertLess(out.index("--- reply ver ok"), out.index("--- send boot"), "boot only after ver's reply")
@@ -318,7 +326,7 @@ class SendTests(unittest.TestCase):
                 self.pending.append(self.replies[b.rstrip(b"\r\n").decode()])
 
         clock = Clock()
-        port = Dropping({"ver": b"ver kernel=a stage=b build=c\nok\n", "boot": b"boot slot=1 reset=sw count=2\nok\n"})
+        port = Dropping({"ver": b"ver kernel=a stage=b build=c\nok\n", "boot": b"boot slot=1 reset=sw count=2 apps=all degraded=-\nok\n"})
         out = bytearray()
         s = capture.Sender(port, ["ver", "boot"], 2, out.extend, clock)
         s.step(b"kernel ready\n")
@@ -334,7 +342,7 @@ class SendTests(unittest.TestCase):
         """review-674 L3: ver's first answer comes after its timeout (the retry is out by then); it counts for ver,
         the retry's duplicate lands in the drain, and boot gets only its own reply."""
         clock = Clock()
-        port = PortRecorder({"ver": None, "boot": b"boot slot=1 reset=sw count=2\nok\n"})
+        port = PortRecorder({"ver": None, "boot": b"boot slot=1 reset=sw count=2 apps=all degraded=-\nok\n"})
         out = bytearray()
         s = capture.Sender(port, ["ver", "boot"], 1, out.extend, clock)
         s.step(b"kernel ready\n")
@@ -353,7 +361,7 @@ class SendTests(unittest.TestCase):
             s.step(port.pending.pop(0) if port.pending else b"")
         text = out.decode()
         self.assertIn("--- got ver kernel=late stage=b build=c\n\n--- got ok\n\n--- reply ver ok", text)
-        self.assertIn("--- got boot slot=1 reset=sw count=2\n\n--- got ok\n\n--- reply boot ok", text)
+        self.assertIn("--- got boot slot=1 reset=sw count=2 apps=all degraded=-\n\n--- got ok\n\n--- reply boot ok", text)
         self.assertNotIn("dup", text.split("--- send boot")[1], "the duplicate never reaches boot's reply")
 
     def test_run_and_kill_are_never_written_twice(self):
