@@ -50,12 +50,12 @@
 #   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-net
 #   (add LICHEN_NET_V6_ONLY=1 for an IPv6-only image: the net service takes no DHCPv4 and holds no v4 address; this image only)
 #                                (#909) the same credentials built into the sys-dev-prod bundle with the dev console: fs, pkg,
-#                                key, setting, power, time, c6up and wifi words (no p4up words, no `wifi join` argument: the
+#                                key, setting, power, time, c6up and wifi words, `pkg app` and `time get|set` included (no p4up words, no `wifi join` argument: the
 #                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
 #                                Output and archive rules as wifi-bench: kernel-sys-dev-net.* in LICHEN_WIFI_OUT only
 #   ./build.sh esp32p4 sys-dev-prod
 #                                (#844, #909) the prod bundle with the dev console: fs, pkg, key, setting, power, time and the
-#                                p4up update words (update-usb/-sd rows). The c6up and wifi words are in sys-dev-net
+#                                p4up update words (update-usb/-sd rows). The c6up, wifi, `pkg app` and `time get|set` words are in sys-dev-net (#944)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -366,7 +366,7 @@ else
     SYSTABLE=$empty
   }
   # The #841 launch row's image (#844): the prod slot bundle (gfx, fs, rng, Home, Settings, Status) with the sys-dev console words
-  # (key injection, setting, power, fs, pkg, the #640 p4up update words) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
+  # (key injection, setting, power, `time lp`, fs, pkg publishers, the #640 p4up update words) in the kernel. Bench only, never released: check.sh keeps the words out of prod.
   # #909: the C6 words (c6up, wifi) moved to sys-dev-net, so this image keeps KCOLD headroom (the 256 KiB blob is never grown for dev code, #898).
   sys_dev_prod() {
     local empty=$SYSTABLE
