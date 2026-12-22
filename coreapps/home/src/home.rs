@@ -1,7 +1,7 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
-use crate::platform::{Child, LaunchError, Lock, Platform, Sd, Status};
+use crate::platform::{Child, LaunchError, Lock, LoraBar, Platform, Radio, Sd, Status, WifiBar};
 use core::fmt::Write;
 use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
@@ -57,6 +57,28 @@ pub fn strip(status: &Status, page: usize, pages: usize) -> Line {
     strip_with(status, page, pages, None)
 }
 
+/// The radios on the strip (#863): the Wi-Fi station and LoRa in a few words each; airplane mode says so once. A radio
+/// the service did not report is left out rather than guessed.
+fn radio_parts(l: &mut Line, status: &Status) {
+    if status.radio.lora == Some(LoraBar::Airplane) {
+        let _ = write!(l, " {SEP} Airplane mode");
+        return;
+    }
+    let _ = match status.radio.wifi {
+        Some(WifiBar::Off) => write!(l, " {SEP} Wi-Fi off"),
+        Some(WifiBar::Searching) => write!(l, " {SEP} Wi-Fi searching"),
+        Some(WifiBar::Connecting) => write!(l, " {SEP} Wi-Fi connecting"),
+        Some(WifiBar::Connected(rssi)) => write!(l, " {SEP} Wi-Fi {rssi} dBm"),
+        None => Ok(()),
+    };
+    let _ = match status.radio.lora {
+        Some(LoraBar::Off) => write!(l, " {SEP} LoRa off"),
+        Some(LoraBar::On) => write!(l, " {SEP} LoRa on"),
+        Some(LoraBar::Fault) => write!(l, " {SEP} LoRa fault"),
+        Some(LoraBar::Airplane) | None => Ok(()),
+    };
+}
+
 /// The strip with the app running behind (#880): its name and, when it left a count, how many things wait.
 pub fn strip_with(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>) -> Line {
     let mut l = Line::new();
@@ -72,6 +94,7 @@ pub fn strip_with(status: &Status, page: usize, pages: usize, parked: Option<(&s
     if let Some(c) = status.clock {
         let _ = write!(l, " {SEP} {:02}:{:02} {}", c.hour, c.minute, c.abbr.as_str());
     }
+    radio_parts(&mut l, status);
     if pages > 1 {
         let _ = write!(l, " {SEP} Page {} of {}", page + 1, pages);
     }
@@ -173,7 +196,7 @@ impl<P: Platform> Home<P> {
             platform,
             ui: State::new(),
             apps: AppList::new(),
-            status: Status { sd: Sd::Unavailable, battery_pct: None, clock: None },
+            status: Status { sd: Sd::Unavailable, battery_pct: None, clock: None, radio: Radio::default() },
             page: 0,
             notice: Line::new(),
             child: None,

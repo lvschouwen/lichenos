@@ -2,7 +2,7 @@
 //! picture of its own), the result is what the upright drawing gives rotated, the damage is inside the surface, and keys
 //! still move the selection and Enter launches.
 use lichen_home::apps::AppList;
-use lichen_home::platform::{Child, LaunchError, Sd, Status};
+use lichen_home::platform::{Child, LaunchError, Radio, Sd, Status};
 use lichen_home::present::render_into;
 use lichen_home::{Home, Platform};
 use lichen_sdk::gfx::panel_index;
@@ -20,7 +20,7 @@ impl Platform for Fake {
         }
     }
     fn status(&mut self) -> Status {
-        Status { sd: Sd::Ready, battery_pct: Some(50), clock: None }
+        Status { sd: Sd::Ready, battery_pct: Some(50), clock: None, radio: Radio::default() }
     }
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
         self.1.push(name.into());
@@ -74,7 +74,7 @@ impl Platform for Dead {
         out.push("Status");
     }
     fn status(&mut self) -> Status {
-        Status { sd: Sd::Unavailable, battery_pct: None, clock: None }
+        Status { sd: Sd::Unavailable, battery_pct: None, clock: None, radio: Radio::default() }
     }
     fn launch(&mut self, _: &str) -> Result<u32, LaunchError> {
         Err(LaunchError::Other)

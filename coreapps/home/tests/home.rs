@@ -1,7 +1,7 @@
 //! Home's behaviour on a scripted platform: grid, paging, focus across a refresh, launch and its failure, SD missing.
 use lichen_home::apps::AppList;
 use lichen_home::home::{hint, launch_failure, strip, Focus, PER_PAGE, SEP};
-use lichen_home::platform::{Child, LaunchError, Sd, Status};
+use lichen_home::platform::{Child, LaunchError, Radio, Sd, Status};
 use lichen_home::{Home, Platform};
 use lichen_ui::{Key, Surface};
 
@@ -27,7 +27,7 @@ impl Fake {
     fn new(n: usize) -> Self {
         Fake {
             apps: (0..n).map(|i| format!("app{i}")).collect(),
-            status: Status { sd: Sd::Ready, battery_pct: Some(80), clock: None },
+            status: Status { sd: Sd::Ready, battery_pct: Some(80), clock: None, radio: Radio::default() },
             launched: vec![],
             fail: None,
             stopped: vec![],
@@ -156,19 +156,19 @@ fn focus_survives_a_refresh_by_name() {
 #[test]
 fn a_missing_sd_card_is_shown_not_fatal() {
     let mut f = Fake::new(3);
-    f.status = Status { sd: Sd::Missing, battery_pct: None, clock: None };
+    f.status = Status { sd: Sd::Missing, battery_pct: None, clock: None, radio: Radio::default() };
     let mut h = Home::new(f);
     run(&mut h, &mut buf(), &[Key::Enter]);
     assert_eq!(h.platform().launched, ["app0"]);
-    let s = strip(&Status { sd: Sd::Missing, battery_pct: None, clock: None }, 0, 1);
+    let s = strip(&Status { sd: Sd::Missing, battery_pct: None, clock: None, radio: Radio::default() }, 0, 1);
     assert_eq!(s.as_str(), "No SD card: insert one to add apps");
 }
 
 #[test]
 fn the_strip_names_card_battery_and_page() {
-    let s = strip(&Status { sd: Sd::Ready, battery_pct: Some(82), clock: None }, 1, 3);
+    let s = strip(&Status { sd: Sd::Ready, battery_pct: Some(82), clock: None, radio: Radio::default() }, 1, 3);
     assert_eq!(s.as_str(), format!("SD card ready {SEP} Battery 82% {SEP} Page 2 of 3"));
-    let s = strip(&Status { sd: Sd::Unreadable, battery_pct: None, clock: None }, 0, 1);
+    let s = strip(&Status { sd: Sd::Unreadable, battery_pct: None, clock: None, radio: Radio::default() }, 0, 1);
     assert!(s.as_str().starts_with("SD card not readable"));
 }
 
@@ -485,7 +485,8 @@ fn a_start_without_the_focus_still_shows_the_first_frame() {
 
 #[test]
 fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
-    let words = |sd| strip(&Status { sd, battery_pct: None, clock: None }, 0, 1).as_str().to_string();
+    let words =
+        |sd| strip(&Status { sd, battery_pct: None, clock: None, radio: Radio::default() }, 0, 1).as_str().to_string();
     assert!(words(Sd::Missing).starts_with("No SD card"));
     assert!(words(Sd::Unreadable).contains("blank, damaged or from another device"));
     assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
@@ -505,7 +506,9 @@ fn the_strip_shows_the_clock_in_the_zone_and_nothing_while_it_is_unset() {
     assert_eq!((bad.hour, bad.minute, bad.abbr.as_str()), (13, 5, "UTC"));
     let empty = clock_face(utc, "");
     assert_eq!((empty.hour, empty.abbr.as_str()), (13, "UTC"));
-    let s = |clock| strip(&Status { sd: Sd::Ready, battery_pct: None, clock }, 0, 1).as_str().to_string();
+    let s = |clock| {
+        strip(&Status { sd: Sd::Ready, battery_pct: None, clock, radio: Radio::default() }, 0, 1).as_str().to_string()
+    };
     assert_eq!(s(Some(cet)), "SD card ready \u{2022} 14:05 CET");
     assert_eq!(s(None), "SD card ready");
 }
@@ -553,7 +556,7 @@ fn a_background_app_is_parked_when_another_is_opened_and_comes_back_when_picked_
     h.poll_parked();
     h.on_focus(true);
     let strip = lichen_home::home::strip_with(
-        &Status { sd: Sd::Ready, battery_pct: Some(80), clock: None },
+        &Status { sd: Sd::Ready, battery_pct: Some(80), clock: None, radio: Radio::default() },
         0,
         1,
         Some(("app0", 3)),
@@ -815,4 +818,30 @@ impl Focus for Raise {
         self.0.push(pid);
         Ok(())
     }
+}
+
+#[test]
+fn the_strip_says_what_the_radios_do_and_leaves_out_what_it_was_not_told() {
+    use lichen_home::platform::{LoraBar, WifiBar};
+    let s = |wifi, lora| {
+        let st = Status { sd: Sd::Ready, battery_pct: None, clock: None, radio: Radio { wifi, lora } };
+        strip(&st, 0, 1).as_str().to_string()
+    };
+    let dot = SEP;
+    assert_eq!(s(None, None), "SD card ready", "no answer: nothing claimed");
+    assert_eq!(s(Some(WifiBar::Off), Some(LoraBar::Off)), format!("SD card ready {dot} Wi-Fi off {dot} LoRa off"));
+    assert_eq!(
+        s(Some(WifiBar::Connected(-61)), Some(LoraBar::On)),
+        format!("SD card ready {dot} Wi-Fi -61 dBm {dot} LoRa on")
+    );
+    assert_eq!(s(Some(WifiBar::Searching), None), format!("SD card ready {dot} Wi-Fi searching"));
+    assert_eq!(
+        s(Some(WifiBar::Connecting), Some(LoraBar::Fault)),
+        format!("SD card ready {dot} Wi-Fi connecting {dot} LoRa fault")
+    );
+    assert_eq!(
+        s(Some(WifiBar::Off), Some(LoraBar::Airplane)),
+        format!("SD card ready {dot} Airplane mode"),
+        "airplane mode says so once"
+    );
 }

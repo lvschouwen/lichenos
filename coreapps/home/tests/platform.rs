@@ -335,3 +335,37 @@ fn a_busy_card_slot_maps_to_busy_and_nothing_else_does() {
     });
     assert_eq!(SdkPlatform::connect(&os).launch("x"), Err(LaunchError::Busy));
 }
+
+#[test]
+fn status_reads_the_radios_from_the_system_service() {
+    use lichen_home::platform::{LoraBar, WifiBar};
+    use lichen_sdk::abi::svc::system::{Net, Radio, RadioState, WifiState};
+    let os = MockOs::new();
+    serve_fs(&os, READY, &[]);
+    os.serve(id::SYSTEM, |_, bytes| {
+        let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+        match req.unwrap() {
+            system::Request::NetStatus => {
+                reply(&h, &system::Reply::Net(Net { wifi: WifiState::Connected, rssi: -58, has_ip: true }))
+            }
+            system::Request::RadioStatus => {
+                reply(&h, &system::Reply::Radio(Radio { lora: RadioState::Rx, freq_khz: 868_000, airplane: false }))
+            }
+            _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+        }
+    });
+    let s = SdkPlatform::connect(&os).status();
+    assert_eq!((s.radio.wifi, s.radio.lora), (Some(WifiBar::Connected(-58)), Some(LoraBar::On)));
+    // airplane mode wins over the LoRa state
+    os.serve(id::SYSTEM, |_, bytes| {
+        let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+        match req.unwrap() {
+            system::Request::RadioStatus => {
+                reply(&h, &system::Reply::Radio(Radio { lora: RadioState::Off, freq_khz: 0, airplane: true }))
+            }
+            _ => error(&h, lichen_sdk::abi::err::ENOTSUP),
+        }
+    });
+    let s = SdkPlatform::connect(&os).status();
+    assert_eq!((s.radio.wifi, s.radio.lora), (None, Some(LoraBar::Airplane)), "an unanswered part claims nothing");
+}

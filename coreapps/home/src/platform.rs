@@ -44,6 +44,35 @@ pub struct Status {
     pub battery_pct: Option<u8>,
     /// None while the OS clock has never been set (nothing to show, nothing to guess).
     pub clock: Option<ClockFace>,
+    /// The radios, for the strip (#863).
+    pub radio: Radio,
+}
+
+/// The Wi-Fi station as the strip says it. `None` while the system service did not answer: nothing is claimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiBar {
+    Off,
+    Searching,
+    Connecting,
+    /// Joined, with the signal in dBm.
+    Connected(i8),
+}
+
+/// LoRa as the strip says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoraBar {
+    Off,
+    On,
+    Fault,
+    /// Airplane mode: every radio is off by the owner's choice.
+    Airplane,
+}
+
+/// What the strip knows of the radios.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Radio {
+    pub wifi: Option<WifiBar>,
+    pub lora: Option<LoraBar>,
 }
 
 /// The time of day the strip shows: local by the `time.zone` setting, UTC when the setting is empty or unreadable.
@@ -169,6 +198,25 @@ impl<O: Os> SdkPlatform<O> {
         }
     }
 
+    /// The radios as the strip shows them; each part is `None` when its answer did not come.
+    fn radio(&mut self) -> Radio {
+        use lichen_sdk::system::{RadioState, WifiState};
+        let Some(sys) = self.system.as_mut() else { return Radio::default() };
+        let wifi = sys.net_status().ok().map(|n| match n.wifi {
+            WifiState::Off => WifiBar::Off,
+            WifiState::Scanning => WifiBar::Searching,
+            WifiState::Connecting => WifiBar::Connecting,
+            WifiState::Connected => WifiBar::Connected(n.rssi),
+        });
+        let lora = sys.radio_status().ok().map(|r| match (r.airplane, r.lora) {
+            (true, _) => LoraBar::Airplane,
+            (_, RadioState::Off) => LoraBar::Off,
+            (_, RadioState::Fault) => LoraBar::Fault,
+            _ => LoraBar::On,
+        });
+        Radio { wifi, lora }
+    }
+
     /// The OS clock as a face; None until something set it.
     fn clock_face(&mut self) -> Option<ClockFace> {
         let sys = self.system.as_mut()?;
@@ -224,7 +272,8 @@ impl<O: Os> Platform for SdkPlatform<O> {
         let battery_pct =
             self.system.as_mut().and_then(|s| s.health().ok()).and_then(|h| battery_percent(h.battery_mv));
         let clock = self.clock_face();
-        Status { sd, battery_pct, clock }
+        let radio = self.radio();
+        Status { sd, battery_pct, clock, radio }
     }
 
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError> {
