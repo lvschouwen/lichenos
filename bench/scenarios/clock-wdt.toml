@@ -24,3 +24,6 @@ expect.01 = "time lp ok "
 expect.02 = "health bench: .wdt. now"
 expect.03 = "this boot follows an RWDT reset"
 expect.04 = "time lp ok kept=1 arms=1 "
+# The counter ran on through the reset: 10 s at the nominal 136 kHz. About 29 s pass from the arm to the read, while a
+# restarted timer reads about what it read at the arm, a little over or under, since both are at the same uptime.
+gain.01 = "armed_ticks now_ticks 1360000"

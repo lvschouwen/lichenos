@@ -389,7 +389,7 @@ pub fn sends_json(replies: &[SendReply]) -> Json {
 /// Upload the checked image and run it, with its sends. `bin` must come from [`prepare`].
 pub fn load_ram(t: &mut dyn Transport, port: &str, bin: &[u8], o: &LoadRamOpts) -> Result<(RunResult, Vec<SendReply>)> {
     gate(bin)?; // again: the caller may not have used prepare()
-    crate::remote::send_words_ok(&o.send).map_err(crate::error::BenchError::Usage)?;
+    crate::remote::send_words_ok(&o.send, o.reply_secs).map_err(crate::error::BenchError::Usage)?;
     ops::upload_checked(t, bin, RemoteFile::Image)?;
     t.put_helper(CAPTURE_PY.as_bytes())?;
     let cap = Capture {

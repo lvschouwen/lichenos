@@ -335,7 +335,7 @@ pub fn is_pace_word(w: &str) -> bool {
 }
 
 /// At most [`SEND_MAX`] words, each a console word ([`send_word_ok`]) or a pacing word ([`pace_word_ok`]), or why not.
-pub fn send_words_ok(words: &[String]) -> std::result::Result<(), String> {
+pub fn send_words_ok(words: &[String], reply_secs: u32) -> std::result::Result<(), String> {
     if words.len() > SEND_MAX {
         return Err(format!("at most {SEND_MAX} --send words, not {}", words.len()));
     }
@@ -344,8 +344,28 @@ pub fn send_words_ok(words: &[String]) -> std::result::Result<(), String> {
         Some(w) => {
             Err(format!("--send {w:?}: a word is 1..32 of [a-z0-9 ], or a pacing word (wait <s>, until <text>)"))
         }
-        None => Ok(()),
+        None => send_time_ok(words, reply_secs),
     }
+}
+
+/// The waits of one run's words must fit the longest a port command may run (#950): each word its `reply_secs`, a
+/// `wait <s>` its own seconds. The install and format words' longer deadlines of their own are not counted here.
+pub fn send_time_ok(words: &[String], reply_secs: u32) -> std::result::Result<(), String> {
+    let secs: u32 = words
+        .iter()
+        .map(|w| match w.split_once(' ') {
+            Some(("wait", s)) => s.parse().unwrap_or(0),
+            _ => reply_secs,
+        })
+        .sum();
+    if secs > PORT_CMD_MAX_SECS {
+        return Err(format!(
+            "{} send words at {reply_secs} s reply wait add up to {secs} s, more than the {PORT_CMD_MAX_SECS} s a port \
+             command may run: send fewer words or lower the reply timeout",
+            words.len()
+        ));
+    }
+    Ok(())
 }
 
 /// The serial log the owner follows on the flash host (`tail -f`); the logger writes it, lichen-bench appends
@@ -532,7 +552,7 @@ timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>
                 s.push_str(&RemoteFile::Image.path());
             }
             if !c.send.is_empty() {
-                send_words_ok(&c.send)?;
+                send_words_ok(&c.send, c.reply_secs)?;
                 if !(1..=60).contains(&c.reply_secs) {
                     return Err(format!("reply time out of range: {} s", c.reply_secs));
                 }
@@ -884,6 +904,13 @@ mod tests {
 
     #[test]
     fn capture_renders_its_arguments_in_order() {
+        // #950: words times reply wait stay inside one port command
+        let words = |n: usize, w: &str| vec![w.to_string(); n];
+        assert!(send_words_ok(&words(48, "ver"), 25).is_ok(), "1200 s exactly");
+        assert!(send_words_ok(&words(48, "ver"), 26).is_err_and(|e| e.contains("1248 s")));
+        assert!(send_words_ok(&words(20, "until kernel ready"), 60).is_ok());
+        assert!(send_words_ok(&words(21, "until kernel ready"), 60).is_err());
+        assert!(send_words_ok(&words(48, "wait 25"), 60).is_ok(), "a wait counts its own seconds");
         let c = Capture {
             port: P.into(),
             mode: CaptureMode::LoadRam,
@@ -935,11 +962,11 @@ mod tests {
     fn pacing_words_are_host_side_and_bounded() {
         // #816: a pacing word rides in the send list, is never a console word, and holds the run by its own time
         for ok in ["wait 1", "wait 60", "until kernel ready", "until c6link ev=up peer_build="] {
-            assert!(pace_word_ok(ok) && send_words_ok(&[ok.into()]).is_ok(), "{ok}");
+            assert!(pace_word_ok(ok) && send_words_ok(&[ok.into()], 5).is_ok(), "{ok}");
         }
         for bad in ["wait 0", "wait 61", "wait 05", "wait", "until", "until a;b", "until 'x'", "until  x", "until x "] {
             assert!(!pace_word_ok(bad), "{bad}");
-            assert!(send_words_ok(&[bad.into()]).is_err(), "{bad}");
+            assert!(send_words_ok(&[bad.into()], 5).is_err(), "{bad}");
         }
         let send = Capture {
             send: vec!["wait 5".into(), "until kernel ready".into(), "ver".into()],

@@ -47,7 +47,18 @@ pub enum Op {
 pub enum Check {
     Expect(Regex, String),
     Absent(Regex, String),
-    Perf { metric: String, key: String, op: Op, value: f64 },
+    Perf {
+        metric: String,
+        key: String,
+        op: Op,
+        value: f64,
+    },
+    /// `gain.NN = "<from> <to> <min>"` (#950): on the last line that has both `from=` and `to=`, `to - from >= min`.
+    Gain {
+        from: String,
+        to: String,
+        min: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -278,15 +289,23 @@ fn perf_check(s: &str) -> Result<Check, String> {
     Ok(Check::Perf { metric: (*metric).into(), key: (*key).into(), op, value })
 }
 
+fn gain_check(s: &str) -> Result<Check, String> {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    let [from, to, min] = w.as_slice() else { return Err(format!("gain '{s}': want '<from key> <to key> <min>'")) };
+    let min = min.parse::<u64>().map_err(|_| format!("gain '{s}': {min} is not a whole number"))?;
+    Ok(Check::Gain { from: (*from).into(), to: (*to).into(), min })
+}
+
 fn checks_of(t: &Table) -> Result<Vec<Check>, String> {
     let mut out = Vec::new();
-    for (group, mk) in [("expect", 0), ("absent", 1), ("perf", 2)] {
+    for (group, mk) in [("expect", 0), ("absent", 1), ("perf", 2), ("gain", 3)] {
         let Some(v) = t.get(group) else { continue };
         let Value::Table(items) = v else { return Err(format!("{group} needs numbered keys ({group}.01 = ...)")) };
         for (n, v) in items {
             let src = v.as_str().ok_or_else(|| format!("{group}.{n} must be a string"))?;
             out.push(match mk {
                 2 => perf_check(src)?,
+                3 => gain_check(src)?,
                 _ => {
                     let re = Regex::new(src).map_err(|e| format!("{group}.{n}: {e}"))?;
                     if mk == 0 {
@@ -315,6 +334,7 @@ const STEP_KEYS: &[&str] = &[
     "expect",
     "absent",
     "perf",
+    "gain",
 ];
 
 fn step_of(id: &str, t: &Table) -> Result<Step, String> {
@@ -331,20 +351,23 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
     let send: Vec<String> =
         str_of(t, "send")?.map(|s| s.split(';').map(|w| w.trim().to_string()).collect()).unwrap_or_default();
     // a repeat counts as the words it expands to, so a too long step fails here and not after the flash
-    if send.iter().map(|w| key_repeat(w).map_or(1, |v| v.len())).sum::<usize>() > crate::remote::SEND_MAX {
+    let written: Vec<String> = send.iter().flat_map(|w| key_repeat(w).unwrap_or_else(|| vec![w.clone()])).collect();
+    if written.len() > crate::remote::SEND_MAX {
         return Err(format!("at most {} send words, repeats written out", crate::remote::SEND_MAX));
     }
     if let Some(w) = send.iter().find(|w| !send_allowed(w)) {
         return Err(format!("send word '{w}' is not on the scenario allowlist (see scenario.rs send_allowed)"));
     }
     let secs = int_of(t, "secs", 30, 1, 3600)?;
+    let reply_secs = int_of(t, "reply-secs", 5, 1, 60)?;
+    crate::remote::send_time_ok(&written, reply_secs)?;
     let step = Step {
         id: id.into(),
         kind,
         secs,
         boot_secs: int_of(t, "boot-secs", secs.min(15), 1, 3600)?.min(secs),
         send,
-        reply_secs: int_of(t, "reply-secs", 5, 1, 60)?,
+        reply_secs,
         linger: int_of(t, "linger", 0, 0, 600)?,
         ordered: flag_of(t, "ordered")?,
         allow_crash: flag_of(t, "allow-crash")?,
@@ -563,7 +586,7 @@ mod tests {
             assert!(words.iter().all(|w| w.matches(k).count() <= 8), "{words:?}");
             assert!(words
                 .iter()
-                .all(|w| send_allowed(w) && crate::remote::send_words_ok(std::slice::from_ref(w)).is_ok()));
+                .all(|w| send_allowed(w) && crate::remote::send_words_ok(std::slice::from_ref(w), 5).is_ok()));
         }
         assert!(send_allowed("key down x20"));
         for bad in ["key down x0", "key down x65", "key down x05", "key down x", "key down x-1", "key down x100"] {

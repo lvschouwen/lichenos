@@ -243,14 +243,18 @@ guard_health_bench_stays_out_of_prod_and_the_c() {
     echo "guard self-test failed: the health-clock image lacks the injection or the time words (#764)" >&2
     exit 1
   fi
-  for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-c6-link-bench kernel-kcold-bench; do
+  # #950: every other kernel image built, not a hand-kept list (.flash.elf is an intermediate, #793)
+  mapfile -t hb_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | sed 's|.*/||; s|\.elf$||' |
+    grep -vx -e kernel-health-bench -e kernel-health-clock)
+  [ ${#hb_others[@]} -gt 0 ] || { echo "guard self-test failed: no other kernel image to keep health-bench out of" >&2; exit 1; }
+  for k in "${hb_others[@]}"; do
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -E "$hb_syms" <<<"$k_nm" || grep -aq 'health bench' target/lichen/esp32p4/$k.bin; then
       echo "health-bench code in $k" >&2
       exit 1
     fi
   done
-  echo "health-bench: only in kernel-health-bench and kernel-health-clock"
+  echo "health-bench: only in kernel-health-bench and kernel-health-clock (${#hb_others[@]} others checked)"
 }
 
 guard_crash_test_stays_out_of_prod_and_the_che() {

@@ -247,6 +247,11 @@ fn judge_step(step: &Step, inp: &Inputs, log: &str, out: &mut Outcome) -> Result
     let mut cursor = 0;
     for c in &step.checks {
         match c {
+            Check::Gain { from, to, min } => {
+                if let Err(e) = gain_ok(&lines, from, to, *min) {
+                    fail(out, e);
+                }
+            }
             Check::Expect(re, src) => {
                 let from = if step.ordered { cursor } else { 0 };
                 match lines.iter().skip(from).position(|l| re.is_match(l)) {
@@ -270,6 +275,21 @@ fn judge_step(step: &Step, inp: &Inputs, log: &str, out: &mut Outcome) -> Result
         }
     }
     Ok(())
+}
+
+/// The `gain` check (#950): a later counter reading must have advanced by at least `min`. A counter that restarted
+/// reads close to, or under, the value taken at the same uptime of the boot before.
+fn gain_ok(lines: &[String], from: &str, to: &str, min: u64) -> std::result::Result<(), String> {
+    let value = |line: &str, key: &str| {
+        line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok())
+    };
+    let Some((a, b)) = lines.iter().rev().find_map(|l| Some((value(l, from)?, value(l, to)?))) else {
+        return Err(format!("no line with {from}= and {to}="));
+    };
+    match b.checked_sub(a) {
+        Some(d) if d >= min => Ok(()),
+        _ => Err(format!("{to}={b} is not {min} past {from}={a}")),
+    }
 }
 
 fn op_holds(op: Op, v: f64, bound: f64) -> bool {
@@ -460,20 +480,26 @@ mod tests {
     fn the_clock_watchdog_row_wants_the_words_kept_after_the_reset() {
         let mut s = scenario::builtin("clock-wdt").unwrap();
         s.steps.retain(|x| x.kind == Kind::Reset);
-        let lp = |w: &str, kept: u8| {
-            let got = format!("time lp ok kept={kept} arms=1 armed_ticks=1 now_ticks=2 mono_us=3");
+        let lp = |w: &str, kept: u8, now: u64| {
+            let got = format!("time lp ok kept={kept} arms=1 armed_ticks=517434 now_ticks={now} mono_us=3");
             format!("\n--- send {w}\n{got}\n--- got {got}\n--- reply {w} ok\n")
         };
-        let log = |kept: u8| {
+        let log = |kept: u8, now: u64| {
             format!(
                 "{BOOT}{}kernel: health bench: 'wdt' now\nkernel: this boot follows an RWDT reset (reason 9): x\n{}",
-                lp("time lp arm", 1),
-                lp("time lp", kept)
+                lp("time lp arm", 1, 518706),
+                lp("time lp", kept, now)
             )
         };
-        let (o, _) = run_with(&s, &[&log(1)], &Inputs::default());
+        let (o, _) = run_with(&s, &[&log(1, 4_200_000)], &Inputs::default());
         assert!(o.pass(), "{:?}", o.failures);
-        assert!(!run_with(&s, &[&log(0)], &Inputs::default()).0.pass());
+        assert!(!run_with(&s, &[&log(0, 4_200_000)], &Inputs::default()).0.pass());
+        // #950: a restarted timer reads what a fresh boot reads, under or a little over the armed value (the EN reset
+        // row of #764 read 516282 against an arm at 517434)
+        for restarted in [516_282, 540_000] {
+            let (o, _) = run_with(&s, &[&log(1, restarted)], &Inputs::default());
+            assert!(o.failures.iter().any(|f| f.contains("is not 1360000 past")), "{restarted}: {:?}", o.failures);
+        }
     }
 
     #[test]

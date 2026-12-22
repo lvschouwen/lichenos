@@ -217,7 +217,7 @@ pub fn cmd_run(m: &ArgMatches, env: &Env) -> Result<i32> {
     };
     let mut o = run_opts(m, image);
     o.upload = m.get_one::<PathBuf>("upload").map(|p| read_file(p)).transpose()?;
-    crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
+    crate::remote::send_words_ok(&o.send, o.reply_secs).map_err(BenchError::Usage)?; // before the lock and the badge
     ops::upload_ok(&o.send, o.upload.as_deref()).map_err(BenchError::Usage)?;
     let recover = match m.get_one::<PathBuf>("recover") {
         Some(p) => Some((known_good(p)?, slot_arg(m, "run --recover")?)),
@@ -279,7 +279,7 @@ pub fn cmd_load_ram(m: &ArgMatches, env: &Env) -> Result<i32> {
         send: m.get_many::<String>("send").into_iter().flatten().cloned().collect(),
         reply_secs: *m.get_one::<u32>("reply-timeout").expect("default"),
     };
-    crate::remote::send_words_ok(&o.send).map_err(BenchError::Usage)?; // before the lock and the badge
+    crate::remote::send_words_ok(&o.send, o.reply_secs).map_err(BenchError::Usage)?; // before the lock and the badge
     ops::upload_ok(&o.send, None).map_err(BenchError::Usage)?; // a RAM image has no services to write with
     let mut b = badge(m, env)?;
     let sends = if o.send.is_empty() { String::new() } else { format!(" send={}", o.send.join(",")) };
@@ -380,7 +380,7 @@ pub fn cmd_loop(m: &ArgMatches, env: &Env) -> Result<i32> {
                 None => None,
             };
             let o = cycles::LoopOpts { cycles, run: run_opts(m, None), recover, stop_on_fail: stop };
-            crate::remote::send_words_ok(&o.run.send).map_err(BenchError::Usage)?;
+            crate::remote::send_words_ok(&o.run.send, o.run.reply_secs).map_err(BenchError::Usage)?;
             ops::upload_ok(&o.run.send, None).map_err(BenchError::Usage)?;
             let s = run_summary(&o.run, &format!("cycles={cycles}"));
             (s, Box::new(move |t, port| cycles::reboot_loop(t, port, &o)))
