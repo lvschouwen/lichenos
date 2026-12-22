@@ -1,11 +1,17 @@
 //! The words of the installed apps page (ui-standard 4: values are human, 5: a failure says why and what to do).
+use crate::browse::DETAIL_LINES;
 use crate::platform::App;
+use crate::view::MARGIN;
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::pkginstall::PkgStatus;
 use lichen_sdk::Error;
+use lichen_ui::{Surface, TextSize};
+
+/// The width of a detail line on the 720 px screen (ui-standard R6: nothing is cut at the edge).
+const WIDTH: i32 = 720 - 2 * MARGIN;
 
 /// The row's value: the version, or what is wrong.
 pub fn summary(a: &App) -> Line {
@@ -31,11 +37,12 @@ fn state(h: Health) -> &'static str {
     }
 }
 
-/// What the app may use, in words.
-pub fn may_use(caps: u32) -> Line {
-    let mut l = Line::new();
-    let _ = l.write_str("May use: ");
-    let mut any = false;
+/// What the app may use, in words, on as many lines as the screen's width needs (two; the second is empty when one does):
+/// the user must be able to read everything they approve.
+pub fn may_use(caps: u32) -> [Line; 2] {
+    let mut o = [Line::new(); 2];
+    let _ = o[0].write_str("May use:");
+    let (mut row, mut sep) = (0, " ");
     for (bit, word) in [
         (cap::NET, "network"),
         (cap::LORA, "LoRa radio"),
@@ -44,31 +51,48 @@ pub fn may_use(caps: u32) -> Line {
         (cap::BACKGROUND, "background"),
         (cap::SPAWN, "other apps"),
     ] {
-        if caps & bit != 0 {
-            let _ = write!(l, "{}{word}", if any { ", " } else { "" });
-            any = true;
+        if caps & bit == 0 {
+            continue;
         }
+        // measured with the comma a break would leave behind
+        let mut next = o[row];
+        let _ = write!(next, "{sep}{word},");
+        if row == 0 && Surface::text_width(next.as_str(), TextSize::Body) > WIDTH {
+            let _ = o[0].write_str(",");
+            row = 1;
+            let _ = o[1].write_str(word);
+        } else {
+            let _ = write!(o[row], "{sep}{word}");
+        }
+        sep = ", ";
     }
-    if !any {
-        let _ = l.write_str("nothing extra");
+    if sep == " " {
+        let _ = o[0].write_str(" nothing extra");
     }
-    l
+    o
 }
 
-/// The lines of the details view.
-pub fn details(a: &App) -> [Line; 6] {
-    let mut o = [Line::new(); 6];
+/// The lines of the details view; the last is empty unless the rights took two.
+pub fn details(a: &App) -> [Line; DETAIL_LINES] {
+    let mut o = [Line::new(); DETAIL_LINES];
     let _ = o[0].write_str(state(a.health));
+    // how many lines the rights took beyond the first: what follows them moves down
+    let mut more = 0;
     if let Some(p) = a.publisher {
         let _ = write!(o[1], "Version {}", a.version.as_str());
         let _ = o[2].write_str("Publisher ");
         for b in p {
             let _ = write!(o[2], "{b:02x}");
         }
-        o[3] = may_use(a.caps);
-        let _ = write!(o[4], "Memory: {} KiB, graphics {} KiB", a.heap / 1024, a.shm / 1024);
+        let [first, second] = may_use(a.caps);
+        more = usize::from(!second.as_str().is_empty());
+        o[3] = first;
+        if more == 1 {
+            o[4] = second;
+        }
+        let _ = write!(o[4 + more], "Memory: {} KiB, graphics {} KiB", a.heap / 1024, a.shm / 1024);
     }
-    let _ = write!(o[5], "Saved data is kept when it is removed.");
+    let _ = write!(o[5 + more], "Saved data is kept when it is removed.");
     o
 }
 
@@ -97,14 +121,19 @@ pub fn publisher_id(id: &[u8; 8]) -> Line {
 
 /// The trust question, as lines (ui-standard 4: no codes; the title is the publisher's own word and is marked so). Only
 /// the key scan of the kernel can answer it, so the last two lines say which key does.
-pub fn question(st: &PkgStatus) -> [Line; 6] {
-    let mut o = [Line::new(); 6];
+pub fn question(st: &PkgStatus) -> [Line; DETAIL_LINES] {
+    let mut o = [Line::new(); DETAIL_LINES];
     let _ = write!(o[0], "Publisher {}", publisher_id(&st.publisher).as_str());
     let _ = write!(o[1], "Calls it \"{}\" {} (its own words)", st.title.as_str(), st.version.as_str());
-    o[2] = may_use(st.caps);
-    let _ = o[3].write_str("You have not trusted this publisher before.");
-    let _ = o[4].write_str("Enter: trust it and install.");
-    let _ = o[5].write_str("Any other key: do not install.");
+    let [first, second] = may_use(st.caps);
+    o[2] = first;
+    let more = usize::from(!second.as_str().is_empty());
+    if more == 1 {
+        o[3] = second;
+    }
+    let _ = o[3 + more].write_str("You have not trusted this publisher before.");
+    let _ = o[4 + more].write_str("Enter: trust it and install.");
+    let _ = o[5 + more].write_str("Any other key: do not install.");
     o
 }
 

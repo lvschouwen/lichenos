@@ -1,7 +1,7 @@
 //! The install page (#863, #864): the packages on the card, the install's progress, and the trust question. The
 //! question has no widget and no key handling here: the kernel answers it from its own key scan (an Enter press at the
 //! badge trusts, any other key or 30 s of silence declines), so this page can only show it (option A, fail closed).
-use crate::browse::{say, Browse, Detail, Items, Meta};
+use crate::browse::{say, Browse, Detail, Items, Meta, DETAIL_LINES};
 use crate::platform::Installer;
 use crate::screen::Frame;
 use crate::text;
@@ -199,9 +199,16 @@ impl<I: Installer> InstallScreen<I> {
         let q = asking.map(|q| text::question(&q));
         let phase = run.status.map_or(Phase::Reading, |st| st.phase);
         let wait = if phase == Phase::Writing { "Installing..." } else { "Reading the package..." };
-        let mut lines = [wait; 6];
+        let mut lines = [wait; DETAIL_LINES];
+        // the details that are dim: what it calls itself and what it asks for, on one line or two
+        let mut dim = 0b001110;
         if let Some(q) = &q {
-            lines = [q[0].as_str(), q[1].as_str(), q[2].as_str(), q[3].as_str(), q[4].as_str(), q[5].as_str()];
+            for (o, l) in lines.iter_mut().zip(q) {
+                *o = l.as_str();
+            }
+            if !q[DETAIL_LINES - 1].as_str().is_empty() {
+                dim = 0b011110;
+            }
         }
         let subject = match (asking.is_some(), run.id.as_str()) {
             (true, _) => "Trust this publisher?",
@@ -211,8 +218,8 @@ impl<I: Installer> InstallScreen<I> {
         let spec = DetailSpec {
             kind: "Apps",
             subject,
-            lines: &lines[..if q.is_some() { 6 } else { 1 }],
-            dim: 0b001110,
+            lines: &lines[..if q.is_some() { DETAIL_LINES } else { 1 }],
+            dim,
             button: None,
             notice: "",
             hint: "",

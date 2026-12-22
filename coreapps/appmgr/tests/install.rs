@@ -5,6 +5,7 @@ use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
 use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen, Root};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
+use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::pkginstall::{Phase, PkgStatus};
 use lichen_sdk::system::Label;
 use lichen_sdk::Error;
@@ -210,6 +211,10 @@ fn the_question_is_shown_and_the_page_never_answers_it() {
     assert_eq!(lines[0].as_str(), "Publisher ab000102030405ff");
     assert!(lines[1].as_str().contains("Tetris") && lines[1].as_str().contains("its own words"));
     assert_eq!(lines[2].as_str(), "May use: network");
+    // every right an SD app can hold: two lines, and the question keeps all of its own (#936)
+    let most = text::question(&PkgStatus { caps: cap::SD_CEILING, ..q });
+    assert_eq!(most[3].as_str(), "background, other apps");
+    assert_eq!(most[6].as_str(), "Any other key: do not install.");
     // keys while it asks start nothing and leave the page where it is (the kernel decides from its own scan)
     for k in [Key::Enter, Key::Enter, Key::Down] {
         assert!(!inst(&mut s, &mut px, Some(k)));

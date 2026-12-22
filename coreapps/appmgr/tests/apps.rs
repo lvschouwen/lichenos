@@ -7,7 +7,7 @@ use lichen_home::present::render_with;
 use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::Error;
-use lichen_ui::Key;
+use lichen_ui::{Key, Surface, TextSize};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -89,12 +89,20 @@ fn rows_and_details_are_in_words() {
     assert_eq!(d[2].as_str(), "Publisher ab000102030405ff");
     assert_eq!(d[3].as_str(), "May use: network, LoRa radio");
     assert_eq!(d[4].as_str(), "Memory: 1024 KiB, graphics 256 KiB");
-    assert_eq!(text::may_use(0).as_str(), "May use: nothing extra");
-    // every right an SD app can hold fits the line, and retuning the radio is named apart from using it (#936)
-    assert_eq!(
-        text::may_use(cap::SD_CEILING).as_str(),
-        "May use: network, LoRa radio, radio settings, stored secrets, background, other apps"
-    );
+    assert_eq!(text::may_use(0)[0].as_str(), "May use: nothing extra");
+    // every right an SD app can hold is readable within the margins, and retuning the radio is named apart from using it
+    // (#936)
+    let [first, second] = text::may_use(cap::SD_CEILING);
+    assert_eq!(first.as_str(), "May use: network, LoRa radio, radio settings, stored secrets,");
+    assert_eq!(second.as_str(), "background, other apps");
+    let mut all = app("all", Health::Ready);
+    all.caps = cap::SD_CEILING;
+    let d = text::details(&all);
+    for l in &d {
+        assert!(Surface::text_width(l.as_str(), TextSize::Body) <= 720 - 2 * 36, "{:?}", l.as_str());
+    }
+    assert_eq!((d[3].as_str(), d[4].as_str()), (first.as_str(), second.as_str()));
+    assert_eq!(d[6].as_str(), "Saved data is kept when it is removed.");
     for (h, word) in [
         (Health::Unregistered, "not signed"),
         (Health::Torn, "incomplete"),

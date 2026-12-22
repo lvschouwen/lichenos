@@ -7,7 +7,7 @@ use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_ui::{Hue, Key, Rect, Scroll, State, Surface};
 
-pub const DETAIL_LINES: usize = 6;
+pub const DETAIL_LINES: usize = 7;
 
 /// What a page says that does not change with the items.
 pub struct Meta {

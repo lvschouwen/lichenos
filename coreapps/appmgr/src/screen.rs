@@ -1,7 +1,7 @@
 //! The installed apps page (docs/ui-standard.md R1 heading, R3 an act that is hard to undo asks first, R5 a failure says
 //! why, R6 Back clears the question before it leaves, R11 an empty list explains): the list of apps, one app's details,
 //! Remove. The page's logic is `browse`, shared with the Publishers page.
-use crate::browse::{Browse, Detail, Items, Meta, View};
+use crate::browse::{Browse, Detail, Items, Meta, View, DETAIL_LINES};
 use crate::platform::{App, Platform};
 use crate::text;
 use alloc::vec::Vec;
@@ -52,7 +52,9 @@ impl<P: Platform> Items for Apps<P> {
     }
     fn detail(&self, i: usize) -> Option<Detail> {
         let app = self.apps.get(i)?;
-        Some(Detail { subject: app.title, lines: text::details(app), n: 6 })
+        let lines = text::details(app);
+        let n = DETAIL_LINES - usize::from(lines[DETAIL_LINES - 1].as_str().is_empty());
+        Some(Detail { subject: app.title, lines, n })
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
         let app = *self.apps.get(i).ok_or("That did not work. Try again.")?;
