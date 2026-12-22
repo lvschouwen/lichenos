@@ -16,6 +16,8 @@
 //!
 //! - **Full-image install** (`cold`, #734): a C6 bundle from the card or a USB upload into the C6 slot the other P4
 //!   slot pairs with (`Manager::install`), started by the `c6up` dev words.
+//! - **Repair from the card** (`cold::auto`, #938): at rest on c6rec, the working pair's bundle from `/c6/<fw_id>.c6img`,
+//!   once per boot; the GOOD gate waits for it.
 //!
 //! Hold keeps the C6 in its ROM loader, not in reset: EN low would hold the keyboard controller (same net) in reset too.
 pub(super) mod cold;
@@ -211,6 +213,8 @@ fn start() -> Result<&'static mut Work, NoWork> {
     };
     let _ = Link::uart(super::link::BASE_BAUD); // the C6's boot log from here on, for its ID line
     let why = target.err();
+    // the card's bundle can repair a C6 on c6rec (#938): every image with the manager has the storage jobs
+    w.s.mgr.arm_auto();
     w.s.first = Some(w.s.mgr.start(target, rescue, trial));
     report_inputs(w, why, trial);
     Ok(w)
@@ -303,8 +307,10 @@ fn runtime(w: &mut Work, now: u64) {
             next = w.s.mgr.pair_good();
         }
     }
-    if let Some(a) = next {
-        begin(w, a, now);
+    match next {
+        Some(a) => begin(w, a, now),
+        // at rest on c6rec: the repair from the card, once (#938)
+        None => cold::auto(w, now),
     }
 }
 

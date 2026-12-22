@@ -21,9 +21,9 @@
 //! Cold code (the module's name, and `c6::mgr`'s path): reached from the manager's pass, the console's cold dispatch
 //! and the storage jobs' cold report only. Core 0 only.
 use super::{begin, slot_name, Work, WORK};
-use crate::kreplyln;
 use crate::platform::hw::flash::SpiFlash;
 use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
+use crate::{kprintln, kreplyln};
 use boot_core::{c6, c6img, c6man, c6sel, layout};
 use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
@@ -38,6 +38,9 @@ use lichen_kcore::updsig::{Image, StreamCheck};
 const UPLOAD_IDLE_US: u64 = 30_000_000;
 /// A card window fs has not delivered in this long ends the install too (an fs that stopped answering).
 const SD_IDLE_US: u64 = 60_000_000;
+/// The card repair (#938) waits this long after boot for the fs service, then gives up for the boot: well inside the
+/// GOOD gate's `c6gate::GATE_MS`, which a repair (about 12 s from the card) must also fit in.
+const AUTO_FS_US: u64 = 30_000_000;
 /// How often an asked window may go away without arriving before the install ends.
 const WINDOW_TRIES: u8 = 3;
 
@@ -91,6 +94,8 @@ pub(in crate::c6) struct Inst {
     failed: Option<i32>,
     /// A signed update's hashes (`start`'s `signed`); None for the sys-dev `c6up` words' own install.
     pub(super) sig: Option<SigCheck>,
+    /// The manager's own repair from the card (#938, `auto`): its lines are the manager's log, not a word's replies.
+    auto: bool,
 }
 
 impl Inst {
@@ -109,6 +114,7 @@ impl Inst {
             result: None,
             failed: None,
             sig: None,
+            auto: false,
         }
     }
 }
@@ -220,12 +226,10 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
 #[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
-    if w.s.inst.src.is_some() || queue().window_open() {
-        return Err("busy");
-    }
     let d = w.s.mgr.diag();
-    if d.state != c6mgr::State::Running || !matches!(w.s.op, super::ops::Op::Idle) {
-        return Err("busy");
+    let at_rest = d.state == c6mgr::State::Running && matches!(w.s.op, super::ops::Op::Idle);
+    if let Some(why) = lichen_kcore::c6upcmd::refusal(w.s.inst.src.is_some(), queue().window_open(), at_rest) {
+        return Err(why);
     }
     let own = *w.s.mgr.target().ok_or("no_target")?;
     // the manager's refusals before anything is fetched (an unchecked C6, a P4 pair on trial)
@@ -233,17 +237,50 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     if !stage_ready() {
         return Err("notready");
     }
+    let auto = core::mem::take(&mut w.s.inst.auto);
     w.s.inst = Inst::new();
-    w.s.inst.src = Some(src);
+    (w.s.inst.src, w.s.inst.auto) = (Some(src), auto);
     if d.rescue {
         // the working pair runs c6rec: its own image goes back into its own slot (the manager's repair), no scan
         (w.s.inst.target, w.s.inst.step) = (Some(own), Step::Header);
-        kreplyln!("c6up begin slot={} repair", slot_name(own.slot));
+        if !auto {
+            kreplyln!("c6up begin slot={} repair", slot_name(own.slot));
+        }
     } else {
         w.s.inst.step = Step::Scan;
         kreplyln!("c6up begin slot={}", slot_name(1 - own.slot));
     }
     Ok(())
+}
+
+/// The manager's own repair from the card (#938, `c6mgr::Manager::auto_repair`): at rest on c6rec, once the card and
+/// the staging memory are there, the working pair's bundle from `c6mgr::card_path`. Once per boot: a refusal here, a
+/// missing file or a mismatch leaves the C6 on c6rec with the reason on the console (`end`).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn auto(w: &mut Work, now: u64) {
+    if w.s.inst.src.is_some() || queue().window_open() || !stage_ready() {
+        return;
+    }
+    let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
+    if !fs_up && now < AUTO_FS_US {
+        return;
+    }
+    let Some(t) = w.s.mgr.auto_repair() else { return };
+    if !fs_up {
+        // no card service this boot: the gate closes on c6rec as it did before the repair existed
+        w.s.mgr.auto_over();
+        kprintln!("c6mgr: no card: no repair, the C6 stays on c6rec");
+        return;
+    }
+    let path = c6mgr::card_path(t.fw_id);
+    let path = core::str::from_utf8(&path).unwrap_or("");
+    kprintln!("c6mgr: c6rec: repair slot={} from {path}", slot_name(t.slot));
+    w.s.inst.auto = true;
+    if let Err(e) = sd_source(path).and_then(|src| open(w, src)) {
+        w.s.inst.auto = false;
+        w.s.mgr.auto_over();
+        kprintln!("c6mgr: repair not started: {e}; the C6 stays on c6rec");
+    }
 }
 
 /// A card window failed (`prod::jobs`): the next pass ends the install.
@@ -348,7 +385,11 @@ fn header(w: &mut Work, now: u64) {
     match w.s.mgr.install(t) {
         Ok(a) => {
             w.s.inst.step = Step::Stream;
-            kreplyln!("c6up writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
+            if w.s.inst.auto {
+                kprintln!("c6mgr: repair writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
+            } else {
+                kreplyln!("c6up writing fw={:08x} slot={} len={}", t.fw_id, slot_name(t.slot), k.len);
+            }
             begin(w, a, now);
         }
         Err(e) => end(w, Err(e)),
@@ -394,8 +435,9 @@ fn sig_final(w: &mut Work) -> Result<(), &'static str> {
 /// A failed card window, or an upload that stopped bringing bytes; else the asked window's arrival.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
-    if w.s.inst.failed.take().is_some() {
-        return Err("sd_read");
+    if let Some(status) = w.s.inst.failed.take() {
+        // a missing file is its own reason (#938: the card repair's usual one)
+        return Err(if status == lichen_abi::err::ENOENT as i32 { "no_file" } else { "sd_read" });
     }
     if let (Some(at), Some((held, _))) = (w.s.inst.asked, queue().window())
         && held == at
@@ -478,6 +520,7 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
     }
     // fs is still writing this install's window: it lands held later, and the idle pass releases it then
     let orphan = q.window_open();
+    let auto = w.s.inst.auto;
     w.s.inst = Inst::new();
     w.s.inst.orphan = orphan;
     w.s.inst.result = Some(match (r, t) {
@@ -485,6 +528,14 @@ fn end(w: &mut Work, r: Result<(), &'static str>) {
         (Ok(()), None) => Err("no_target"),
         (Err(e), _) => Err(e),
     });
+    if auto {
+        w.s.mgr.auto_over();
+        match r {
+            Ok(()) => kprintln!("c6mgr: repair from the card done"),
+            Err(e) => kprintln!("c6mgr: repair from the card failed: {e}; the C6 stays on c6rec"),
+        }
+        return;
+    }
     match (r, t) {
         (Ok(()), Some(t)) => kreplyln!("c6up ok fw={:08x} slot={}", t.fw_id, slot_name(t.slot)),
         (Ok(()), None) => kreplyln!("c6up ok"),

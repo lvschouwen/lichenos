@@ -22,6 +22,8 @@
 //!   never the other slot (it may hold the rollback pair's only image), then the selector; the console says the C6 runs
 //!   on c6rec, and the full image comes back through #640.
 //! - The stage only when its MD5 differs (from the recovery bundle).
+//! - Then, at rest on c6rec, the repair from the card once per boot (#938, `machine::auto`): the working pair's own
+//!   bundle, matched against the manifest before any erase, through the same `install` the `c6up` words use.
 //!
 //! Order: stage, kernel, selector last (the sector not in use, so a cut write leaves the old selection). A cut stage
 //! or kernel write is caught by the C6 stage's own SHA-256 check (it parks) and by the install record here.
@@ -49,7 +51,9 @@ mod machine;
 mod plan;
 pub mod record;
 
-pub use machine::{drive, exec, Action, Diag, Edges, Event, Ident, Manager, Sel, State, Up, Via};
+pub use machine::{
+    card_path, drive, exec, Action, Diag, Edges, Event, Ident, Manager, Sel, State, Up, Via, CARD_PATH_LEN,
+};
 pub use plan::{matches, PlanError, Rescue, Target, NO_MANIFEST, SLOT_AT, SLOT_LEN, STAGE_LEN};
 pub use record::{Install, Record};
 
@@ -72,6 +76,8 @@ pub const REHANDSHAKE_GAP_MS: u64 = 5_000;
 mod sim;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_auto;
 #[cfg(test)]
 mod tests_cut;
 #[cfg(test)]

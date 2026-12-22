@@ -41,6 +41,21 @@ pub fn parse(line: &str) -> Result<C6Up<'_>, &'static str> {
     }
 }
 
+/// Why an install cannot begin now (#938: each its own reason, so a reply says which): `installing` while one runs
+/// (a word sent twice, or the card repair), `fs_busy` while another storage job holds the card window, `busy` while the
+/// manager is not at rest (its boot check, a re-handshake, a ROM job).
+pub fn refusal(installing: bool, window_open: bool, at_rest: bool) -> Option<&'static str> {
+    if installing {
+        Some("installing")
+    } else if window_open {
+        Some("fs_busy")
+    } else if !at_rest {
+        Some("busy")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,5 +71,16 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(is_c6up("c6up nonsense") && !is_c6up("c6 info") && !is_c6up("fs data AAAA"));
+    }
+
+    /// #938: a second `c6up sd` while the first one writes said `busy`, as a manager still checking does; each cause
+    /// now has its own reason, the running install first.
+    #[test]
+    fn each_refusal_says_why() {
+        assert_eq!(refusal(true, true, true), Some("installing"));
+        assert_eq!(refusal(true, false, false), Some("installing"));
+        assert_eq!(refusal(false, true, true), Some("fs_busy"));
+        assert_eq!(refusal(false, false, false), Some("busy"));
+        assert_eq!(refusal(false, false, true), None);
     }
 }

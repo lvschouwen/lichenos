@@ -6,7 +6,11 @@ use super::{FAST_BAUD, REHANDSHAKE_GAP_MS, ROM_BAUD, SESSIONS_PER_FW, SESSIONS_T
 use crate::c6gate::{Closed, Gate};
 use crate::c6rom::Part;
 
+mod auto;
 mod install;
+
+use auto::Auto;
+pub use auto::{card_path, CARD_PATH_LEN};
 
 /// What a running C6 said about itself: its link HELLO (fw_id and major only) or its UART ID line (boot-core
 /// `c6::IdLine`: fw_id, major, whether it came up from a watchdog reset, its slot and selector state).
@@ -327,6 +331,8 @@ pub struct Manager {
     up_stage: bool,
     /// This boot wrote c6rec's stage: the recorded stage is gone (`rec_stage`).
     forget_stage: bool,
+    /// The repair from the card (#938, `auto`): armed by a kernel that can read it, once per boot.
+    auto: Auto,
     diag: Diag,
 }
 
@@ -383,6 +389,7 @@ impl Manager {
             up_erased: false,
             up_stage: false,
             forget_stage: false,
+            auto: Auto::Off,
             diag,
         }
     }
@@ -503,6 +510,8 @@ impl Manager {
         match self.phase {
             Phase::Held => Gate::Closed(Closed::Held),
             Phase::Running if self.proven && !d.rescue && !d.hung => Gate::Open,
+            // on c6rec with the card repair still to come or running (#938): its outcome decides
+            Phase::Running if self.auto_waits() => Gate::Wait,
             Phase::Running => Gate::Closed(if d.rescue {
                 Closed::Rescue
             } else if d.hung {

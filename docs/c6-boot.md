@@ -50,6 +50,10 @@ HELLO form after two unanswered HELLOs (`COMPAT_AFTER`): the minor-2 form announ
 that proves a minor-3+ device, returns to the full contract. The fallback makes a stale `c6rec` reachable; refreshing it
 means writing the `c6rec` partition (pack with `--label`, see Bundle above) so the manager sees the new fw_id.
 
+Policy (#938): `c6rec` is refreshed only when the link contract's major changes (the radio-less image must still speak
+to the P4 that installs it); a minor change or a new C6 build leaves it as it is. It is a stepping stone, not a working
+image: the manager's repair from the card (below) puts the full pair back from it on its own.
+
 ## The P4's C6 manager (#734)
 
 Logic in `lichen_kcore::c6mgr` (host-tested on an A/B model, cuts at every step), glue in `kernel/src/c6/mgr.rs`:
@@ -72,8 +76,19 @@ manifest writes GOOD only after the manager, at rest, has seen the paired image 
 HELLO or ID line, in the paired slot by the ID line or the ROM check, not from a watchdog reset; not c6rec, not hung);
 held, unchecked (a manifest that gives no target too), another image, or no verdict within 90 s gives no GOOD
 (`kernel: GOOD withheld: ...`): the boot stays a trial, and the stage rolls the pair back once later boots have used up
-its attempts. Non-trial boots and slots without a manifest never wait for the C6. Not
-yet: full images from #640.
+its attempts. Non-trial boots and slots without a manifest never wait for the C6. Full images come from the P4 slot
+update (#640, into the other C6 slot before the P4 slot is activated) or the sys-dev `c6up` words.
+
+The repair from the card (#938, `c6mgr::Manager::auto_repair`, `kernel/src/c6/mgr/cold.rs`): a C6 that comes to rest
+on `c6rec` although the booted P4 slot names a full image (a P4 slot written without its C6 pair, or a lost C6 slot)
+gets it back without a console word. The manager reads `/c6/<fw_id>.c6img` (the manifest's fw_id, 8 lower-case hex
+digits) from the card and runs the same repair as `c6up sd`: the bundle header must match the manifest inside the
+verified P4 slot (length, CRC-32 and MD5 of stage and kernel) before anything is erased. Once per boot, whatever the
+outcome; a missing file (`no_file`), a mismatch or a failed write leaves the C6 on c6rec with
+`c6mgr: repair from the card failed: <reason>` and nothing retries before the next boot. The install record's session
+bounds hold across boots as for any repair. Without the fs service 30 s after boot it gives up for the boot. While the
+repair is still to come or runs, a trial's GOOD gate waits for it (inside `GATE_MS`); a repaired pair proves itself
+and opens it. Bench deploys that write a P4 slot directly put the pair's bundle at that path.
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 
