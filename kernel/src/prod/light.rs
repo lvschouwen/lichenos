@@ -4,7 +4,7 @@
 use super::system;
 use crate::global::Global;
 use crate::kprintln;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use lichen_kcore::backlight::{Backlight, Levels, Swallow};
 use lichen_kcore::input::KeyEvent;
 use lichen_kcore::led::Led;
@@ -12,10 +12,11 @@ use lichen_kcore::pocketlock::{goes_on, PocketLock};
 
 /// The status LED (#949) on the badge: GPIO51, lit high.
 const LED_PIN: u32 = 51;
+/// How often the cold half runs (the clock screensaver and the status LED): often enough for the LED's 60 ms pulse.
+const STEP_MS: u32 = 20;
+static STEP_AT: AtomicU32 = AtomicU32::new(0);
 /// Some process holds a notice (`systemsvc`).
 static UNREAD: AtomicBool = AtomicBool::new(false);
-/// The level last written. It starts "lit" so the first pass writes the pin low: it floats until something drives it.
-static LED_LIT: AtomicBool = AtomicBool::new(true);
 
 struct Light {
     model: Backlight,
@@ -67,8 +68,7 @@ pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
         let dismissed = key.pressed && l.model.dismiss();
         if dismissed {
             // a raise still waiting would reach Home with the clock already gone and look like hold-Esc
-            super::dispsvc::cancel_reclaim();
-            kprintln!("kernel: screensaver off");
+            super::dispsvc::cancel_saver_raise();
         }
         let woke = l.model.activity(now_ms);
         let blind = dismissed || (woke && screen_dark());
@@ -85,55 +85,84 @@ pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
 }
 
 /// Whether the pocket lock is on and how far the unlocking hold has got, for LOCK_STATE.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn lock_state() -> (bool, u8) {
     with(|l| (l.lock.locked(), l.lock.progress(now_ms())))
 }
 
+/// Whether the clock screensaver is on, for SCREEN_STATE. Also true once after a key ended it before Home, already
+/// raised for it, had asked: Home then knows why it was raised and hands the screen back.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn saving() -> bool {
+    let unseen = super::dispsvc::take_unseen_saver_raise();
+    with(|l| l.model.saving()) || unseen
+}
+
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn unread(any: bool) {
     UNREAD.store(any, Relaxed);
 }
 
 /// Dark now, whatever there is to say: the badge is going to sleep.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn led_off() {
-    LED_LIT.store(false, Relaxed);
     crate::platform::hw::gpio::output(LED_PIN, false);
 }
 
-/// The LED's turn: the pin is written only when its level changes.
-fn status_led() {
-    #[cfg(feature = "c6-mgr")]
-    let updating = crate::p4up::writing() || crate::c6::writing();
-    #[cfg(not(feature = "c6-mgr"))]
-    let updating = false;
-    let down = super::poweroff::book().booked().is_some();
-    let lit = with(|l| l.led.lit(UNREAD.load(Relaxed), updating, down, now_ms()));
-    if LED_LIT.swap(lit, Relaxed) != lit {
-        crate::platform::hw::gpio::output(LED_PIN, lit);
-    }
-}
-
-/// Whether the clock screensaver is on, for SCREEN_STATE.
-pub(super) fn saving() -> bool {
-    with(|l| l.model.saving())
-}
-
-/// The clock's turn (#948): the resident half is only the deadline, once a window; the rest is cold.
-fn screensaver() {
-    if with(|l| l.model.saver_due(now_ms())) {
+/// The resident half of the screensaver and the LED: only the deadline.
+fn step_extras() {
+    let now = now_ms();
+    if now.wrapping_sub(STEP_AT.load(Relaxed)) >= STEP_MS {
+        STEP_AT.store(now, Relaxed);
         // nothing before the cold code is installed
-        let _ = screensaver_cold();
+        let _ = extras_cold();
     }
 }
 
-crate::kcold_fn!(20, __kcold_entry_20, screensaver_cold() -> () { cold::screensaver() });
+crate::kcold_fn!(20, __kcold_entry_20, extras_cold() -> () { cold::step() });
 
-/// When the clock comes on, Home is raised and draws it, the same way as for the pocket lock.
+/// The clock screensaver (#948) and the status LED (#949): the decisions, the pin and the log lines.
 mod cold {
-    pub(super) fn screensaver() {
+    use super::{AtomicBool, Relaxed};
+    use crate::kprintln;
+
+    /// The clock was on at the last step, and the level last written to the LED. It starts "lit" so the first step
+    /// writes the pin low: it floats until something drives it.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    static LED_LIT: AtomicBool = AtomicBool::new(true);
+
+    pub(super) fn step() {
+        screensaver();
+        status_led();
+    }
+
+    /// When the clock comes on, Home is raised and draws it, the same way as for the pocket lock.
+    fn screensaver() {
         let frames = super::super::dispsvc::frames_shown();
-        if super::with(|l| l.model.saver_step(super::now_ms(), l.lock.locked(), frames)) {
-            crate::kprintln!("kernel: screensaver on");
-            super::super::dispsvc::request_reclaim();
+        let (on, saving) = super::with(|l| {
+            let on = l.model.saver_step(super::now_ms(), l.lock.locked(), frames);
+            (on, l.model.saving())
+        });
+        if on {
+            kprintln!("kernel: screensaver on");
+            super::super::dispsvc::request_saver_raise();
+        }
+        if SHOWN.swap(saving, Relaxed) && !saving {
+            kprintln!("kernel: screensaver off");
+        }
+    }
+
+    /// The pin is written only when its level changes.
+    fn status_led() {
+        #[cfg(feature = "c6-mgr")]
+        let updating = crate::p4up::writing() || crate::c6::writing();
+        #[cfg(not(feature = "c6-mgr"))]
+        let updating = false;
+        let down = super::super::poweroff::book().booked().is_some();
+        let unread = super::UNREAD.load(Relaxed);
+        let lit = super::with(|l| l.led.lit(unread, updating, down, super::now_ms()));
+        if LED_LIT.swap(lit, Relaxed) != lit {
+            crate::platform::hw::gpio::output(super::LED_PIN, lit);
         }
     }
 }
@@ -161,8 +190,7 @@ pub(super) fn poll() {
         system::apply_stored();
         with(|l| l.loaded = true);
     }
-    screensaver();
-    status_led();
+    step_extras();
     let want = with(|l| {
         let want = l.model.wanted(now_ms());
         if l.last != Some(want) {

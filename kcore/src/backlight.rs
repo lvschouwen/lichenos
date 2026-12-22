@@ -125,16 +125,11 @@ impl Backlight {
         self.pocket_lock
     }
 
-    /// Whether `saver_step` has something to do: once a window. The kernel's resident check before the cold call.
-    pub const fn saver_due(&self, now_ms: u32) -> bool {
-        now_ms.wrapping_sub(self.window_ms) >= BUSY_WINDOW_MS
-    }
-
     /// The clock's turn: `frames` counts the frames the screen has shown (wrapping), `locked` is the pocket lock, under
     /// which it never comes on. True when it came on just now.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn saver_step(&mut self, now_ms: u32, locked: bool, frames: u32) -> bool {
-        if self.saver_due(now_ms) {
+        if now_ms.wrapping_sub(self.window_ms) >= BUSY_WINDOW_MS {
             if frames.wrapping_sub(self.window_frames) >= BUSY_FLIPS {
                 self.busy_ms = now_ms;
             }

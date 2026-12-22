@@ -76,6 +76,8 @@ crate::kcold_fn!(12, __kcold_entry_12, drive_cold(now_ms: u32) -> bool {
     }
     while let Some(step) = seq.poll(now_ms) {
         if step == Step::DeepSleep {
+            // the sequence can run in one pass, before the LED's own step sees the booked op
+            super::light::led_off();
             hw::sleep::prepare(wake_secs());
             return true;
         }
@@ -131,7 +133,6 @@ fn wake_secs() -> Option<u32> {
 /// that does not sleep, and a sequence that could not run, leave core 0 parked in `wfi` with every wake off. Resident:
 /// the clock and the supply move under it, and it must work without the cold code.
 fn halt(end: End) -> ! {
-    super::light::led_off();
     if end == End::Park {
         hw::c6::hold_through_sleep();
         kprintln!("kernel: power-off: cold code not ready, C6 held, parked without deep sleep");
