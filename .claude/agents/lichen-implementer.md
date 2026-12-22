@@ -26,7 +26,7 @@ You implement exactly one GitHub issue of Lichen OS, the Rust operating system f
 
 ## Build
 
-- Run targeted checks for what you touched (`cargo fmt`, `cargo test -p <crate>`, clippy and `./build.sh <target> <profile>` for the images you changed, the relevant `tools/tests/*`); they must pass before you commit. The full gate (`agent-check` = `./check.sh`: every image profile, guards, image and stack checks, QEMU harness, licences, notices, the other workspaces, gate tests) runs in main at merge; run it yourself only when the brief asks or you changed `check.sh`, `build.sh` or the gate tools. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
+- Run targeted checks for what you touched (`cargo fmt`, `cargo test -p <crate>`, clippy and `./build.sh <target> <profile>` for the images you changed, the relevant `tools/tests/*`); they must pass before you commit. Before you hand back, or ask for the gate or an integration, run `tools/managed.sh affected` on the committed branch until it is green (owner 12-20, #922); when it says "run --full" (infra files), run the gate instead. Report its result. The full gate (`agent-check` = `./check.sh`: every image profile, guards, image and stack checks, QEMU harness, licences, notices, the other workspaces, gate tests) runs in main at merge; run it yourself only when the brief asks or you changed `check.sh`, `build.sh` or the gate tools. Run it in the foreground, or in the background for a cold build, to a log in the scratchpad named after your slot and issue (`check-wt-2-210.log`), 600 s timeout per call.
 - The cargo target dir is `target/` (and `boot/target`, `bench/target`, `c6/target`, `sdk/target`). A moved or copied target dir keeps its old absolute paths: `cargo clean` it before a build you want to compare.
 - Never `--workspace`: feature unification would switch on lichen-abi/rt for the kernel (see `build.sh`).
 - `build.sh` stamps the git sha into the kernel (`-dirty` when the repository has uncommitted changes); pin it with `LICHEN_PIN_BUILD_ID` for byte-identity comparisons (README).
@@ -49,7 +49,7 @@ You implement exactly one GitHub issue of Lichen OS, the Rust operating system f
 
 Commit locally with a conventional message referencing the issue (`feat(kernel): ... (#n)`), following the trailer rule in your brief. Do not push and do not close the issue. Report: the measured resource cost against the issue's expected resources (image size delta, new static RAM by region, task stack size and high-water where a test shows it; say so when the issue states none),
 - commit SHA(s) and branch;
-- full-gate result with the host-test count (passed/total);
+- `tools/managed.sh affected` result, and the full-gate result with the host-test count (passed/total) if you ran it;
 - the bench steps the main session should run, each with the expected result;
 - deviations from the spec and why;
 - bugs noticed outside the issue (described, not fixed).
