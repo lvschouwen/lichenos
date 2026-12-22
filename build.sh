@@ -62,6 +62,12 @@ cd "$(dirname "$0")"
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
 [ -z "${LICHEN_NET_V6_ONLY:-}" ] || [ "${2:-}" = sys-dev-net ] ||
   { echo "LICHEN_NET_V6_ONLY is only for the sys-dev-net image" >&2; exit 2; }
+# #863: the Home bench variants are for the two bench images that carry Home, never prod or the gate's other images
+for v in LICHEN_HOME_SPEED LICHEN_HOME_REDRAW_LOG; do
+  case ${2:-} in sys-dev-prod | sys-dev-net) ;; *)
+    [ -z "${!v:-}" ] || { echo "$v is only for the sys-dev-prod and sys-dev-net images" >&2; exit 2; } ;;
+  esac
+done
 # #887: one heavy build at a time on the host, after a disk and memory preflight; a build under check.sh passes
 . tools/heavy-lock.sh
 heavy_guard "build.sh $*"

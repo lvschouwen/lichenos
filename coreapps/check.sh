@@ -22,6 +22,8 @@ cargo test --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lic
 step "clippy -D warnings"
 cargo clippy --locked -q -p lichen-home -p lichen-status -p lichen-settings -p lichen-updater -p lichen-appmgr --all-targets --target $HOST --target-dir target/clippy -- -D warnings
 cargo clippy --locked -q -p lichen-home -p lichen-home-app -p lichen-status -p lichen-status-app -p lichen-settings -p lichen-settings-app -p lichen-updater -p lichen-updater-app -p lichen-appmgr -p lichen-apps-app -p lichen-wifi-app -p lichen-files -p lichen-files-app -p lichen-logs -p lichen-logs-app --target $TARGET --target-dir target/clippy -- -D warnings
+# #863: the bench's redraw log is off by default, so no other build compiles it
+cargo clippy --locked -q -p lichen-home-app --features redraw-log --target $TARGET --target-dir target/clippy -- -D warnings
 
 step "app images, checked by lichen-pack"
 cargo build --locked -q --release -p lichen-home-app -p lichen-status-app -p lichen-settings-app -p lichen-updater-app -p lichen-apps-app -p lichen-wifi-app -p lichen-files-app -p lichen-logs-app
