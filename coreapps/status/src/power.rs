@@ -17,7 +17,7 @@ const MARGIN: i32 = 36;
 const BUTTON_H: i32 = 64;
 /// How long the question stays open (ui-standard conventions: confirms say they cancel by themselves).
 pub const CONFIRM_MS: u32 = 5000;
-pub const HINT: &str = "Up and Down: choose. Enter: ask. Enter again: do it. Back: close.";
+pub const HINT: &str = "Up and Down: choose. Enter: ask. Again: do it. Back: close.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {

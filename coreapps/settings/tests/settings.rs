@@ -311,3 +311,17 @@ fn the_pocket_lock_row_is_a_toggle_that_is_off_and_stored_as_a_number() {
 fn lichen_abi_public(key: &str) -> bool {
     lichen_sdk::abi::svc::system::PUBLIC_KEYS.contains(&key)
 }
+
+#[test]
+fn the_pocket_lock_row_is_reachable_with_the_arrows_and_a_right_turns_it_on() {
+    let i = DEFS.iter().position(|d| d.key == "input.pocket_lock").unwrap();
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    for _ in 0..i {
+        draw(&mut sc, &mut p, Some(Key::Down));
+    }
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert_eq!(sc.settings().value(i), 1, "the last row took the key");
+    assert_eq!(sc.notice(), "");
+}

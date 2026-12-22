@@ -7,7 +7,9 @@ use lichen_ui::{Rect, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const LINE_H: i32 = 26;
-pub const HINT: &str = "Up and Down: scroll. Left: last crash. Right: newest. Enter: read again. Back: close.";
+/// The second hint line: the keys that do not fit the first beside it (R6 allows more than one line, each whole).
+pub const HINT2: &str = "Back: close.";
+pub const HINT: &str = "Up and Down: scroll. Left: crash. Right: end. Enter: reload.";
 
 pub struct LogsScreen<P: LogPort> {
     logs: Logs<P>,
@@ -57,6 +59,7 @@ impl<P: LogPort> LogsScreen<P> {
             }
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), note, TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
+            ui.label(Rect::new(MARGIN, b.h - 34, b.w - 2 * MARGIN, 20), HINT2, TextSize::Body, true);
         });
         (out.damage, exit)
     }

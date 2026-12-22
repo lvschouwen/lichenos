@@ -6,7 +6,7 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
-pub const HINT: &str = "Up and Down: scroll. Enter on Battery, Power or About: open it. Back: close.";
+pub const HINT: &str = "Up and Down: scroll. Enter: open a page. Back: close.";
 
 /// The pages a row opens (the app shows them in place of the list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

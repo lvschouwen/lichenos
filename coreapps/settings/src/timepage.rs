@@ -11,7 +11,7 @@ use lichen_ui::{Key, Rect, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
-pub const HINT: &str = "Up and Down: choose. Left and Right: change. Enter on Set: apply. Back: settings.";
+pub const HINT: &str = "Left and Right: change. Enter on Set: apply. Back: settings.";
 /// What the page offers as zones: a POSIX rule string each (the `time.zone` setting) and its name.
 pub const ZONES: [(&str, &str); 7] = [
     ("UTC0", "UTC"),
