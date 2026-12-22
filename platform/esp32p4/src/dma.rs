@@ -203,6 +203,24 @@ pub fn ring_base() -> u32 {
     RING_MEM.0.get() as usize as u32
 }
 
+/// Item `k`'s CTL hi word (valid is bit 31) through the cached address and through L2MEM's uncached alias (what the
+/// engine sees), and its word 0 (SAR) through the uncached alias: the `disp.ring` row after a failed scan (#917).
+///
+/// # Safety
+/// `k < RING`; reads only.
+#[cfg(target_arch = "riscv32")]
+pub unsafe fn ring_item_words(k: u32) -> (u32, u32, u32) {
+    unsafe {
+        let a = ring_base() as usize + (k * crate::dsi::video::LLI_BYTES) as usize;
+        let w9 = a + 4 * crate::dsi::video::LLI_CTL_HI_WORD;
+        (
+            core::ptr::read_volatile(w9 as *const u32),
+            crate::mailbox::read_uncached(w9),
+            crate::mailbox::read_uncached(a),
+        )
+    }
+}
+
 /// Item `k` of the ring at `base` (its first item's address): a frame from `src`, then item k + 1 (the last item
 /// back to the first).
 pub const fn ring_item(base: u32, k: u32, src: u32) -> [u32; 16] {

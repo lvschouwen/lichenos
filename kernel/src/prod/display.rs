@@ -520,7 +520,10 @@ mod cold {
                     s.dma_st,
                     s.dma_common,
                     s.fifo_depth
-                )
+                );
+                if !s.healthy() {
+                    ring_report();
+                }
             }
             Event::Unwound(s, stop) => match stop {
                 Some(st) if !st.stopped() => kcheck!("disp.unwind", Fail, "{}: {}", s.name(), StopText(&st)),
@@ -586,6 +589,33 @@ pub fn poll() {
             kprintln!("kernel: display off (scan-out died), console only");
             *w = None;
         }
+    }
+}
+
+/// #917: after a failed scan, the channel's list pointer and each ring item's valid word, cached and as the engine sees
+/// it (L2MEM's uncached alias), and its SAR: whether the engine cleared the valid bits it consumed, the write-back never
+/// reached memory, or the fetch went wrong.
+fn ring_report() {
+    let llp = Board.read(video::CH0_LLP0);
+    kcheck!(
+        "disp.ring",
+        Info,
+        "llp={llp:#010x} base={:#010x}{} (item: cached w9/uncached w9/uncached sar)",
+        hw::dma::ring_base(),
+        RingItems
+    );
+}
+
+/// The ring's items for `ring_report`.
+struct RingItems;
+impl core::fmt::Display for RingItems {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        for k in 0..hw::dma::RING {
+            // SAFETY: k < RING; reads only.
+            let (c9, u9, u0) = unsafe { hw::dma::ring_item_words(k) };
+            write!(f, " {k}:{c9:08x}/{u9:08x}/{u0:08x}")?;
+        }
+        Ok(())
     }
 }
 
