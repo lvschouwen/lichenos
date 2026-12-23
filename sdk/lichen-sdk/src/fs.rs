@@ -14,8 +14,12 @@ use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::fs::{fit_name, DirEntry};
 pub use crate::abi::svc::fs::{
-    open, Card, FileKind, FsStat, Inspect, InspectState, Inspection, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX,
+    open, Card, FileKind, FsStat, Inspect, InspectState, Inspection, Stat, Volume, Whence, CARD_MIN_BYTES, IO_MAX,
+    NAME_MAX, PATH_MAX,
 };
+
+/// How long `provision` waits: a format takes 35 to 40 s on a 30 GB card, more on a larger one.
+pub const PROVISION_TIMEOUT_US: u32 = 300_000_000;
 
 /// An open file or directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +190,20 @@ impl<O: Os> Fs<O> {
     pub fn inspect(&mut self, act: Inspect) -> Result<Inspection> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::Inspect { act }, &mut b)?, Reply::Inspected(i) => i)
+    }
+    /// What is on the card, without reading its files through (`cap::CARD_FORMAT`, system apps only).
+    pub fn volume(&mut self) -> Result<Volume> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Check { deep: false }, &mut b)?, Reply::Checked(c) => c.state)
+    }
+    /// **Erases the card** and lays it out afresh (`cap::CARD_FORMAT`, system apps only): ask the person first, naming
+    /// the loss. `expect` is what they were shown; a card that is something else by now is `BUSY` and untouched. It
+    /// returns when the card is ready, or `TIMEDOUT` with the card's state unknown.
+    pub fn provision(&mut self, expect: Volume) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        let rep =
+            self.c.call_plain_timeout::<_, Reply>(&Request::Provision { expect }, &mut b, PROVISION_TIMEOUT_US)?;
+        expect!(rep, Reply::Provisioned => ())
     }
     /// Reads a whole small file into `out`; returns its length. Fails with E2BIG when it does not fit.
     pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize> {
@@ -365,6 +383,28 @@ mod tests {
         let end = fs.inspect(Inspect::Status).unwrap();
         assert_eq!((end.state, end.unclosed), (InspectState::Clean, false));
         assert_eq!(fs.inspect(Inspect::Start), Err(Error::BUSY));
+    }
+
+    #[test]
+    fn preparing_a_card_names_what_was_seen_and_waits_long_enough() {
+        let os = MockOs::new();
+        os.serve(id::FS, |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Check { deep: false } => {
+                    let c =
+                        crate::abi::svc::fs::Checked { state: Volume::Foreign, dirs: 0, files: 0, bytes: 0, errors: 0 };
+                    reply(&h, &Reply::Checked(c), None)
+                }
+                Request::Provision { expect: Volume::Foreign } => reply(&h, &Reply::Provisioned, None),
+                _ => error(&h, crate::abi::err::EBUSY),
+            }
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        assert_eq!(fs.volume(), Ok(Volume::Foreign));
+        assert_eq!(fs.provision(Volume::Foreign), Ok(()));
+        assert_eq!(os.last_timeout(), Some(PROVISION_TIMEOUT_US));
+        assert_eq!(fs.provision(Volume::Blank), Err(Error::BUSY));
     }
 
     #[test]
