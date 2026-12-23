@@ -36,7 +36,10 @@ impl Checking {
     /// The answer to the request in `buf[..len]`, as `Server::serve`. The check is `permille` done.
     pub fn serve(&mut self, peer: &Peer, buf: &mut [u8; MSG_MAX], len: usize, permille: u16) -> usize {
         let (h, act) = match buf.get(..len).map(decode::<Request>) {
-            Some(Ok((h, Ok(Request::Inspect { act })))) if peer.badge == self.owner => (h, act),
+            // one check at a time: a second start is refused, the owner's too
+            Some(Ok((h, Ok(Request::Inspect { act })))) if peer.badge == self.owner && act != Inspect::Start => {
+                (h, act)
+            }
             Some(Err(e)) => return refuse(buf, len, e.errno()),
             _ => return refuse(buf, len, err::EBUSY),
         };
@@ -67,6 +70,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     pub(super) fn inspection(&mut self, c: &Peer, act: Inspect) -> Result<Inspection, isize> {
         if !self.policy.inspects(c) {
             return Err(err::EACCES);
+        }
+        // ordered and not begun: as while it runs
+        if self.ordered.is_some_and(|owner| owner != c.badge || act == Inspect::Start) {
+            return Err(err::EBUSY);
+        }
+        if act == Inspect::Stop {
+            self.ordered = None;
         }
         let generation = self.current_card()?.generation;
         let v = self.volume()?;

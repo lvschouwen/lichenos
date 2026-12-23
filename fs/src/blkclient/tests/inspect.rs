@@ -111,6 +111,38 @@ fn another_card_or_a_failing_one_during_the_check_gets_no_write() {
     }
 }
 
+/// Out and in again between two reads, so that no read fails: the same card, and another one that was left open too.
+#[test]
+fn a_card_put_back_or_exchanged_during_the_check_gets_no_write() {
+    let other = {
+        let mut j = after_a_cut();
+        ask(&mut j, FsRequest::Remove { path: "/sd/notes.txt" }).unwrap();
+        restarted(&j).card.borrow().disk.clone()
+    };
+    for exchanged in [false, true] {
+        for at in [0, 2, 5] {
+            let mut j = after_a_cut();
+            assert_eq!(inspect(&mut j, Inspect::Start).state, InspectState::Running);
+            j.srv.start_inspection().unwrap();
+            let now_in = if exchanged { other.clone() } else { j.card.borrow().disk.clone() };
+            let (card, mut n) = (j.card.clone(), 0);
+            let mut watch = Each(|| {
+                if n == at {
+                    let mut c = card.borrow_mut();
+                    c.info.generation += 1;
+                    c.disk = now_in.clone();
+                }
+                n += 1;
+            });
+            let r = j.srv.run_inspection(&mut std::vec![0; 8192], &mut watch);
+            assert!(n > at, "the check is long enough to be disturbed: {n}");
+            assert_eq!(r.verdict, crate::Verdict::Failed, "exchanged {exchanged} at {at}");
+            assert!(j.card.borrow().disk == now_in, "exchanged {exchanged} at {at}: a write");
+            assert!(inspect(&mut restarted(&j), Inspect::Status).unclosed, "exchanged {exchanged} at {at}");
+        }
+    }
+}
+
 #[test]
 fn the_device_tells_its_card_and_its_writes_and_nothing_while_it_does_not_know() {
     let j = jobs_rig(true);

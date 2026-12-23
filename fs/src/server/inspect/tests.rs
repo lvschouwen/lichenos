@@ -113,9 +113,14 @@ fn only_the_files_role_may_ask() {
     let d = left_open();
     let mut s = server(&d, CoreRoles);
     let app = Peer { system: false, caps: u32::MAX, ..peer(2, 0) };
-    for who in [app, peer(3, cap::UPDATE), peer(4, cap::SHELL | cap::SPAWN), peer(5, 0)] {
+    // an app from the card that claims every right, a system peer with none, and every other right alone and together
+    let others = (0..32).map(|bit| 1 << bit).filter(|c| *c != cap::FILES).chain([0, !cap::FILES]);
+    for who in [app, Peer { caps: cap::FILES, ..app }].into_iter().chain(others.map(|caps| peer(3, caps))) {
         for act in [Inspect::Status, Inspect::Start, Inspect::Stop] {
             assert_eq!(ask(&mut s, &who, Request::Inspect { act }), Err(err::EACCES), "{who:?}");
+        }
+        for req in [Request::Check { deep: false }, Request::Provision { expect: Volume::Ok }] {
+            assert_eq!(ask(&mut s, &who, req), Err(err::EACCES), "{who:?} {req:?}");
         }
     }
     assert!(s.start_inspection().is_none());
@@ -123,6 +128,30 @@ fn only_the_files_role_may_ask() {
     assert!(inspect(&mut s, Inspect::Status).is_ok());
     assert_eq!(ask(&mut s, &FILES, Request::Check { deep: false }), Err(err::EACCES));
     assert_eq!(ask(&mut s, &FILES, Request::Provision { expect: Volume::Ok }), Err(err::EACCES));
+}
+
+#[test]
+fn one_check_at_a_time_and_only_its_own_connection_has_a_say() {
+    let d = left_open();
+    let mut s = server(&d, CoreRoles);
+    let (second, start) = (peer(9, cap::FILES), Request::Inspect { act: Inspect::Start });
+    // between the order and the check
+    inspect(&mut s, Inspect::Start).unwrap();
+    assert_eq!(ask(&mut s, &FILES, start), Err(err::EBUSY));
+    for act in [Inspect::Start, Inspect::Status, Inspect::Stop] {
+        assert_eq!(ask(&mut s, &second, Request::Inspect { act }), Err(err::EBUSY), "{act:?}");
+    }
+    let mut c = s.start_inspection().unwrap();
+    // and while it runs
+    assert_eq!(during(&mut c, &FILES, start, 5), Err(err::EBUSY));
+    for act in [Inspect::Start, Inspect::Status, Inspect::Stop] {
+        assert_eq!(during(&mut c, &second, Request::Inspect { act }, 5), Err(err::EBUSY), "{act:?}");
+    }
+    assert!(!c.stopped());
+    // an order that is taken back before it began is no check
+    inspect(&mut s, Inspect::Start).unwrap();
+    assert_eq!(inspect(&mut s, Inspect::Stop).unwrap().state, InspectState::None);
+    assert!(s.start_inspection().is_none());
 }
 
 #[test]
