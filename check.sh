@@ -8,9 +8,7 @@ cd "$(dirname "$0")"
 # #770: the gate builds kernel-wifi-bench from its own dummy file; a bench network's credentials must never reach a gate image
 [ -z "${LICHEN_WIFI_FILE:-}" ] || { echo "check.sh: unset LICHEN_WIFI_FILE (the gate uses tools/tests/wifi-gate-dummy)" >&2; exit 1; }
 # #863: the gate builds Home as prod ships it (coreapps/check.sh compiles the redraw log)
-for v in LICHEN_HOME_SPEED LICHEN_HOME_REDRAW_LOG; do
-  [ -z "${!v:-}" ] || { echo "check.sh: unset $v (a Home bench variant)" >&2; exit 1; }
-done
+[ -z "${LICHEN_HOME_REDRAW_LOG:-}" ] || { echo "check.sh: unset LICHEN_HOME_REDRAW_LOG (a Home bench variant)" >&2; exit 1; }
 WIFI_DUMMY=$PWD/tools/tests/wifi-gate-dummy
 C6_DUMMY=$PWD/tools/tests/c6-gate-manifest # #909: a valid 64-byte C6 manifest (public dummy values) for the dev images
 export GIT_CONFIG_GLOBAL=$PWD/tools/gate/gitconfig # the commits of the suites are never signed (#865)

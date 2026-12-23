@@ -1,12 +1,12 @@
-"""#863, #944: the two Home bench variants (LICHEN_HOME_SPEED, LICHEN_HOME_REDRAW_LOG) reach only the bench images that
-carry Home. A variable left in the shell never reaches the gate or a prod image."""
+"""#863, #944: the Home bench variant (LICHEN_HOME_REDRAW_LOG) reaches only the bench images that carry Home.
+A variable left in the shell never reaches the gate or a prod image."""
 import os
 import subprocess
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NAMES = ("LICHEN_HOME_SPEED", "LICHEN_HOME_REDRAW_LOG")
+NAMES = ("LICHEN_HOME_REDRAW_LOG",)
 
 
 def run(cmd, name):

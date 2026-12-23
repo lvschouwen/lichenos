@@ -65,12 +65,11 @@ cd "$(dirname "$0")"
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
 [ -z "${LICHEN_NET_V6_ONLY:-}" ] || [ "${2:-}" = sys-dev-net ] ||
   { echo "LICHEN_NET_V6_ONLY is only for the sys-dev-net image" >&2; exit 2; }
-# #863: the Home bench variants are for the two bench images that carry Home, never prod or the gate's other images
-for v in LICHEN_HOME_SPEED LICHEN_HOME_REDRAW_LOG; do
-  case ${2:-} in sys-dev-prod | sys-dev-net) ;; *)
-    [ -z "${!v:-}" ] || { echo "$v is only for the sys-dev-prod and sys-dev-net images" >&2; exit 2; } ;;
-  esac
-done
+# #863: the Home bench variant is for the two bench images that carry Home, never prod or the gate's other images
+case ${2:-} in sys-dev-prod | sys-dev-net) ;; *)
+  [ -z "${LICHEN_HOME_REDRAW_LOG:-}" ] ||
+    { echo "LICHEN_HOME_REDRAW_LOG is only for the sys-dev-prod and sys-dev-net images" >&2; exit 2; } ;;
+esac
 # #887: one heavy build at a time on the host, after a disk and memory preflight; a build under check.sh passes
 . tools/heavy-lock.sh
 heavy_guard "build.sh $*"
@@ -241,12 +240,12 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     # Apps (#864) shares the Updater's 64 KiB place with the install pages in it: its own target dir builds the drawing
     # libraries for size, so Status and Settings keep their speed-tuned ui and gfx. Home does too since #863 (its place was
-    # full). The bench compares the two builds' page-flip time: LICHEN_HOME_SPEED=1 keeps Home's ui and gfx speed-tuned and
-    # LICHEN_HOME_REDRAW_LOG=1 makes Home log "home: redraw N us (WxH)"; neither is set for a prod image. These variants reuse
-    # sys-lichen-home-app.elf's name: remove it from the build's output directory between them.
+    # full). LICHEN_HOME_REDRAW_LOG=1 makes Home log "home: redraw N us (WxH)", never in a prod image. That variant reuses
+    # sys-lichen-home-app.elf's name: remove it from the build's output directory before the next build without it.
     local small=() feat=()
-    [ "$1" = lichen-apps-app ] || { [ "$1" = lichen-home-app ] && [ -z "${LICHEN_HOME_SPEED:-}" ]; } && small=(--config 'profile.release.package.lichen-ui.opt-level="z"' \
-      --config 'profile.release.package.lichen-gfx.opt-level="z"')
+    case $1 in lichen-apps-app | lichen-home-app)
+      small=(--config 'profile.release.package.lichen-ui.opt-level="z"' --config 'profile.release.package.lichen-gfx.opt-level="z"') ;;
+    esac
     [ "$1" = lichen-home-app ] && [ -n "${LICHEN_HOME_REDRAW_LOG:-}" ] && feat=(--features redraw-log)
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       "${small[@]}" "${feat[@]}" --target-dir "target/app-sys-$n-$PLAT"
