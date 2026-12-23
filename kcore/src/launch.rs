@@ -37,7 +37,7 @@ const CARDS: usize = 2;
 /// The table's launch-only apps, then the apps from the card.
 const SLOTS: usize = CORE_APPS.len() - RESIDENT + CARDS;
 /// The first card slot.
-const SD: usize = SLOTS - CARDS;
+pub(crate) const SD: usize = SLOTS - CARDS;
 /// The card app's place before its image said which.
 const NO_PLACE: u8 = u8::MAX;
 const NAME_MAX: usize = lichen_abi::svc::proc::NAME_MAX;
@@ -120,11 +120,14 @@ pub struct Launcher<'a> {
     sd_lens: [u8; CARDS],
     /// The table slot started last: which of the apps that share a place the place's records mean when none is active.
     last: u8,
+    /// The card slot whose end makes way first when both records have ended (#961): the one whose end was read, else
+    /// the one that ended longer ago.
+    pub(crate) spare: u8,
 }
 
 impl<'a> Launcher<'a> {
     pub const fn empty() -> Self {
-        Launcher { recs: [None; SLOTS], sd_names: [[0; NAME_MAX]; CARDS], sd_lens: [0; CARDS], last: 0 }
+        Launcher { recs: [None; SLOTS], sd_names: [[0; NAME_MAX]; CARDS], sd_lens: [0; CARDS], last: 0, spare: 0 }
     }
 
     /// The launch-only core apps of `table`: its n-th core app is process n (`svcsup`), the first `RESIDENT` are not here.
@@ -277,14 +280,15 @@ impl<'a> Launcher<'a> {
         if (SD..SLOTS).any(|s| same(s) && self.recs[s].is_some_and(|r| !idle(&r))) {
             return Err(err::EBUSY);
         }
-        // the app's own last record, else an unused one, else the other app's last end makes way
+        // the app's own last record, else an unused one, else another's end makes way: `spare` first
         let rank = |s: &usize| match self.recs[*s] {
-            Some(r) if !idle(&r) => 3,
+            Some(r) if !idle(&r) => 4,
             _ if same(*s) => 0,
-            Some(Rec { st: St::Gone(..), .. }) => 2,
+            Some(Rec { st: St::Gone(..), .. }) if *s == usize::from(self.spare) => 2,
+            Some(Rec { st: St::Gone(..), .. }) => 3,
             _ => 1,
         };
-        let s = (SD..SLOTS).min_by_key(rank).filter(|s| rank(s) < 3).ok_or(err::EBUSY)?;
+        let s = (SD..SLOTS).min_by_key(rank).filter(|s| rank(s) < 4).ok_or(err::EBUSY)?;
         self.sd_names[s - SD][..name.len()].copy_from_slice(name.as_bytes());
         self.sd_lens[s - SD] = name.len() as u8;
         self.recs[s] = Some(fresh(u8::MAX, NO_PLACE, ""));
@@ -423,7 +427,8 @@ impl<'a> Launcher<'a> {
 
     /// Process `index` ended (any end), or core 1 refused its start. A start that ends before its reply failed.
     pub fn ended(&mut self, index: usize, end: End) {
-        let Some(r) = self.at(index) else { return };
+        let Some(s) = self.slot(index) else { return };
+        let Some(r) = self.recs[s].as_mut() else { return };
         r.kill = false;
         match r.st {
             St::Running(pid) => {
@@ -432,6 +437,10 @@ impl<'a> Launcher<'a> {
                     r.wait_ans = Some(f);
                 }
                 r.st = if r.orphan { St::Idle } else { St::Gone(pid, f) };
+                // the other card app's end, if it has one, is now the older one
+                if s >= SD {
+                    self.spare = (SD + SLOTS - 1 - s) as u8;
+                }
             }
             St::Want | St::Sent => Self::fail(r, err::EIO),
             St::Idle | St::Gone(..) => {}

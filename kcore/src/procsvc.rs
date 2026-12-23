@@ -3,7 +3,7 @@
 //! and nothing resident names a function of this module, which is why the launch book itself (`launch::Launcher`) is a
 //! separate module. Policy and authorisation are `launch`'s module doc.
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
-use crate::launch::{Held, Launcher, Rec, St};
+use crate::launch::{Held, Launcher, Rec, St, SD};
 use lichen_abi::manifest::{self, cap};
 use lichen_abi::msg::{decode, encode_at, encode_error, Header};
 use lichen_abi::svc::id;
@@ -17,6 +17,14 @@ impl<'a> Launcher<'a> {
             .iter_mut()
             .flatten()
             .find(|r| r.parent == parent && matches!(r.st, St::Running(p) | St::Gone(p, _) if p == pid))
+    }
+
+    /// The end of card app `pid` was told: its record is the one a later launch may take (#961).
+    fn end_read(&mut self, parent: u32, pid: u32) {
+        let ended = |r: &Rec| r.parent == parent && matches!(r.st, St::Gone(p, _) if p == pid);
+        if let Some(s) = (SD..self.recs.len()).find(|&s| self.recs[s].as_ref().is_some_and(ended)) {
+            self.spare = s as u8;
+        }
     }
 
     fn spawn(&mut self, parent: u32, name: &str, arg: u32, held: Held) -> Result<(), Errno> {
@@ -85,10 +93,12 @@ impl<H: Host> ProcSvc<'_, H> {
             }
             Request::State { pid } => {
                 let r = l.child(c.pid, pid).ok_or(err::ENOENT)?;
-                Ok(Some(Reply::State(match r.st {
+                let state = match r.st {
                     St::Gone(_, f) => f,
                     _ => State::Running,
-                })))
+                };
+                l.end_read(c.pid, pid);
+                Ok(Some(Reply::State(state)))
             }
             Request::Kill { pid } => {
                 let r = l.child(c.pid, pid).ok_or(err::ENOENT)?;

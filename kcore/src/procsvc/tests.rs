@@ -693,3 +693,31 @@ fn an_orphaned_card_app_does_not_touch_the_other() {
     assert_eq!(s.launcher.identity(8), Some("mesh"));
     assert_eq!(state_of(&mut s, 0x108), Ok(Reply::State(State::Running)));
 }
+
+/// Both card records ended (#961): the third app takes the one whose end was read, else the older end, so a fault nobody
+/// has heard of yet is still told.
+#[test]
+fn a_third_card_app_keeps_the_end_that_nobody_read() {
+    let faulted = Ok(Reply::State(State::Killed { reason: EndReason::Fault }));
+    let fault = End::Fault { cause: 2, tval: 0, pc: 0 };
+    // the app in front ended first, then the parked one (slot 0) faulted: neither end read yet, the older one goes
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    run_card(&mut s, "notes", 9, 1, 0x109);
+    s.launcher.ended(9, End::Exit(0));
+    s.launcher.ended(8, fault);
+    run_card(&mut s, "third", 10, 1, 0x10a);
+    assert_eq!(state_of(&mut s, 0x108), faulted);
+    let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::State { pid: 0x109 }, 3);
+    assert_eq!(out, SvcOut::Fail(err::ENOENT), "the older end made way");
+
+    // the newer end was read, the older one in slot 0 was not: the read one goes
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    run_card(&mut s, "notes", 9, 1, 0x109);
+    s.launcher.ended(8, fault);
+    s.launcher.ended(9, End::Exit(0));
+    assert_eq!(state_of(&mut s, 0x109), Ok(Reply::State(State::Exited { code: 0 })));
+    run_card(&mut s, "third", 10, 1, 0x10a);
+    assert_eq!(state_of(&mut s, 0x108), faulted);
+}
