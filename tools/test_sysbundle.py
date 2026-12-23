@@ -212,9 +212,9 @@ class ProdBundle(unittest.TestCase):
                 dict(elf="sys-gfx-svc.elf", role="service", service=4, window="system", place=1, restart="backoff"),
                 dict(elf="sys-fs-svc.elf", role="service", service=3, window="system", place=0, restart="backoff"),
                 # #773: random bytes for apps, the only process that reads the kernel's entropy source
-                dict(elf="sys-rng-svc.elf", role="service", service=10, window="system", place=3, restart="backoff"),
-                # #770: sockets and DNS over the C6's Ethernet channel, system place 7 (128 KiB text) and a heap block
-                dict(elf="sys-net-svc.elf", role="service", service=11, window="system", place=7, restart="backoff"),
+                dict(elf="sys-rng-svc.elf", role="service", service=10, window="system", place=2, restart="backoff"),
+                # #770: sockets and DNS over the C6's Ethernet channel, system place 5 (128 KiB text) and a heap block
+                dict(elf="sys-net-svc.elf", role="service", service=11, window="system", place=5, restart="backoff"),
                 dict(elf="sys-lichen-home-app.elf", role="coreapp", window="app", place=0, restart="never"),
                 # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, status 2, updater 3, apps 3)
                 dict(elf="sys-lichen-settings-app.elf", role="coreapp", window="app", place=1, restart="never"),

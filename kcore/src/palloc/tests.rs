@@ -917,12 +917,12 @@ fn the_system_window_is_reserved_from_first_fit() {
     }
 }
 
-/// #789: the eight system places hold every rule the const assert checks, here again with plain loops, and a broken table
+/// #789, #960: the six system places hold every rule the const assert checks, here again with plain loops, and a broken table
 /// is refused by the same function: a region closer than GUARD to another, a non-NAPOT size, a misaligned start, a text
-/// region outside the system ranges, a data region as small as the stack reserve, S7 touching the app windows' last block.
+/// region outside the system ranges, a data region as small as the stack reserve, S5 touching the app windows' last block.
 #[test]
 fn the_system_place_table_holds_its_rules_and_a_broken_one_does_not() {
-    assert_eq!(SYS_PLACES, 8);
+    assert_eq!(SYS_PLACES, 6);
     assert!(table_ok(&SYS_TABLE));
     let all: Vec<(usize, usize)> = SYS_TABLE.iter().flat_map(|p| [p.text, p.data]).collect();
     for (i, &(o, l)) in all.iter().enumerate() {
@@ -952,7 +952,7 @@ fn the_system_place_table_holds_its_rules_and_a_broken_one_does_not() {
     t[5].data.1 = 0x1000; // not bigger than the stack reserve
     assert!(!table_ok(&t));
     let mut t = SYS_TABLE;
-    t[7].text = (0x50_0000, 0x2_0000); // S7 with no guard below it (the 1 MB group block ends here)
+    t[5].text = (0x50_0000, 0x2_0000); // S5 with no guard below it (the 1 MB group block ends here)
     assert!(!table_ok(&t));
     let mut t = SYS_TABLE;
     t[1].text = (0x28_0000, 0x1_0000); // a second region at the kernel's edge
@@ -960,7 +960,7 @@ fn the_system_place_table_holds_its_rules_and_a_broken_one_does_not() {
 }
 
 /// #789: what first-fit exec has left. The exec arena is kernel PSRAM's top to the #620 hole; the app and system
-/// windows are kept clear, so the tail between the last app group block (0x50_0000) and S7 (0x52_0000) is all there is:
+/// windows are kept clear, so the tail between the last app group block (0x50_0000) and S5 (0x52_0000) is all there is:
 /// 0x50_1000 .. 0x51_F000 (GUARD clear of both), 120 KiB. Every first-fit exec block lands there; the largest is 32 KiB
 /// (a 64 KiB block cannot sit between the guards), and one-page blocks number 15 (one every two pages).
 #[test]

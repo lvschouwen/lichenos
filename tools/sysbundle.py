@@ -48,17 +48,15 @@ ENTRY_LEN = 84
 MAX_ENTRIES = 16
 NAME_LEN = 16
 CACHED_BASE = 0x48000000
-# kcore palloc SYS_TABLE (#789): the eight system places, each a text and a data size class, physical (offset, length)
+# kcore palloc SYS_TABLE (#789): the six system places, each a text and a data size class, physical (offset, length)
 # pairs (text_off, text_len, data_off, data_len). tools/test_sysbundle.py pins this list to the Rust table; build.sh asks
 # `sysbundle.py place N` for a place's numbers, so the numbers live here and in palloc.rs only.
 SYS_TABLE = [
-    (0x280000, 0x20000, 0x5C0000, 0x10000),
-    (0x2B0000, 0x10000, 0x5D8000, 0x8000),
-    (0x2D0000, 0x10000, 0x5E8000, 0x8000),
+    (0x280000, 0x40000, 0x5C0000, 0x10000),
+    (0x2D0000, 0x10000, 0x5D8000, 0x8000),
     (0x2E8000, 0x8000, 0x5D2000, 0x2000),
-    (0x2A4000, 0x4000, 0x5E2000, 0x2000),
-    (0x2C4000, 0x4000, 0x5F2000, 0x2000),
-    (0x2F4000, 0x4000, 0x5F6000, 0x2000),
+    (0x2C4000, 0x4000, 0x5E2000, 0x2000),
+    (0x2F4000, 0x4000, 0x5F2000, 0x2000),
     (0x520000, 0x20000, 0x5FA000, 0x2000),
 ]
 SYS_PLACES = len(SYS_TABLE)

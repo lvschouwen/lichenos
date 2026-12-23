@@ -449,12 +449,11 @@ fn a_group_linked_file_is_refused_as_a_single_place() {
     assert_eq!(sd_place_of(text_base(&f).unwrap()), Some(8), "the packager names the group by its first place");
 }
 
-/// ADR-001 Q2 and #789: the system places hold table images only. An SD-origin file linked in any of the eight (S7,
+/// ADR-001 Q2 and #789: the system places hold table images only. An SD-origin file linked in any of them (net's,
 /// outside the Q2 window, included) has no SD place and `load` refuses it for a system slot; the same file loads as a
 /// table image.
 #[test]
 fn an_sd_file_in_any_system_place_is_refused() {
-    assert_eq!(SYS_PLACES, 8);
     for i in 0..SYS_PLACES {
         let s = system_slot(i).unwrap();
         assert_eq!(sd_place_of(s.text), None, "{i}");
@@ -530,7 +529,7 @@ fn every_system_place_enforces_its_own_text_and_data_lengths() {
 /// rev-782a L3: a data length shorter than the stack reserve cannot underflow the heap bound (saturating).
 #[test]
 fn a_data_window_smaller_than_the_stack_reserve_refuses_instead_of_wrapping() {
-    let mut s = system_slot(4).unwrap();
+    let mut s = system_slot(3).unwrap();
     s.data_len = 16;
     let f = good(&s).bytes();
     let mut out = std::vec![0u8; s.len];

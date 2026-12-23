@@ -182,7 +182,7 @@ papp_overlay() { # name place k output: a check-row image over places only test 
   for ((j = $2; j < $2 + (1 << $3); j++)); do PLACED[$j]=$4; done
   plink "$1" "$4" "$2" "$3"
 }
-# The system places (#782, #789, ADR-001 Q2 amended): eight places of a text and a data size class each, over CACHED_BASE;
+# The system places (#782, #789, ADR-001 Q2 amended, #960): six places of a text and a data size class each, over CACHED_BASE;
 # tools/sysbundle.py holds the numbers (pinned to kcore palloc.rs SYS_TABLE by tools/test_sysbundle.py) and `place N`
 # prints text, data, text length and data length. The linker script is generated per place: the window asserts are the
 # place's own regions, the header's place-len word is its text length. The output is the ELF, symbols and debug info stripped (the staged file is capped at 384 KiB, the symbol table alone was 550 KB);
@@ -204,11 +204,11 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
     linked "$OUT/sys-$n.elf" && continue
     case $n in
       gfx-svc) slink gfx-svc 1 ;; # #790: the display service (64 KiB text, 32 KiB data)
-      fs-svc) slink fs-svc 0 ;; # #630: the filesystem service, the one that needs a 128 KiB text place (S0)
-      rng-svc) slink rng-svc 3 ;; # #773: random bytes for apps; the kernel's entropy source is read only by this process (32 KiB text, 8 KiB data)
-      net-svc) slink net-svc 7 ;; # #770: sockets and DNS for apps over the C6's Ethernet channel (128 KiB text, 8 KiB data, a 128 KiB heap block)
-      echo-svc) slink echo-svc 4 ;; # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
-      rogue-svc) slink rogue-svc 5 ;;
+      fs-svc) slink fs-svc 0 ;; # #630: the filesystem service, the one that needs a 256 KiB text place (S0)
+      rng-svc) slink rng-svc 2 ;; # #773: random bytes for apps; the kernel's entropy source is read only by this process (32 KiB text, 8 KiB data)
+      net-svc) slink net-svc 5 ;; # #770: sockets and DNS for apps over the C6's Ethernet channel (128 KiB text, 8 KiB data, a 128 KiB heap block)
+      echo-svc) slink echo-svc 3 ;; # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
+      rogue-svc) slink rogue-svc 4 ;;
       lichen-home-app) PLACECMD=coreplace slink lichen-home-app 0 home ;; # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
       lichen-settings-app) PLACECMD=coreplace slink lichen-settings-app 1 settings ;; # #822: Settings (core app place 1, procman::CORE_APPS order)
       lichen-status-app) PLACECMD=coreplace slink lichen-status-app 2 status ;; # #822: Status (core app place 2)
@@ -470,7 +470,7 @@ else
       python3 -I tools/sysbundle.py pack apps/sys-bench-echo.json "$OUT" "$OUT/kernel-sys-bench-echo.bin" "$OUT/kernel-sys-bench-echo.slot.bin" "$OUT/kernel-sys-bench-echo.kcold.blob"
       echo "slot image: $OUT/kernel-sys-bench-echo.slot.bin ($(stat -c %s "$OUT/kernel-sys-bench-echo.slot.bin") bytes)" ;;
     net-svc-elf)
-      # The net service's system image alone (#770): S7 (128 KiB text, 8 KiB data), no kernel and no slot. It needs the kernel's frame
+      # The net service's system image alone (#770): S5 (128 KiB text, 8 KiB data), no kernel and no slot. It needs the kernel's frame
       # service (`svc::netlink`, not in any kernel image yet) to do anything; this profile proves it links in its place and measures it.
       shared net-svc
       pool_end ;;

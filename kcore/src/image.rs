@@ -435,7 +435,7 @@ mod tests {
                 a.set_quota(o, 8 << 20).unwrap();
                 // Two first-fit blocks per owner, of both kinds and growing sizes, before any image starts.
                 a.alloc(o, Kind::Data, PAGE << (o % 6), &mut Zero).unwrap();
-                // the first-fit exec tail outside the link windows is 120 KiB since #789 (S7 took the rest, `palloc` test
+                // the first-fit exec tail outside the link windows is 120 KiB since #789 (net's place took the rest, `palloc` test
                 // `the_first_fit_exec_tail_after_the_system_places`): six pages of it, the other owners Data only
                 if o < 6 {
                     a.alloc(o, Kind::Exec, PAGE, &mut Zero).unwrap();
