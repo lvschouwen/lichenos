@@ -542,6 +542,13 @@ pub fn finish_scenario(
     decode: &mut dyn FnMut(&Path),
 ) -> Result<(String, i32)> {
     write_file(log_path, o.log.as_bytes())?;
+    for (name, picture) in &o.pictures {
+        if let Ok(s) = &picture.shot {
+            let s = s.upright();
+            let file = crate::scenario_run::picture_file(&log_path.display().to_string(), name);
+            write_file(Path::new(&file), &crate::screenshot::png(s.w, s.h, &s.rgb))?;
+        }
+    }
     if o.crash {
         decode(log_path);
     }

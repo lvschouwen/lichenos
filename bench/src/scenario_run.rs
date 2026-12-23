@@ -9,7 +9,7 @@ use crate::ops::{self, Judge};
 use crate::remote::{Capture, CaptureMode, Remote, RemoteFile};
 use crate::scenario::{Check, Kind, Op, Scenario, Step};
 use crate::transport::Transport;
-use crate::{benchlog, loadram, logparse, perf};
+use crate::{benchlog, loadram, logparse, perf, screenshot};
 
 /// What the command line gave: the slot image and its slot, and the prepared RAM image.
 #[derive(Debug, Clone, Default)]
@@ -77,29 +77,43 @@ pub struct Outcome {
     /// A bench error or refusal that ended the scenario early (the log up to there is still kept).
     pub error: Option<BenchError>,
     pub error_step: String,
+    /// The `screen` words' pictures (#972), each with the name of its step and its number there.
+    pub pictures: Vec<(String, screenshot::Picture)>,
+    /// One line per picture that is not whole. They fail the run without ending it: the badge is as it should be.
+    pub incomplete: Vec<String>,
 }
 
 impl Outcome {
     pub fn pass(&self) -> bool {
-        self.failures.is_empty() && self.error.is_none()
+        self.failures.is_empty() && self.incomplete.is_empty() && self.error.is_none()
     }
 
     /// The one JSON line the issue asks for.
     pub fn json_line(&self, scenario: &str, secs: u64, log_path: &str) -> String {
-        let mut failures: Vec<Json> = self.failures.iter().map(Json::str).collect();
+        let mut failures: Vec<Json> = self.failures.iter().chain(&self.incomplete).map(Json::str).collect();
         if let Some(e) = &self.error {
             failures.push(Json::str(format!("step {}: bench stopped: {e}", self.error_step)));
         }
-        Json::obj(vec![
+        let mut fields = vec![
             ("scenario", Json::str(scenario)),
             ("build", Json::str(&self.build)),
             ("pass", Json::Bool(self.pass())),
             ("failures", Json::Arr(failures)),
             ("secs", Json::Num(secs as f64)),
             ("log", Json::str(log_path)),
-        ])
-        .render_line()
+        ];
+        if !self.pictures.is_empty() {
+            let files = self.pictures.iter().filter(|(_, p)| p.shot.is_ok());
+            let files = files.map(|(n, _)| Json::str(picture_file(log_path, n))).collect();
+            fields.push(("pictures", Json::Arr(files)));
+        }
+        Json::obj(fields).render_line()
     }
+}
+
+/// Where the picture `name` of the run whose log is `log_path` goes: beside the log, under its name.
+pub fn picture_file(log_path: &str, name: &str) -> String {
+    format!("{}-{name}.png", log_path.strip_suffix(".log").unwrap_or(log_path))
 }
 
 /// Run the steps in order on a badge the caller already holds (inside `badgecmd::logged`).
@@ -243,6 +257,13 @@ fn judge_step(step: &Step, inp: &Inputs, log: &str, out: &mut Outcome) -> Result
     for p in loadram::send_problems(&loadram::send_replies(log, &sent)).into_iter().chain(loadram::pace_problems(log)) {
         fail(out, p);
     }
+    for (i, p) in screenshot::pictures(log).into_iter().enumerate() {
+        let name = format!("{}-{}", step.id, i + 1);
+        if let Some(why) = p.problem() {
+            out.incomplete.push(format!("step {}: picture {} of `{}` is incomplete: {why}", step.id, i + 1, p.word));
+        }
+        out.pictures.push((name, p));
+    }
     let measured = perf::parse_log(log).0;
     let mut cursor = 0;
     for c in &step.checks {
@@ -352,6 +373,37 @@ mod tests {
         assert!(all.contains("step 01: a line matches /failed for good/: svc: x failed for good"), "{all}");
         assert!(all.contains("PERF boot ready_ms=9000"), "{all}");
         assert!(o.json_line("t", 1, "l").contains(r#""pass": false"#));
+    }
+
+    /// #972: a scenario's `screen` word ends as a picture beside the log; an incomplete one fails the run, and the
+    /// steps after it still run.
+    #[test]
+    fn a_screen_word_is_written_as_a_picture_and_an_incomplete_one_is_reported() {
+        let s =
+            sc("[step.01]\nkind = \"reset\"\nsecs = 40\nsend = \"screen\"\n[step.02]\nkind = \"reset\"\nsecs = 10\n");
+        let mut rows = Vec::new();
+        for y in 0..2 {
+            screenshot::fbcap::emit_row(y, |_| 0x07E0, 4, |l| rows.push(l.to_string()));
+        }
+        let log = |rows: &[String]| {
+            format!(
+                "{BOOT}--- send screen\nscreen begin 4 2 0 0 1 0\n{}\nscreen end 2 1\n--- got screen end 2 1\n\
+--- reply screen ok\n",
+                rows.join("\n")
+            )
+        };
+        for (rows, whole) in [(&rows[..], true), (&rows[1..], false)] {
+            let (o, fake) = run_with(&s, &[&log(rows), BOOT], &Inputs::default());
+            assert!(o.failures.is_empty(), "{:?}", o.failures);
+            assert_eq!((o.pass(), fake.captures(), o.pictures.len()), (whole, 2, 1), "{:?}", o.incomplete);
+            let dir = crate::lock::tests::tmpdir(&format!("scn-picture-{whole}"));
+            let (line, code) =
+                crate::badgecmd::finish_scenario(&o, "t", 1, &dir.join("scenario-t.log"), &mut |_| {}).unwrap();
+            assert_eq!(code, i32::from(!whole));
+            assert!(line.contains("scenario-t-01-1.png"), "{line}");
+            assert_eq!(line.contains("picture 1 of `screen` is incomplete: 1 rows missing"), !whole, "{line}");
+            assert!(std::fs::read(dir.join("scenario-t-01-1.png")).unwrap().starts_with(b"\x89PNG"));
+        }
     }
 
     #[test]

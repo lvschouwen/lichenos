@@ -478,6 +478,10 @@ pub const fn c6_write_secs() -> u32 {
 pub const C6_WRITE_CAP: u32 = 1100;
 const _: () = assert!(C6_WRITE_CAP >= c6_write_secs() && C6_WRITE_CAP < PORT_CMD_MAX_SECS + 30);
 
+/// The most one `screen` send word holds a run (#972): its capture (capture.py's SCREEN_CAP, 280 s) and the requests
+/// for lost rows after it, SCREEN_ASKS of at most a few seconds each.
+pub const SCREEN_SECS: u32 = 520;
+
 /// How long a send word waits for its reply: `reply_secs`, or a c6 word's own deadline when that is longer (as
 /// capture.py's `c6_wait`: `c6 info` the ROM entry, its probe reads and the 3 s boot log; `c6 sdio` its 700 ms wait
 /// and the card init's bound).
@@ -489,7 +493,9 @@ pub fn c6_wait(word: &str, reply_secs: u32) -> u32 {
         "c6 sdio" => 15,
         _ => 0,
     };
-    if word.split(' ').next() == Some("c6") {
+    if crate::screenshot::fbcap::is_screen(word) {
+        reply_secs.max(SCREEN_SECS)
+    } else if word.split(' ').next() == Some("c6") {
         reply_secs.max(own)
     } else {
         reply_secs.max(fs_secs(word))

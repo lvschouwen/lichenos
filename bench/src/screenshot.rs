@@ -199,6 +199,77 @@ pub fn repair(shot: &mut Shot, mut ask: impl FnMut(&str) -> Option<String>) -> O
     None
 }
 
+/// One `screen` word of a run's capture log, put together with what the helper asked for again (#972).
+#[derive(Debug)]
+pub struct Picture {
+    pub word: String,
+    pub shot: Result<Shot, String>,
+    /// What kept missing rows from being filled in.
+    pub why: Option<&'static str>,
+}
+
+impl Picture {
+    /// Why this is not the whole picture of one screen, or None when it is.
+    pub fn problem(&self) -> Option<String> {
+        let s = match &self.shot {
+            Ok(s) => s,
+            Err(e) => return Some(e.clone()),
+        };
+        let mut p = Vec::new();
+        if !s.missing.is_empty() {
+            p.push(format!("{} rows missing", s.missing.len()));
+        }
+        match s.still {
+            Some(false) => p.push("the screen changed during the capture".into()),
+            None => p.push("no end line (cut off)".into()),
+            Some(true) => {}
+        }
+        p.extend(self.why.map(String::from));
+        (!p.is_empty()).then(|| p.join(", "))
+    }
+}
+
+/// The helper's (capture.py) frames of its `screen` requests in `log`: `(asked again, word, the text up to the next)`.
+fn frames(log: &str) -> Vec<(bool, &str, String)> {
+    let mut v: Vec<(bool, &str, String)> = Vec::new();
+    let mut open = false;
+    for line in log.lines().map(|l| l.trim_end_matches('\r')) {
+        let next = line.strip_prefix("--- send ").map(|w| (false, w));
+        if let Some((again, word)) = next.or_else(|| line.strip_prefix("--- again ").map(|w| (true, w))) {
+            open = fbcap::is_screen(word);
+            if open {
+                v.push((again, word, String::new()));
+            }
+        } else if let Some((_, _, text)) = v.last_mut().filter(|_| open) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    v
+}
+
+/// The pictures of the `screen` words a run sent, in their order, repaired by [`repair`] from the answers the helper
+/// got when it asked for the lost rows (it plans them as [`repair`] does).
+pub fn pictures(log: &str) -> Vec<Picture> {
+    let frames = frames(log);
+    let mut out = Vec::new();
+    for (i, (again, word, text)) in frames.iter().enumerate() {
+        if *again {
+            continue;
+        }
+        let mut answers: Vec<_> = frames[i + 1..].iter().take_while(|f| f.0).map(Some).collect();
+        let mut shot = decode(text);
+        let why = shot.as_mut().ok().and_then(|s| {
+            repair(s, |w| {
+                let next = answers.iter_mut().find(|a| a.is_some_and(|a| a.1 == w))?;
+                next.take().map(|a| a.2.clone())
+            })
+        });
+        out.push(Picture { word: word.to_string(), shot, why });
+    }
+    out
+}
+
 fn crc32(data: impl IntoIterator<Item = u8>) -> u32 {
     let mut c = !0u32;
     for b in data {
@@ -354,6 +425,33 @@ mod tests {
             assert_eq!((why, asked.len()), (None, 4), "{first}: {asked:?}");
             assert_eq!(s, whole, "{first}");
         }
+    }
+
+    /// #972: the log of a run, as capture.py frames it: the words it asked again are the ones `repair` asks.
+    #[test]
+    fn the_pictures_of_a_run_log_are_repaired_from_what_the_helper_asked_again() {
+        let (w, h) = (90, 40);
+        let px = frame(w, h);
+        let whole = decode(&answer(&px, w, "screen", 0, &[])).unwrap();
+        let again = |word: &str, lose: &[usize]| {
+            format!("--- again {word}\n{}--- again-done {word} ok\n", answer(&px, w, word, 0, lose))
+        };
+        let first = format!("--- send screen\n{}--- reply screen ok\n", answer(&px, w, "screen", 0, &[0, 7, 8, 39]));
+        let words = ["screen 0 0 90 2 1", "screen 0 6 90 4 1", "screen 0 38 90 2 1", "screen 0 7 90 3 1"];
+        let mut log = first.clone();
+        for (n, word) in words.iter().enumerate() {
+            log += &again(word, if n == 1 { &[8] } else { &[] });
+        }
+        log += "--- send ver\nver kernel=a stage=b build=c\nok\n--- reply ver ok\n";
+        let p = pictures(&log);
+        assert_eq!((p.len(), p[0].word.as_str(), p[0].problem()), (1, "screen", None));
+        assert_eq!(p[0].shot.as_ref().unwrap(), &whole);
+        // nothing asked again, a refusal, and a second screen of the same run
+        let p = pictures(&format!("{first}--- send screen\nscreen err reason=busy\n--- reply screen err\n"));
+        assert_eq!(p.len(), 2);
+        assert!(p[0].problem().unwrap().starts_with("4 rows missing"), "{:?}", p[0].problem());
+        assert!(p[1].problem().unwrap().contains("busy"));
+        assert!(pictures("--- send ver\nok\n").is_empty());
     }
 
     #[test]

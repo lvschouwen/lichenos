@@ -1,6 +1,7 @@
 """Host tests for the flash-host helper capture.py (#661): its own argument check and the log mirror."""
 import hashlib
 import base64
+import binascii
 import io
 import os
 import signal
@@ -1388,6 +1389,75 @@ class BaudFallbackTests(unittest.TestCase):
         self.assertEqual(ser.baudrate, 115200)
         self.assertIn(b"boot: readable line", out.getvalue())
         self.assertNotIn(bytes([0xF8]), out.getvalue())
+
+def screen_answer(word, lose=(), still=1, buf=0, w=90, h=40):
+    """What the badge prints for a `screen` word over a w x h frame, without the data lines of the glass rows `lose`."""
+    a = [int(v) for v in word.split(" ")[1:]]
+    x, y, rw, rh, scale = a if len(a) == 5 else (0, 0, w, h, a[0] if a else 1)
+    ow, oh = rw // scale, rh // scale
+    lines = [f"screen begin {ow} {oh} {x} {y} {scale} {buf}"]
+    for row in range(oh):
+        if y + row * scale in lose:
+            continue
+        data = bytes([ow, row, 0])
+        head = row.to_bytes(2, "little") + bytes([0, 0, 1])
+        crc = binascii.crc_hqx(head + data, 0xFFFF)
+        lines.append(f"screen d {row} 0 1 {base64.b64encode(data).decode()} {crc:04x}")
+    lines.append(f"screen end {oh} {still}")
+    return "".join(f"{line}\r\n" for line in lines).encode()
+
+
+class ScreenTests(unittest.TestCase):
+    def drive(self, answers):
+        """A sender with `screen` and `ver`; `answers[n]` answers the n-th screen word written. Words, notes."""
+        clock, log, sent = Clock(), bytearray(), []
+        port = PortRecorder({"ver": b"ver kernel=a stage=b build=c\nok\n"})
+        sender = capture.Sender(port, ["screen", "ver"], 2, log.extend, clock)
+        chunk = b"lichen-v3 x platform p\nkernel ready\n"
+        for _ in range(2000):
+            clock.t += 0.2
+            sender.step(chunk)
+            written = port.written.decode().split("\r\n")[:-1]
+            chunk = port.pending.pop(0) if port.pending else b""
+            if len(written) > len(sent):
+                sent = written
+                if capture.is_screen(sent[-1]):
+                    chunk = answers(len([w for w in sent if capture.is_screen(w)]) - 1, sent[-1])
+            if sender.done:
+                break
+        notes = [line[4:] for line in log.decode().split("\n") if line.startswith("--- ")]
+        return sent, notes
+
+    def test_lost_rows_are_asked_for_again_before_the_next_word(self):
+        # rows 0, 7, 8 and 39 go missing; the first answer for rows 7 and 8 loses row 8 again
+        lose = {0: (0, 7, 8, 39), 2: (8,)}
+        sent, notes = self.drive(lambda n, word: screen_answer(word, lose.get(n, ())))
+        # the same words screenshot::repair asks for (pinned there too)
+        again = ["screen 0 0 90 2 1", "screen 0 6 90 4 1", "screen 0 38 90 2 1", "screen 0 7 90 3 1"]
+        self.assertEqual(sent, ["screen", *again, "ver"])
+        self.assertEqual(notes[:4], ["send screen", "got screen end 40 1", "reply screen ok", f"again {again[0]}"])
+        self.assertIn(f"again-done {again[3]} ok", notes)
+        self.assertNotIn(f"reply {again[0]} ok", notes)
+
+    def test_a_whole_capture_a_moved_screen_and_a_changed_one_ask_no_more(self):
+        sent, _ = self.drive(lambda n, word: screen_answer(word))
+        self.assertEqual(sent, ["screen", "ver"])
+        sent, _ = self.drive(lambda n, word: screen_answer(word, (7,), still=0))
+        self.assertEqual(sent, ["screen", "ver"])
+        sent, _ = self.drive(lambda n, word: screen_answer(word, (7,) if n == 0 else (), buf=1 if n else 0))
+        self.assertEqual(sent, ["screen", "screen 0 6 90 3 1", "ver"])
+
+    def test_the_requests_are_bounded_and_a_lost_end_line_does_not_end_the_run(self):
+        # one row that never arrives: asked once a round
+        sent, _ = self.drive(lambda n, word: screen_answer(word, (7,)))
+        self.assertEqual(sent, ["screen", *["screen 0 6 90 3 1"] * capture.SCREEN_ROUNDS, "ver"])
+        sent, notes = self.drive(lambda n, word: screen_answer(word).split(b"screen end")[0])
+        self.assertEqual(sent, ["screen", "ver"])
+        self.assertIn("reply screen cut", notes)
+        # no answer at all: the word is silent, and nothing after it is written, as for any word
+        sent, notes = self.drive(lambda n, word: b"")
+        self.assertEqual((sent, "reply screen no_reply" in notes), (["screen"], True))
+
 
 if __name__ == "__main__":
     unittest.main()

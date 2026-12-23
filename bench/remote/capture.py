@@ -10,7 +10,9 @@ send (#674): diag console commands for the running kernel (v3/kcore/src/console.
 kernel printed 'kernel ready' (a sys-dev kernel: its 'sysdev: console ready' line, #844), or SEND_GRACE_S after its
 'lichen-v3 ' banner for a kernel without that line; each
 next one only after the reply to the one before ended (its head record first, its own records, then 'ok'; or 'err
-reason=...'; log lines ignored). A word without a reply within reply_secs is written once more; silent again, it is
+reason=...'; log lines ignored). A `screen` word ends at its 'screen end' line ('cut' when that line never came);
+rows that were lost on the way are asked for again, each request framed as '--- again <word>' and '--- again-done
+<word> <how>', before the next word is written. A word without a reply within reply_secs is written once more; silent again, it is
 no_reply and nothing after it is written. Every word is [a-z0-9] words joined by single spaces, 1..32 bytes, at most
 48 of them, and the only bytes ever written to the UART are a word and CR LF.
 Each exchange is framed in the output as '--- send <word>' [... '--- resend <word>'] ... then the accepted reply
@@ -49,6 +51,7 @@ Exit: 0 END seen (or followed to the limit), 3 no END within secs, 4 not an ESP3
 6 the caller went away (stdin EOF), 2 usage. The only esptool calls are detect_chip, load_ram and hard_reset (lichen-bench's tests pin that).
 """
 import base64
+import binascii
 import hashlib
 import os
 import re
@@ -264,14 +267,14 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "wifi"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "wifi", "screen"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
 # line `svckill service=...`; `c6link ev=...` events and every other line are not a reply. An `err` token ends it as err.
 # The sys-dev words (#844) likewise: `key`/`keys` answer `key ok|err ...`, `power` `power ...`, `setting` `setting ...`, `time` `time ...`,
 # and a word the console cannot parse `err reason=<x>`.
-LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs"}
+LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "screen"}
 SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time ", "p4up": "p4up ", "pkg": "pkg "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
 
@@ -310,8 +313,109 @@ def is_c6(word):
     return word.split(" ", 1)[0] == "c6"
 
 
+# The `screen` word (#916, kcore/src/fbcap.rs): 'screen begin ...', many data lines, 'screen end <rows> <still>'. It
+# waits SCREEN_QUIET past its last line, never longer than SCREEN_CAP from the send (lichen-bench's remote::SCREEN_SECS
+# covers that and the repair). The console path loses a few bytes of some captures, so the rows that did not arrive
+# whole are asked for again while the screen still shows them (#972), as `lichen-bench screenshot` does: at most
+# SCREEN_ROUNDS rounds and SCREEN_ASKS requests. The same plan as screenshot::repair, which puts the picture together
+# from this run's log; keep them equal.
+SCREEN_QUIET = 20.0
+SCREEN_CAP = 280.0
+SCREEN_ROUNDS = 3
+SCREEN_ASKS = 12
+SCREEN_BEGIN = re.compile(r"screen begin (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$")
+SCREEN_DATA = re.compile(r"screen d (\d+) (\d+) ([01]) ([A-Za-z0-9+/=]+) ([0-9a-f]{4})$")
+
+
+def is_screen(word):
+    return word.split(" ", 1)[0] == "screen"
+
+
+class ScreenTake:
+    """The lines of one capture: its region and the rows that arrived whole (every chunk, each with its CRC)."""
+
+    def __init__(self):
+        self.begin, self.still, self.chunks, self.last = None, None, {}, {}
+
+    def feed(self, line):
+        """Whether `line` is the capture's."""
+        at = line.find("screen ")
+        if at < 0:
+            return False
+        line = line[at:]
+        if m := SCREEN_BEGIN.match(line):
+            self.begin = tuple(int(v) for v in m.groups())
+        elif m := SCREEN_DATA.match(line):
+            row, idx, last = int(m[1]), int(m[2]), int(m[3])
+            try:
+                data = base64.b64decode(m[4], validate=True)
+            except ValueError:
+                return True
+            head = row.to_bytes(2, "little") + idx.to_bytes(2, "little") + bytes([last])
+            if row <= 0xFFFF and idx < 64 and binascii.crc_hqx(head + data, 0xFFFF) == int(m[5], 16):
+                self.chunks.setdefault(row, set()).add(idx)
+                if last:
+                    self.last[row] = idx
+        elif line.startswith("screen end "):
+            self.still = line.split(" ")[-1] == "1"
+        return True
+
+    def missing(self):
+        rows = self.begin[1] if self.begin else 0
+        return [
+            r for r in range(rows)
+            if r not in self.last or not set(range(self.last[r] + 1)) <= self.chunks[r]
+        ]
+
+
+class ScreenFill:
+    """Which `screen` words to send for the rows a capture lacks."""
+
+    def __init__(self, take):
+        self.begin, self.missing = take.begin, set(take.missing())
+        self.going = take.still is True and take.begin is not None and take.begin[4] > 0
+        self.rounds, self.left, self.queue, self.top = 0, SCREEN_ASKS, [], 0
+
+    def next_word(self):
+        if not self.queue:
+            if not self.going or not self.missing or self.rounds == SCREEN_ROUNDS:
+                return None
+            runs = []
+            for row in sorted(self.missing):
+                if runs and sum(runs[-1]) == row:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([row, 1])
+            if len(runs) > self.left:
+                return None
+            self.rounds, self.left = self.rounds + 1, self.left - len(runs)
+            w, h, x, y, scale, _ = self.begin
+            for first, n in runs:
+                top, end = max(first - 1, 0), min(first + n + 1, h)
+                self.queue.append((top, f"screen {x} {y + top * scale} {w * scale} {(end - top) * scale} {scale}"))
+        self.top, word = self.queue.pop(0)
+        return word
+
+    def took(self, take):
+        """The answer to the last word: its whole rows count only when it shows the same screen."""
+        if take.begin is None:
+            return  # no capture in the answer: the next round asks again
+        w, h, x, y, scale, buf = self.begin
+        tw, th, tx, ty, tscale, tbuf = take.begin
+        if take.still is not True or (tw, tx, ty, tscale, tbuf) != (w, x, y + self.top * scale, scale, buf):
+            self.going, self.queue = False, []
+            return
+        lacks = set(take.missing())
+        held = [i for i in range(th) if self.top + i not in self.missing]
+        if held and all(i in lacks for i in held):
+            return  # nothing around the run proves it is the same picture
+        self.missing -= {self.top + i for i in range(th) if i not in lacks}
+
+
 def c6_wait(word, reply_secs):
-    """How long a word waits for its reply: reply_secs, or a c6 or storage word's own deadline when that is longer."""
+    """How long a word waits for its reply: reply_secs, or a c6, storage or screen word's own deadline when longer."""
+    if is_screen(word):
+        return max(reply_secs, SCREEN_QUIET)
     return max(reply_secs, C6_SECS.get(word, 0)) if is_c6(word) else max(reply_secs, fs_secs(word))
 
 
@@ -350,6 +454,8 @@ class Reply:
             # an install's reply is its result line; `status` answers at once (#734)
             done = ("c6up status ",) if parts[1:2] == ["status"] else ("c6up ok", "c6up err ")
             self.line_prefixes = done + ("c6up err ",)
+        elif parts[0] == "screen":
+            self.line_prefixes = ("screen end ", "screen err ", "err reason=")
         elif parts[0] == "svckill":
             self.line_prefixes = ("svckill service=",)
         elif parts[0] == "c6link":
@@ -438,6 +544,7 @@ class Sender:
         self.c6up = None  # a `c6up upload` / `p4up upload` word's data: windows are cut from it as the badge asks (#734)
         self.want = (C6UP_WANT, "c6up ok", "c6up err ")  # the window request and the two ends of that upload
         self.pool = None  # the --upload file, read once: a p4up update takes the slot image, then the C6 bundle from it
+        self.take, self.fill, self.again = None, None, False  # a `screen` word's lines and its repair (#972)
 
     @property
     def done(self):
@@ -453,6 +560,7 @@ class Sender:
         # the deadline first, then the write: a SIGTERM landing between them must find hold() already set (#733)
         self.sent_at = self.clock()
         self.deadline, self.reply, self.line = self.sent_at + c6_wait(word, self.reply_secs), Reply(word), b""
+        self.take = ScreenTake() if is_screen(word) else None
         if word.startswith("c6 write"):
             prior = ignore_term()
             self.prior_term = self.prior_term or prior  # a resend must not save SIG_IGN as the prior handler
@@ -462,6 +570,35 @@ class Sender:
     def hold(self):
         """While a 'c6 write' waits for its reply: its deadline (the run must not end or reset before it), else None."""
         return self.deadline if self.cur is not None and self.cur.startswith("c6 write") else None
+
+    def screen_deadline(self):
+        """While a `screen` word is answered: until when the run has to stay open for it, else None."""
+        return self.deadline if self.cur is not None and self.take is not None else None
+
+    def screen_line(self, text, now):
+        if self.take is not None and self.take.feed(text):
+            self.deadline = min(self.sent_at + SCREEN_CAP, max(self.deadline, now + SCREEN_QUIET))
+
+    def ask_again(self):
+        """The next request for missing rows, if one is due; framed apart, it is no word of the run's."""
+        word = self.fill.next_word() if self.fill else None
+        self.again = word is not None
+        if word is None:
+            self.fill = None
+            return False
+        self.cur, self.tries = word, 1
+        self.write(word, "again")
+        return True
+
+    def finish_screen(self, how):
+        """Ends one `screen` request; True while the repair goes on."""
+        take, self.take = self.take, None
+        if self.again:
+            self.note(f"again-done {self.cur} {how}")
+            self.fill.took(take)
+        elif how == "ok":
+            self.fill = ScreenFill(take)
+        return self.ask_again()
 
     def send_next(self):
         word = self.words.pop(0)
@@ -599,10 +736,21 @@ class Sender:
             self.send_next()
 
     def finish(self, how):
+        if how == "no_reply" and self.take is not None and self.take.begin is not None:
+            how = "cut"  # it was answered and then lost its end: the picture is incomplete, the console still serves
+        if not self.again:
+            self.report(how)
+        if self.take is not None and self.finish_screen(how):
+            return
+        self.next_word(how)
+
+    def report(self, how):
         # the reply as accepted, so lichen-bench parses exactly these lines, never the log around them
         for line in self.reply.lines if how != "no_reply" else []:
             self.note(f"got {line}")
         self.note(f"reply {self.cur} {how}")
+
+    def next_word(self, how):
         if self.prior_term:
             restore_term(self.prior_term)
             self.prior_term = None
@@ -659,6 +807,7 @@ class Sender:
             if self.hold() is not None and text.split(" ", 1)[0] in ("c6prog", "c6retry"):
                 # a live write: wait C6_QUIET past its latest progress, never past the cap (rev-732 M1)
                 self.deadline = min(self.sent_at + C6_WRITE_CAP, max(self.deadline, now + C6_QUIET))
+            self.screen_line(text, now)
             status = self.reply.feed(text)
             if status:
                 self.finish(status)
@@ -905,6 +1054,9 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
                 return 0
         if sender is not None:
             sender.step(chunk)
+            # a capture of the screen that runs past the limit is read to its end (#972)
+            if (screen := sender.screen_deadline()) is not None:
+                end = max(end, screen)
             # a settle (ready_secs, #809 scenarios) keeps the capture running after the last reply, for the events the
             # words cause; without one the run ends there (load-ram --send)
             if sender.done and not ready_secs:

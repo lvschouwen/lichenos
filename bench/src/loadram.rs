@@ -155,7 +155,20 @@ pub fn retry_ok(word: &str) -> bool {
 pub fn is_line_reply(word: &str) -> bool {
     matches!(
         word.split(' ').next(),
-        Some("c6link" | "svckill" | "key" | "keys" | "power" | "setting" | "time" | "fs" | "c6up" | "p4up" | "pkg")
+        Some(
+            "c6link"
+                | "svckill"
+                | "key"
+                | "keys"
+                | "power"
+                | "setting"
+                | "time"
+                | "fs"
+                | "c6up"
+                | "p4up"
+                | "pkg"
+                | "screen"
+        )
     )
 }
 
@@ -174,6 +187,8 @@ fn sysdev_prefixes(word: &str) -> Option<&'static [&'static str]> {
         // #640, #866: `p4up <what> ...`, an upload's reply its last line; `pkg ...`
         "p4up" => &["p4up "],
         "pkg" => &["pkg "],
+        // #916, #972: the capture's reply is its end line
+        "screen" => &["screen end ", "screen err "],
         // #734: an install's reply is its result line; `status` answers at once
         "c6up" if parts.next() == Some("status") => &["c6up status ", "c6up err "],
         "c6up" => &["c6up ok", "c6up err "],
