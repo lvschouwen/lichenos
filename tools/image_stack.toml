@@ -1,0 +1,188 @@
+# What tools/image_stack.py cannot see in the machine code of a system service or core app (#970). Each entry says why it is
+# true. In a name `*` matches anything; the names are the demangled ones of `llvm-objdump --demangle`.
+#
+# [[call]]       functions in `from` call through a pointer, and may reach every function in `to` whose address is taken.
+#                `from = []`: the functions in `to` stand in a table but nothing calls them through it.
+#                `empty`: why it is right that no function of `to` is in the image. Without it an empty set fails.
+# [[recursion]]  `function` can be on the stack `times` times at once.
+# [[switch]]     `from` moves the stack pointer to a stack of `room` bytes (a constant in the source) and calls `to`.
+
+# ---- formatting (core::fmt) ----
+
+[[call]]
+from = ["core::fmt::write", "<&dyn *>::fmt"]
+to = [
+  "<* as core::fmt::Display>::fmt*",
+  "<* as core::fmt::Debug>::fmt*",
+  "<* as core::fmt::LowerHex>::fmt*",
+  "<* as core::fmt::Write>::write_*",
+]
+reason = "the engine calls the formatter of each argument and the writer for the text between them"
+
+[[call]]
+from = [
+  "<core::fmt::Formatter>::*",
+  "<* as core::fmt::Display>::fmt*",
+  "<* as core::fmt::Debug>::fmt*",
+  "<* as core::fmt::LowerHex>::fmt*",
+]
+to = ["<* as core::fmt::Write>::write_*"]
+reason = "a formatter only calls the writer in its Formatter; `<&dyn Debug>` has the entry above as well"
+
+[[recursion]]
+function = "core::fmt::write"
+times = 4
+reason = "the panic line, the panic's message in it, an argument of that message, and a write! of that argument's own"
+
+[[recursion]]
+function = "<&dyn core::fmt::Debug as core::fmt::Debug>::fmt"
+times = 1
+reason = "the error in the message of a failed expect(); it is the error itself, never another `&dyn Debug`"
+
+# ---- panics ----
+
+[[recursion]]
+function = "core::panicking::panic_fmt"
+times = 2
+reason = "a panic, and one more in the handler that prints it: the console's index check, which cannot fail (it never holds more than its buffer)"
+
+[[recursion]]
+function = "core::str::slice_error_fail_rt"
+times = 2
+reason = "it cuts the text for its message at a character boundary it has just looked up, so that cut cannot fail again"
+
+[[call]]
+from = []
+to = ["core::ptr::drop_glue::<*>"]
+reason = "the first word of a vtable; the code borrows these objects as `&mut dyn` and never owns one in a Box. A Box would bring a new pointer call, which fails here"
+
+# ---- the file service ----
+
+[[call]]
+from = [
+  "<core::iter::adapters::map::Map<*, fn(u16) -> u16> as core::iter::traits::iterator::Iterator>::next",
+  "hadris_fat::names::matches",
+  "hadris_fat_raw::short_name::*",
+]
+to = ["hadris_fat_raw::name::fold_ascii", "<hadris_fs::code_page::Cp437 as hadris_fs::code_page::CodePage>::*"]
+reason = "FAT names: the case folding and the code page of short names, both tables without calls"
+
+[[call]]
+from = ["<hadris_fat::embedded::sync::fat::Fat<*>>::create_entry", "<hadris_fat::embedded::sync::fat::Fat<*>>::publish"]
+to = ["hadris_fat::embedded::no_clock"]
+reason = "the clock of the FAT volume, a field of `Fat`; the service sets none"
+
+[[call]]
+from = ["<lichen_fs::blkclient::BlkMedium<*> as lichen_fs::server::Medium>::attach"]
+to = ["fs_svc::token"]
+reason = "BlkMedium::new takes the function that lends the mount token"
+
+[[call]]
+from = ["<lichen_fs::fatcheck::State>::ask"]
+to = ["<fs_svc::inspect::Waiting as lichen_fs::fatcheck::Watch>::go_on"]
+reason = "the card check asks its watcher between two reads"
+
+[[call]]
+from = ["<lichen_fs::freecount::Counted<*>>::before", "<lichen_fs::freecount::Counted<*> as *>::*"]
+to = ["<core::cell::RefCell<lichen_fs::fatcheck::State> as lichen_fs::freecount::Guard>::*"]
+reason = "the guard around the reads and writes of a card check"
+
+[[call]]
+from = [
+  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::*",
+  "<lichen_fs::lfs::LfsBackend<*> as lichen_fs::backend::Backend<*>>::*",
+]
+to = ["<littlefs::fs::Fs<*>>::*_barrier"]
+reason = "littlefs FileBarrier: what a file does before it is read, moved or closed"
+
+[[call]]
+from = ["<littlefs::fs::Fs<*>>::next"]
+to = ["<littlefs::dir::AttributeBatch>::next"]
+empty = "no service gives a file user attributes, so the linker drops AttributeBatch::new and its step function"
+reason = "the step of a list of user attributes in a commit"
+
+[[call]]
+from = ["<littlefs::fs::Fs<*> as littlefs::blocks::BlockView<*>>::visit_block"]
+to = ["<* as littlefs::blocks::BlockVisitor>::visit"]
+reason = "the walk over the blocks in use: the count and the map of free blocks"
+
+[[call]]
+from = ["lichen_fs::server::maint::stream_mode::<*>", "lichen_fs::server::maint::read_file::<*>"]
+to = ["<lichen_fs::server::Server<*>>::run_job::<*>::{closure#*}", "lichen_fs::server::maint::sum_file::<*>::{closure#0}"]
+reason = "where a storage job's bytes come from and go to: the kernel's job calls, or nowhere for a checksum"
+
+# ---- the network service ----
+
+[[switch]]
+from = "app_main"
+to = "net_svc::run"
+room = "apps/net-svc/src/main.rs:STACK"
+reason = "the service moves its stack to the top STACK bytes of its heap block; run() checks at start that nothing else reaches them"
+
+[[call]]
+from = ["<smoltcp::socket::tcp::Socket>::ack_reply", "<lichen_net::stack::NetStack<*>>::step_running"]
+to = []
+empty = "smoltcp's tsval_generator stays None: only set_tsval_generator sets it, and nothing calls that"
+reason = "the TCP timestamp option"
+
+[[recursion]]
+function = "<smoltcp::iface::interface::InterfaceInner>::dispatch_ip::<*>"
+times = 2
+reason = "a packet to an unknown neighbour sends a neighbour solicitation instead; that goes to a multicast address, which needs no lookup"
+
+[[recursion]]
+function = "<lichen_net::timesync::TimeSync>::next_source::<*>"
+times = 5
+reason = "a time server that cannot be reached goes on with the next: ADDR_MAX (4) servers, then the end of the list"
+
+# ---- the core apps ----
+
+[[call]]
+from = ["<embedded_graphics::mono_font::MonoFont>::glyph"]
+to = ["<embedded_graphics::mono_font::mapping::StrGlyphMapping as embedded_graphics::mono_font::mapping::GlyphMapping>::index"]
+reason = "the only glyph mapping the fonts use"
+
+[[call]]
+from = ["<lichen_ui::ui::Ui>::frame_dyn", "<lichen_ui::ui::Ui>::plan"]
+to = ["<lichen_*>::*frame::*{closure#*}", "<lichen_*>::render::*{closure#*}", "lichen_appmgr::view::*::{closure#0}"]
+reason = "the screen's own drawing function, run once to plan and once to draw"
+
+[[call]]
+from = ["wifi::present"]
+to = ["wifi::show::{closure#0}", "wifi::step::{closure#0}"]
+reason = "present() draws the screen its caller gives it"
+
+[[call]]
+from = ["<lichen_appmgr::browse::Browse>::*", "<<lichen_appmgr::browse::Browse>::draw_list::{closure#0} as *"]
+to = ["<* as lichen_appmgr::browse::Items>::*"]
+reason = "the lists of the Apps app: menu, installed apps, packages, publishers"
+
+[[call]]
+from = ["lichen_appmgr::view::list::{closure#0}"]
+to = ["<lichen_appmgr::browse::Browse>::draw_list::{closure#0}", "<<lichen_appmgr::browse::Browse>::draw_list::{closure#0} as *"]
+reason = "the text of one row"
+
+[[recursion]]
+function = "settings::show"
+times = 2
+reason = "a key that opens a page draws the new page at once, without a key; without one no page opens"
+
+[[recursion]]
+function = "status::draw"
+times = 2
+reason = "a key that opens or leaves a page draws again at once, without a key; without one no page changes"
+
+[[recursion]]
+function = "<lichen_appmgr::browse::Browse>::draw_*"
+times = 2
+reason = "Enter draws the new state again without a key, and without one nothing is activated; a detail that is gone falls back to the list once"
+
+[[recursion]]
+function = "<lichen_appmgr::root::Root<*>>::frame"
+times = 2
+reason = "a chosen page is drawn at once, without a key; without one it does not end"
+
+[[recursion]]
+function = "<lichen_appmgr::root::Root<*>>::frame_root"
+times = 1
+reason = "it calls frame() only after it has set another page than the root"

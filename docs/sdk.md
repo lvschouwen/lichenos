@@ -47,6 +47,7 @@ entry!(main);
 - `time`: `Clock` over TIME_MONO and SLEEP (long sleeps are several calls), `Instant`.
 - `log`: `print!`/`println!` over WRITE (chunked at 256 bytes, no service needed) and `Logger` over the system service (`log!(logger, Level::Info, ...)`).
 - `heap`: `linked_list_allocator` (Apache-2.0 OR MIT, no default features, so no lock crate) on SBRK, grown 4 KB at a time, registered as the global allocator on the target. A refused SBRK is a null allocation, never a crash. The `heap` feature is on by default; an app that never allocates turns it off.
+- **The stack** has no size of its own: it starts at the top of the app's data place (64 KiB) and grows down, while the static data and, above it, the heap (up to a grant of 1 MiB) grow up. Nothing lies between them. The kernel stops the heap 4 KiB below the top; a deeper stack beside a full heap overwrites the heap without an error. `python3 tools/image_stack.py app <elf>` computes the deepest stack of a built app and warns when it does not fit beside the heap its manifest asks for (#970). Keep large buffers in the heap or in a `static`, not in a local variable.
 
 ## Building and loading addresses
 

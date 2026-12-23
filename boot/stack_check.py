@@ -214,7 +214,7 @@ def analyze(lines, ann_text, taken, tables, limit, rom, root, trap=None):
         if f not in funcs:
             errors.append(f"callee {f} is not in the ELF")
             return 0, [f]
-        frame, _calls, _ind, untracked = funcs[f]
+        frame, untracked = funcs[f].frame, funcs[f].untracked
         if untracked:
             errors.append(f"{f}: untracked sub sp ({', '.join(untracked)})")
         on.append(f)

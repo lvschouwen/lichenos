@@ -26,17 +26,28 @@ a later root that is missing from the ELF counts 0 (a trap path one profile does
 an error (exit 2, #731: a renamed `kmain` must not turn the gate green), unless the spec starts with `?`, which skips
 it. Exit 0 all fit, 1 a root over its limit or with an untracked frame, 2 a missing root or bad usage (2 wins).
 """
+import collections
 import re
 import subprocess
 import sys
 
-FUNC = re.compile(r"^([0-9a-f]+) <(.+)>:$")
+# A label the assembler made (`.Lpcrel_hi1`, `.Ltmp0`: hand-written entry code) is a place inside a function, not the
+# start of one (#970): taken as a function it would cut `_start` in pieces and lose every call behind the first label.
+FUNC = re.compile(r"^([0-9a-f]+) <(?!\.L)(.+)>:$")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")
-TARGET = re.compile(r"<([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
+TARGET = re.compile(r"<(?!\.L)([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
 # Instructions whose first operand is read, not written: stores and branches (and the CSR writes without rd).
 READS_ONLY = re.compile(r"^(c\.)?(s[bhw]|sw?sp|fs[wd]|b[a-z]*|csrw|csrs|csrc|csrwi|csrsi|csrci)$")
 # Bytes added to a root whose reachable code makes indirect calls (#731): about a core::fmt write_fmt path.
 INDIRECT_ALLOWANCE = 1024
+
+
+# What `parse` knows of a function. The first four are what the kernel's check judges. The others are what it does not
+# follow and `image_stack.py` must account for (#970): `jumps`, each jump through a register as (op, offset its target
+# was loaded from or None, whether the frame was given back just before it); `odd`, what else moves the stack pointer
+# down or to an unknown place; `strays`, jumps into the middle of another function; `again`, whether it calls itself.
+OUTLINED = ("OUTLINED_FUNCTION_", "__riscv_save_", "__riscv_restore_")
+Func = collections.namedtuple("Func", "frame calls indirect untracked jumps odd strays again")
 
 
 def imm(s):
@@ -44,24 +55,27 @@ def imm(s):
 
 
 def parse(lines):
-    """{function: (frame bytes, set of direct callees, indirect call count, registers of untracked `sub sp`)}"""
+    """{function: Func}"""
     funcs = {}
     name, frame, calls, indirect, regs, untracked = None, 0, set(), 0, {}, []
+    extra = Extra("")
 
     def close():
         if name is not None:
-            funcs[name] = (frame, calls, indirect, untracked)
+            funcs[name] = Func(frame, calls, indirect, untracked, *extra.fields(frame))
 
     for line in lines:
         m = FUNC.match(line)
         if m:
             close()
             name, frame, calls, indirect, regs, untracked = m.group(2), 0, set(), 0, {}, []
+            extra = Extra(name)
             continue
         m = INSN.match(line)
         if not m or name is None:
             continue
         op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
+        extra.see(op, args, m.group(2), regs)
         if op in ("addi", "c.addi16sp") and args[:2] == ["sp", "sp"] and len(args) == 3:
             v = imm(args[2])
             frame += -v if v < 0 else 0
@@ -71,6 +85,8 @@ def parse(lines):
             regs[args[0]] = imm(args[1])
         elif op == "addi" and len(args) == 3 and args[0] == args[1] and args[0] in regs:
             regs[args[0]] += imm(args[2])
+        elif op == "slli" and len(args) == 3 and args[0] == args[1] and args[0] in regs:
+            regs[args[0]] <<= imm(args[2])  # `li a4, 27; slli a4, a4, 8`: how a frame of 6,912 bytes is built (#970)
         elif op == "sub" and args[:2] == ["sp", "sp"] and len(args) == 3:
             if args[2] in regs:
                 frame += regs[args[2]]
@@ -89,6 +105,63 @@ def parse(lines):
             regs.pop(args[0], None)
     close()
     return funcs
+
+
+class Extra:
+    """The fields of `Func` the kernel's check does not use, collected instruction by instruction (#970)."""
+
+    def __init__(self, name):
+        self.name, self.loads, self.popped = name, {}, False
+        self.jumps, self.odd, self.strays, self.again = [], [], [], False
+        self.given = 0
+
+    def fields(self, frame):
+        # a piece the compiler cut out runs inside its caller: a frame it leaves behind would be on nobody's account
+        if self.name.startswith(OUTLINED) and self.given != frame:
+            self.odd.append("a different amount than it gives back")
+        return self.jumps, self.odd, self.strays, self.again
+
+    def see(self, op, args, text, regs):
+        if op in ("jal", "jalr", "j", "jr", "tail", "call") or re.match(r"b[a-z]+$", op):
+            self.jump(op, args, text)
+            return
+        if args[0] == "sp" and not READS_ONLY.match(op):
+            self.moved(op, args, regs)
+        if args[0] and not READS_ONLY.match(op):
+            self.loads.pop(args[0], None)
+            m = re.match(r"(-?0x[0-9a-f]+)\(", args[1]) if op == "lw" and len(args) == 2 else None
+            if m:
+                self.loads[args[0]] = imm(m.group(1))
+
+    def moved(self, op, args, regs):
+        """`addi sp, sp` and `sub sp, sp` are `parse`'s; `add sp, sp, rX` gives a large frame back if rX is positive."""
+        if op == "addi" and args[1] == "sp":
+            self.popped |= imm(args[2]) > 0
+            self.given += max(imm(args[2]), 0)
+        elif op == "add" and args[1] == "sp" and 0 < regs.get(args[2], -1) < 1 << 31:
+            self.popped = True
+            self.given += regs[args[2]]
+        elif not (op == "sub" and args[1] == "sp"):
+            self.odd.append(f"{op} {', '.join(args)}")
+
+    def jump(self, op, args, text):
+        popped, self.popped = self.popped, False
+        t = TARGET.search(text)
+        if t:
+            if t.group(1) != self.name:
+                # `parse` follows a jump or call to the start of a function; a branch there is a tail call too
+                if t.group(2) or op[0] == "b":
+                    self.strays.append(f"{op} {t.group(1)}{t.group(2) or ''}")
+            elif not t.group(2) and (op == "call" or (op in ("jal", "jalr") and args[0] not in ("zero", "x0"))):
+                self.again = True
+            return
+        if op not in ("jalr", "jr"):
+            return
+        reg = args[-1].split("(")[-1].rstrip(")")
+        # an outlined piece returns through t0 (LLVM calls it with `jal t0`)
+        if reg == "ra" and op == "jr" or reg == "t0" and self.name.startswith(OUTLINED):
+            return
+        self.jumps.append((op, self.loads.get(reg), popped))
 
 
 def depth(funcs, root):
