@@ -45,7 +45,12 @@ impl Shown {
             return Shown::NoCard;
         }
         // a service that does not answer in time (it is formatting) says nothing about the card
-        let Ok(generation) = port.generation() else { return Shown::NoAnswer };
+        let generation = match port.generation() {
+            Ok(g) => g,
+            // pulled since it was asked for
+            Err(Error::NODEV) => return Shown::NoCard,
+            Err(_) => return Shown::NoAnswer,
+        };
         let found = if c.mounted { Ok(Volume::Ok) } else { port.volume() };
         let mut volume = match found {
             Err(Error::TIMEDOUT) => return Shown::NoAnswer,

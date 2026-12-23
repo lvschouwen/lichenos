@@ -24,6 +24,8 @@ struct Slot {
     generation: u32,
     /// The free space and volume questions time out.
     busy: bool,
+    /// The card went after CARD answered.
+    pulled: bool,
     answer: Result<(), Error>,
 }
 
@@ -35,6 +37,7 @@ const SLOT: Slot = Slot {
     failing: false,
     generation: 1,
     busy: false,
+    pulled: false,
     answer: Ok(()),
 };
 
@@ -60,7 +63,11 @@ impl CardPort for Fake {
         Ok(Card { present: s.present, mounted, read_only: s.read_only, capacity: s.bytes })
     }
     fn generation(&mut self) -> Result<u32, Error> {
-        Ok(self.0.borrow().0.generation)
+        let s = self.0.borrow().0;
+        if s.pulled {
+            return Err(Error::NODEV);
+        }
+        Ok(s.generation)
     }
     fn volume(&mut self) -> Result<Volume, Error> {
         if self.0.borrow().0.busy {
@@ -258,6 +265,12 @@ fn a_busy_service_is_not_a_failing_card() {
         let card = Fake::new(Slot { volume, busy: true, ..SLOT });
         assert_eq!(Shown::read(&mut card.clone()), Shown::NoAnswer);
     }
+}
+
+#[test]
+fn a_card_pulled_between_two_questions_is_no_card() {
+    let card = Fake::new(Slot { pulled: true, ..SLOT });
+    assert_eq!(Shown::read(&mut card.clone()), Shown::NoCard);
 }
 
 #[test]
