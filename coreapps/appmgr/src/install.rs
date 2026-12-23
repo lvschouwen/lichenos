@@ -1,7 +1,7 @@
 //! The install page (#863, #864): the packages on the card, the install's progress, and the trust question. The
 //! question has no widget and no key handling here: the kernel answers it from its own key scan (an Enter press at the
 //! badge trusts, any other key or 30 s of silence declines), so this page can only show it (option A, fail closed).
-use crate::browse::{say, Browse, Detail, Items, Meta, DETAIL_LINES};
+use crate::browse::{say, Browse, Detail, Items, Meta};
 use crate::platform::Installer;
 use crate::rights;
 use crate::screen::Frame;
@@ -26,14 +26,20 @@ struct Running {
     status: Option<PkgStatus>,
     /// The question it has put, kept past its answer: it says what a "no" left behind.
     asked: Option<Question>,
+    /// The last read failed: the page goes on following, and Back may leave it.
+    lost: bool,
 }
 
 impl Running {
+    fn new(id: Line, update: bool) -> Self {
+        Running { id, update, status: None, asked: None, lost: false }
+    }
+
     fn read(&mut self, st: PkgStatus) {
         if st.phase == Phase::Asking {
             self.asked = Some(st.question);
         }
-        self.status = Some(st);
+        (self.status, self.lost) = (Some(st), false);
     }
 }
 
@@ -116,7 +122,7 @@ impl<I: Installer> InstallScreen<I> {
         if let Ok(st) = self.items.inst.status()
             && matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing)
         {
-            let mut run = Running { id: Line::new(), update: false, status: None, asked: None };
+            let mut run = Running::new(Line::new(), false);
             run.read(st);
             self.run = Some(run);
         }
@@ -149,9 +155,11 @@ impl<I: Installer> InstallScreen<I> {
     /// Read the install's state; an ended install is told in the notice and the list returns.
     pub fn refresh(&mut self) {
         let Some(mut run) = self.run else { return };
-        let st = match self.items.inst.status() {
-            Ok(s) => s,
-            Err(e) => return self.finish(text::failure(e)),
+        // a read that fails ends nothing: the kernel's question stays open, and an Enter on the list would answer it
+        let Ok(st) = self.items.inst.status() else {
+            run.lost = true;
+            self.run = Some(run);
+            return;
         };
         match st.phase {
             Phase::Done => {
@@ -188,7 +196,8 @@ impl<I: Installer> InstallScreen<I> {
             // Back leaves the page only once the install is past the question (writing): before that the kernel may still
             // ask, and a question that nobody was shown must never be answerable (the page follows it to its end).
             let writing = run.status.is_some_and(|st| st.phase == Phase::Writing);
-            if key == Some(Key::Back) && writing {
+            // with the status lost too: the kernel has had this Back, and it says no to an open question
+            if key == Some(Key::Back) && (writing || run.lost) {
                 self.run = None;
                 say(&mut self.page.notice, "The install goes on in the background.");
                 self.page.invalidate();
@@ -199,7 +208,7 @@ impl<I: Installer> InstallScreen<I> {
         }
         let f = self.page.frame(&mut self.items, s, key);
         if let Some((id, update)) = self.items.started.take() {
-            self.run = Some(Running { id, update, status: None, asked: None });
+            self.run = Some(Running::new(id, update));
             self.refresh();
             return Frame { damage: self.draw_run(s), exit: false };
         }
@@ -212,39 +221,17 @@ impl<I: Installer> InstallScreen<I> {
     /// The install in progress, or the question: labels only, nothing that Enter could act on.
     fn draw_run(&mut self, s: &mut Surface) -> Option<Rect> {
         let run = self.run?;
-        let asking = self.question();
-        if let Some(st) = asking.filter(|st| st.question != Question::Publisher) {
-            return (!core::mem::replace(&mut self.painted, true)).then(|| rights::draw(s, &st));
+        if let Some(st) = self.question() {
+            return (!core::mem::replace(&mut self.painted, true)).then(|| rights::draw(s, &st, run.id.as_str()));
         }
         self.painted = false;
-        let q = asking.map(|q| text::question(&q));
         let phase = run.status.map_or(Phase::Reading, |st| st.phase);
         let wait = if phase == Phase::Writing { "Installing..." } else { "Reading the package..." };
-        let mut lines = [wait; DETAIL_LINES];
-        // the details that are dim: what it calls itself and what it asks for, on one line or two
-        let mut dim = 0b001110;
-        if let Some(q) = &q {
-            for (o, l) in lines.iter_mut().zip(q) {
-                *o = l.as_str();
-            }
-            if !q[DETAIL_LINES - 1].as_str().is_empty() {
-                dim = 0b011110;
-            }
-        }
-        let subject = match (asking.is_some(), run.id.as_str()) {
-            (true, _) => "Trust this publisher?",
-            (false, "") => "Install",
-            (false, id) => id,
+        let subject = match run.id.as_str() {
+            "" => "Install",
+            id => id,
         };
-        let spec = DetailSpec {
-            kind: "Apps",
-            subject,
-            lines: &lines[..if q.is_some() { DETAIL_LINES } else { 1 }],
-            dim,
-            button: None,
-            notice: "",
-            hint: "",
-        };
+        let spec = DetailSpec { kind: "Apps", subject, lines: &[wait], dim: 0, button: None, notice: "", hint: "" };
         view::detail(s, &mut self.run_ui, None, &spec).damage
     }
 }

@@ -5,7 +5,8 @@ use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
 use lichen_appmgr::{rights, text, App, Frame, InstallScreen, PublishersScreen, Root};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
-use lichen_sdk::abi::manifest::cap;
+use lichen_sdk::abi::manifest::{cap, told_services};
+use lichen_sdk::abi::svc::id;
 use lichen_sdk::pkginstall::{Phase, PkgStatus, Question};
 use lichen_sdk::system::Label;
 use lichen_sdk::Error;
@@ -35,6 +36,7 @@ fn status(phase: Phase, reason: &str) -> PkgStatus {
         question: Question::Publisher,
         heap: 0,
         shm: 0,
+        services: 0,
     }
 }
 
@@ -53,6 +55,8 @@ struct World {
     trusted: Vec<PublisherId>,
     revoked: Vec<PublisherId>,
     revoke_fail: Option<Error>,
+    /// The status cannot be read.
+    deaf: bool,
 }
 
 #[derive(Clone, Default)]
@@ -74,6 +78,9 @@ impl Installer for Fake {
     }
     fn status(&mut self) -> Result<PkgStatus, Error> {
         let mut w = self.0.borrow_mut();
+        if w.deaf {
+            return Err(Error::AGAIN);
+        }
         if !w.live || w.script.is_empty() {
             return Ok(status(Phase::Idle, ""));
         }
@@ -210,14 +217,11 @@ fn the_question_is_shown_and_the_page_never_answers_it() {
     inst(&mut s, &mut px, None);
     inst(&mut s, &mut px, Some(Key::Enter));
     let q = s.question().expect("the kernel is asking");
-    let lines = text::question(&q);
-    assert_eq!(lines[0].as_str(), "Publisher ab000102030405ff");
-    assert!(lines[1].as_str().contains("Tetris") && lines[1].as_str().contains("its own words"));
-    assert_eq!(lines[2].as_str(), "May use: network");
-    // every right an SD app can hold: two lines, and the question keeps all of its own (#936)
-    let most = text::question(&PkgStatus { caps: cap::SD_CEILING, ..q });
-    assert_eq!(most[3].as_str(), "stored secrets, background, other apps");
-    assert_eq!(most[6].as_str(), "Any other key: do not install.");
+    assert_eq!(row_words(&q), ["network: internet and Wi-Fi"]);
+    assert_eq!(rights::words(q.question)[0], "Trust this publisher?");
+    // the memory the record will hold is named here too (#968)
+    let big = rights_status(Question::Publisher, 0, 4 << 20, 1);
+    assert_eq!(row_words(&big), ["memory: 4096 KiB", "graphics: 1 KiB"]);
     // keys while it asks start nothing and leave the page where it is (the kernel decides from its own scan)
     for k in [Key::Enter, Key::Enter, Key::Down] {
         assert!(!inst(&mut s, &mut px, Some(k)));
@@ -387,7 +391,7 @@ fn rights_status(question: Question, caps: u32, heap: u32, shm: u32) -> PkgStatu
 
 fn row_words(st: &PkgStatus) -> Vec<String> {
     let (rows, n) = rights::rows(st);
-    let what = |w: &str, bytes: u32| if bytes == 0 { w.to_string() } else { format!("{} KiB", bytes / 1024) };
+    let what = |w: &str, bytes: u32| if bytes == 0 { w.to_string() } else { format!("{} KiB", bytes.div_ceil(1024)) };
     rows[..n].iter().map(|&(name, w, bytes)| format!("{name}: {}", what(w, bytes))).collect()
 }
 
@@ -399,14 +403,27 @@ fn the_rights_question_has_a_row_for_each_right() {
     assert_eq!(row_words(&rights_status(Question::NewApp, 0, 0, 0)), ["nothing extra: its screen and own files"]);
     // an update shows only what is new, and never says "nothing extra"
     assert_eq!(row_words(&rights_status(Question::MoreRights, 0, 1 << 20, 0)), ["memory: 1024 KiB"]);
-    let most = rights_status(Question::MoreRights, cap::SD_CEILING, 8 << 20, 256 << 10);
-    assert_eq!(rights::rows(&most).1, rights::ROWS_MAX, "every right and both memories fit");
+    let hears = PkgStatus { services: 1 << id::LORA | 1 << id::SENSOR, ..rights_status(Question::NewApp, 0, 0, 0) };
+    assert_eq!(row_words(&hears), ["hear LoRa: receive what is sent", "sensors: read the sensors"]);
+    assert_eq!(rights::rows(&everything(8 << 20)).1, rights::ROWS_MAX, "every row fits");
+}
+
+/// Every right and service a question could name, and both memories.
+fn everything(heap: u32) -> PkgStatus {
+    let services = told_services(u32::MAX, 0);
+    PkgStatus { services, ..rights_status(Question::MoreRights, cap::SD_CEILING, heap, heap) }
 }
 
 #[test]
 fn every_word_of_the_rights_page_fits_the_screen() {
-    let most = rights_status(Question::MoreRights, cap::SD_CEILING, u32::MAX, u32::MAX);
-    let (rows, n) = rights::rows(&most);
+    for q in [Question::Publisher, Question::NewApp, Question::MoreRights] {
+        let [subject, head, enter, other] = rights::words(q);
+        assert!(36 + Surface::text_width(subject, TextSize::Heading) <= 720 - 36, "{subject}");
+        for (x, word) in [(36, head), (192, enter), (192, other)] {
+            assert!(x + Surface::text_width(word, TextSize::Body) <= 720 - 36, "{word}");
+        }
+    }
+    let (rows, n) = rights::rows(&everything(u32::MAX));
     for &(name, what, _) in &rows[..n] {
         assert!(68 + Surface::text_width(name, TextSize::Heading) < 372, "{name} runs into its meaning");
         assert!(372 + Surface::text_width(what, TextSize::Body) <= 720 - 36, "{what}");
@@ -443,4 +460,32 @@ fn a_no_to_the_rights_question_says_what_stays() {
         s.refresh();
         assert_eq!(s.notice(), word);
     }
+}
+
+#[test]
+fn a_status_that_cannot_be_read_does_not_drop_the_question() {
+    let w = world(|w| {
+        w.packages = vec!["tetris"];
+        w.script = vec![status(Phase::Asking, "")];
+    });
+    let mut px = buf();
+    let mut s = InstallScreen::new(w.clone());
+    inst(&mut s, &mut px, None);
+    inst(&mut s, &mut px, Some(Key::Enter));
+    w.0.borrow_mut().deaf = true;
+    s.refresh();
+    assert!(s.busy() && s.question().is_some(), "the kernel may still be asking: no list under the next Enter");
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert_eq!(w.0.borrow().started.len(), 1);
+    // Back was the kernel's "no" already, so it may leave
+    inst(&mut s, &mut px, Some(Key::Back));
+    assert!(!s.busy());
+}
+
+#[test]
+fn a_yes_that_met_a_changed_card_says_the_publisher_stays_trusted() {
+    let said = text::install_failure("package_changed", Some(Question::Publisher));
+    assert!(said.contains("trusted now"), "{said}");
+    assert!(Surface::text_width(said, TextSize::Body) <= 720 - 2 * 36);
+    assert!(!text::install_failure("record_changed", Some(Question::NewApp)).contains("trusted"));
 }

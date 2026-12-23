@@ -8,9 +8,8 @@ use crate::apppkg::{self, Install, TrustStore};
 use crate::elf;
 use crate::sha::sha256_parts;
 use lichen_abi::apprec::{self, Action, AppRecord, Grants, Part, Phase, Refusal, MAX_LEN};
-use lichen_abi::manifest::{cap, Manifest, SD_LIMITS};
+use lichen_abi::manifest::{told_services, Manifest, SD_LIMITS};
 use lichen_abi::svc::blk::JOB_PATH_MAX;
-use lichen_abi::svc::id;
 use lichen_abi::svc::pkginstall::Question;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,16 +127,6 @@ pub struct Unapproved {
     pub services: u32,
 }
 
-/// Services through which an app gets something while holding no capability for it: LoRa frames, the sensors, the
-/// network's addresses. The others give nothing beyond what every app has, or need a capability for all they do.
-const UNGATED: u32 = 1 << id::LORA | 1 << id::SENSOR | 1 << id::NET;
-
-/// Those of `services` to tell about: with `cap::NET` the network service is the "network" right itself.
-fn ungated(services: u32, caps: u32) -> u32 {
-    let told = if caps & cap::NET != 0 { UNGATED & !(1 << id::NET) } else { UNGATED };
-    services & told
-}
-
 /// The heap a start gives: the block of a grant past the default, else the default heap (not what was asked).
 fn granted_heap(g: &Grants) -> u32 {
     if g.heap_block == 0 {
@@ -160,7 +149,7 @@ pub fn unapproved(old: Option<&AppRecord<'_>>, new: &Grants) -> Option<Unapprove
         caps: new.caps & !old.grants.caps,
         heap: grown(granted_heap(new), granted_heap(&old.grants)),
         shm: grown(new.limits.shm_max, old.grants.limits.shm_max),
-        services: ungated(new.services & !old.grants.services, new.caps),
+        services: told_services(new.services & !old.grants.services, new.caps),
     };
     (u.caps | u.heap | u.shm | u.services != 0).then_some(u)
 }
@@ -172,7 +161,7 @@ pub fn all_of(new: &Grants, question: Question) -> Unapproved {
         caps: new.caps,
         heap: new.heap_block,
         shm: new.limits.shm_max,
-        services: ungated(new.services, new.caps),
+        services: told_services(new.services, new.caps),
     }
 }
 

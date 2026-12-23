@@ -5,7 +5,8 @@ use lichen_appmgr::{text, AppsScreen, SdkPlatform};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::apprec::Health;
-use lichen_sdk::abi::manifest::cap;
+use lichen_sdk::abi::manifest::{cap, told_services};
+use lichen_sdk::abi::svc::id;
 use lichen_sdk::Error;
 use lichen_ui::{Key, Surface, TextSize};
 use std::cell::RefCell;
@@ -28,6 +29,7 @@ fn app(id: &str, health: Health) -> App {
         version: line("1.2"),
         publisher: matches!(health, Health::Ready).then_some([0xab, 0, 1, 2, 3, 4, 5, 0xff]),
         caps: cap::NET | cap::LORA,
+        services: 0,
         heap: 1 << 20,
         shm: 256 << 10,
     }
@@ -89,14 +91,17 @@ fn rows_and_details_are_in_words() {
     assert_eq!(d[2].as_str(), "Publisher ab000102030405ff");
     assert_eq!(d[3].as_str(), "May use: network, LoRa radio");
     assert_eq!(d[4].as_str(), "Memory: 1024 KiB, graphics 256 KiB");
-    assert_eq!(text::may_use(0)[0].as_str(), "May use: nothing extra");
+    assert_eq!(text::may_use(0, 0)[0].as_str(), "May use: nothing extra");
+    // what a service gives without a capability is named too (#968)
+    assert_eq!(text::may_use(0, 1 << id::LORA)[0].as_str(), "May use: hear LoRa");
     // every right an SD app can hold is readable within the margins, and retuning the radio is named apart from using it
     // (#936)
-    let [first, second] = text::may_use(cap::SD_CEILING);
-    assert_eq!(first.as_str(), "May use: network, LoRa radio, radio settings, radio scan,");
-    assert_eq!(second.as_str(), "stored secrets, background, other apps");
+    let ungated = told_services(u32::MAX, cap::SD_CEILING);
+    let [first, second] = text::may_use(cap::SD_CEILING, ungated);
+    assert_eq!(first.as_str(), "May use: network, LoRa radio, hear LoRa, radio settings,");
+    assert_eq!(second.as_str(), "radio scan, sensors, stored secrets, background, other apps");
     let mut all = app("all", Health::Ready);
-    all.caps = cap::SD_CEILING;
+    (all.caps, all.services) = (cap::SD_CEILING, ungated);
     let d = text::details(&all);
     for l in &d {
         assert!(Surface::text_width(l.as_str(), TextSize::Body) <= 720 - 2 * 36, "{:?}", l.as_str());

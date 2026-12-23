@@ -1,18 +1,19 @@
-//! The page that asks before a trusted publisher's app is installed or gets more (#968). Like the trust question it has
-//! no widget and no key handling: the kernel answers from its own key scan. Drawn as the poster wall (ui-standard 7, 8):
-//! who, one row for each right with a sun mark and what it means, and the two keys as key caps.
-use crate::text::{self, RIGHTS};
+//! The questions before an app is installed or gets more (#864, #968): an unknown publisher, a new app, an update that
+//! wants more. No widget and no key handling: the kernel answers from its own key scan. Drawn as the poster wall
+//! (ui-standard 7, 8): who, one row for each thing it gets with a sun mark and what it means, and the two keys as caps.
+use crate::text::{self, gets, RIGHTS};
 use crate::view::MARGIN;
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::pkginstall::{PkgStatus, Question};
 use lichen_ui::{Hue, Rect, Rgb565, Surface, TextSize};
 
-/// Every right of a card app and two memory rows: what an update can at most be new in.
+/// Every entry of `RIGHTS` and two memory rows.
 pub const ROWS_MAX: usize = RIGHTS.len() + 2;
-/// The nine rows of `ROWS_MAX` end above the key caps.
-const ROW_H: i32 = 38;
 const TOP: i32 = 262;
+/// The rows share what is between `TOP` and the key caps.
+const ROWS_H: i32 = 354;
+const ROW_H: i32 = 38;
 /// Where a row's meaning starts.
 const WHAT_X: i32 = 372;
 
@@ -21,16 +22,17 @@ pub type Row = (&'static str, &'static str, u32);
 
 /// The rows of a question, and how many there are.
 pub fn rows(st: &PkgStatus) -> ([Row; ROWS_MAX], usize) {
-    let none = st.question == Question::NewApp && st.caps == 0;
+    let got = gets(st.caps, st.services);
+    let none = st.question != Question::MoreRights && got == 0 && st.heap | st.shm == 0;
     let extra = [
         ("nothing extra", "its screen and own files", 0, none),
         ("memory", "", st.heap, st.heap != 0),
         ("graphics", "", st.shm, st.shm != 0),
     ];
-    let rights = RIGHTS.iter().map(|&(bit, name, what)| (name, what, 0, st.caps & bit != 0));
+    let rights = RIGHTS.iter().map(|&(bit, name, what)| (name, what, 0, got & bit != 0));
     let mut o: [Row; ROWS_MAX] = [("", "", 0); ROWS_MAX];
     let mut n = 0;
-    // "nothing extra" only when no right is there, so the rows never outgrow the array
+    // "nothing extra" only when nothing else is there, so the rows never outgrow the array
     for (name, what, bytes, _) in rights.chain(extra).filter(|r| r.3) {
         if let Some(slot) = o.get_mut(n) {
             *slot = (name, what, bytes);
@@ -38,6 +40,22 @@ pub fn rows(st: &PkgStatus) -> ([Row; ROWS_MAX], usize) {
         }
     }
     (o, n)
+}
+
+/// What a question says: its subject, the line over the rows, what Enter does and what any other key does.
+pub fn words(q: Question) -> [&'static str; 4] {
+    match q {
+        Question::Publisher => {
+            ["Trust this publisher?", "Not trusted before. Its app may use:", "trust it and install", "do not install"]
+        }
+        Question::NewApp => ["Allow this app?", "It may use:", "allow and install", "do not install"],
+        Question::MoreRights => [
+            "This update wants more",
+            "New, and not allowed until now:",
+            "allow and update",
+            "keep the installed version",
+        ],
+    }
 }
 
 /// A key cap: `key` on `fill`, then what it does.
@@ -50,39 +68,49 @@ fn cap(s: &mut Surface, y: i32, (fill, on): (Rgb565, Rgb565), key: &str, does: &
     s.text(r.right() + 16, y + 8, does, TextSize::Body, lichen_ui::ink());
 }
 
-pub fn draw(s: &mut Surface, st: &PkgStatus) -> Rect {
+/// Who asks: the publisher's own title, then the app's name (empty when the page did not start the install), the
+/// version and the publisher's id.
+fn who(s: &mut Surface, st: &PkgStatus, id: &str) {
+    let w = s.bounds().w - 2 * MARGIN;
+    s.fill_rect(Rect::new(MARGIN, 108, w, 3), lichen_ui::ink());
+    // a title is at most 32 characters, which fit the width at this size
+    s.text(MARGIN, 122, st.title.as_str(), TextSize::Heading, lichen_ui::ink());
+    let mut l = Line::new();
+    let sep = if id.is_empty() { "" } else { ", " };
+    let _ = write!(l, "{id}{sep}version {}", st.version.as_str());
+    s.text(MARGIN, 166, l.as_str(), TextSize::Body, lichen_ui::dim());
+    let mut by = Line::new();
+    let _ = write!(by, "publisher {}", text::publisher_id(&st.publisher).as_str());
+    s.text(MARGIN, 188, by.as_str(), TextSize::Body, lichen_ui::dim());
+    s.fill_rect(Rect::new(MARGIN, 216, w, 3), lichen_ui::ink());
+}
+
+/// The whole page for the question `st` about app `id`.
+pub fn draw(s: &mut Surface, st: &PkgStatus, id: &str) -> Rect {
     let b = s.bounds();
-    let w = b.w - 2 * MARGIN;
-    let new = st.question == Question::NewApp;
+    let [subject, head, enter, other] = words(st.question);
     s.fill_rect(b, lichen_ui::bg());
     s.text(MARGIN, MARGIN, "Apps", TextSize::Body, lichen_ui::dim());
-    let subject = if new { "Allow this app?" } else { "This update wants more" };
     s.text(MARGIN, MARGIN + 20, subject, TextSize::Heading, lichen_ui::ink());
-    // the app, on a band of its own: a title is at most 32 characters, which fit the width at this size
-    s.fill_rect(Rect::new(MARGIN, 112, w, 3), lichen_ui::ink());
-    s.text(MARGIN, 128, st.title.as_str(), TextSize::Heading, lichen_ui::ink());
-    let mut by = Line::new();
-    let _ = write!(by, "version {}, publisher {}", st.version.as_str(), text::publisher_id(&st.publisher).as_str());
-    s.text(MARGIN, 176, by.as_str(), TextSize::Body, lichen_ui::dim());
-    s.fill_rect(Rect::new(MARGIN, 210, w, 3), lichen_ui::ink());
-    let head = if new { "It may use:" } else { "New, and not allowed until now:" };
-    s.text(MARGIN, 232, head, TextSize::Body, lichen_ui::dim());
+    who(s, st, id);
+    s.text(MARGIN, 234, head, TextSize::Body, lichen_ui::dim());
     let (rows, n) = rows(st);
+    let row_h = ROW_H.min(ROWS_H / n.max(1) as i32);
+    // only an app that asks for nearly everything has rows too close for the large names
+    let (size_of_name, name_y, mark_y) = if row_h < 35 { (TextSize::Body, 10, 10) } else { (TextSize::Heading, 0, 8) };
     for (i, &(name, what, bytes)) in rows[..n].iter().enumerate() {
-        let y = TOP + i as i32 * ROW_H;
-        s.fill_rect(Rect::new(MARGIN, y + 10, 16, 16), Hue::Sun.colour());
-        s.text(MARGIN + 32, y, name, TextSize::Heading, lichen_ui::ink());
+        let y = TOP + i as i32 * row_h;
+        s.fill_rect(Rect::new(MARGIN, y + mark_y, 16, 16), Hue::Sun.colour());
+        s.text(MARGIN + 32, y + name_y, name, size_of_name, lichen_ui::ink());
         let mut size = Line::new();
         if bytes != 0 {
-            let _ = write!(size, "{} KiB", bytes / 1024);
+            let _ = write!(size, "{} KiB", bytes.div_ceil(1024));
         }
         let what = if bytes != 0 { size.as_str() } else { what };
-        s.text(WHAT_X, y + 12, what, TextSize::Body, lichen_ui::dim());
+        s.text(WHAT_X, y + 10, what, TextSize::Body, lichen_ui::dim());
     }
     // only Enter is coloured: it is the one key that changes something
-    let enter = (Hue::Sky.colour(), lichen_ui::on_hue());
-    cap(s, b.h - 100, enter, "Enter", if new { "allow and install" } else { "allow and update" });
-    let other = if new { "do not install" } else { "keep the installed version" };
+    cap(s, b.h - 100, (Hue::Sky.colour(), lichen_ui::on_hue()), "Enter", enter);
     cap(s, b.h - 54, (lichen_ui::paper(), lichen_ui::ink()), "Other key", other);
     b
 }

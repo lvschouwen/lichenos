@@ -2,6 +2,7 @@
 use alloc::vec::Vec;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE};
+use lichen_sdk::abi::manifest::told_services;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::Fs;
@@ -47,6 +48,9 @@ pub struct App {
     pub publisher: Option<[u8; ID_LEN]>,
     /// The capability bits granted at install (`abi::manifest::cap`).
     pub caps: u32,
+    /// The services granted that give something without a capability (`told_services`).
+    pub services: u32,
+    /// The memory granted in bytes: the heap block if it has one.
     pub heap: u32,
     pub shm: u32,
 }
@@ -69,6 +73,7 @@ impl App {
             version: Line::new(),
             publisher: None,
             caps: 0,
+            services: 0,
             heap: 0,
             shm: 0,
         };
@@ -88,7 +93,9 @@ impl App {
         }
         a.version = line(r.version);
         a.publisher = Some(r.publisher);
-        (a.caps, a.heap, a.shm) = (r.grants.caps, r.grants.limits.heap_max, r.grants.limits.shm_max);
+        (a.caps, a.shm) = (r.grants.caps, r.grants.limits.shm_max);
+        a.services = told_services(r.grants.services, a.caps);
+        a.heap = r.grants.heap_block.max(r.grants.limits.heap_max);
         Some(a)
     }
 }

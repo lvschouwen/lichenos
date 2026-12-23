@@ -5,8 +5,9 @@ use crate::view::MARGIN;
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::Health;
-use lichen_sdk::abi::manifest::cap;
-use lichen_sdk::pkginstall::{PkgStatus, Question};
+use lichen_sdk::abi::manifest::{cap, UNGATED_SERVICES};
+use lichen_sdk::abi::svc::id;
+use lichen_sdk::pkginstall::Question;
 use lichen_sdk::Error;
 use lichen_ui::{Surface, TextSize};
 
@@ -37,25 +38,44 @@ fn state(h: Health) -> &'static str {
     }
 }
 
-/// Every right a card app can hold: its bit, its name, and what it lets the app do.
-pub const RIGHTS: [(u32, &str, &str); 7] = [
-    (cap::NET, "network", "internet and Wi-Fi"),
-    (cap::LORA, "LoRa radio", "send over LoRa"),
-    (cap::LORA_CONFIG, "radio settings", "change the frequency"),
-    (cap::LORA_SWEEP, "radio scan", "measure the band"),
-    (cap::APP_SECRETS, "stored secrets", "keep passwords"),
-    (cap::BACKGROUND, "background", "run while closed"),
-    (cap::SPAWN, "other apps", "start other apps"),
+/// Capabilities in the low half, services (`told_services`) in the high half: what an app gets, as one set.
+pub const fn gets(caps: u32, services: u32) -> u64 {
+    caps as u64 | (services as u64) << 32
+}
+
+/// Everything a card app can get: its bit of `gets`, its name, and what it lets the app do.
+pub const RIGHTS: [(u64, &str, &str); 10] = [
+    (gets(cap::NET, 0), "network", "internet and Wi-Fi"),
+    (gets(cap::LORA, 0), "LoRa radio", "send over LoRa"),
+    (gets(0, 1 << id::LORA), "hear LoRa", "receive what is sent"),
+    (gets(cap::LORA_CONFIG, 0), "radio settings", "change the frequency"),
+    (gets(cap::LORA_SWEEP, 0), "radio scan", "measure the band"),
+    (gets(0, 1 << id::SENSOR), "sensors", "read the sensors"),
+    (gets(0, 1 << id::NET), "addresses", "see its network addresses"),
+    (gets(cap::APP_SECRETS, 0), "stored secrets", "keep passwords"),
+    (gets(cap::BACKGROUND, 0), "background", "run while closed"),
+    (gets(cap::SPAWN, 0), "other apps", "start other apps"),
 ];
+
+// a right a card app can hold and no name here would be allowed without being shown
+const _: () = {
+    let (mut named, mut i) = (0, 0);
+    while i < RIGHTS.len() {
+        named |= RIGHTS[i].0;
+        i += 1;
+    }
+    let all = gets(cap::SD_CEILING, UNGATED_SERVICES);
+    assert!(named & all == all);
+};
 
 /// What the app may use, in words, on as many lines as the screen's width needs (two; the second is empty when one does):
 /// the user must be able to read everything they approve.
-pub fn may_use(caps: u32) -> [Line; 2] {
+pub fn may_use(caps: u32, services: u32) -> [Line; 2] {
     let mut o = [Line::new(); 2];
     let _ = o[0].write_str("May use:");
     let (mut row, mut sep) = (0, " ");
     for (bit, word, _) in RIGHTS {
-        if caps & bit == 0 {
+        if gets(caps, services) & bit == 0 {
             continue;
         }
         // measured with the comma a break would leave behind
@@ -88,13 +108,13 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
         for b in p {
             let _ = write!(o[2], "{b:02x}");
         }
-        let [first, second] = may_use(a.caps);
+        let [first, second] = may_use(a.caps, a.services);
         more = usize::from(!second.as_str().is_empty());
         o[3] = first;
         if more == 1 {
             o[4] = second;
         }
-        let _ = write!(o[4 + more], "Memory: {} KiB, graphics {} KiB", a.heap / 1024, a.shm / 1024);
+        let _ = write!(o[4 + more], "Memory: {} KiB, graphics {} KiB", a.heap.div_ceil(1024), a.shm.div_ceil(1024));
     }
     let _ = write!(o[5 + more], "Saved data is kept when it is removed.");
     o
@@ -123,24 +143,6 @@ pub fn publisher_id(id: &[u8; 8]) -> Line {
     l
 }
 
-/// The trust question, as lines (ui-standard 4: no codes; the title is the publisher's own word and is marked so). Only
-/// the key scan of the kernel can answer it, so the last two lines say which key does.
-pub fn question(st: &PkgStatus) -> [Line; DETAIL_LINES] {
-    let mut o = [Line::new(); DETAIL_LINES];
-    let _ = write!(o[0], "Publisher {}", publisher_id(&st.publisher).as_str());
-    let _ = write!(o[1], "Calls it \"{}\" {} (its own words)", st.title.as_str(), st.version.as_str());
-    let [first, second] = may_use(st.caps);
-    o[2] = first;
-    let more = usize::from(!second.as_str().is_empty());
-    if more == 1 {
-        o[3] = second;
-    }
-    let _ = o[3 + more].write_str("You have not trusted this publisher before.");
-    let _ = o[4 + more].write_str("Enter: trust it and install.");
-    let _ = o[5 + more].write_str("Any other key: do not install.");
-    o
-}
-
 const CHANGED: &str = "The card changed while you were asked. Install it again.";
 
 /// Why an install ended, in words (R5): what happened and what to do. A table, not a match: one scan, no string
@@ -166,12 +168,14 @@ const FAILURES: [(&str, &str); 16] = [
 
 /// `asked` is the question the install put, if it put one: a "no" means something else for each.
 pub fn install_failure(reason: &str, asked: Option<Question>) -> &'static str {
-    if reason == "not_confirmed" {
-        match asked {
-            Some(Question::NewApp) => return "Not installed: you did not allow it.",
-            Some(Question::MoreRights) => return "Not updated: the installed version stays.",
-            _ => {}
+    match (reason, asked) {
+        ("not_confirmed", Some(Question::NewApp)) => return "Not installed: you did not allow it.",
+        ("not_confirmed", Some(Question::MoreRights)) => return "Not updated: the installed version stays.",
+        // the yes was saved before the card was read again
+        ("package_changed" | "record_changed", Some(Question::Publisher)) => {
+            return "Card changed. The publisher is trusted now: install again.";
         }
+        _ => {}
     }
     // the other ways a package is damaged, and a read that failed, share two sentences
     let reason = match reason {

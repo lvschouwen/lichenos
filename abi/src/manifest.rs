@@ -108,6 +108,17 @@ pub mod cap {
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | LORA_SWEEP | BACKGROUND;
 }
 
+/// Services through which an app gets something while holding no capability for it: LoRa frames, the sensors, the
+/// network's addresses. The others give nothing beyond what every app has, or need a capability for all they do.
+pub const UNGATED_SERVICES: u32 = 1 << id::LORA | 1 << id::SENSOR | 1 << id::NET;
+
+/// Those of `services` an install tells the owner about (#968): with `cap::NET` the network service is the "network"
+/// right itself.
+pub const fn told_services(services: u32, caps: u32) -> u32 {
+    let told = if caps & cap::NET != 0 { UNGATED_SERVICES & !(1 << id::NET) } else { UNGATED_SERVICES };
+    services & told
+}
+
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
