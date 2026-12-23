@@ -248,7 +248,7 @@ pub struct Engine<B: Backlight> {
     scan_out: Fifo<ScanPage, SCAN_MAX_PAGES>,
     /// This build runs the station ([`Engine::with_station`]).
     station: bool,
-    /// A QUIESCE whose ack waits for the station to report itself off (QUIESCE_ACK means the radios are stopped).
+    /// A QUIESCE whose ack waits for both radios (QUIESCE_ACK means the radios are stopped).
     quiesce_hold: Option<u32>,
     /// The Ethernet channel (#870): frames from the host waiting for the radio (their receive buffers are held), frames from the
     /// radio waiting for the host, whether the station is up, and a NOT_UP signal owed to the host.
@@ -381,19 +381,10 @@ impl<B: Backlight> Engine<B> {
         core::mem::take(&mut self.wifi_ask).then_some(Request::StatusReq)
     }
 
-    /// The station's status changed: send it (a newer one replaces one not yet sent). A QUIESCE waiting for the station
-    /// to stop is acknowledged once it reports itself off.
+    /// The station's status changed: send it (a newer one replaces one not yet sent).
     pub fn set_wifi_status(&mut self, s: Status) {
         self.wifi_out = Some(s);
         self.wifi_last = Some(s);
-        if station_off(Some(s))
-            && let Some(token) = self.quiesce_hold.take()
-            && self.ctl.push(Pending::QuiesceAck(token)).is_err()
-        {
-            // unreachable: the held QUIESCE kept its control credit, so its queue slot is free
-            Stats::bump(&mut self.stats.ctl_dropped);
-            let _ = self.link.grant(Channel::Control, 1);
-        }
     }
 
     /// The receive buffer the DMA completes next, for the glue to look at its descriptor.
@@ -443,6 +434,7 @@ impl<B: Backlight> Engine<B> {
         self.lora.tick(t.us / 1000);
         while self.handle_one(bufs) {}
         self.timers(bufs, t);
+        self.ack_quiesce();
         self.build_one(bufs, t);
     }
 
@@ -770,20 +762,14 @@ impl<B: Backlight> Engine<B> {
             Control::IdentReq => Pending::Ident,
             Control::Quiesce { token, .. } => {
                 Stats::bump(&mut self.stats.quiesce);
-                if self.station {
-                    self.wish.leave();
-                    if !station_off(self.wifi_last) {
-                        // the ack (and the credit with it) waits for the station's own report: `set_wifi_status`. A
-                        // QUIESCE already waiting is superseded: its credit goes back now (review-770 M1), the host
-                        // gets the ack of the newest token only
-                        if self.quiesce_hold.replace(token).is_some() {
-                            Stats::bump(&mut self.stats.ctl_dropped);
-                            let _ = self.link.grant(Channel::Control, 1);
-                        }
-                        return None;
-                    }
+                self.stop_radios();
+                // the ack (and the credit with it) waits for the radios: `ack_quiesce`. A QUIESCE already waiting is
+                // superseded: its credit goes back now (review-770 M1), the host gets the ack of the newest token only
+                if self.quiesce_hold.replace(token).is_some() {
+                    Stats::bump(&mut self.stats.ctl_dropped);
+                    let _ = self.link.grant(Channel::Control, 1);
                 }
-                Pending::QuiesceAck(token)
+                return None;
             }
             Control::TimeReq { t1 } => Pending::Time(t1),
             // the host's ERROR and anything else that parsed: nothing to answer
@@ -795,6 +781,38 @@ impl<B: Backlight> Engine<B> {
             return Some(Channel::Control);
         }
         None
+    }
+
+    /// A QUIESCE: both radios are to stop, and nothing asked before it starts one again.
+    fn stop_radios(&mut self) {
+        if self.station {
+            self.wish.leave();
+        }
+        if core::mem::take(&mut self.scan_ask) {
+            let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
+        }
+        self.lora.switch_off();
+    }
+
+    /// Both radio threads have stopped: the station's has taken the LEAVE (so it is in no scan and no join) and reports
+    /// itself off, LoRa's is not ready and holds no frame.
+    fn radios_off(&self) -> bool {
+        let wifi = !self.station || (!self.wish.waits() && station_off(self.wifi_last));
+        wifi && self.lora.is_quiet()
+    }
+
+    /// The answer to a QUIESCE, once it is true.
+    fn ack_quiesce(&mut self) {
+        if self.quiesce_hold.is_none() || !self.radios_off() {
+            return;
+        }
+        if let Some(token) = self.quiesce_hold.take()
+            && self.ctl.push(Pending::QuiesceAck(token)).is_err()
+        {
+            // unreachable: the held QUIESCE kept its control credit, so its queue slot is free
+            Stats::bump(&mut self.stats.ctl_dropped);
+            let _ = self.link.grant(Channel::Control, 1);
+        }
     }
 
     /// `[op | 0x80, status, display, keyboard]` for a request of `n` bytes in `b` (4 means "longer than any request").

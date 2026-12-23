@@ -48,7 +48,7 @@ fn host_cfg_with(max_frame: u16) -> Config {
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
-        credits: [4, 4, 2, 0, 2, 0, 0, 2],
+        credits: [4, 4, 2, 4, 2, 0, 0, 2],
         build_id: 0x1234_5678,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -153,7 +153,7 @@ impl Sim {
         // the host acks and grants with a carrier when it has something to say
         let mut out = [0u8; 64];
         let chans: &[Channel] = if self.ack {
-            &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Wifi, Channel::Net]
+            &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net]
         } else {
             &[]
         };
@@ -262,6 +262,9 @@ fn time_answers_with_the_device_clock_and_a_nonzero_generation() {
 fn quiesce_is_acknowledged_with_its_token() {
     let mut s = Sim::up();
     s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Reset, token: 0xCAFE });
+    s.pump();
+    assert_eq!(s.take(), vec![], "the radio thread may be in a scan or about to join");
+    assert_eq!(s.eng.take_wifi(), Some(lichen_link::wifi::Request::Leave));
     s.pump();
     assert_eq!(s.take(), vec![Got::Ctl(Control::QuiesceAck { token: 0xCAFE })]);
     assert_eq!(s.eng.quiesced, Some(0xCAFE));
@@ -716,6 +719,7 @@ fn a_second_quiesce_while_one_is_held_returns_the_first_ones_credit() {
     s.send_ctl(Control::Quiesce { reason: lichen_link::QuiesceReason::Install, token: 2 });
     s.pump();
     assert_eq!(s.host.tx_credit(Channel::Control), 3, "only the newest QUIESCE holds a credit");
+    let _ = s.eng.take_wifi();
     s.eng.set_wifi_status(Status { state: StaState::Off, ..Status::OFF });
     s.pump();
     let acks: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Ctl(Control::QuiesceAck { .. }))).collect();

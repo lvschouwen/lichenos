@@ -55,6 +55,11 @@ impl Wish {
         }
     }
 
+    /// Something the radio thread has not taken.
+    pub fn waits(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub fn take(&mut self) -> Option<Request> {
         self.next.take()
     }

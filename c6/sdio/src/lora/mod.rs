@@ -383,6 +383,16 @@ impl LoraPath {
         }
     }
 
+    /// The host stops the radios (QUIESCE): the same as its RADIO off.
+    pub fn switch_off(&mut self) {
+        self.set_mode(RadioMode::Off);
+    }
+
+    /// The radio thread has put the chip to sleep (or never woke it, or lost it) and holds no frame.
+    pub fn is_quiet(&self) -> bool {
+        self.state != RadioState::Ready && self.inflight.is_none()
+    }
+
     /// The host's mode, for the radio thread: `Off` means the radio sleeps, whatever it is able to do.
     pub fn mode(&self) -> RadioMode {
         self.mode

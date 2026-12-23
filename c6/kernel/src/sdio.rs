@@ -543,9 +543,12 @@ static LORA_DRY_MARKER: &str = "LICHEN-C6-LORA-DRY-BUILD";
 #[cfg(feature = "lora-dry")]
 pub fn lora_dry_step() {
     threads::irq_off(|| {
+        use lichen_link::lora::{RadioMode, RadioState};
         let l = &mut engine().lora;
-        if l.state() != lichen_link::lora::RadioState::Ready {
-            l.set_state(lichen_link::lora::RadioState::Ready);
+        // as the driver does: the host's mode decides
+        let want = if l.mode() == RadioMode::Off { RadioState::Off } else { RadioState::Ready };
+        if l.state() != want {
+            l.set_state(want);
         }
         if l.next_job().is_some() {
             l.job_done(true);
