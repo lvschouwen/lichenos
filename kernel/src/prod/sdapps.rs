@@ -160,16 +160,19 @@ fn start(l: &mut Link, file: &[u8]) {
             return super::plaunch::load_refused(err::EINVAL);
         }
     };
+    // the group the image asks for (#749); an image that asks for none is refused by the start path
+    let places = lichen_kcore::life::group_for(card.place, card.image).map_or(1, |(_, k)| 1 << k);
+    // the other card app's places are refused here (#880): an app never starts over a running one
+    if !super::plaunch::loaded(card.place, places) {
+        return;
+    }
     // the place's last life must be reaped before its name is written over
     if !reaper::place_free(card.place) {
-        return super::plaunch::load_deferred(now());
-    }
-    if !super::plaunch::loaded(card.place) {
-        return;
+        return super::plaunch::deferred(card.place, now());
     }
     if let Err(why) = lichen_kcore::appinstall::launch_gate(super::jobs::record(), file) {
         kprintln!("sd: {id}: refused by its record ({why:?})");
-        return super::plaunch::load_refused(err::EINVAL);
+        return super::plaunch::refused(card.place, err::EINVAL);
     }
     let name = remember(card.place, id);
     // who it is for the secret service, from the very bytes that are about to run (#772)

@@ -122,7 +122,7 @@ crate::kcold_fn!(6, __kcold_entry_6, cold(op: u32, a: usize, b: usize, p: *mut (
             OWNS => return l.owns(a) as usize,
             NAME => *(p as *mut &'static str) = l.table_name(a).unwrap_or("?"),
             NEXT_LOAD => return copy_id(l.next_load(a as u32), &mut *(p as *mut Id)),
-            LOADED => return l.loaded(a) as usize,
+            LOADED => return l.loaded(a, b) as usize,
             LOAD_DEFERRED => l.load_deferred(a as u32),
             LOAD_REFUSED => l.load_refused(a as isize),
             IDENTITY => return copy_id(l.identity(a), &mut *(p as *mut Id)),
@@ -181,9 +181,9 @@ pub(super) fn name(i: usize) -> &'static str {
 pub(super) fn next_load(now: u32, out: &mut Id) -> usize {
     op(NEXT_LOAD, now as usize, 0, out as *mut _ as *mut ())
 }
-/// The card app's image is for `place`: whether to start it.
-pub(super) fn loaded(place: usize) -> bool {
-    op(LOADED, place, 0, core::ptr::null_mut()) != 0
+/// The card app's image is for `places` places from `place`: whether to start it.
+pub(super) fn loaded(place: usize, places: usize) -> bool {
+    op(LOADED, place, places, core::ptr::null_mut()) != 0
 }
 pub(super) fn load_deferred(now: u32) {
     op(LOAD_DEFERRED, now as usize, 0, core::ptr::null_mut());
