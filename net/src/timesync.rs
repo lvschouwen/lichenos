@@ -9,7 +9,8 @@
 //! only from the address and port that was asked.
 //!
 //! When it runs (`Schedule`): 5 s after start, then every hour once the clock is known; back-off 10 s doubling to an hour
-//! while it fails or the servers disagree, short again when an address comes back; 30 min after a Kiss-o'-Death. Without
+//! (a quarter of one while the clock is unknown) while it fails or the servers disagree, short again when an address comes
+//! back, once in a quarter of an hour; 30 min after a Kiss-o'-Death. Without
 //! an address on the interface it only checks again in 5 s.
 //!
 //! With no random nonce (the random service is not up) nothing is sent: a predictable nonce lets an off-path forger answer.
@@ -111,7 +112,7 @@ impl TimeSync {
 
     /// Runs the machine one step. `nonce` makes 64 random bits for a request (called once per request, never otherwise),
     /// `None` when there are none. `wall` reads the clock
-    /// (TIME_GET) and is called only when a believable sample has arrived.
+    /// (TIME_GET) and is called only when a believable sample has arrived or an attempt has failed.
     pub fn poll<L: Link>(
         &mut self,
         net: &mut NetStack<'_, L>,
@@ -125,13 +126,17 @@ impl TimeSync {
             self.sched.new_network(now_ms * 1000);
         }
         self.online = online;
-        match self.phase {
+        let ev = match self.phase {
             Phase::Idle => self.start(net, now_ms, nonce),
             Phase::Resolve { id, deadline_ms } => self.resolving(net, now_ms, nonce, id, deadline_ms),
             Phase::Ask { sock, server, nonce: n, t1_us, deadline_ms } => {
                 self.asking(net, now_ms, nonce, wall, (sock, server, n, t1_us, deadline_ms))
             }
+        };
+        if ev == Some(Event::Done(Outcome::Failed)) && wall().is_some_and(|w| !w.known) {
+            self.sched.clock_unknown(now_ms * 1000);
         }
+        ev
     }
 
     fn start<L: Link>(

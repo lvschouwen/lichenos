@@ -214,6 +214,48 @@ fn a_new_network_is_asked_soon_after_a_long_pause() {
     assert!(l.peer.ntp_seen >= seen + 2, "both asked again: {}", l.peer.ntp_seen - seen);
 }
 
+/// Drops the link for 5 s of every 25 while `run` goes on a second at a time, for an hour.
+fn flap_for_an_hour(l: &mut Lab, ts: &mut TimeSync, run: fn(&mut Lab, &mut TimeSync, u64)) {
+    for sec in 0..3_600u64 {
+        l.wire.borrow_mut().up = sec % 25 < 20;
+        run(l, ts, 1);
+    }
+}
+
+/// #965: a link that keeps coming back shortens the pause only now and then.
+#[test]
+fn a_flapping_link_does_not_keep_the_pause_short() {
+    let mut l = disagreeing_lab();
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    flap_for_an_hour(&mut l, &mut ts, run_behind);
+    let (all, public) = (l.peer.ntp_seen, l.peer.ntp_other_seen);
+    assert!(all <= 100 && public <= 35, "disagreeing, requests in an hour: {all}, {public} of them public");
+
+    let mut l = ntp_lab(NtpMode::Silent, &[REMOTE4]);
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    flap_for_an_hour(&mut l, &mut ts, |l, ts, secs| {
+        drive(l, ts, secs * 1_000, NONCE, UNKNOWN);
+    });
+    assert!(l.peer.ntp_requests <= 60, "silent, requests in an hour: {}", l.peer.ntp_requests);
+}
+
+/// #965: no internet yet and no clock: the pause stays a quarter of an hour, so the time arrives soon after it can.
+#[test]
+fn an_unknown_clock_that_fails_is_asked_every_quarter_of_an_hour() {
+    for (wall, expect) in [(UNKNOWN, 7..=20), (Wall { known: true, utc_us: UTC0, uncertainty_us: 1 }, 0..=3)] {
+        let mut l = ntp_lab(NtpMode::Silent, &[REMOTE4]);
+        let mut ts = TimeSync::new();
+        first_try(&mut l);
+        drive(&mut l, &mut ts, 3 * 3_600_000, NONCE, wall);
+        let before = l.peer.ntp_requests;
+        drive(&mut l, &mut ts, 2 * 3_600_000, NONCE, wall);
+        let n = l.peer.ntp_requests - before;
+        assert!(expect.contains(&n), "{}: {n} requests in two hours", wall.known);
+    }
+}
+
 #[test]
 fn a_clock_that_never_takes_the_time_is_asked_less_and_less_often() {
     let mut l = ntp_lab(NtpMode::Good, &[REMOTE4]);

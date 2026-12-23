@@ -3,7 +3,8 @@
 //! - Start: the first try comes `FIRST_US` after boot (the network needs a lease first).
 //! - No network yet: ask again in `IDLE_US` (a cheap check, nothing sent).
 //! - A failure (no answer, refusal, DNS): back off 10 s, 20 s, 40 s ... up to `FAIL_MAX_US`; the count resets on a success
-//!   and on a new network.
+//!   and on a new network, the latter once in `RESET_US`. While the clock is not known at all the pause after a failure
+//!   stops at `UNKNOWN_MAX_US`.
 //! - A far sample that waits for a second opinion is followed up once after `FAIL_MIN_US`. If that does not settle it, the
 //!   servers disagree, and the pause grows like a failure's (#965: they are not to be asked every 10 s for ever).
 //! - Kiss-o'-Death: the server asked us to go away: wait at least `KOD_US`.
@@ -19,6 +20,10 @@ pub const IDLE_US: u64 = 5_000_000;
 /// First failure back-off, doubled per failure up to `FAIL_MAX_US`.
 pub const FAIL_MIN_US: u64 = 10_000_000;
 pub const FAIL_MAX_US: u64 = 60 * 60 * 1_000_000;
+/// The longest pause after a failure while the clock is not known.
+pub const UNKNOWN_MAX_US: u64 = 15 * 60 * 1_000_000;
+/// A network that comes back shortens the pause at most this often: a link that drops all the time is no new network.
+pub const RESET_US: u64 = 15 * 60 * 1_000_000;
 pub const KOD_US: u64 = 30 * 60 * 1_000_000;
 /// Between successful syncs: the slew allowance (1/2048) keeps an hour's drift well inside a second.
 pub const OK_US: u64 = 60 * 60 * 1_000_000;
@@ -46,13 +51,22 @@ pub struct Schedule {
     fails: u32,
     /// The quick follow-up for a second opinion is used up.
     followed_up: bool,
+    /// When a new network last shortened the pause.
+    reset_at_us: Option<u64>,
     last: Outcome,
     last_at_us: u64,
 }
 
 impl Schedule {
     pub const fn new() -> Self {
-        Schedule { next_us: FIRST_US, fails: 0, followed_up: false, last: Outcome::None, last_at_us: 0 }
+        Schedule {
+            next_us: FIRST_US,
+            fails: 0,
+            followed_up: false,
+            reset_at_us: None,
+            last: Outcome::None,
+            last_at_us: 0,
+        }
     }
 
     pub fn due(&self, now_us: u64) -> bool {
@@ -86,12 +100,19 @@ impl Schedule {
     /// The network is back or another one: what failed on the old one says nothing about this one. A Kiss-o'-Death and
     /// the hour after a success stand.
     pub fn new_network(&mut self, now_us: u64) {
-        if self.fails == 0 || self.last == Outcome::Kod {
+        let lately = self.reset_at_us.is_some_and(|at| now_us.saturating_sub(at) < RESET_US);
+        if self.fails == 0 || self.last == Outcome::Kod || lately {
             return;
         }
+        self.reset_at_us = Some(now_us);
         self.fails = 0;
         self.followed_up = false;
         self.next_us = self.next_us.min(now_us.saturating_add(IDLE_US));
+    }
+
+    /// The attempt that just failed left the clock unknown: nothing else gives the badge the time, so ask again sooner.
+    pub fn clock_unknown(&mut self, now_us: u64) {
+        self.next_us = self.next_us.min(now_us.saturating_add(UNKNOWN_MAX_US));
     }
 
     fn back_off(&mut self) -> u64 {
@@ -104,7 +125,8 @@ impl Schedule {
     pub fn done(&mut self, now_us: u64, outcome: Outcome, known: bool) {
         self.last = outcome;
         self.last_at_us = now_us;
-        self.followed_up = false;
+        // no network is no verdict on the servers: a follow-up already spent stays spent
+        self.followed_up &= outcome == Outcome::NoNetwork;
         let wait = match outcome {
             Outcome::Set | Outcome::Kept => {
                 self.fails = 0;
@@ -172,6 +194,22 @@ mod tests {
         assert_eq!(s.wait_us(0), KOD_US);
         s.done(0, Outcome::Kept, false);
         assert_eq!(s.wait_us(0), FAIL_MIN_US);
+    }
+
+    #[test]
+    fn a_link_that_is_away_at_every_follow_up_does_not_keep_the_pause_short() {
+        let mut s = Schedule::new();
+        let mut now = 0;
+        for _ in 0..12 {
+            s.again_soon(now);
+            now = s.next_us;
+            s.done(now, Outcome::NoNetwork, false);
+            now = s.next_us;
+        }
+        s.again_soon(now);
+        let first = s.wait_us(now);
+        s.again_soon(now);
+        assert!(first.max(s.wait_us(now)) > 30 * FAIL_MIN_US, "the pause has grown");
     }
 
     #[test]

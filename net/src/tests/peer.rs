@@ -160,6 +160,8 @@ pub struct Peer {
     pub ntp_seen: u32,
     /// Those of them sent to `ntp_other`'s address.
     pub ntp_other_seen: u32,
+    /// Every request that arrived, answered or not.
+    pub ntp_requests: u32,
     /// Peer-initiated connections (incoming-socket test).
     pub clients: Vec<SocketHandle>,
     seen: Rc<RefCell<Vec<Vec<u8>>>>,
@@ -221,6 +223,7 @@ impl Peer {
             now_ms: 0,
             ntp_seen: 0,
             ntp_other_seen: 0,
+            ntp_requests: 0,
             clients: Vec::new(),
             seen,
             ra_pending: false,
@@ -405,6 +408,7 @@ impl Peer {
         let mut out: Vec<(Vec<u8>, UdpMetadata, bool)> = Vec::new();
         let s = self.sockets.get_mut::<udp::Socket>(self.udp_ntp);
         while let Ok((n, meta)) = s.recv_slice(&mut buf) {
+            self.ntp_requests += u32::from(n >= 48);
             if n < 48 || script.mode == NtpMode::Silent {
                 continue;
             }
