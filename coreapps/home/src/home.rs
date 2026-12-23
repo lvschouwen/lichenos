@@ -160,7 +160,7 @@ pub fn launch_failure(name: &str, why: LaunchError) -> Line {
         LaunchError::NotFound => write!(l, "{name} did not start: it is gone. Check the SD card."),
         LaunchError::Denied => write!(l, "{name} did not start: it is not allowed to run."),
         LaunchError::Busy => {
-            write!(l, "{name} did not start: a card app is running. Stop it first (Back), then try again.")
+            write!(l, "{name} did not start: another card app is in the way. Stop it (Back), then try again.")
         }
         LaunchError::Other => write!(l, "{name} did not start. Try again."),
     };
@@ -331,7 +331,10 @@ impl<P: Platform> Home<P> {
         self.park_child();
         if let Some((_, n)) = self.child {
             self.notice = Line::new();
-            let _ = write!(self.notice, "{} is still running.", n.as_str());
+            // still the child although it may run behind: the parked app has the one place (#880)
+            let taken = self.parked.is_some() && self.platform.background_ok(n.as_str());
+            let why = if taken { ": only one app can wait behind Home" } else { "" };
+            let _ = write!(self.notice, "{} is still running{why}.", n.as_str());
         }
     }
 

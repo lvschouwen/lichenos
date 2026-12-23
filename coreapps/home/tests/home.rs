@@ -680,6 +680,7 @@ fn only_one_app_is_parked_and_a_core_app_in_front_of_it_must_close_first() {
     h.on_focus(true);
     run(&mut h, &mut b, &[Key::Right, Key::Enter]); // app1 in front, app0 parked
     h.on_focus(true);
+    assert_eq!(h.notice(), "app1 is still running: only one app can wait behind Home.");
     // app1 may stay behind too, but the one place is taken: the third cannot start
     run(&mut h, &mut b, &[Key::Left, Key::Down]);
     assert_eq!(h.focused(), Some(2));
@@ -743,7 +744,7 @@ fn the_card_slot_being_held_is_said_in_words() {
     f.fail = Some(LaunchError::Busy);
     let mut h = Home::new(f);
     run(&mut h, &mut buf(), &[Key::Enter]);
-    assert_eq!(h.notice(), "app0 did not start: a card app is running. Stop it first (Back), then try again.");
+    assert_eq!(h.notice(), "app0 did not start: another card app is in the way. Stop it (Back), then try again.");
 }
 
 #[test]
