@@ -205,8 +205,9 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
   (outside the ceiling: only the launcher reads them, as pid and count, never text; ENOENT past the last). The shell
   (`lichen-home`) lets an app that holds the bit keep running when another is launched: it **parks** it (one at a time), shows its
   count on the strip, and raises it again when it is picked in the grid. It keeps its surface (composed behind the focused one,
-  `gfx` #632) and its place. **Limit:** a card app holds the single card slot (`launch::SD`) while it runs, so no second card
-  app starts until it ends (EBUSY, said on Home); core apps start beside it. The app is not told it moved (`FocusLost` from the
+  `gfx` #632) and its place. **Limit:** at most two apps from the card run at once,
+  the parked one and one in front, and only at different places (`launch::Launcher::book_spawn`, `loaded`): a third, the same app
+  twice, or an image linked for a place the other one has answers EBUSY, said on Home; core apps start beside them. The app is not told it moved (`FocusLost` from the
   input service is the only signal); the lifecycle event stays slice 3.
 - **Notices** (#953, `svc::notice`): ops 9..=12 of the gfx service, which keeps them in its own memory (PSRAM) and draws the
   banner. **NOTICE_POST** (op 9, `cap::BACKGROUND`): a title (32 bytes kept) and one line of text (80). The sender's name is the
