@@ -319,3 +319,63 @@ fn an_up_after_a_joining_or_an_off_is_believed() {
     p.status(Sta::Up, 0, 0, 0);
     assert!(p.joined());
 }
+
+/// #965: the C6 keeps only its newest unsent status, and says nothing to a JOIN for the network it has.
+#[test]
+fn an_up_that_still_stands_ten_seconds_after_the_join_is_believed() {
+    let mut p = up_with_wish();
+    p.status(Sta::Up, 0, 0, 0);
+    p.switched();
+    p.want(Want::New);
+    p.tick(1_000);
+    assert_eq!((p.tick(1_000 + JOIN_SETTLE_MS - 1), p.joined()), (Act::Nothing, false));
+    p.tick(1_000 + JOIN_SETTLE_MS);
+    assert!(p.joined(), "nothing new was reported: it stands");
+    // an up reported later is believed at the next pass, one that did not stand is not
+    let mut p = up_with_wish();
+    p.status(Sta::Up, 0, 0, 0);
+    p.switched();
+    p.want(Want::New);
+    p.tick(0);
+    p.status(Sta::Retry, 201, 1, 100);
+    p.tick(JOIN_SETTLE_MS);
+    assert!(!p.joined(), "the last word is not up");
+    p.status(Sta::Up, 0, 1, JOIN_SETTLE_MS + 5);
+    p.tick(JOIN_SETTLE_MS + 6);
+    assert!(p.joined());
+}
+
+#[test]
+fn the_ten_seconds_start_when_the_join_can_go_out() {
+    let mut p = up_with_wish();
+    p.status(Sta::Up, 0, 0, 0);
+    p.link_down();
+    p.switched();
+    p.want(Want::New);
+    p.tick(0);
+    p.tick(JOIN_SETTLE_MS);
+    p.link_up();
+    // the C6 says again what it said before the join reached it
+    p.status(Sta::Up, 0, 0, JOIN_SETTLE_MS + 1);
+    p.tick(JOIN_SETTLE_MS + 2);
+    assert!(!p.joined());
+    p.tick(2 * JOIN_SETTLE_MS + 2);
+    assert!(p.joined());
+}
+
+#[test]
+fn a_station_that_was_busy_has_to_report_off_first() {
+    for before in [Sta::Joining, Sta::Up, Sta::Retry] {
+        let mut p = up_with_wish();
+        p.status(before, 0, 0, 0);
+        p.switched();
+        p.want(Want::New);
+        // the old network's "joining" and "up" were still on their way
+        p.status(Sta::Joining, 0, 0, 0);
+        p.status(Sta::Up, 0, 0, 0);
+        assert!(!p.joined(), "{before:?}");
+        p.status(Sta::Off, 0, 0, 0);
+        p.status(Sta::Up, 0, 0, 0);
+        assert!(p.joined(), "{before:?}");
+    }
+}

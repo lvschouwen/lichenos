@@ -7,7 +7,10 @@
 //! asked again every `AUTH_WAIT_MS`, with the radio off in between.
 //!
 //! The C6's status does not name the network. After a join of another one (`switched`) an "up" counts only once "joining"
-//! or "off" was reported, or the old network's last word would pass for the new one's success (#965).
+//! or "off" was reported, or the old network's last word would pass for the new one's success (#965); a station that was
+//! busy then has to report "off", as its "joining" may be the old network's. The C6 sends only its newest status and
+//! says nothing to a JOIN for the network it has, so an "up" that still stands `JOIN_SETTLE_MS` after the JOIN could go
+//! out counts as well.
 //!
 //! Pure: no clock reads (time comes in as a wrapping ms count), no credentials (the kernel holds them and sends the JOIN;
 //! this says only when), nothing printed that names a network.
@@ -73,6 +76,9 @@ pub const FAULT_BACKOFF_MS: [u32; 4] = [1_000, 4_000, 16_000, 60_000];
 /// How long a known network whose passphrase keeps failing is left alone before the next round of tries.
 pub const AUTH_WAIT_MS: u32 = 5 * 60 * 1_000;
 
+/// How long after a JOIN an "up" that nothing contradicted is taken for the new network's.
+pub const JOIN_SETTLE_MS: u32 = 10_000;
+
 /// What is wanted of the station.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
@@ -108,6 +114,12 @@ pub struct Policy {
     auth_wait: bool,
     /// Another network was asked for and the C6 has not yet left the old one.
     stale_up: bool,
+    /// Only "off" shows that it has: the station was busy when the other network was asked for.
+    needs_off: bool,
+    /// From then on an "up" that stands counts; set at the first pass at which the JOIN could go out.
+    settled_at: Option<u32>,
+    /// The state the C6 reported last (`Off` while nothing was).
+    sta: Sta,
     /// The wanted network was reported up.
     joined: bool,
     /// The owner switched Wi-Fi off (#952): the wish is kept and not asked for.
@@ -138,6 +150,9 @@ impl Policy {
             known: false,
             auth_wait: false,
             stale_up: false,
+            needs_off: false,
+            settled_at: None,
+            sta: Sta::Off,
             joined: false,
             blocked: false,
             link: false,
@@ -168,6 +183,8 @@ impl Policy {
     /// changes nothing on the C6, so it reports nothing new and there is nothing to wait for.)
     pub fn switched(&mut self) {
         self.stale_up = true;
+        self.needs_off = !matches!(self.sta, Sta::Off | Sta::Fault);
+        self.settled_at = None;
         self.joined = false;
     }
 
@@ -201,6 +218,7 @@ impl Policy {
             return Act::Nothing;
         }
         self.blocked = blocked;
+        self.settled_at = None;
         self.auth_wait = false;
         self.auth_streak = 0;
         self.fault_streak = 0;
@@ -229,6 +247,8 @@ impl Policy {
 
     pub fn link_down(&mut self) {
         self.link = false;
+        self.sta = Sta::Off;
+        self.settled_at = None;
         self.auth_wait = false;
         self.retry_at = None;
         self.last_fails = 0;
@@ -238,7 +258,8 @@ impl Policy {
     pub fn status(&mut self, state: Sta, reason: u8, fails: u16, now: u32) -> Act {
         let new_failure = fails != self.last_fails && fails != 0;
         self.last_fails = fails;
-        if matches!(state, Sta::Joining | Sta::Off) {
+        self.sta = state;
+        if state == Sta::Off || (state == Sta::Joining && !self.needs_off) {
             self.stale_up = false;
         }
         if self.blocked {
@@ -314,8 +335,21 @@ impl Policy {
         self.last_kind = FailKind::None;
     }
 
+    /// Takes a standing "up" for the new network's once the JOIN has had its time.
+    fn settle(&mut self, now: u32) {
+        if !(self.stale_up && self.link && self.wanted && !self.blocked) {
+            return;
+        }
+        let at = *self.settled_at.get_or_insert(now.wrapping_add(JOIN_SETTLE_MS));
+        if self.sta == Sta::Up && reached(now, at) {
+            self.stale_up = false;
+            self.up();
+        }
+    }
+
     /// Called every pass: a radio that could not start, or a known network left alone, is asked again when its time comes.
     pub fn tick(&mut self, now: u32) -> Act {
+        self.settle(now);
         match self.retry_at {
             Some(t) if self.link && self.wanted && !self.blocked && reached(now, t) => {
                 self.retry_at = None;

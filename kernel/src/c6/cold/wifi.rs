@@ -205,6 +205,10 @@ pub fn link_up(s: &mut Session) {
 pub fn tick(s: &mut Session, now_ms: u32) {
     let act = policy().tick(now_ms);
     apply(s, act);
+    // an "up" that stands counts some seconds after a join, with no status to say so (#965)
+    if policy().joined() {
+        persist_first_join();
+    }
 }
 
 /// The link went down: the station's state is unknown until the next report.
