@@ -152,8 +152,9 @@ pub trait Platform {
     fn unread(&mut self) -> u16 {
         0
     }
-    /// Refills `out` with the installed apps. Never fails: what cannot be read is left out.
-    fn list_apps(&mut self, out: &mut AppList);
+    /// Refills `out` with the installed apps; what cannot be read is left out. False when the list is not the whole one,
+    /// because the storage service stopped answering before its end (#958).
+    fn list_apps(&mut self, out: &mut AppList) -> bool;
     fn status(&mut self) -> Status;
     /// Asks the process manager to start `name`; the new process's id.
     fn launch(&mut self, name: &str) -> Result<u32, LaunchError>;
@@ -254,18 +255,34 @@ impl<O: Os> SdkPlatform<O> {
     }
 
     /// The installed apps: only those that can start. A torn install, a removed app and a corrupt record are left out
-    /// (the kernel would refuse the launch, `apps::launch`); an ELF placed by hand has no record and is listed.
-    fn list_installed(fs: &mut Fs<O>, out: &mut AppList) {
-        let Ok(dir) = fs.open(APPS_DIR, open::DIR) else { return };
-        while let Ok(Some(e)) = fs.read_dir(dir) {
+    /// (the kernel would refuse the launch, `apps::launch`); an ELF placed by hand has no record and is listed. False when
+    /// the listing broke off; one app whose files do not read is left out, and the listing goes on.
+    fn list_installed(fs: &mut Fs<O>, out: &mut AppList) -> bool {
+        let dir = match fs.open(APPS_DIR, open::DIR) {
+            Ok(dir) => dir,
+            // a card nothing was ever installed on
+            Err(e) => return e == Error::NOENT,
+        };
+        let whole = loop {
+            let e = match fs.read_dir(dir) {
+                Ok(Some(e)) => e,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
             if e.kind != FileKind::Dir || e.truncated || !launchable_name(e.name()) {
                 continue;
             }
-            if matches!(apps::info(fs, e.name()), Ok(i) if matches!(i.health, Health::Ready | Health::Unregistered)) {
-                out.push(e.name());
+            match apps::info(fs, e.name()) {
+                Ok(i) if matches!(i.health, Health::Ready | Health::Unregistered) => {
+                    out.push(e.name());
+                }
+                // the service or the card is gone, not this one app: the next name would wait just as long
+                Err(Error::TIMEDOUT | Error::NODEV | Error::REVOKED) => break false,
+                _ => {}
             }
-        }
+        };
         let _ = fs.close(dir);
+        whole
     }
 }
 
@@ -279,15 +296,15 @@ impl<O: Os> Platform for SdkPlatform<O> {
     fn unread(&mut self) -> u16 {
         self.notice_sum(None)
     }
-    fn list_apps(&mut self, out: &mut AppList) {
+    fn list_apps(&mut self, out: &mut AppList) -> bool {
         out.clear();
         for name in CORE_APPS {
             out.push(name);
         }
-        if self.card_state() == Sd::Ready
-            && let Some(fs) = self.fs.as_mut()
-        {
-            Self::list_installed(fs, out);
+        match (self.card_state(), self.fs.as_mut()) {
+            (Sd::Ready, Some(fs)) => Self::list_installed(fs, out),
+            (Sd::Missing | Sd::Unreadable, _) => true,
+            _ => false,
         }
     }
 

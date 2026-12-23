@@ -13,11 +13,12 @@ const N: usize = 720;
 
 struct Fake(Vec<&'static str>, Vec<String>);
 impl Platform for Fake {
-    fn list_apps(&mut self, out: &mut AppList) {
+    fn list_apps(&mut self, out: &mut AppList) -> bool {
         out.clear();
         for a in &self.0 {
             out.push(a);
         }
+        true
     }
     fn status(&mut self) -> Status {
         Status { sd: Sd::Ready, battery_pct: Some(50), clock: None, radio: Radio::default() }
@@ -69,9 +70,10 @@ fn the_first_frame_is_what_the_upright_drawing_gives_rotated_and_needs_no_stagin
 /// A platform that answers nothing: no card, no battery, no process manager (no C6, no SD, no network).
 struct Dead;
 impl Platform for Dead {
-    fn list_apps(&mut self, out: &mut AppList) {
+    fn list_apps(&mut self, out: &mut AppList) -> bool {
         out.clear();
         out.push("Status");
+        false
     }
     fn status(&mut self) -> Status {
         Status { sd: Sd::Unavailable, battery_pct: None, clock: None, radio: Radio::default() }

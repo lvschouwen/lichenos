@@ -15,6 +15,8 @@ struct Fake {
     stopped: Vec<u32>,
     stop_result: Result<(), LaunchError>,
     list_calls: usize,
+    /// The list breaks off after this many apps.
+    breaks_at: Option<usize>,
     child: Child,
     /// App names that hold cap::BACKGROUND, the counts they left (by pid), and processes that ended.
     background: Vec<String>,
@@ -34,6 +36,7 @@ impl Fake {
             stopped: vec![],
             stop_result: Ok(()),
             list_calls: 0,
+            breaks_at: None,
             child: Child::Running,
             background: vec![],
             counts: Default::default(),
@@ -51,12 +54,13 @@ impl Platform for Fake {
     fn unread(&mut self) -> u16 {
         self.unread
     }
-    fn list_apps(&mut self, out: &mut AppList) {
+    fn list_apps(&mut self, out: &mut AppList) -> bool {
         self.list_calls += 1;
         out.clear();
-        for a in &self.apps {
+        for a in self.apps.iter().take(self.breaks_at.unwrap_or(usize::MAX)) {
             out.push(a);
         }
+        self.breaks_at.is_none()
     }
     fn status(&mut self) -> Status {
         self.status
@@ -486,6 +490,55 @@ fn a_start_without_the_focus_still_shows_the_first_frame() {
     assert!(h.visible(), "not granted yet is not hidden");
     h.started(true);
     assert!(h.visible());
+}
+
+/// #958: the storage service did not answer for ten seconds, the card's apps left the grid and Enter hit another one.
+#[test]
+fn a_list_that_breaks_off_takes_no_app_away_and_leaves_the_focus() {
+    use lichen_home::home::{RELIST_TICKS, RETRY_TICKS};
+    let mut h = Home::new(Fake::new(12));
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Right, Key::Down, Key::Down]);
+    h.platform().breaks_at = Some(3);
+    h.refresh();
+    assert_eq!(h.apps().len(), 12);
+    // read again soon, but not on every tick
+    let calls = h.platform().list_calls;
+    for _ in 0..RETRY_TICKS - 1 {
+        h.tick();
+    }
+    assert_eq!(h.platform().list_calls, calls);
+    h.tick();
+    assert_eq!(h.platform().list_calls, calls + 1);
+    run(&mut h, &mut b, &[Key::Enter]);
+    assert_eq!(h.platform().launched, ["app5"]);
+    // the whole list counts again, also when it is shorter, and then the slow rhythm is back
+    h.platform().breaks_at = None;
+    h.platform().apps.truncate(4);
+    h.refresh();
+    assert_eq!(h.apps().len(), 4);
+    let calls = h.platform().list_calls;
+    for _ in 0..RELIST_TICKS - 1 {
+        h.tick();
+    }
+    assert_eq!(h.platform().list_calls, calls);
+}
+
+#[test]
+fn a_first_list_that_breaks_off_is_shown_and_does_not_say_that_nothing_is_installed() {
+    let frame = |breaks_at| {
+        let mut p = Fake::new(3);
+        p.breaks_at = breaks_at;
+        let mut h = Home::new(p);
+        assert_eq!(h.apps().len(), 3);
+        let mut b = buf();
+        run(&mut h, &mut b, &[]);
+        b
+    };
+    let (whole, broken) = (frame(None), frame(Some(3)));
+    let note = (N * (N - 90)) as usize..(N * (N - 70)) as usize;
+    assert!(whole[note.clone()] != broken[note.clone()], "only a whole list says that no app is installed");
+    assert!(broken[note.clone()].iter().all(|p| *p == broken[note.start]), "nothing in its place");
 }
 
 #[test]

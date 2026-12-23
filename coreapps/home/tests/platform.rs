@@ -61,6 +61,13 @@ fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
         let app_of = |p: &str| p.strip_prefix("/sd/apps/").and_then(|r| r.split('/').next()).map(str::to_string);
         match req.unwrap() {
             fs::Request::Card => reply(&h, &fs::Reply::Card(card)),
+            // what each name makes the storage service say instead of an answer
+            fs::Request::Stat { path } if app_of(path).as_deref() == Some("stuck") => {
+                error(&h, lichen_sdk::abi::err::ETIMEDOUT)
+            }
+            fs::Request::Stat { path } if app_of(path).as_deref() == Some("rotten") => {
+                error(&h, lichen_sdk::abi::err::EIO)
+            }
             fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "gone") => {
                 reply(&h, &fs::Reply::Stat(fs::Stat { kind: FileKind::File, size: 100, mtime: 0 }))
             }
@@ -137,7 +144,7 @@ fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
     serve_fs(&os, READY, &["doom", "Status", "notes", "fine", "half", "gone", "Hand Made"]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
-    p.list_apps(&mut l);
+    assert!(p.list_apps(&mut l));
     let names: Vec<_> = (0..l.len()).map(|i| l.get(i).unwrap()).collect();
     // torn ("half"), removed ("gone") and kernel-refused names ("Status", "Hand Made") are not offered; a signed app and a hand-placed one are
     assert_eq!(
@@ -158,12 +165,26 @@ fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
 }
 
 #[test]
+fn an_unreadable_app_is_left_out_and_a_silent_service_ends_the_list() {
+    for (dirs, whole, card_apps) in
+        [(&["doom", "rotten", "notes"] as &[_], true, 2), (&["doom", "stuck", "notes"], false, 1), (&[], true, 0)]
+    {
+        let os = MockOs::new();
+        serve_fs(&os, READY, dirs);
+        let mut p = SdkPlatform::connect(&os);
+        let mut l = AppList::new();
+        assert_eq!(p.list_apps(&mut l), whole, "{dirs:?}");
+        assert_eq!(l.len(), CORE_APPS.len() + card_apps, "{dirs:?}");
+    }
+}
+
+#[test]
 fn no_card_still_lists_the_core_apps() {
     let os = MockOs::new();
     serve_fs(&os, Card { present: false, mounted: false, read_only: false, capacity: 0 }, &["doom"]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
-    p.list_apps(&mut l);
+    assert!(p.list_apps(&mut l), "no card is a whole answer");
     assert_eq!(l.len(), CORE_APPS.len());
     assert_eq!(p.status().sd, Sd::Missing);
 }
@@ -174,7 +195,7 @@ fn a_card_that_is_there_but_not_mounted_is_unreadable_not_missing() {
     serve_fs(&os, Card { present: true, mounted: false, read_only: false, capacity: 1 << 30 }, &[]);
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
-    p.list_apps(&mut l);
+    assert!(p.list_apps(&mut l));
     assert_eq!(l.len(), CORE_APPS.len(), "an unmounted card lists no card apps");
     assert_eq!(p.status().sd, Sd::Unreadable);
 }
@@ -184,7 +205,7 @@ fn no_services_at_all_is_not_fatal() {
     let os = MockOs::base_only();
     let mut p = SdkPlatform::connect(&os);
     let mut l = AppList::new();
-    p.list_apps(&mut l);
+    assert!(!p.list_apps(&mut l), "nobody answered");
     assert_eq!(l.len(), CORE_APPS.len());
     let s = p.status();
     assert_eq!((s.sd, s.battery_pct), (Sd::Unavailable, None));

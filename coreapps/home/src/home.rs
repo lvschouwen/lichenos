@@ -230,6 +230,8 @@ pub struct Home<P: Platform> {
     parked_count: u16,
     /// Timer ticks since the app list was last read (`tick`).
     since_list: u32,
+    /// The last read of the list came to its end. Only then does an empty list mean that no app is installed.
+    whole_list: bool,
     /// A card app was chosen: its start reads and checks the package from the card, which takes seconds, during which Home
     /// reads no key and draws nothing. The frame that chose it only says "Starting" (`starting`); the loop presents that frame
     /// and then calls `finish_launch`, so the person sees that the press worked.
@@ -239,6 +241,8 @@ pub struct Home<P: Platform> {
 /// Ticks between full re-reads of the app list while nothing else asks for one: reading 24 installed apps takes about a
 /// second, during which Home reads no key (bench 12-20). The timer ticks every 2 s, so this is 30 s.
 pub const RELIST_TICKS: u32 = 15;
+/// Ticks after which a list that broke off is read again: 10 s, so a card that keeps failing does not leave Home deaf.
+pub const RETRY_TICKS: u32 = 5;
 
 impl<P: Platform> Home<P> {
     pub fn new(platform: P) -> Self {
@@ -261,6 +265,7 @@ impl<P: Platform> Home<P> {
             parked: None,
             parked_count: 0,
             since_list: 0,
+            whole_list: false,
             starting: None,
         };
         h.refresh();
@@ -459,21 +464,26 @@ impl<P: Platform> Home<P> {
     }
 
     /// Re-reads the list and the strip (an SD card came or went). Nothing changed: nothing repaints (L1). Focus
-    /// follows the app, not the index (R6).
+    /// follows the app, not the index (R6). A list that broke off takes no app away: the shown one stays when it is the
+    /// longer of the two, so the grid and the focus do not jump while the storage service is busy (#958).
     pub fn refresh(&mut self) {
-        self.since_list = 0;
         let mut apps = AppList::new();
-        self.platform.list_apps(&mut apps);
+        let whole = self.platform.list_apps(&mut apps);
+        self.since_list = if whole { 0 } else { RELIST_TICKS - RETRY_TICKS };
+        let keep_list = !whole && apps.len() < self.apps.len();
         let status = self.platform.status();
-        if apps == self.apps && status == self.status {
+        if (keep_list || apps == self.apps) && status == self.status && whole == self.whole_list {
             return;
         }
+        self.whole_list = whole;
         let mut keep = [0u8; NAME_MAX];
         let kept = self.focused().and_then(|i| self.apps.get(i)).map(|n| {
             keep[..n.len()].copy_from_slice(n.as_bytes());
             n.len()
         });
-        self.apps = apps;
+        if !keep_list {
+            self.apps = apps;
+        }
         self.status = status;
         let at = kept.and_then(|n| core::str::from_utf8(&keep[..n]).ok()).and_then(|n| self.apps.position(n));
         let at = at.unwrap_or(0);
@@ -535,7 +545,7 @@ impl<P: Platform> Home<P> {
         );
         let hint_line = hint(self.pages(), self.child().or_else(|| self.parked.as_ref().map(|(_, n)| n.as_str())));
         let (apps, page, notice) = (&self.apps, self.page, self.notice);
-        let ready = self.status.sd == Sd::Ready;
+        let ready = self.status.sd == Sd::Ready && self.whole_list;
         let installed = apps.len().saturating_sub(crate::platform::CORE_APPS.len());
         let line = |row: i32| Rect::new(MARGIN, b.h - 150 + row * 30, b.w - 2 * MARGIN, 20);
         let out = Ui::frame(s, &mut self.ui, key, |ui| {
