@@ -1,6 +1,8 @@
 """Host tests for sysbundle.py (#782): synthetic system images, the table and the bundle layout."""
 import hashlib
 import json
+import sys
+import subprocess
 import pathlib
 import shutil
 import struct
@@ -230,6 +232,11 @@ class ProdBundle(unittest.TestCase):
                 dict(elf="sys-lichen-notices-app.elf", role="coreapp", window="app", place=3, restart="never"),
             ],
         )
+
+    def test_the_names_build_sh_links_are_the_specs_own(self):
+        r = subprocess.run([sys.executable, "-I", str(self.ROOT / "tools" / "sysbundle.py"), "names", str(self.SPEC)],
+                           capture_output=True, text=True, check=True)
+        self.assertEqual([f"sys-{n}.elf" for n in r.stdout.split()], [e["elf"] for e in self.spec()["images"]])
 
     def test_the_gfx_service_id_is_the_abis(self):
         import re

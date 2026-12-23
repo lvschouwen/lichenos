@@ -195,8 +195,9 @@ SIMAGES=$(python3 -I tools/sysbundle.py places)
 CORE_PLACES=$(python3 -I tools/sysbundle.py coreplaces)
 # The system images more than one profile embeds: one definition each, for the profiles and for `links` alike, so what
 # `--linked` takes is always what the profile would have linked itself.
-SHARED_SYS="gfx-svc fs-svc rng-svc net-svc echo-svc rogue-svc
-  lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app lichen-notices-app"
+# The prod bundle's images are what its spec names (#962): every image that packs apps/sys-prod.json links these.
+PROD_SYS=$(python3 -I tools/sysbundle.py names apps/sys-prod.json)
+SHARED_SYS="$PROD_SYS echo-svc rogue-svc"
 shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
   local n
   for n in "$@"; do
@@ -220,6 +221,10 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       *) echo "no shared system image $n" >&2; exit 1 ;;
     esac
   done
+}
+shared_prod() {
+  # shellcheck disable=SC2086 # a word list
+  shared $PROD_SYS
 }
 slink() { pool slink_one "$@"; } # as slink_one, next to the other links
 slink_one() { # crate index [bin [name]]: the system image of crate at system place index, output sys-<name>.elf, the name defaulting to the
@@ -348,7 +353,7 @@ else
   # the empty table. The health gate guards it (check.sh, #791). KCOLD (#793) may bring it back under the bound.
   prod_image() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app lichen-notices-app
+    shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel prod esp32p4,kcold,blk,c6-mgr kernel kcold # #734: the C6 manager (also in sys-dev-prod and wifi-bench)
@@ -361,7 +366,7 @@ else
   # #773 raw entropy dump (the kernel prints raw noise-source words for SP 800-90B estimation).
   prod_variant() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app
+    shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     kernel "$1" "esp32p4,kcold,blk,$2" "kernel-$1" kcold
@@ -374,7 +379,7 @@ else
   # #909: the C6 words (c6up, wifi) moved to sys-dev-net, so this image keeps KCOLD headroom (the 256 KiB blob is never grown for dev code, #898).
   sys_dev_prod() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app lichen-notices-app
+    shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     # a bench image, never released: the kernel (#959), display, hash, signature and kcore code is built for size, so the dev
@@ -391,7 +396,7 @@ else
   # Built for size as sys-dev-prod, the kernel included (#959): timings from it are not release figures.
   sys_dev_net() {
     local empty=$SYSTABLE
-    shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app lichen-notices-app
+    shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore lichen-kernel) \

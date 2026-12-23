@@ -4,6 +4,7 @@
     sysbundle.py table  <spec.json> <elf-dir> <table.bin>
     sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin> [<kcold.blob>]
     sysbundle.py empty  <table.bin>
+    sysbundle.py names  <spec.json>          (#962: the spec's images as build.sh's `shared` takes them, space separated)
     sysbundle.py room   <elf>                (#890: the bytes left in the image's text place, with a WARNING line when few)
     sysbundle.py place  <n>                  (prints "text data text_len data_len" of system place n, absolute addresses)
     sysbundle.py places                      (prints the number of system places)
@@ -345,6 +346,10 @@ def embedded_table(image: bytes) -> bytes:
 
 def main(argv: list) -> int:
     try:
+        if argv[1:2] == ["names"] and len(argv) == 3:
+            spec = json.loads(pathlib.Path(argv[2]).read_text())
+            print(" ".join(e["elf"].removeprefix("sys-").removesuffix(".elf") for e in spec["images"]))
+            return 0
         if argv[1:2] == ["places"] and len(argv) == 2:
             print(SYS_PLACES)
             return 0
