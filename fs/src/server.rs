@@ -920,7 +920,14 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         // A failed close leaves its slot to the engine's next sync (lichen-fs `reclaim`); a failing device shows in the
         // callers' requests, which `note` books.
         let Some(v) = self.vol.as_mut() else { return true };
-        [cap, assets].into_iter().flatten().fold(true, |ok, c| v.revoke(c).is_ok() && ok)
+        let mut ok = true;
+        // Both, whatever the first one says: `all` would stop there and leave the files of the other open for good.
+        for c in [cap, assets].into_iter().flatten() {
+            if v.revoke(c).is_err() {
+                ok = false;
+            }
+        }
+        ok
     }
 
     /// Some PEER_CLOSED notices were lost (PEER_LOST): the table cannot tell which connections are alive, so it fails

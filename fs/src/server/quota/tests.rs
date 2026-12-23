@@ -179,3 +179,20 @@ fn apps_with_all_their_slots_do_not_hold_up_the_card_check() {
     .unwrap();
     assert_eq!(data, b"kept");
 }
+
+#[test]
+fn a_close_that_fails_still_gives_the_app_s_other_files_back() {
+    let mut s = server();
+    let file = open_as(&mut s, &app(10), "/sd/data/x", NEW).unwrap();
+    ask(&mut s, &app(10), Request::Write { file, data: b"abc" }).unwrap();
+    open_as(&mut s, &app(10), "/sd/assets/a", open::READ).unwrap();
+    // from here on nothing can be written: the data file, revoked first, does not close
+    let disk = s.medium().0.clone();
+    disk.cut_after(disk.writes());
+    assert!(!s.closed(10));
+    // every slot is free again: four for the system, and the kernel's
+    for _ in 0..FILES - JOBS_KEEP {
+        open_as(&mut s, &system(2, cap::FILES), "/sd/u1", open::READ).unwrap();
+    }
+    s.load("/u1", &mut |_, _| Ok(())).unwrap();
+}
