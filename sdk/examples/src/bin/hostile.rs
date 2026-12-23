@@ -1,39 +1,54 @@
 //! The badge test of #967: an app that behaves as badly as it can towards what all apps share. Home and the services
 //! have to keep running, with their screens, and the badge must not reset.
 //!
-//! It runs its modes in this order; a file `/sd/data/mode` with one of the names runs only that one. Each mode ends by
-//! itself, nothing goes over the air or the network, and no file is written.
+//! It runs its modes in this order, `hold` only when asked: a file `/sd/data/mode` with one of the names runs that one
+//! alone. Each mode ends by itself, nothing goes over the air or the network, and no file is written.
 //!
-//! | mode    | what it does                                          | what has to happen on the badge                    |
-//! |---------|-------------------------------------------------------|----------------------------------------------------|
-//! | `slots` | takes every connection, endpoint, timer and           | it gets its own share and no more; meanwhile       |
-//! |         | notification it can get, and keeps them for 8 s       | another app can be opened from Home                |
-//! | `flood` | makes core 0 work without a pause for 8 s             | keys answer at once, no reset by the watchdog      |
-//! | `shm`   | makes, checks and drops 1 MiB of shared memory for    | as `flood`; every block it gets is zero            |
-//! |         | 8 s                                                   |                                                    |
-//! | `ends`  | ends with every connection it can have to the display | Home is on the screen again, complete, and answers |
-//! |         | service in use                                        |                                                    |
+//! | mode      | what it does                                        | what has to happen on the badge                    |
+//! |-----------|-----------------------------------------------------|----------------------------------------------------|
+//! | `slots`   | takes every connection, endpoint, timer and         | it gets its own share and no more; meanwhile       |
+//! |           | notification it can get, each kind for 2 s          | another app can be opened from Home                |
+//! | `flood`   | makes core 0 work without a pause for 8 s           | keys answer at once, no reset by the watchdog      |
+//! | `shm`     | makes, checks and drops 1 MiB of shared memory for  | as `flood`; every block it gets is zero            |
+//! |           | 8 s                                                 |                                                    |
+//! | `handles` | sends the display service handles it did not ask    | Home still draws, and a new app still gets a       |
+//! |           | for, then asks it for a surface                     | surface                                            |
+//! | `ends`    | ends with every connection it can have to the       | Home is on the screen again, complete, and answers |
+//! |           | display service in use                              |                                                    |
+//! | `hold`    | keeps connections and endpoints for 60 s            | see below                                          |
 //!
-//! Each mode prints one line with its counts, and `slots`, `flood` and `shm` end with `hostile: RESULT PASS` or `FAIL`.
-//! `ends` cannot judge itself: the screen does, and the service's log, which must not say that notices were lost.
+//! Each mode prints one line with its counts, and all but `ends` are judged in `hostile: RESULT PASS` or `FAIL`; `ends` is
+//! judged by the screen.
+//!
+//! **Two greedy apps at once** (`hold`): they fill the share of all card apps, and a core app must still start, because
+//! the system's part is not theirs. Build this file twice, the second time with another name and for another place:
+//! `HOSTILE_NAME=hostile2 LICHEN_APP_TEXT=0x48420000 LICHEN_APP_DATA=0x48720000`. Put `hold` in both apps' `mode`, start
+//! both, and within the 60 s open Settings from Home. The lines have to say 10 connections for the first app and 6 for
+//! the second, 4 endpoints for each, and Settings has to come up and answer.
 #![no_std]
 #![no_main]
 
 use core::time::Duration;
 use lichen_sdk::abi::calls::prot;
+use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
+use lichen_sdk::abi::{rights, sys};
 use lichen_sdk::fs::Fs;
-use lichen_sdk::gfx::Gfx;
-use lichen_sdk::handle::{Endpoint, Notify, Shm, Timer};
+use lichen_sdk::gfx::{Gfx, PixelFormat};
+use lichen_sdk::handle::{Endpoint, Handle, Notify, Shm, Timer};
 use lichen_sdk::manifest::{services, Spec};
+use lichen_sdk::os::Io;
 use lichen_sdk::rt::Args;
 use lichen_sdk::time::Clock;
-use lichen_sdk::{entry, manifest, println, Result, Sys};
+use lichen_sdk::{entry, manifest, println, Os, Result, Sys};
 
 const SPEC: Spec = Spec {
-    name: "hostile",
+    name: match option_env!("HOSTILE_NAME") {
+        Some(name) => name,
+        None => "hostile",
+    },
     version: "0.1.0",
-    caps: 0,
+    caps: cap::BACKGROUND, // it goes on while another app is in front
     services: services(&[id::GFX, id::FS]),
     heap_max: 16 * 1024,
     shm_max: 1024 * 1024,
@@ -133,6 +148,43 @@ fn shm(clock: Clock<Sys>) -> Result<bool> {
     Ok(made > 0 && dirty == 0)
 }
 
+/// More than the display service can hold (24): half in one-way messages, half in calls.
+const HANDLES: usize = 64;
+
+fn handles(clock: Clock<Sys>) -> Result<bool> {
+    let gfx = Handle::adopt(Sys, Sys.int(sys::SVC_CONNECT, [id::GFX as usize, 0, 0, 0])? as u32, 0);
+    let (mut sent, mut refused) = (0usize, 0usize);
+    for i in 0..HANDLES {
+        // time for the service to drop the last one: each counts as this app's until then
+        clock.sleep(Duration::from_millis(5))?;
+        let h = Notify::new(Sys)?.0.into_raw();
+        let mut reply = [0u8; 64];
+        let (nr, recv): (usize, &mut [u8]) =
+            if i % 2 == 0 { (sys::IPC_SEND, &mut []) } else { (sys::IPC_CALL, &mut reply) };
+        let io = Io { send: b"no request", recv, moved: Some((h, rights::SIGNAL)), token: 0, timeout: 1_000_000 };
+        match Sys.ipc(nr, gfx.raw(), io) {
+            Ok(_) => sent += 1,
+            Err(_) => {
+                refused += 1;
+                let _ = Sys.handle_close(h); // a message that was not taken leaves its handle here
+            }
+        }
+    }
+    drop(gfx);
+    let mut gfx = Gfx::connect(Sys)?;
+    let surface = gfx.create_surface(64, 64, PixelFormat::Rgb565Panel);
+    println!("hostile: handles sent={sent} refused={refused} surface={}", surface.is_ok());
+    Ok(sent == HANDLES && surface.and_then(|s| gfx.release(s)).is_ok())
+}
+
+fn hold(clock: Clock<Sys>) -> Result<bool> {
+    let (_conns, c) = all(|| Gfx::connect(Sys));
+    let (_endpoints, e) = all(|| Endpoint::new(Sys));
+    println!("hostile: hold connections={c} endpoints={e} for 60 s");
+    clock.sleep(Duration::from_secs(60))?;
+    Ok(c <= CONNECTIONS && e <= ENDPOINTS)
+}
+
 fn ends() {
     let (held, n) = all(|| Gfx::connect(Sys));
     println!("hostile: ends with connections={n}, look at Home now");
@@ -155,6 +207,12 @@ fn run() -> Result<()> {
     }
     if wanted("shm") {
         ok &= shm(clock)?;
+    }
+    if wanted("handles") {
+        ok &= handles(clock)?;
+    }
+    if only == "hold" {
+        ok &= hold(clock)?;
     }
     println!("hostile: RESULT {}", if ok { "PASS" } else { "FAIL" });
     if wanted("ends") {
