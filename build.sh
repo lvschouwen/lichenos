@@ -375,8 +375,9 @@ else
     shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    # a bench image, never released, and not a timing reference: the display, hash, signature and kcore code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864)
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
+    # a bench image, never released: the kernel (#959), display, hash, signature and kcore code is built for size, so the dev
+    # words still fit LOAD (#836) and KCOLD (#864). Timings from it are not release figures; prod stays at opt-level s.
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore lichen-kernel) \
       kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr,dev-p4up,dev-screen kernel-sys-dev-prod kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
@@ -385,12 +386,13 @@ else
   # The #909 bench network image: sys-dev-prod's bundle with the wifi-bench credentials (build.rs: LICHEN_WIFI_FILE, refused for every
   # other image) and the console words fs, pkg, key, setting, power, time, c6up and wifi. No `wifi join` argument exists: the
   # credentials are the image's own. Built through the `wifi-bench | sys-dev-net` case below (LICHEN_WIFI_OUT).
+  # Built for size as sys-dev-prod, the kernel included (#959): timings from it are not release figures.
   sys_dev_net() {
     local empty=$SYSTABLE
     shared gfx-svc fs-svc rng-svc net-svc lichen-home-app lichen-settings-app lichen-status-app lichen-updater-app lichen-apps-app lichen-wifi-app lichen-files-app lichen-logs-app
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore lichen-kernel) \
       kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-pkgapp kernel-sys-dev-net kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-net.bin" "$OUT/kernel-sys-dev-net.slot.bin" "$OUT/kernel-sys-dev-net.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-net.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-net.slot.bin") bytes)"
