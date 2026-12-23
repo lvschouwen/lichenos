@@ -253,6 +253,10 @@ fn take_sweep(s: &mut Session, svc: &mut LoraSvc) {
             let quiet = w.levels.iter().copied().max().unwrap_or(0) / 2;
             let loud = w.levels.iter().copied().min().unwrap_or(0) / 2;
             kprintln!("lora: sweep done, {} steps, {} ms, -{quiet} to -{loud} dBm", w.levels.len(), w.took_ms);
+            // every level as the C6 sent it (-v / 2 dBm). A `sweep-trace` C6 (#954) sends the levels over time, 0 for a
+            // chip not in receive, and names its receiver set-up in the step
+            #[cfg(feature = "sys-dev")]
+            kprintln!("lora: sweep levels, step {} kHz: {:?}", w.plan.step_khz, w.levels);
             let (took_ms, start_khz, step_khz) = (w.took_ms, w.plan.start_khz, w.plan.step_khz);
             Some(Ok(Measured { took_ms, start_khz, step_khz, levels: w.levels }))
         }
