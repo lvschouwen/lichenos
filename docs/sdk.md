@@ -160,6 +160,12 @@ meet it. The bench fps row is open.
 
 `lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. Choosing the radio preset (`set_params`) needs its own `LORA_CONFIG`, also inside the ceiling. Measuring the signal level across the band (`sweep`, then `sweep_result`) needs `LORA_SWEEP`, inside the ceiling too: receive only, but the mesh is not heard for about a tenth of a second, so the C6 takes one per 10 s for all apps together; `known` false while `info()` says `Ready` means the C6 firmware is too old for it. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
 
+## Running behind another app (#880): keep one surface
+
+An app with `cap::BACKGROUND` can stay open behind another one. Create only one gfx surface in such an app. The badge has four surface slots,
+at most two per process, and the last free one is the shell's: Home, the app behind and the app in front use three. If the app behind
+holds two, `create_surface` answers `ENOSPC` to the next app, which then cannot start.
+
 ## Notices (#953): telling the person something from behind another app
 
 `lichen_sdk::notices::Notices` posts a short title and a line of text: `Notices::connect(Sys)?.post("Town square", "Ada: tea?")`. It shows
