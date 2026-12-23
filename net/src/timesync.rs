@@ -8,8 +8,9 @@
 //! error moves on to the next. The request carries only a random nonce (no clock reading leaves the badge), and a reply counts
 //! only from the address and port that was asked.
 //!
-//! When it runs (`Schedule`): 5 s after start, then every hour once the clock is known; back-off 10 s doubling to 15 min
-//! while it fails; 30 min after a Kiss-o'-Death. Without an address on the interface it only checks again in 5 s.
+//! When it runs (`Schedule`): 5 s after start, then every hour once the clock is known; back-off 10 s doubling to an hour
+//! while it fails or the servers disagree, short again when an address comes back; 30 min after a Kiss-o'-Death. Without
+//! an address on the interface it only checks again in 5 s.
 //!
 //! With no random nonce (the random service is not up) nothing is sent: a predictable nonce lets an off-path forger answer.
 use crate::dev::Link;
@@ -66,6 +67,8 @@ pub struct TimeSync {
     base: usize,
     rot: usize,
     kod: bool,
+    /// The interface had an address at the last step.
+    online: bool,
 }
 
 impl TimeSync {
@@ -80,6 +83,7 @@ impl TimeSync {
             base: 0,
             rot: 0,
             kod: false,
+            online: false,
         }
     }
 
@@ -92,6 +96,11 @@ impl TimeSync {
     /// The last outcome and when it ended (µs on the process's monotonic clock).
     pub fn last(&self) -> (Outcome, u64) {
         self.sched.last()
+    }
+
+    /// The process set the clock after an `Event::Set`.
+    pub fn applied(&mut self, now_ms: u64) {
+        self.sched.done(now_ms * 1000, Outcome::Set, true);
     }
 
     /// The process could not set the clock after an `Event::Set`.
@@ -110,6 +119,12 @@ impl TimeSync {
         nonce: &mut dyn FnMut() -> Option<u64>,
         wall: &mut dyn FnMut() -> Option<Wall>,
     ) -> Option<Event> {
+        let st = net.status();
+        let online = st.ipv4.is_some() || st.global6.is_some();
+        if online && !self.online {
+            self.sched.new_network(now_ms * 1000);
+        }
+        self.online = online;
         match self.phase {
             Phase::Idle => self.start(net, now_ms, nonce),
             Phase::Resolve { id, deadline_ms } => self.resolving(net, now_ms, nonce, id, deadline_ms),
@@ -298,7 +313,7 @@ impl TimeSync {
         let Some(w) = wall() else { return Some(self.finish(now_us, Outcome::Failed, false)) };
         match self.policy.decide(&w, &s, now_us, server) {
             Decision::Set => {
-                self.sched.done(now_us, Outcome::Set, true);
+                self.sched.hold(now_us);
                 self.phase = Phase::Idle;
                 Some(Event::Set { utc_us: s.utc_us, uncertainty_us: s.uncertainty_us.saturating_add(APPLY_US) })
             }

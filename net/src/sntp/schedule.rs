@@ -2,7 +2,10 @@
 //!
 //! - Start: the first try comes `FIRST_US` after boot (the network needs a lease first).
 //! - No network yet: ask again in `IDLE_US` (a cheap check, nothing sent).
-//! - A failure (no answer, refusal, DNS): back off 10 s, 20 s, 40 s ... up to `FAIL_MAX_US`; the count resets on a success.
+//! - A failure (no answer, refusal, DNS): back off 10 s, 20 s, 40 s ... up to `FAIL_MAX_US`; the count resets on a success
+//!   and on a new network.
+//! - A far sample that waits for a second opinion is followed up once after `FAIL_MIN_US`. If that does not settle it, the
+//!   servers disagree, and the pause grows like a failure's (#965: they are not to be asked every 10 s for ever).
 //! - Kiss-o'-Death: the server asked us to go away: wait at least `KOD_US`.
 //! - A success (set, or kept because the clock agreed): ask again after `OK_US`; an unknown clock never reaches this state
 //!   from a keep, so a clock that is still unknown keeps retrying fast.
@@ -15,7 +18,7 @@ pub const FIRST_US: u64 = 5_000_000;
 pub const IDLE_US: u64 = 5_000_000;
 /// First failure back-off, doubled per failure up to `FAIL_MAX_US`.
 pub const FAIL_MIN_US: u64 = 10_000_000;
-pub const FAIL_MAX_US: u64 = 15 * 60 * 1_000_000;
+pub const FAIL_MAX_US: u64 = 60 * 60 * 1_000_000;
 pub const KOD_US: u64 = 30 * 60 * 1_000_000;
 /// Between successful syncs: the slew allowance (1/2048) keeps an hour's drift well inside a second.
 pub const OK_US: u64 = 60 * 60 * 1_000_000;
@@ -41,13 +44,15 @@ pub enum Outcome {
 pub struct Schedule {
     next_us: u64,
     fails: u32,
+    /// The quick follow-up for a second opinion is used up.
+    followed_up: bool,
     last: Outcome,
     last_at_us: u64,
 }
 
 impl Schedule {
     pub const fn new() -> Self {
-        Schedule { next_us: FIRST_US, fails: 0, last: Outcome::None, last_at_us: 0 }
+        Schedule { next_us: FIRST_US, fails: 0, followed_up: false, last: Outcome::None, last_at_us: 0 }
     }
 
     pub fn due(&self, now_us: u64) -> bool {
@@ -63,17 +68,43 @@ impl Schedule {
         (self.last, self.last_at_us)
     }
 
-    /// A far sample waits for a second opinion: ask again soon (another server), without counting a failure.
+    /// A far sample waits for a second opinion: ask again soon (another server). A second time in a row the servers
+    /// disagree, and that pause grows.
     pub fn again_soon(&mut self, now_us: u64) {
         self.last = Outcome::Kept;
         self.last_at_us = now_us;
-        self.next_us = now_us.saturating_add(FAIL_MIN_US);
+        let wait = if self.followed_up { self.back_off() } else { FAIL_MIN_US };
+        self.followed_up = !self.followed_up;
+        self.next_us = now_us.saturating_add(wait);
+    }
+
+    /// The clock is about to be set: nothing is due until `done` says how that went, and the failures so far still count.
+    pub fn hold(&mut self, now_us: u64) {
+        self.next_us = now_us.saturating_add(OK_US);
+    }
+
+    /// The network is back or another one: what failed on the old one says nothing about this one. A Kiss-o'-Death and
+    /// the hour after a success stand.
+    pub fn new_network(&mut self, now_us: u64) {
+        if self.fails == 0 || self.last == Outcome::Kod {
+            return;
+        }
+        self.fails = 0;
+        self.followed_up = false;
+        self.next_us = self.next_us.min(now_us.saturating_add(IDLE_US));
+    }
+
+    fn back_off(&mut self) -> u64 {
+        let w = FAIL_MIN_US.saturating_mul(1u64 << self.fails.min(20)).min(FAIL_MAX_US);
+        self.fails = self.fails.saturating_add(1);
+        w
     }
 
     /// Records how an attempt that started at `now_us` ended and schedules the next one. `known`: the clock has a time.
     pub fn done(&mut self, now_us: u64, outcome: Outcome, known: bool) {
         self.last = outcome;
         self.last_at_us = now_us;
+        self.followed_up = false;
         let wait = match outcome {
             Outcome::Set | Outcome::Kept => {
                 self.fails = 0;
@@ -89,11 +120,7 @@ impl Schedule {
                 self.fails = self.fails.saturating_add(1);
                 KOD_US
             }
-            Outcome::Failed => {
-                let w = FAIL_MIN_US.saturating_mul(1u64 << self.fails.min(20)).min(FAIL_MAX_US);
-                self.fails = self.fails.saturating_add(1);
-                w
-            }
+            Outcome::Failed => self.back_off(),
         };
         self.next_us = now_us.saturating_add(wait);
     }

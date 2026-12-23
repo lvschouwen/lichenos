@@ -53,6 +53,7 @@ fn a_dhcp_offered_server_sets_an_unknown_clock() {
     assert!((UTC0 + 5_000_000..=UTC0 + l.now * 1000).contains(&utc_us), "{utc_us}");
     assert!(uncertainty_us < 2_000_000);
     assert_eq!(l.peer.ntp_seen, 1, "one request, no retry storm");
+    ts.applied(l.now);
     assert_eq!(ts.last().0, Outcome::Set);
 }
 
@@ -156,6 +157,75 @@ fn with_one_server_offered_the_public_name_gives_the_second_opinion() {
     assert_eq!(ev.first(), Some(&SyncEvent::Done(Outcome::Kept)));
     assert!(matches!(ev.last(), Some(SyncEvent::Set { .. })), "{ev:?}");
     assert_eq!(seen, 3, "the offered one twice, then the other");
+}
+
+/// #965: the offered server and the public one disagree, and both are far from a clock that is set.
+fn disagreeing_lab() -> Lab {
+    let pc = PeerCfg {
+        v6: false,
+        dns: std::vec![("2.pool.ntp.org", Some(ROUTER4), None)],
+        ntp: REMOTE4.octets().to_vec(),
+        ntp_server: script(NtpMode::Good),
+        ntp_other: Some((ROUTER4, UTC0 + 10 * 86_400_000_000)),
+        lease_secs: 86_400,
+        ..PeerCfg::default()
+    };
+    let mut l = lab(pc, V4Mode::Dhcp, false);
+    TimeSync::register(&mut l.net).unwrap();
+    l.online();
+    l
+}
+
+/// Runs the sync for `secs` with a clock that stays three days behind.
+fn run_behind(l: &mut Lab, ts: &mut TimeSync, secs: u64) {
+    for _ in 0..secs {
+        let w = Wall { known: true, utc_us: UTC0 + l.now * 1000 - 3 * 86_400_000_000, uncertainty_us: 100_000 };
+        let ev = drive(l, ts, 1_000, NONCE, w);
+        assert!(!ev.iter().any(|e| matches!(e, SyncEvent::Set { .. })), "{ev:?}");
+    }
+}
+
+#[test]
+fn servers_that_disagree_are_asked_less_and_less_often() {
+    let mut l = disagreeing_lab();
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    run_behind(&mut l, &mut ts, 3_600);
+    let (all, public) = (l.peer.ntp_seen, l.peer.ntp_other_seen);
+    assert!(public >= 2, "the public name is still asked: {public}");
+    assert!(all <= 40 && public <= 15, "requests in an hour: {all}, {public} of them public");
+    run_behind(&mut l, &mut ts, 3_600);
+    let second = l.peer.ntp_seen - all;
+    assert!(second <= 8, "the pause reaches about an hour: {second}");
+}
+
+#[test]
+fn a_new_network_is_asked_soon_after_a_long_pause() {
+    let mut l = disagreeing_lab();
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    run_behind(&mut l, &mut ts, 3_600);
+    l.wire.borrow_mut().up = false;
+    run_behind(&mut l, &mut ts, 2);
+    l.wire.borrow_mut().up = true;
+    l.online();
+    let seen = l.peer.ntp_seen;
+    run_behind(&mut l, &mut ts, 30);
+    assert!(l.peer.ntp_seen >= seen + 2, "both asked again: {}", l.peer.ntp_seen - seen);
+}
+
+#[test]
+fn a_clock_that_never_takes_the_time_is_asked_less_and_less_often() {
+    let mut l = ntp_lab(NtpMode::Good, &[REMOTE4]);
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    for _ in 0..600 {
+        if drive(&mut l, &mut ts, 1_000, NONCE, UNKNOWN).iter().any(|e| matches!(e, SyncEvent::Set { .. })) {
+            let now = l.now;
+            ts.failed_to_set(now);
+        }
+    }
+    assert!(l.peer.ntp_seen <= 8, "requests in ten minutes: {}", l.peer.ntp_seen);
 }
 
 #[test]

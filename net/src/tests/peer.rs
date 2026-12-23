@@ -42,6 +42,8 @@ pub struct PeerCfg {
     pub ntp: Vec<u8>,
     /// An NTP server on UDP 123 (and a decoy on 124), and how it answers.
     pub ntp_server: Option<NtpScript>,
+    /// The server on this address tells another time: its UTC when the lab clock reads zero.
+    pub ntp_other: Option<(Ipv4Addr, u64)>,
     /// DHCP lease, router-advertised prefix valid time (seconds): short ones let a test see them run out.
     pub lease_secs: u32,
     pub ra_valid_secs: u32,
@@ -91,6 +93,7 @@ impl Default for PeerCfg {
             dns: Vec::new(),
             ntp: Vec::new(),
             ntp_server: None,
+            ntp_other: None,
             lease_secs: 3600,
             ra_valid_secs: 86400,
             router: Some(ROUTER4),
@@ -155,6 +158,8 @@ pub struct Peer {
     now_ms: u64,
     /// NTP requests served.
     pub ntp_seen: u32,
+    /// Those of them sent to `ntp_other`'s address.
+    pub ntp_other_seen: u32,
     /// Peer-initiated connections (incoming-socket test).
     pub clients: Vec<SocketHandle>,
     seen: Rc<RefCell<Vec<Vec<u8>>>>,
@@ -215,6 +220,7 @@ impl Peer {
             udp_decoy,
             now_ms: 0,
             ntp_seen: 0,
+            ntp_other_seen: 0,
             clients: Vec::new(),
             seen,
             ra_pending: false,
@@ -403,7 +409,9 @@ impl Peer {
                 continue;
             }
             self.ntp_seen += 1;
-            let now = script.utc_at_zero_us + self.now_ms * 1000;
+            let other = self.cfg.ntp_other.filter(|(a, _)| meta.local_address == Some((*a).into()));
+            self.ntp_other_seen += u32::from(other.is_some());
+            let now = other.map_or(script.utc_at_zero_us, |(_, utc)| utc) + self.now_ms * 1000;
             let mut p = [0u8; 48];
             p[0] = 0b00_100_100;
             p[1] = 2;

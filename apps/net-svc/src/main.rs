@@ -339,6 +339,7 @@ fn apply(sync: &mut TimeSync, sys: &Wire, ev: SyncEvent) {
     match ev {
         SyncEvent::Set { utc_us, uncertainty_us } => {
             if set_clock(sys, utc_us, uncertainty_us) {
+                sync.applied(now_ms());
                 report(sys, Outcome::Set);
                 abi::write("net-svc: clock set from the network\n");
             } else if let SyncEvent::Done(o) = sync.failed_to_set(now_ms()) {
