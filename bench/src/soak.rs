@@ -606,12 +606,15 @@ mod tests {
         dir: PathBuf,
         now: Rc<Cell<u64>>,
         records: Vec<Json>,
+        /// Removes the run's folder with the run.
+        _tmp: crate::lock::tests::TmpDir,
     }
 
     impl Run {
         /// A run of `seconds` with a sample a minute.
         fn new(name: &str, seconds: u64, app: Option<&str>) -> (Run, Sim) {
-            let dir = crate::lock::tests::tmpdir(&format!("soak-{name}")).join("run");
+            let tmp = crate::lock::tests::tmpdir(&format!("soak-{name}"));
+            let dir = tmp.join("run");
             std::fs::create_dir_all(&dir).unwrap();
             let now = Rc::new(Cell::new(T0));
             let start = Json::obj(vec![
@@ -625,7 +628,7 @@ mod tests {
             let mut records = Vec::new();
             append(&dir, &mut records, start).unwrap();
             let sim = Sim::new(now.clone());
-            (Run { dir, now, records }, sim)
+            (Run { dir, now, records, _tmp: tmp }, sim)
         }
 
         fn go(&mut self, sim: &mut Sim) -> (End, Verdict) {
@@ -793,7 +796,8 @@ mod tests {
 
     #[test]
     fn a_run_keeps_its_settings_and_needs_an_answer_about_the_app() {
-        let d = crate::lock::tests::tmpdir("soak-begin").join("run");
+        let tmp = crate::lock::tests::tmpdir("soak-begin");
+        let d = tmp.join("run");
         let args = |v: &[&str]| {
             let base = ["soak", P, "--out", d.to_str().unwrap(), "--commit", "x"];
             command().try_get_matches_from(base.iter().chain(v)).unwrap()
