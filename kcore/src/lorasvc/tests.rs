@@ -815,3 +815,19 @@ fn every_request_ends_when_the_radio_goes_the_link_drops_or_the_c6_is_silent() {
         ended(&mut s, SweepRefusal::Lost);
     }
 }
+
+#[test]
+fn switching_the_radio_off_ends_a_sweep_at_once_whether_it_was_sent_or_not() {
+    for sent in [false, true] {
+        let mut s = sweeper(5_000);
+        s.handle(1, SWEEP, &Request::Sweep).unwrap();
+        if sent {
+            s.took_sweep();
+        }
+        s.set_off(true);
+        let (_, pending, last, ..) = sweep_info(&mut s);
+        assert_eq!((pending, last), (false, SweepLast::Refused(SweepRefusal::Off)), "sent: {sent}");
+        assert!(!s.wants_sweep());
+        assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::ENODEV));
+    }
+}

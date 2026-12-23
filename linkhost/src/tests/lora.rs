@@ -272,3 +272,17 @@ fn the_word_on_sweeps_that_arrives_before_the_slots_is_kept_for_them() {
     r.run(20);
     assert_eq!(params_events(&r).len(), 1);
 }
+
+#[test]
+fn a_sweep_dropped_because_the_radio_was_switched_off_never_leaves_and_the_off_still_does() {
+    use lichen_link::lora::SweepPlan;
+    let mut r = listening();
+    let sent = r.h.stats().lora_tx;
+    r.h.lora_sweep(SweepPlan::BAND).unwrap();
+    r.h.lora_drop_tx();
+    assert_eq!(r.h.lora_radio(RadioMode::Off), Ok(()), "the slot is free for the off");
+    r.run(200);
+    assert!(r.s.eng.lora.sweep_start().is_none(), "the C6 never got it");
+    assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
+    assert_eq!(r.h.stats().lora_tx, sent + 1, "the Off alone");
+}

@@ -150,11 +150,11 @@ impl Session {
         Ok(())
     }
 
-    /// Drops a frame, or a receive mode, still waiting to leave: the owner switched the radio off (#952). An off mode or a
+    /// Drops a frame, a sweep (#954) or a receive mode still waiting to leave: the owner switched the radio off (#952). An off mode or a
     /// parameter body stays.
     pub fn lora_drop_tx(&mut self) {
         if let Some(l) = self.lora.as_deref_mut()
-            && let Ok(Request::Tx { .. } | Request::Radio { mode: RadioMode::Rx }) =
+            && let Ok(Request::Tx { .. } | Request::Sweep(_) | Request::Radio { mode: RadioMode::Rx }) =
                 Request::decode(l.tx.get(..l.tx_len).unwrap_or(&[]))
         {
             l.tx_len = 0;

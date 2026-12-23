@@ -281,6 +281,8 @@ impl LoraSvc {
         if off {
             self.awaiting = false;
             self.asm = [NO_ASM; ASSEMBLERS];
+            // one already sent too: the C6's answer may be a session away, and nobody waits for it
+            self.end_sweep(SweepRefusal::Off);
             self.fail_pending();
         }
     }

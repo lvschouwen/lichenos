@@ -233,7 +233,8 @@ impl SweepPlan {
         }
         let half = u64::from(SWEEP_BW_HZ).div_ceil(2);
         let hz = |khz: u32| u64::from(khz).saturating_mul(1000);
-        let (lo, hi) = (hz(self.start_khz).saturating_sub(half), hz(self.khz(self.count - 1)).saturating_add(half));
+        let (lo, hi) =
+            (hz(self.start_khz).saturating_sub(half), hz(self.khz(self.count.saturating_sub(1))).saturating_add(half));
         if BANDS.iter().any(|b| lo >= u64::from(b.low_hz) && hi <= u64::from(b.high_hz)) {
             Ok(())
         } else {
@@ -302,7 +303,7 @@ impl SweepEnd {
         match self {
             SweepEnd::Idle => 0,
             SweepEnd::Done => 1,
-            SweepEnd::Refused(r) => 1 + r as u8,
+            SweepEnd::Refused(r) => (r as u8).saturating_add(1),
         }
     }
 
@@ -310,7 +311,7 @@ impl SweepEnd {
         match n {
             0 => Some(SweepEnd::Idle),
             1 => Some(SweepEnd::Done),
-            n => SweepRefusal::from_u8(n - 1).map(SweepEnd::Refused),
+            n => SweepRefusal::from_u8(n.saturating_sub(1)).map(SweepEnd::Refused),
         }
     }
 }
