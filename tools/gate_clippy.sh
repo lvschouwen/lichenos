@@ -18,11 +18,12 @@ cl() { # crate, further cargo and rustc arguments
 }
 
 host=()
-for c in lichen-kcore lichen-abi lichen-gfx lichen-ui lichen-link lichen-fs lichen-rng meshcore-proto lichen-net lichen-link-host; do
+for c in lichen-kcore lichen-abi lichen-gfx lichen-ui lichen-link lichen-bt lichen-fs lichen-rng meshcore-proto lichen-net lichen-link-host; do
   if want "$c"; then host+=(-p "$c"); fi
 done
 [ ${#host[@]} -eq 0 ] || "${CL[@]}" "${host[@]}" --all-targets --target $HOST -- -D warnings
 cl lichen-link --target $TARGET # no_std proof (#721)
+cl lichen-bt --target $TARGET # no_std proof (#873)
 cl lichen-fs --target $TARGET # no_std proof for the FAT service (#630)
 cl lichen-gfx --target $TARGET
 cl lichen-ui --target $TARGET # no_std proof (#652)

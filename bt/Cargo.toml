@@ -1,0 +1,17 @@
+[package]
+name = "lichen-bt"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The Bluetooth host's way to the C6's controller (#873): a bt-hci Transport over the link's HCI channel. no_std, no alloc, no unsafe, host-tested on a mock link."
+
+[dependencies]
+lichen-link = { path = "../link" }
+# The HCI types and the command/response bookkeeping (ExternalController) that trouble-host 0.8 sits on: it wants 0.10, not 0.11.
+bt-hci = "0.10"
+# Transport's error trait and the slice reader; the version bt-hci uses.
+embedded-io = "0.7"
+
+[dev-dependencies]
+# bt-hci's wakers (embassy-sync) take a critical section; the image that hosts the stack brings its own.
+critical-section = { version = "1", features = ["std"] }
