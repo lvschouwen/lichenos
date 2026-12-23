@@ -175,8 +175,12 @@ impl Ingress {
     }
 
     /// Whether the slot is free and no job has written the card for `SETTLE_US` (asked on every pass by an install
-    /// that waits to start; a card never written counts). A window is an install's own and does not count.
+    /// that waits to start; a card never written counts). A window is an install's own and does not count. Not while fs
+    /// erases the card: an install started now would spend its try on `hold_card`'s refusal.
     pub fn settled(&mut self, now_us: u64) -> bool {
+        if self.erasing {
+            return false;
+        }
         let taken = self.phase != Phase::Idle && self.job != Job::Window;
         if core::mem::take(&mut self.wrote) || (taken && writes(self.job)) {
             self.used_us = Some(now_us);
@@ -572,7 +576,6 @@ mod tests {
         assert_eq!(q.write(&mut big, JOB_WINDOW, &[0]), Err(err::ENOSPC));
     }
 
-    /// #951: an upload of the bundle in two pieces, a boot repair that comes up in its middle, and the repair's read.
     /// #836: a format over IPC is not a job, so it asks for the card.
     #[test]
     fn the_card_is_erased_only_when_nobody_uses_it() {
@@ -593,12 +596,14 @@ mod tests {
         q.claim_erase().unwrap();
         assert_eq!(q.request(Job::Put, 0, "/a"), Err(Refusal::Busy));
         assert_eq!(q.hold_card(), Err(Refusal::Busy));
+        assert!(!q.settled(u64::MAX), "no install starts on a card that is being erased");
         q.release_card();
         assert!(q.card_held());
         q.erase_done();
         assert_eq!(q.hold_card(), Ok(()));
     }
 
+    /// #951: an upload of the bundle in two pieces, a boot repair that comes up in its middle, and the repair's read.
     #[test]
     fn the_card_is_not_taken_between_pieces_and_not_written_while_held() {
         let mut q = Ingress::new();

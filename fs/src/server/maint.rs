@@ -136,11 +136,23 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             return Err(err::EBUSY);
         }
         // asked before the first write: an install between two writes would be left half done
-        self.medium.erase_claim(true)?;
+        if let Err(e) = self.medium.erase_claim(true) {
+            // a claim whose answer was lost may still have been taken
+            if e != err::EBUSY {
+                self.give_card_back();
+            }
+            return Err(e);
+        }
         let done = self.provision(expect, layout);
-        // a kernel that does not hear this drops the claim when fs ends
-        let _ = self.medium.erase_claim(false);
+        self.give_card_back();
         done
+    }
+
+    /// Ends the claim, with a second try: a card left claimed refuses installs until the next format or until fs ends.
+    fn give_card_back(&mut self) {
+        if self.medium.erase_claim(false).is_err() {
+            let _ = self.medium.erase_claim(false);
+        }
     }
 
     /// Formats the card with `layout`, when its volume is `expect` (see the module docs), and mounts it.

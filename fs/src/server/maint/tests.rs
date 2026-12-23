@@ -18,6 +18,8 @@ struct Card {
     state: CardState,
     /// Something else uses the card: the kernel refuses the claim.
     in_use: bool,
+    /// The answer to the claim is lost, and so is this many of the give-backs.
+    lost: Option<usize>,
     /// The claims asked for, and how many writes the disk had seen at each.
     claims: Vec<(bool, usize)>,
 }
@@ -34,9 +36,15 @@ impl Medium<'static> for Card {
     fn erase_claim(&mut self, on: bool) -> Result<(), isize> {
         self.claims.push((on, self.disk.writes()));
         if on && self.in_use {
-            Err(err::EBUSY)
-        } else {
-            Ok(())
+            return Err(err::EBUSY);
+        }
+        match &mut self.lost {
+            Some(_) if on => Err(err::ETIMEDOUT),
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                Err(err::ETIMEDOUT)
+            }
+            _ => Ok(()),
         }
     }
     fn faults(&self) -> u32 {
@@ -48,7 +56,7 @@ type Srv = Server<'static, Card, SystemOnly, 4, HybridBackend<'static, Disk, 4>>
 
 fn server(disk: Disk) -> Srv {
     let state = CardState { present: true, sectors: disk.sector_count(), write_protected: false, generation: 1 };
-    Server::new(Card { disk, state, in_use: false, claims: Vec::new() }, SystemOnly)
+    Server::new(Card { disk, state, in_use: false, lost: None, claims: Vec::new() }, SystemOnly)
 }
 
 fn foreign() -> Disk {
@@ -231,7 +239,7 @@ mod settings_page {
 
     fn badge(disk: Disk) -> Badge {
         let state = CardState { present: true, sectors: disk.sector_count(), write_protected: false, generation: 1 };
-        Server::new(Card { disk, state, in_use: false, claims: Vec::new() }, CoreRoles)
+        Server::new(Card { disk, state, in_use: false, lost: None, claims: Vec::new() }, CoreRoles)
     }
 
     fn ask(s: &mut Badge, peer: Peer, req: Request<'_>) -> Result<Option<Volume>, isize> {
@@ -317,6 +325,17 @@ mod settings_page {
         let claims = s.medium().claims.clone();
         assert_eq!((claims[0], claims[1].0, claims.len()), ((true, 0), false, 2));
         assert!(claims[1].1 > 0, "given back after the format");
+    }
+
+    #[test]
+    fn a_claim_whose_answer_is_lost_is_given_back() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        // the first give-back is lost too: it is said again
+        s.medium().lost = Some(1);
+        assert_eq!(s.provision_seen(VolumeState::Foreign, 1, &LAY), Err(err::ETIMEDOUT));
+        let asked: Vec<bool> = s.medium().claims.iter().map(|c| c.0).collect();
+        assert_eq!((asked, d.writes()), (std::vec![true, false, false], 0));
     }
 
     #[test]

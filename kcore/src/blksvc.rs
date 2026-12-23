@@ -221,7 +221,6 @@ impl<H: Host> BlkSvc<H> {
         Ok(Reply::Written)
     }
 
-    /// One of the job ops, answered into `buf` (whose request, `req`, is dead by the time the answer is written).
     /// The card for a format of fs's own (#836). A kernel without a job source has nothing to guard.
     fn erase(&mut self, on: bool) -> Result<Reply<'static>, isize> {
         let (q, _) = self.host.jobs().ok_or(err::ENOTSUP)?;
@@ -233,6 +232,7 @@ impl<H: Host> BlkSvc<H> {
         Ok(Reply::Erase)
     }
 
+    /// One of the job ops, answered into `buf` (whose request, `req`, is dead by the time the answer is written).
     fn job_call(&mut self, req: Request<'_>, h: lichen_abi::msg::Header, buf: &mut [u8; MSG_MAX]) -> SvcOut {
         let r =
             match req {
