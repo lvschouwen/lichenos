@@ -16,7 +16,7 @@
 //! **Band sweep (#954).** From the receiving state only: for each step standby, carrier, receive, and [`SETTLE_US`] after
 //! SetRx the mean of a few instantaneous levels (SF5 at 15.625 kHz: the spreading factor sets how soon the chip has a level).
 //! One step per pass, so a mode switched off or a session that ended stops it between two
-//! steps, and [`SWEEP_LIMIT_MS`] bounds it. It issues no SetTx and leaves TXEN low, and every end goes through
+//! steps, and no step starts after [`SWEEP_LIMIT_MS`] (the radio is back a few ms after that at the latest). It issues no SetTx and leaves TXEN low, and every end goes through
 //! [`reconfigure`] (the parameters in force), the sleep of a mode that is off, or a fault's reset.
 //! Datasheet rev. 1.2: GetRssiInst is 0x15, answers status then level (-v / 2 dBm) and is valid in receive only (13.5.4,
 //! table 13-81); the 15.63 kHz bandwidth is code 0x01 (table 13-48); the bring-up's image calibration 0xD7, 0xDB covers 863 to
@@ -188,7 +188,9 @@ fn clear_irq<B: Bus>(b: &mut B) -> Result<(), Fault> {
 
 /// Preamble 16, explicit header, `len` bytes, CRC on, standard IQ.
 fn packet_params<B: Bus>(b: &mut B, len: u8) -> Result<(), Fault> {
-    cmd(b, &[SET_PACKET, 0, PREAMBLE, 0, len, 1, 0])
+    cmd(b, &[SET_PACKET, 0, PREAMBLE, 0, len, 1, 0])?;
+    // known limitation 15.4, standard IQ: again after every SetPacketParams
+    set_bits(b, REG_IQ, 0x04)
 }
 
 /// The carrier, the modulation and the power of `p`: the three things a preset changes. The chip must be in standby.
@@ -199,6 +201,9 @@ fn apply_params<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
     // the spreading factor, the bandwidth code, the coding rate (denominator minus 4) and the low data rate optimisation
     // (the same rule the airtime meter charges by)
     cmd(b, &[SET_MODULATION, p.sf, bw, p.cr.saturating_sub(4), u8::from(low_data_rate(p.sf, p.bw_hz))])?;
+    // known limitation 15.1, modulation quality: the bit is set for every bandwidth below 500 kHz, which is all of ours,
+    // and again after every SetModulationParams (a sweep sends its own)
+    set_bits(b, REG_SENSITIVITY, 0x04)?;
     // the power of the high power PA (set up in `bring_up` for its +22 dBm maximum), ramp 200 us
     cmd(b, &[SET_TX_PARAMS, p.tx_dbm.to_le_bytes()[0], 0x04])
 }
@@ -287,10 +292,8 @@ pub fn bring_up<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
     cmd(b, &[SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01])?;
     apply_params(b, p)?;
     write_reg(b, REG_OCP, 0x38)?;
-    // known limitations: PA clamping (15.2), IQ polarity for standard IQ (15.4), modulation quality below 500 kHz (15.1)
+    // known limitation 15.2, PA clamping (15.1 and 15.4 are with the parameters they belong to)
     set_bits(b, REG_TX_CLAMP, 0x1E)?;
-    set_bits(b, REG_IQ, 0x04)?;
-    set_bits(b, REG_SENSITIVITY, 0x04)?;
     write_reg(b, REG_RX_GAIN, 0x96)?;
     cmd(b, &[SET_DIO2_RF_SWITCH, 0])?;
     let [mh, ml] = IRQ_MASK.to_be_bytes();

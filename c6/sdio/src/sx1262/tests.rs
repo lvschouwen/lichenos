@@ -5,6 +5,14 @@ use super::*;
 use std::vec;
 use std::vec::Vec;
 
+/// What a frame left with.
+struct AtTx {
+    modulation: Vec<u8>,
+    packet: Vec<u8>,
+    /// Bit 2 of the sensitivity and of the IQ register.
+    corrected: (bool, bool),
+}
+
 #[derive(Default)]
 struct Chip {
     regs: std::collections::BTreeMap<u16, u8>,
@@ -39,8 +47,13 @@ struct Chip {
     us: u64,
     rx_at: u64,
     settles_us: u64,
-    /// This many level reads after that still give 255.
+    /// This many level reads after that still give 255, and with `late_each_rx` this many after every SetRx.
     late_reads: u32,
+    late_each_rx: u32,
+    /// The last SetModulationParams and SetPacketParams, and both as they stood with the two corrections' bits at each SetTx.
+    modulation: Vec<u8>,
+    packet: Vec<u8>,
+    at_tx: Vec<AtTx>,
     /// In the bench trace, when each level was read after SetRx.
     #[cfg(feature = "sweep-trace")]
     read_at: Vec<u64>,
@@ -89,7 +102,17 @@ impl Bus for Chip {
             SET_RF_FREQUENCY => self.word = u32::from_be_bytes([head[1], head[2], head[3], head[4]]),
             _ => {}
         }
+        // the worst case of the two limitations: each of these commands undoes its bit
+        if head[0] == SET_MODULATION {
+            self.modulation = head.to_vec();
+            *self.regs.entry(REG_SENSITIVITY).or_default() &= !0x04;
+        }
+        if head[0] == SET_PACKET {
+            self.packet = head.to_vec();
+            *self.regs.entry(REG_IQ).or_default() &= !0x04;
+        }
         if head[0] == SET_RX {
+            self.late_reads = self.late_reads.max(self.late_each_rx);
             self.rx_at = self.us;
         }
         let mut all = head.to_vec();
@@ -106,7 +129,15 @@ impl Bus for Chip {
                     *o = self.regs.get(&(addr() + i as u16)).copied().unwrap_or(0);
                 }
             }
-            SET_TX => self.txen_at_set_tx.push(self.txen),
+            SET_TX => {
+                self.txen_at_set_tx.push(self.txen);
+                let bit = |at| self.regs.get(&at).is_some_and(|v| v & 0x04 != 0);
+                self.at_tx.push(AtTx {
+                    modulation: self.modulation.clone(),
+                    packet: self.packet.clone(),
+                    corrected: (bit(REG_SENSITIVITY), bit(REG_IQ)),
+                });
+            }
             WRITE_BUFFER => self.tx_buf = data.to_vec(),
             GET_IRQ => out.copy_from_slice(&self.flags.to_be_bytes()),
             CLEAR_IRQ => self.flags = 0,
@@ -650,8 +681,11 @@ const WIDEST: SweepPlan = SweepPlan { start_khz: 869_410, step_khz: 7, count: 32
 
 #[test]
 fn the_longest_sweep_stays_inside_its_bound_with_a_level_at_every_step() {
-    for (plan, most_ms) in [(BAND, 165), (WIDEST, 220)] {
+    // the longest a step can be: two late reads, then a level and the whole averaging
+    for (plan, late, most_ms) in [(BAND, 0, 165), (WIDEST, 0, 220), (BAND, 2, 190), (WIDEST, 2, 245)] {
         let (mut c, mut p, mut s) = listening();
+        assert!(late <= u32::from(NO_LEVEL_RETRIES));
+        c.late_each_rx = late;
         let (end, took_ms, levels) = whole_sweep(&mut c, &mut p, &mut s, plan);
         assert_eq!((end, levels), (SweepEnd::Done, vec![220; usize::from(plan.count)]));
         // and not faster than the wait the chip was measured to need
@@ -854,4 +888,34 @@ fn sweep_trace_takes_the_next_set_up_each_time_and_counts_a_chip_not_receiving_a
         assert_eq!(kind[1], 1, "back to LoRa");
         back_at(&c, &RadioParams::DEFAULT);
     }
+}
+
+#[test]
+fn every_frame_leaves_with_both_corrections_set_and_one_that_waited_out_a_sweep_with_the_mesh_parameters() {
+    let (mut c, mut p, mut s) = listening();
+    let send = |c: &mut Chip, p: &mut Direct, s: &mut Service, seq, mut t| {
+        let sent = c.at_tx.len();
+        queue(p, seq, b"hi");
+        while c.at_tx.len() == sent {
+            assert!(t < 2_000_000);
+            t = pass(c, p, s, t + 3_000);
+        }
+        c.flags = IRQ_TX_DONE;
+        pass(c, p, s, t + 3_000)
+    };
+    let t = send(&mut c, &mut p, &mut s, 1, 0);
+    // a frame that arrives during a sweep, with no change of preset
+    ask_sweep(&mut p);
+    let t = pass(&mut c, &mut p, &mut s, t + 3_000);
+    assert!(matches!(s.st, St::Sweep { .. }));
+    let t = send(&mut c, &mut p, &mut s, 2, t);
+    assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "after the sweep");
+    // and after a preset change
+    ask_params(&mut p, preset(869_525, 250_000, 11, 5));
+    send(&mut c, &mut p, &mut s, 3, t);
+    let [first, after_sweep, preset] = &c.at_tx[..] else { panic!("three frames") };
+    assert_eq!(first.modulation, [SET_MODULATION, 7, 0x03, 1, 0]);
+    assert_eq!((&after_sweep.modulation, &after_sweep.packet), (&first.modulation, &first.packet));
+    assert_eq!(preset.modulation[..3], [SET_MODULATION, 11, 0x05]);
+    assert!(c.at_tx.iter().all(|f| f.corrected == (true, true)));
 }

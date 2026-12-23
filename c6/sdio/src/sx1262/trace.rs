@@ -26,6 +26,10 @@ pub(super) const SET_UPS: [SetUp; 6] = [
     SetUp::Gfsk,
 ];
 
+/// As `LORA_DRY_MARKER`: `c6/check.sh` tells the images apart by this text. It is here so that it is in every image that
+/// has this code, whoever switched the feature on.
+static MARKER: &str = "LICHEN-C6-SWEEP-TRACE-BUILD";
+
 /// GetStatus bits 6:4 of a chip in receive.
 const MODE_RX: u8 = 5;
 
@@ -63,6 +67,7 @@ impl Service {
         plan: SweepPlan,
         since_us: u64,
     ) -> Result<(), Fault> {
+        core::hint::black_box(MARKER);
         let n = self.next_set_up;
         // the set-up's number on the wire, from 1
         let number = n.saturating_add(1);

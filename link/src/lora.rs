@@ -46,7 +46,7 @@
 //! **Band sweep (#954), receive only.** SWEEP asks for the signal level at `count` carriers from `start_khz`, `step_khz` apart,
 //! each measured through a [`SWEEP_BW_HZ`] wide filter that must lie inside a band of the plan. The mesh is deaf meanwhile, so
 //! the device alone decides: one sweep per [`SWEEP_EVERY_MS`] (counted from its boot, so neither a session nor a reset buys
-//! one), at most [`SWEEP_STEPS_MAX`] steps and [`SWEEP_LIMIT_MS`] long, none while a frame is queued or on air. A frame
+//! one), at most [`SWEEP_STEPS_MAX`] steps, none started after [`SWEEP_LIMIT_MS`], none while a frame is queued or on air. A frame
 //! accepted during a sweep goes out after it, and every end leaves the radio at the parameters in force (or off). Every SWEEP
 //! is answered by a SWEEP_STATUS (a later one replaces one not sent yet): `wait_ms` is how long until the next may be asked,
 //! `took_ms` how long the mesh was deaf, a level `v` is `-v / 2` dBm, and [`SWEEP_NO_LEVEL`] is no level at all (the radio
@@ -206,7 +206,7 @@ pub const SWEEP_BW_HZ: u32 = 15_625;
 pub const SWEEP_NO_LEVEL: u8 = 255;
 /// The most carriers in one sweep.
 pub const SWEEP_STEPS_MAX: usize = 32;
-/// The device gives a sweep up after this long, whatever is left of it.
+/// The device starts no step of a sweep after this long and gives the sweep up, whatever is left of it.
 pub const SWEEP_LIMIT_MS: u16 = 250;
 /// The least time between the starts of two sweeps, and between the device's boot and its first.
 pub const SWEEP_EVERY_MS: u16 = 10_000;

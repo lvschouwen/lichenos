@@ -580,8 +580,3 @@ pub fn diag_tail() -> ([(&'static str, u32); lichen_c6_diag::TAIL_MAX], usize) {
         (out, n)
     })
 }
-
-/// As `LORA_DRY_MARKER`, for the `sweep-trace` bench build (#954).
-#[cfg(feature = "sweep-trace")]
-#[used]
-static SWEEP_TRACE_MARKER: &str = "LICHEN-C6-SWEEP-TRACE-BUILD";
