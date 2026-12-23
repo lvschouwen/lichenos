@@ -19,6 +19,11 @@
 //! Identity is never taken from the blob: whether an app is a system app comes from where it was loaded (the flash
 //! image and its core-app allow list, the same list as #711's gate), and an app from SD gets at most `cap::SD_CEILING`
 //! whatever its manifest asks for (`effective_caps`).
+//!
+//! Where a capability below says "the user approves at install" (#968): the badge asks, and only a press there answers,
+//! for a new app (all its rights and memory) and for an update that gets a right, or more heap or graphics memory, than
+//! the installed record has (only what is new). An update that gets the same or less installs without a question, also
+//! from a trusted publisher (`kcore::instjob`). An app copied to the card by hand has no install and is never asked about.
 use crate::svc::{self, id};
 use crate::wire::{Reader, WireError, WireResult, Writer};
 use crate::{err, Errno};

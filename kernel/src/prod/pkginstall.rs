@@ -283,9 +283,17 @@ fn after(job: &mut InstallJob, run: &mut Run, step: Step) {
                 // nobody draws the question on a console install: it is read the moment it is posted
                 job.status_for(true, now_ms(), &mut [0; 160]);
             }
-            log("ask", "trust_publisher", job.id());
+            log("ask", job.ask_reason(), job.id());
         }
         Step::Wait => {}
+        Step::Reread => {
+            // the card may have been swapped, or the record rewritten, while the question was read (#968)
+            queue().release();
+            if super::jobs::read_record(job.id(), Why::PkgRecord).is_err() {
+                return fail(job, run, "busy");
+            }
+            run.stage = Stage::Record;
+        }
         Step::Ended => {
             run.stage = Stage::Idle;
             queue().release();

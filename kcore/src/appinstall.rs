@@ -10,6 +10,7 @@ use crate::sha::sha256_parts;
 use lichen_abi::apprec::{self, Action, AppRecord, Grants, Part, Phase, Refusal, MAX_LEN};
 use lichen_abi::manifest::Manifest;
 use lichen_abi::svc::blk::JOB_PATH_MAX;
+use lichen_abi::svc::pkginstall::Question;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
@@ -111,6 +112,35 @@ impl<'a> Plan<'a> {
     pub fn encode(&self, first: &mut [u8; MAX_LEN], second: &mut [u8; MAX_LEN]) -> Option<(usize, usize)> {
         Some((self.installing.encode(first).ok()?, self.committed().encode(second).ok()?))
     }
+}
+
+/// What the owner has not allowed yet (#968): `question` and what its page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unapproved {
+    pub question: Question,
+    /// All the rights of a new app; only the new ones of an update.
+    pub caps: u32,
+    /// The heap and the graphics memory granted, in bytes; of an update only one that grew, else 0.
+    pub heap: u32,
+    pub shm: u32,
+}
+
+/// Whether an install of an app with the grants `new` over the record `old` needs the owner's word, also when the
+/// publisher is trusted: always for an app that is not installed, and for an update that gets a right or more memory than
+/// the record has. None: the same or less.
+pub fn unapproved(old: Option<&AppRecord<'_>>, new: &Grants) -> Option<Unapproved> {
+    let (heap, shm) = (new.limits.heap_max, new.limits.shm_max);
+    let Some(old) = old.filter(|o| o.phase != Phase::Removed) else {
+        return Some(Unapproved { question: Question::NewApp, caps: new.caps, heap, shm });
+    };
+    let grown = |new: u32, old: u32| if new > old { new } else { 0 };
+    let u = Unapproved {
+        question: Question::MoreRights,
+        caps: new.caps & !old.grants.caps,
+        heap: grown(heap, old.grants.limits.heap_max),
+        shm: grown(shm, old.grants.limits.shm_max),
+    };
+    (u.caps | u.heap | u.shm != 0).then_some(u)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

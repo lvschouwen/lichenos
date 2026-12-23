@@ -6,7 +6,7 @@ use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen, Root};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::cap;
-use lichen_sdk::pkginstall::{Phase, PkgStatus};
+use lichen_sdk::pkginstall::{Phase, PkgStatus, Question};
 use lichen_sdk::system::Label;
 use lichen_sdk::Error;
 use lichen_ui::Key;
@@ -32,6 +32,9 @@ fn status(phase: Phase, reason: &str) -> PkgStatus {
         title: Label::new(if asking { "Tetris" } else { "" }),
         version: Label::new(if asking { "1.2.0" } else { "" }),
         caps: if asking { lichen_sdk::abi::manifest::cap::NET } else { 0 },
+        question: Question::Publisher,
+        heap: 0,
+        shm: 0,
     }
 }
 

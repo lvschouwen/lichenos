@@ -7,7 +7,7 @@ use crate::abi::svc::pkginstall::{PkgReply, PkgRequest};
 use crate::os::{Error, Os, Result};
 use crate::system::{Label, System};
 
-pub use crate::abi::svc::pkginstall::{Phase, PUBLISHERS_MAX};
+pub use crate::abi::svc::pkginstall::{Phase, Question, PUBLISHERS_MAX};
 
 /// The install's state; while `phase` is `Asking`, who and what the owner is asked about.
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +19,12 @@ pub struct PkgStatus {
     /// The publisher's own claim.
     pub title: Label,
     pub version: Label,
+    /// The app's rights; of `Question::MoreRights` only the new ones.
     pub caps: u32,
+    pub question: Question,
+    /// The memory grants asked about in bytes (0 for a publisher question; of `MoreRights` only one that grew).
+    pub heap: u32,
+    pub shm: u32,
 }
 
 impl<O: Os> System<O> {
@@ -42,6 +47,9 @@ impl<O: Os> System<O> {
                 title: Label::new(s.title),
                 version: Label::new(s.version),
                 caps: s.caps,
+                question: s.question,
+                heap: s.heap,
+                shm: s.shm,
             }),
             _ => Err(Error::PROTO),
         }
@@ -94,6 +102,9 @@ mod tests {
                         title: "Tetris",
                         version: "1.0.0",
                         caps: 4,
+                        question: Question::Publisher,
+                        heap: 0,
+                        shm: 0,
                     }),
                     None,
                 ),

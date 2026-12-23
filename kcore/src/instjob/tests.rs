@@ -1,7 +1,7 @@
 extern crate std;
 use super::*;
 use crate::apppkg::{publisher_id, PkgManifest, TrustStore, MANIFEST_MAX};
-use crate::pubtrust::{Origin, CONFIRM_MS};
+use crate::pubtrust::{Origin, TrustGate, CONFIRM_MS};
 use crate::sigdomain::{self, Domain, PublisherKey, MSG_MAX};
 use ed25519_compact::{KeyPair, Seed};
 use sha2::{Digest, Sha256};
@@ -14,15 +14,19 @@ fn pair(n: u8) -> KeyPair {
 }
 
 fn pkg(kp: &KeyPair, name: &str, min_abi: u32) -> Vec<u8> {
+    package(kp, name, "1.0.0", min_abi, HELLO)
+}
+
+fn package(kp: &KeyPair, name: &str, version: &str, min_abi: u32, elf: &[u8]) -> Vec<u8> {
     let key = PublisherKey(*kp.pk);
     let m = PkgManifest {
         publisher: publisher_id(&key),
         key,
         min_abi,
-        elf_len: HELLO.len() as u32,
-        elf_sha256: Sha256::digest(HELLO).into(),
+        elf_len: elf.len() as u32,
+        elf_sha256: Sha256::digest(elf).into(),
         name,
-        version: "1.0.0",
+        version,
         title: "Hello",
         icon: &[],
     };
@@ -31,7 +35,7 @@ fn pkg(kp: &KeyPair, name: &str, min_abi: u32) -> Vec<u8> {
     let mut out = b[..n].to_vec();
     let mut buf = [0u8; MSG_MAX];
     out.extend(*kp.sk.sign(sigdomain::tagged(Domain::App, &b[..n], &mut buf).unwrap(), None));
-    out.extend(HELLO);
+    out.extend(elf);
     out
 }
 
@@ -62,7 +66,7 @@ fn a_question_that_was_not_read_by_the_asker_answers_nothing() {
     assert_eq!(j.phase(), Phase::Asking);
     assert_eq!(j.store().count(), 0);
     j.status_for(true, 0, &mut [0; 160]);
-    assert_eq!(press(&mut j, 100, &p), Step::Write);
+    assert_eq!(press(&mut j, 100, &p), Step::Reread);
     assert_eq!(j.store().count(), 1);
 }
 
@@ -84,14 +88,16 @@ fn the_question_shows_publisher_title_version_and_caps() {
 #[test]
 fn confirm_writes_and_the_store_then_trusts() {
     let (mut j, p) = asking(&pair(3));
-    assert_eq!(press(&mut j, 100, &p), Step::Write);
+    assert_eq!(press(&mut j, 100, &p), Step::Reread);
     assert_eq!(j.phase(), Phase::Writing);
     assert_eq!(j.store().count(), 1);
     j.finished(true);
     assert_eq!(j.phase(), Phase::Done);
-    // a known publisher goes straight to the writes
+    // a known publisher's app that is installed, asking no more than before, goes straight to the writes
+    let rec = installed(&p, j.store(), |_| {});
     j.begin("hello").unwrap();
-    assert_eq!(j.arrived(Some(&p), None, 2, 1_000), Step::Write);
+    let next = package(&pair(3), "hello", "1.0.1", 2, HELLO);
+    assert_eq!(j.arrived(Some(&next), Some(&rec.record()), 2, 1_000), Step::Write);
 }
 
 #[test]
@@ -214,7 +220,7 @@ fn a_question_never_outlives_the_app_that_asked_it() {
     // after the writes began nothing is asked, so nothing is cancelled
     let (mut j, p) = asking(&pair(7));
     j.status_for(true, 0, &mut [0; 160]);
-    assert_eq!(press(&mut j, 10, &p), Step::Write);
+    assert_eq!(press(&mut j, 10, &p), Step::Reread);
     assert_eq!(j.asker_ended(), Step::Wait);
     assert_eq!(j.phase(), Phase::Writing);
 }
@@ -254,7 +260,7 @@ fn a_store_swap_keeps_the_open_question_and_it_still_times_out_and_answers() {
     let mut other = TrustStore::new();
     other.add(PublisherKey([7; 32])).unwrap();
     j.restore(other);
-    assert_eq!(press(&mut j, 10, &p), Step::Write);
+    assert_eq!(press(&mut j, 10, &p), Step::Reread);
     assert_eq!(j.store().count(), 2, "the old keys stay and the confirmed one joins them");
 }
 
@@ -268,7 +274,7 @@ fn an_enter_right_after_the_question_was_read_does_not_count() {
     j.input(DWELL_MS - 1, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
     assert_eq!(j.input(DWELL_MS + 10, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Wait);
     j.input(600, (Origin::Matrix, Key::Enter, true), true, &p, |_, _, _| true);
-    assert_eq!(j.input(620, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Write);
+    assert_eq!(j.input(620, (Origin::Matrix, Key::Enter, false), true, &p, |_, _, _| true), Step::Reread);
     // a key that cancels is not delayed
     let (mut j, p) = asking(&pair(13));
     assert_eq!(j.input(5, (Origin::Matrix, Key::Other, true), true, &p, |_, _, _| true), Step::Ended);
@@ -286,7 +292,7 @@ fn an_injected_confirmation_is_never_for_the_persistent_store() {
         told = Some(k);
         true
     });
-    assert_eq!(st, Step::Write);
+    assert_eq!(st, Step::Reread);
     assert_eq!(told, Some(Some(PublisherKey(*kp.pk))), "the saver is told the key came by an injected press");
     // hand down, injected up (or the reverse): still not persistent
     let (mut j, p) = asking(&pair(15));
@@ -403,7 +409,7 @@ fn a_question_read_many_times_is_told_once_and_a_confirm_after_the_dwell_install
         assert_eq!(g.announced, 1, "one ask line per question, not one per pass");
         assert_eq!(g.job.phase(), Phase::Asking);
         let (step, saver) = g.press(origin, 3_400);
-        assert_eq!((step, saver), (Step::Write, Some(told)), "{origin:?}");
+        assert_eq!((step, saver), (Step::Reread, Some(told)), "{origin:?}");
         assert_eq!(g.job.store().count(), 1);
         let writes = g.writes();
         let parts: Vec<Part> = writes.iter().map(|w| w.0).collect();
@@ -435,7 +441,7 @@ fn a_question_held_across_other_writers_still_installs() {
     assert_eq!(g.q.push(&mut g.staging, &[0xEE; 8]), Err(crate::ingress::Refusal::Order));
     assert!(!g.q.abort());
     assert_eq!(g.staging, before, "the held package is the judged package");
-    assert_eq!(g.press(Origin::Matrix, 5_000).0, Step::Write);
+    assert_eq!(g.press(Origin::Matrix, 5_000).0, Step::Reread);
 }
 
 /// #911: the binding stays: bytes that really change while the question is open (or a hold that is gone) still refuse
@@ -461,3 +467,13 @@ impl Glue {
         self.q.held_record().unwrap() as usize
     }
 }
+
+/// The second read after a confirm, as the kernel does it: with the same package and record, the writes start.
+fn read_again(j: &mut InstallJob, p: &[u8], old: Option<&AppRecord<'_>>) {
+    assert_eq!(j.phase(), Phase::Writing);
+    assert_eq!(j.arrived(Some(p), old, 2, 9_000), Step::Write);
+}
+
+#[path = "rights_tests.rs"]
+mod rights;
+use rights::installed;

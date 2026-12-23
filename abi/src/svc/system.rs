@@ -1151,6 +1151,9 @@ mod tests {
             title: "T",
             version: "1",
             caps: 4,
+            question: pkginstall::Question::MoreRights,
+            heap: 1,
+            shm: 2,
         };
         let ops = check_payload!(
             Reply,

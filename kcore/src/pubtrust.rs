@@ -68,6 +68,10 @@ pub enum Outcome {
     Cancelled,
     /// Confirmed, but the store is full: nothing was trusted.
     StoreFull,
+    /// A question about an app of a trusted publisher (`ask_trusted`) was confirmed; the store did not change.
+    Allowed,
+    /// The same, but the publisher was revoked while it was open.
+    Untrusted,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +82,8 @@ struct Pending {
     armed: bool,
     /// An injected Enter edge took part in the answer.
     injected: bool,
+    /// A confirm adds the key (the question about an unknown publisher).
+    adds: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +128,17 @@ impl TrustGate {
         if self.store.find(&m.publisher).is_some() {
             return Judge::IdConflict;
         }
+        self.post(s, now_ms, true)
+    }
+
+    /// The question about a package whose publisher is trusted already (#968: the app gets what the installed one does
+    /// not have). It is answered like the trust question, and no answer changes the store.
+    pub fn ask_trusted(&mut self, s: &Signed<'_>, now_ms: u64) -> Judge {
+        self.post(s, now_ms, false)
+    }
+
+    fn post(&mut self, s: &Signed<'_>, now_ms: u64, adds: bool) -> Judge {
+        let m = s.manifest();
         if self.pending.is_some() {
             return Judge::Busy;
         }
@@ -129,7 +146,7 @@ impl TrustGate {
         let t = m.title.as_bytes();
         title[..t.len()].copy_from_slice(t);
         let q = Question { id: m.publisher, key: m.key, title, title_len: t.len() as u8 };
-        self.pending = Some(Pending { q, posted_ms: now_ms, armed: false, injected: false });
+        self.pending = Some(Pending { q, posted_ms: now_ms, armed: false, injected: false, adds });
         Judge::Asked
     }
 
@@ -149,8 +166,12 @@ impl TrustGate {
                 None
             }
             (Key::Enter, false) if p.armed => {
-                let (key, injected) = (p.q.key, p.injected || origin == Origin::Injected);
+                let (key, injected, adds) = (p.q.key, p.injected || origin == Origin::Injected, p.adds);
                 self.pending = None;
+                if !adds {
+                    let kept = self.store.find(&publisher_id(&key)) == Some(&key);
+                    return Some(if kept { Outcome::Allowed } else { Outcome::Untrusted });
+                }
                 Some(match self.store.add(key) {
                     Ok(()) | Err(StoreError::Duplicate) => Outcome::Confirmed(key, injected),
                     Err(_) => Outcome::StoreFull,

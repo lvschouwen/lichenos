@@ -3,16 +3,18 @@
 //! feeds it the staged bytes and its own input events and does the card writes (`appinstall::Flow`).
 //!
 //! Order, which is the safety argument: the signature, then every refusal that does not depend on trust (name, ABI,
-//! ELF admission, version floor, publisher rule), then the trust question, and only a press at the badge answers it.
-//! The bytes judged are the bytes installed: the package's SHA-256 is taken at the question and compared before the
-//! write begins, so a staging block changed meanwhile cancels the install.
-use crate::appinstall::{self, PlanError};
+//! ELF admission, version floor, publisher rule), then the question, and only a press at the badge answers it: whether
+//! to trust an unknown publisher, or (#968) whether an app of a trusted one may be installed or get more than it has.
+//! What was asked about is what is installed: the package's SHA-256 and the record are taken at the question, the held
+//! bytes are compared at the confirm, and both are read again before the first write.
+use crate::appinstall::{self, PlanError, Unapproved};
 use crate::apppkg::{self, Signed, ID_LEN, TITLE_MAX};
 use crate::pubtrust::{Judge, Key, Origin, Outcome, TrustGate};
 use crate::sha::sha256_parts;
 use crate::sigdomain::PublisherKey;
 use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
+use lichen_abi::svc::pkginstall::Question;
 use lichen_abi::svc::proc::NAME_MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +22,7 @@ pub enum Phase {
     Idle,
     /// The package is being read from the card into staging.
     Reading,
-    /// The owner is asked about an unknown publisher.
+    /// The owner is asked (`Question`).
     Asking,
     /// The package is judged and trusted: the kernel writes it.
     Writing,
@@ -36,7 +38,11 @@ pub struct Ask {
     title_len: u8,
     version: [u8; VERSION_MAX],
     version_len: u8,
+    pub question: Question,
+    /// The rights and memory asked about (`Unapproved`; a publisher question has all the rights and no memory).
     pub caps: u32,
+    pub heap: u32,
+    pub shm: u32,
 }
 
 impl Ask {
@@ -53,7 +59,10 @@ impl Ask {
 pub enum Step {
     /// Nothing to do until the next event.
     Wait,
-    /// The publisher is trusted (known, or just confirmed): run `appinstall::plan` over the staged bytes with
+    /// The owner said yes: release the held package, read the record and the package again and give them to
+    /// `arrived_with` (#968: nothing may have changed while the question was read).
+    Reread,
+    /// The publisher is trusted and nothing needs asking (or all was found as it was asked about): run `appinstall::plan` over the staged bytes with
     /// `InstallJob::store` and begin the writes.
     Write,
     /// The job ended; `reason` says why.
@@ -121,6 +130,9 @@ pub struct InstallJob {
     shown_ms: u64,
     /// The asking process ended while the package was being read: the read's end ends the job (`asker_ended`).
     orphan: bool,
+    /// The record the question was decided against (`record_digest`), and whether the second read is awaited.
+    judged_record: [u8; 32],
+    rereading: bool,
 }
 
 impl Default for InstallJob {
@@ -148,6 +160,8 @@ impl InstallJob {
             shown: false,
             shown_ms: 0,
             orphan: false,
+            judged_record: [0; 32],
+            rereading: false,
         }
     }
     pub fn phase(&self) -> Phase {
@@ -164,6 +178,14 @@ impl InstallJob {
     /// question). Every later serve pass and key edge that finds the question open gets false (#911).
     pub fn announce_ask(&mut self) -> bool {
         self.phase == Phase::Asking && !core::mem::replace(&mut self.announced, true)
+    }
+    /// The open question's name in the log.
+    pub fn ask_reason(&self) -> &'static str {
+        match self.ask().map(|a| a.question) {
+            Some(Question::NewApp) => "allow_app",
+            Some(Question::MoreRights) => "more_rights",
+            _ => "trust_publisher",
+        }
     }
     pub fn ask(&self) -> Option<&Ask> {
         self.ask.as_ref().filter(|_| self.phase == Phase::Asking)
@@ -184,8 +206,10 @@ impl InstallJob {
             Phase::Failed => P::Failed,
         };
         let (mut publisher, mut caps, mut tl, mut vl) = ([0; ID_LEN], 0, 0, 0);
+        let (mut question, mut heap, mut shm) = (Question::Publisher, 0, 0);
         if let Some(a) = self.ask() {
             (publisher, caps) = (a.publisher, a.caps);
+            (question, heap, shm) = (a.question, a.heap, a.shm);
             let (t, v) = (a.title().as_bytes(), a.version().as_bytes());
             (tl, vl) = (t.len(), v.len());
             val[..tl].copy_from_slice(t);
@@ -194,7 +218,7 @@ impl InstallJob {
         let (t, v) = val.split_at(tl);
         // both are the whole strings just copied from `str`s
         let (title, version) = (core::str::from_utf8(t).unwrap_or(""), core::str::from_utf8(&v[..vl]).unwrap_or(""));
-        PkgStatus { phase, reason: self.reason, publisher, title, version, caps }
+        PkgStatus { phase, reason: self.reason, publisher, title, version, caps, question, heap, shm }
     }
     /// The status for the process that started the install (`asker`): reading the question is what makes it answerable.
     pub fn status_for<'v>(
@@ -249,8 +273,7 @@ impl InstallJob {
         }
         self.id[..id.len()].copy_from_slice(id.as_bytes());
         (self.id_len, self.phase, self.reason, self.ask) = (id.len() as u8, Phase::Reading, "", None);
-        self.orphan = false;
-        self.announced = false;
+        (self.orphan, self.announced, self.rereading) = (false, false, false);
         Ok(())
     }
 
@@ -271,6 +294,9 @@ impl InstallJob {
         now_ms: u64,
         prep: &mut Prepared,
     ) -> Step {
+        if self.phase == Phase::Writing && self.rereading {
+            return self.reread(staged, old);
+        }
         if self.phase != Phase::Reading {
             return Step::Wait;
         }
@@ -291,21 +317,51 @@ impl InstallJob {
         prep.span = plan.span;
         (prep.na, prep.nb, prep.publisher, prep.sha) = (na as u8, nb as u8, r.publisher, r.elf_sha256);
         prep.secrets = r.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
-        let ask = ask_of(&signed, plan.installing.grants.caps);
-        match self.gate.judge(&signed, now_ms) {
-            Judge::Trusted => {
-                self.phase = Phase::Writing;
-                Step::Write
+        let grants = &plan.installing.grants;
+        let (judged, ask) = match self.gate.judge(&signed, now_ms) {
+            Judge::Trusted => match appinstall::unapproved(old, grants) {
+                None => {
+                    self.phase = Phase::Writing;
+                    return Step::Write;
+                }
+                Some(u) => (self.gate.ask_trusted(&signed, now_ms), ask_of(&signed, u)),
+            },
+            // one question, not two: it shows every right the app gets
+            j => {
+                let all = Unapproved { question: Question::Publisher, caps: grants.caps, heap: 0, shm: 0 };
+                (j, ask_of(&signed, all))
             }
-            Judge::Asked => {
-                (self.phase, self.ask, self.judged, self.shown) =
-                    (Phase::Asking, Some(ask), sha256_parts(&[pkg]), false);
-                (self.judged_len, self.announced) = (pkg.len(), false);
-                Step::Wait
-            }
+        };
+        match judged {
+            Judge::Asked => self.post(ask, pkg, old),
             Judge::IdConflict => self.fail("publisher_conflict"),
-            Judge::Busy => self.fail("busy"),
+            // `ask_trusted` posts or is busy
+            Judge::Busy | Judge::Trusted => self.fail("busy"),
         }
+    }
+
+    /// The question is open: what it is about, kept to compare with what is there at the confirm.
+    #[inline(never)]
+    fn post(&mut self, ask: Ask, pkg: &[u8], old: Option<&AppRecord<'_>>) -> Step {
+        (self.phase, self.ask, self.shown, self.announced) = (Phase::Asking, Some(ask), false, false);
+        (self.judged, self.judged_len) = (sha256_parts(&[pkg]), pkg.len());
+        self.judged_record = record_digest(old);
+        Step::Wait
+    }
+
+    /// The second read, after the confirm: the writes start only over the package and the record the owner was asked
+    /// about (a card swapped, or a record rewritten, meanwhile ends the job).
+    #[inline(never)]
+    fn reread(&mut self, staged: Option<&[u8]>, old: Option<&AppRecord<'_>>) -> Step {
+        self.rereading = false;
+        let Some(pkg) = staged else { return self.fail("pkg_read") };
+        if pkg.len() != self.judged_len || sha256_parts(&[pkg]) != self.judged {
+            return self.fail("package_changed");
+        }
+        if record_digest(old) != self.judged_record {
+            return self.fail("record_changed");
+        }
+        Step::Write
     }
 
     /// A key event of the kernel's own scan (`origin` says whether the matrix produced it). `staged` is the staging block now, for the binding check.
@@ -349,6 +405,14 @@ impl InstallJob {
             None => Step::Wait,
             Some(Outcome::Cancelled) => self.fail("not_confirmed"),
             Some(Outcome::StoreFull) => self.fail("publishers_full"),
+            Some(Outcome::Untrusted) => self.fail("publisher_revoked"),
+            Some(Outcome::Allowed) => {
+                let now = sha256_parts(&[staged]);
+                if now != self.judged {
+                    return self.fail(self.mismatch(staged, &now));
+                }
+                self.confirmed()
+            }
             Some(Outcome::Confirmed(key, injected)) => {
                 // the owner confirmed what they were shown: not this, or not savable, takes the key back out
                 let now = sha256_parts(&[staged]);
@@ -360,10 +424,14 @@ impl InstallJob {
                     self.restore(before);
                     return self.fail("save_failed");
                 }
-                self.phase = Phase::Writing;
-                Step::Write
+                self.confirmed()
             }
         }
+    }
+
+    fn confirmed(&mut self) -> Step {
+        (self.phase, self.ask, self.rereading) = (Phase::Writing, None, true);
+        Step::Reread
     }
 
     /// Why a confirm's bytes are not the judged ones, for the log: the hold is gone (another length), the same read twice
@@ -415,7 +483,13 @@ fn plan_reason(e: PlanError) -> &'static str {
     e.name()
 }
 
-fn ask_of(s: &Signed<'_>, caps: u32) -> Ask {
+/// One record's identity (the encoding is the only one of a value); zeros for none.
+fn record_digest(old: Option<&AppRecord<'_>>) -> [u8; 32] {
+    let mut b = [0u8; MAX_LEN];
+    old.and_then(|r| r.encode(&mut b).ok()).map_or([0; 32], |n| sha256_parts(&[&b[..n]]))
+}
+
+fn ask_of(s: &Signed<'_>, u: Unapproved) -> Ask {
     let m = s.manifest();
     let mut a = Ask {
         publisher: m.publisher,
@@ -423,7 +497,10 @@ fn ask_of(s: &Signed<'_>, caps: u32) -> Ask {
         title_len: m.title.len() as u8,
         version: [0; VERSION_MAX],
         version_len: m.version.len() as u8,
-        caps,
+        question: u.question,
+        caps: u.caps,
+        heap: u.heap,
+        shm: u.shm,
     };
     a.title[..m.title.len()].copy_from_slice(m.title.as_bytes());
     a.version[..m.version.len()].copy_from_slice(m.version.as_bytes());

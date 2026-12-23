@@ -89,15 +89,26 @@ package's own claim, not from the card. No publisher key is built into any image
   floor, publisher rule), then the question, then the writes. The owner is never asked about an install that would be
   refused anyway. The question names the publisher id, the title (the publisher's own claim, not verified), the version
   and the capabilities the app is granted.
+- **Rights (#968, owner decision 2026-12-23)**: trusting a publisher is not allowing whatever their packages ask for.
+  A package from a trusted publisher asks before the first write when the app is not installed (all its rights, "nothing
+  extra" when it has none, and its memory) and when an update gets a right or more heap or graphics memory than the
+  installed record has (only what is new). The same or less installs without a question. What is compared is what would
+  be granted (after the SD ceiling) with what the record says was granted; a removed app is a new one, and a damaged
+  record refuses the install as before (`pkg_rec_bad`). The question is answered as the trust question is and changes
+  nothing in the store; a publisher revoked while it is open installs nothing (`publisher_revoked`). An unknown
+  publisher gets one question, which shows all rights. An app copied to the card by hand has no install and is never
+  asked about.
 - **The answer** is a fresh Enter press (down and up, both after the question was posted) from the keyboard matrix,
   while the process that started the install holds the input focus, within 30 s. Any other key or silence cancels
   (`not_confirmed`). Only the kernel's own key scan (`prod::pkginstall::on_key`) can answer; no system op, console word,
   app or network path exists that confirms or adds a publisher (`tools/test_publisher_trust_paths.py` and the system
   service's test pin it). A key press from a dev image's injected keys (`sys-dev`) stands in for the finger on the bench;
   a production image ignores injected keys here.
-- **Same bytes**: the package's SHA-256 is taken at the question; the install begins only if the held bytes still match
-  (`staging_changed` otherwise, and the just-added key is taken back out; `staging_lost` when the hold is gone, `staging_unstable` when two reads of the held bytes differ). The kernel plans the install again over those
-  bytes after the confirm.
+- **Same bytes**: the package's SHA-256 and the installed record are taken at the question. At the confirm the held
+  bytes must still match (`staging_changed` otherwise, and a just-added key is taken back out; `staging_lost` when the
+  hold is gone, `staging_unstable` when two reads of the held bytes differ). Before the first write the kernel reads the
+  record and the package from the card again and both must be what was asked about (`record_changed`,
+  `package_changed`: a swapped card, a rewritten file).
 - **Persistence**: the store is saved in the settings log under the kernel-only keys `kernel.pub.0`..`kernel.pub.7` (one
   key each). `SETTING_GET` answers ENOENT for them and `SETTING_SET` EROFS, whatever the caller holds. A save that fails
   at the confirm means no install and no trust (`save_failed`).
