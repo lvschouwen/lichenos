@@ -59,17 +59,39 @@ def crash_lines(text: str) -> list:
     return [ln.strip() for ln in text.splitlines() if any(k in ln for k in CRASH)]
 
 
-def symbolise(elf: str, addrs: list) -> dict:
-    tool = shutil.which("riscv32-esp-elf-addr2line") or shutil.which("llvm-addr2line") or shutil.which("addr2line")
-    if not tool or not addrs:
-        return {}
-    # one call per address: -f -i prints function/location pairs, several when inlined, with no delimiter between addresses
+def find_addr2line():
+    """The ESP tool first, from PATH or the ESP-IDF install directory (newest): the host tool names some frames `.L0`."""
+    name = "riscv32-esp-elf-addr2line"
+    tools = os.environ.get("IDF_TOOLS_PATH") or os.path.expanduser("~/.espressif")
+    installed = glob.glob(os.path.join(tools, "tools", "riscv32-esp-elf", "*", "riscv32-esp-elf", "bin", name))
+    installed.sort(key=lambda p: [int(n) for n in re.findall(r"\d+", p[len(tools):])])
+    return shutil.which(name) or (installed[-1] if installed else None) or shutil.which("llvm-addr2line") or shutil.which("addr2line")
+
+
+def symbolise(elf: str, addrs: list, tool: str | None = None):
+    """({address: ["function at file:line", ...]}, why there are no symbols or None)."""
+    if not addrs:
+        return {}, None
+    tool = tool or find_addr2line()
+    if not tool:
+        return {}, "no addr2line found (riscv32-esp-elf-addr2line, llvm-addr2line, addr2line): addresses are not resolved"
+    # Every address twice, the last answer counts: GNU addr2line answers `<cgu>:?` for about half of the kernel's
+    # addresses the first time and with file:line the second time (#946). -a prints the address before its answer:
+    # with -i that is one or more function/location pairs, with no other delimiter.
+    cmd = [tool, "-a", "-f", "-C", "-i", "-e", elf] + [a for a in addrs for _ in range(2)]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    answers, cur = {}, []
+    for ln in r.stdout.splitlines():
+        if re.fullmatch(r"0x[0-9a-fA-F]+", ln):
+            cur = answers[int(ln, 16)] = []
+        else:
+            cur.append(ln)
     res = {}
     for a in addrs:
-        o = subprocess.run([tool, "-f", "-C", "-i", "-e", elf, a], capture_output=True, text=True, check=False).stdout.split("\n")
-        pairs = [(o[i], o[i + 1]) for i in range(0, len(o) - 1, 2) if o[i]]
-        res[a] = [f"{f} at {loc}" for f, loc in pairs]
-    return res
+        o = answers.get(int(a, 16), [])
+        res[a] = [f"{f} at {loc}" for f, loc in zip(o[::2], o[1::2])]
+    note = None if r.returncode == 0 else f"{os.path.basename(tool)} failed (exit {r.returncode}): {r.stderr.strip()[:200]}"
+    return res, note
 
 
 def decode(text: str, build_id: str | None, profile: str | None, elf: str | None, archive: str, repo: str = REPO):
@@ -94,8 +116,8 @@ def decode(text: str, build_id: str | None, profile: str | None, elf: str | None
     addrs = []
     for ln in lines:
         addrs += [m.group(2) for m in ADDR.finditer(ln)]
-    sym = symbolise(elf, sorted(set(addrs)))
-    rep = {"crash": True, "build_id": build_id, "elf": elf, "dirty": build_id.endswith("-dirty"), "frames": []}
+    sym, note = symbolise(elf, sorted(set(addrs)))
+    rep = {"crash": True, "build_id": build_id, "elf": elf, "dirty": build_id.endswith("-dirty"), "note": note, "frames": []}
     for ln in lines:
         e = EXC.search(ln)
         frames = {m.group(1): {"addr": m.group(2), "at": sym.get(m.group(2), [])} for m in ADDR.finditer(ln)}
@@ -109,6 +131,8 @@ def render(rep: dict) -> str:
     out = [f"decode-crash: build {rep['build_id']} elf {rep['elf']}"]
     if rep["dirty"]:
         out.append("  note: dirty build id: the ELF is the last dirty build of that commit, the id alone cannot prove the content")
+    if rep["note"]:
+        out.append(f"  note: {rep['note']}")
     for f in rep["frames"]:
         out.append(f"  {f['line']}")
         if f["exception"]:
