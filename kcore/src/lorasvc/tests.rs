@@ -208,13 +208,13 @@ fn the_c6s_answers_become_the_frames_status() {
     s.on_ack(a, Ok(()));
     s.on_done(a, 211_456);
     s.on_ack(b, Err(Refusal::Airtime));
-    let st = |s: &mut LoraSvc, id| match s.handle(1, 0, &Request::TxStatus { id }) {
+    let st = |s: &mut LoraSvc, pid, id| match s.handle(pid, 0, &Request::TxStatus { id }) {
         Ok(Reply::TxStatus(t)) => t,
         r => panic!("{r:?}"),
     };
-    assert_eq!(st(&mut s, a), TxState::Sent { airtime_us: 211_456 });
-    assert_eq!(st(&mut s, b), TxState::Refused(Refusal::Airtime));
-    assert_eq!(st(&mut s, c), TxState::Pending);
+    assert_eq!(st(&mut s, 1, a), TxState::Sent { airtime_us: 211_456 });
+    assert_eq!(st(&mut s, 1, b), TxState::Refused(Refusal::Airtime));
+    assert_eq!(st(&mut s, 2, c), TxState::Pending);
 }
 
 #[test]
@@ -234,6 +234,28 @@ fn losing_the_link_fails_what_was_waiting_and_what_was_in_flight() {
     }
     assert_eq!(s.handle(1, 0, &Request::Info), Ok(Reply::Info(OFF)));
     assert_eq!(s.handle(1, TX, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[1] }), Err(err::ENODEV));
+}
+
+#[test]
+fn an_app_hears_only_about_its_own_frames() {
+    let mut s = ready();
+    let id = send(&mut s, 1, Prio::Message, &[1]).unwrap();
+    s.took_tx(id);
+    s.on_done(id, 1000);
+    assert_eq!(s.handle(2, TX, &Request::TxStatus { id }), Err(err::ENOENT));
+    assert_eq!(s.handle(1, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(TxState::Sent { airtime_us: 1000 })));
+}
+
+#[test]
+fn a_chatty_app_does_not_push_out_what_became_of_anothers_frame() {
+    let mut s = ready();
+    let mine = send(&mut s, 2, Prio::Message, &[1]).unwrap();
+    s.took_tx(mine);
+    for _ in 0..3 * STATUSES {
+        let id = send(&mut s, 1, Prio::Message, &[1]).unwrap();
+        s.took_tx(id);
+    }
+    assert_eq!(s.handle(2, 0, &Request::TxStatus { id: mine }), Ok(Reply::TxStatus(TxState::Pending)));
 }
 
 #[test]
@@ -481,7 +503,7 @@ mod wire {
                 s.peek_tx().map(|t| (t.id, t.prio(), t.frame().to_vec())),
                 Some((1, Prio::Message, b"abc".to_vec()))
             );
-            assert_eq!(s.handle(1, 0, &Request::TxStatus { id: 1 }), Ok(Reply::TxStatus(TxState::Pending)));
+            assert_eq!(s.handle(conn(0).pid, 0, &Request::TxStatus { id: 1 }), Ok(Reply::TxStatus(TxState::Pending)));
         }
     }
 

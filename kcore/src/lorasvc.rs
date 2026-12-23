@@ -10,7 +10,8 @@
 //!   has a zero that is not valid (slots carry a `used` flag, enums are stored as their wire byte).
 //! - **Bounded everywhere:** a small transmit queue (`TXQ`, of which one process holds at most `TX_PER_PROC`, and the
 //!   processes that wait take turns; full is `EBUSY`), a receive ring of the last `RXQ` frames with the
-//!   loss counted per reader, the last `STATUSES` frame results kept for `TX_STATUS`.
+//!   loss counted per reader, the last `STATUSES` frame results kept for `TX_STATUS`, each
+//!   told only to the process that sent the frame.
 //! - **A radio that is not ready answers with its state**, never with a stale frame: off is `ENODEV`, a fault `EIO`, and
 //!   losing the link empties the transmit queue and fails what was pending.
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
@@ -92,22 +93,24 @@ impl TxOut {
 struct Status {
     used: bool,
     id: u16,
+    /// The process whose frame it is: nobody else is told of it (#968).
+    pid: u32,
     /// 0 pending, 1 sent (`airtime_us`), 2 refused (`refusal`).
     kind: u8,
     airtime_us: u32,
     refusal: u8,
 }
 
-const NO_STATUS: Status = Status { used: false, id: 0, kind: 0, airtime_us: 0, refusal: 0 };
+const NO_STATUS: Status = Status { used: false, id: 0, pid: 0, kind: 0, airtime_us: 0, refusal: 0 };
 
 impl Status {
-    fn new(id: u16, state: TxState) -> Status {
+    fn new(pid: u32, id: u16, state: TxState) -> Status {
         let (kind, airtime_us, refusal) = match state {
             TxState::Pending => (0, 0, 0),
             TxState::Sent { airtime_us } => (1, airtime_us, 0),
             TxState::Refused(r) => (2, 0, r as u8),
         };
-        Status { used: true, id, kind, airtime_us, refusal }
+        Status { used: true, id, pid, kind, airtime_us, refusal }
     }
     fn state(&self) -> TxState {
         match self.kind {
@@ -130,7 +133,6 @@ pub struct LoraSvc {
     /// The process whose frame the driver took last: the turn passes on from it.
     last_pid: u32,
     statuses: [Status; STATUSES],
-    status_next: usize,
     /// The parameters an app asked for, valid while `params_want`.
     wanted: Params,
     link_up: bool,
@@ -250,7 +252,6 @@ impl LoraSvc {
             next_id: 1,
             last_pid: 0,
             statuses: [NO_STATUS; STATUSES],
-            status_next: 0,
             wanted: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
             link_up: false,
             holders: 0,
@@ -585,7 +586,7 @@ impl LoraSvc {
                 }
             }
             for s in self.statuses.iter_mut().filter(|s| s.used && s.state() == TxState::Pending) {
-                *s = Status::new(s.id, TxState::Refused(Refusal::Off));
+                *s = Status::new(s.pid, s.id, TxState::Refused(Refusal::Off));
             }
         }
     }
@@ -648,13 +649,24 @@ impl LoraSvc {
         self.record(id, TxState::Sent { airtime_us });
     }
 
+    /// How frame `id` ended, or nothing when it is no longer remembered.
     fn record(&mut self, id: u16, state: TxState) {
         if let Some(s) = self.statuses.iter_mut().find(|s| s.used && s.id == id) {
-            *s = Status::new(id, state);
-            return;
+            *s = Status::new(s.pid, id, state);
         }
-        self.statuses[self.status_next] = Status::new(id, state);
-        self.status_next = (self.status_next + 1) % STATUSES;
+    }
+
+    /// Remembers a queued frame. When all are taken, the oldest of the process that has the most goes, so that one that
+    /// sends much forgets its own before another's (#968).
+    fn remember(&mut self, pid: u32, id: u16) {
+        let held = |p: u32| self.statuses.iter().filter(|s| s.used && s.pid == p).count() + usize::from(p == pid);
+        let slot = self.statuses.iter().position(|s| !s.used).or_else(|| {
+            let rank = |s: &Status| (held(s.pid), self.next_id.wrapping_sub(s.id));
+            (0..STATUSES).max_by_key(|&i| rank(&self.statuses[i]))
+        });
+        if let Some(s) = slot.and_then(|i| self.statuses.get_mut(i)) {
+            *s = Status::new(pid, id, TxState::Pending);
+        }
     }
 
     /// A connection ended: its half-assembled frame goes.
@@ -695,7 +707,8 @@ impl LoraSvc {
             Request::Tx { prio, total, off, part } => self.tx_part(pid, prio, total, off, part),
             Request::Rx { after, off } => self.rx_frame(after, off),
             Request::TxStatus { id } => {
-                let s = self.statuses.iter().find(|s| s.used && s.id == id).ok_or(err::ENOENT)?;
+                let own = |s: &&Status| s.used && s.id == id && s.pid == pid;
+                let s = self.statuses.iter().find(own).ok_or(err::ENOENT)?;
                 Ok(Reply::TxStatus(s.state()))
             }
             Request::SetParams(p) => self.set_params(p),
@@ -763,7 +776,7 @@ impl LoraSvc {
         let id = self.next_id.max(1);
         self.next_id = id.wrapping_add(1).max(1);
         self.tx[slot] = TxOut { used: true, id, pid, prio: a.prio, len: a.total, data: a.data };
-        self.record(id, TxState::Pending);
+        self.remember(pid, id);
         Ok(Reply::TxQueued { id })
     }
 
