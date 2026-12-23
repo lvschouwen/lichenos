@@ -188,6 +188,7 @@ struct Jobs(Option<u64>);
 
 impl Jobs {
     /// Ask when due and do what comes: true after a job, which may have changed the volume.
+    #[inline(never)]
     fn poll(&mut self, srv: &mut Srv) -> bool {
         self.when_due(|| srv.serve_job(&CLIENT.0, &CARD_LAYOUT))
     }
@@ -216,6 +217,7 @@ impl Jobs {
 }
 
 /// Log a card change once, with the stack's high-water mark (bench rows read it).
+#[inline(never)]
 fn watch(last: &mut Option<CardState>, srv: &mut Srv) {
     let now = srv.medium().card();
     if *last == Some(now) {
@@ -242,6 +244,8 @@ fn say(args: core::fmt::Arguments<'_>) {
     abi::write(l.as_str());
 }
 
+// Everything the loop below calls keeps a frame of its own (`inline(never)`): inlined, the buffers of a job or a card
+// check would lie under every request too, and nothing guards the bottom of this stack.
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     stack::paint();
@@ -312,6 +316,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
 const SHUTDOWN_ASK_US: u64 = 500_000;
 
 /// A booked power-off: flush the volume and say so. A flush that fails is not reported done: it is tried again.
+#[inline(never)]
 fn power_off_sync(srv: &mut Srv, asked_us: &mut u64) {
     let now = abi::time_mono().unwrap_or(0);
     if now.wrapping_sub(*asked_us) < SHUTDOWN_ASK_US {
@@ -330,6 +335,7 @@ fn power_off_sync(srv: &mut Srv, asked_us: &mut u64) {
 }
 
 /// A moment with no request waiting: one step of the volume's background work (the bench image times it).
+#[inline(never)]
 fn idle_step(srv: &mut Srv) -> bool {
     #[cfg(feature = "benchfmt")]
     let t = benchfmt::now();
@@ -342,6 +348,7 @@ fn idle_step(srv: &mut Srv) -> bool {
 }
 
 /// One wake of the serve loop: a request to answer, or a notice of the kernel.
+#[inline(never)]
 fn serve(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
     if d.out_flags & recv::PEER_CLOSED != 0 {
         srv.closed(d.out_badge);

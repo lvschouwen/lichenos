@@ -374,6 +374,7 @@ fn kind_of(info: &Info) -> FileKind {
 
 /// Makes a fresh LittleFS volume over the whole of `dev` (the partition). Destroys what was there: never called by a
 /// mount, only by an explicit provisioning request (#836) and tests.
+#[inline(never)]
 pub(crate) fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
     let mut store = Store::attached(dev);
     Filesystem::<Store<D>>::format(&mut store).map_err(|e| map(e, store.refused_write))

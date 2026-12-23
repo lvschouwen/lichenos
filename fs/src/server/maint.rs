@@ -122,6 +122,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     /// Formats the card with `layout`, when its volume is `expect` (see the module docs), and mounts it.
+    #[inline(never)]
     pub fn provision(&mut self, expect: VolumeState, layout: &CardLayout) -> Result<(), isize> {
         let card = self.current_card()?;
         if card.write_protected {
@@ -148,6 +149,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     /// The volume's state and, when it mounts, what a read-only walk of it found (`deep` reads every file through).
+    #[inline(never)]
     pub fn check(&mut self, deep: bool) -> Result<(VolumeState, Option<CheckReport>), isize> {
         self.current_card()?;
         let state = self.probe();
@@ -239,6 +241,7 @@ fn stream_into<'m, B: Backend<'m, FILES>, const FILES: usize>(
 }
 
 /// Streams `len` bytes of `source` into `path` opened as `mode`. Returns their CRC-32.
+#[inline(never)]
 fn stream_mode<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,
@@ -283,6 +286,7 @@ fn write_all<'m, B: Backend<'m, FILES>, const FILES: usize>(
     Ok(())
 }
 
+#[inline(never)]
 fn put_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,
@@ -316,6 +320,7 @@ fn put_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
 }
 
 /// `from` takes `to`'s name. A volume that cannot rename over a file (FAT) removes it first.
+#[inline(never)]
 fn replace<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,
@@ -331,6 +336,7 @@ fn replace<'m, B: Backend<'m, FILES>, const FILES: usize>(
     }
 }
 
+#[inline(never)]
 fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,
@@ -340,6 +346,7 @@ fn sum_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
 }
 
 /// Reads the whole file into `sink`; its length and CRC-32.
+#[inline(never)]
 fn read_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     v: &mut FsService<'m, B, FILES>,
     cap: &Capability,

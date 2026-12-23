@@ -326,6 +326,7 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
 }
 
 /// Makes a fresh FAT volume over the whole of `dev` (no partition table), the engine choosing FAT12/16/32 by size.
+#[inline(never)]
 pub(crate) fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
     let opts = hadris_fat::FatOptions::new();
     // as the device of a mount, so that the engine's helpers are there once

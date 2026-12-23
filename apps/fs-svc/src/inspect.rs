@@ -104,6 +104,7 @@ impl Watch for Waiting<'_> {
 }
 
 /// Runs the check a request just asked for: true when there was one.
+#[inline(never)]
 pub fn run(srv: &mut Srv, recv: usize, jobs: &mut Jobs) -> bool {
     let Some(check) = srv.start_inspection() else { return false };
     let t = abi::time_mono().unwrap_or(0);
