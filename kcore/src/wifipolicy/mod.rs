@@ -2,7 +2,9 @@
 //! with a backoff (1, 4, 16, then 60 s); the P4 owns the rest. It keeps the wanted state and resends it at every link-up
 //! (a C6 that rebooted knows nothing), restarts a radio that could not be brought up on its own backoff, and stops asking
 //! for a network whose passphrase keeps failing: a wrong secret is not hammered at 60 s intervals for ever, it is reported
-//! as `BadPassphrase` and the radio is told to leave until someone changes the wish.
+//! as `BadPassphrase` and the radio is told to leave until someone changes the wish. A network that has joined before is not
+//! given up like that (#965): its passphrase was right once, and anyone can put up an access point with its name. It is
+//! asked again every `AUTH_WAIT_MS`, with the radio off in between.
 //!
 //! Pure: no clock reads (time comes in as a wrapping ms count), no credentials (the kernel holds them and sends the JOIN;
 //! this says only when), nothing printed that names a network.
@@ -60,10 +62,23 @@ pub const fn classify(reason: u8) -> FailKind {
     }
 }
 
-/// Consecutive auth-class failures after which the wish is dropped.
+/// Consecutive auth-class failures after which a new network's wish is dropped, and a known one's waits.
 pub const AUTH_FAILS_MAX: u8 = 5;
 /// Backoff before restarting a radio that could not be brought up, per failure in a row (the last repeats).
 pub const FAULT_BACKOFF_MS: [u32; 4] = [1_000, 4_000, 16_000, 60_000];
+
+/// How long a known network whose passphrase keeps failing is left alone before the next round of tries.
+pub const AUTH_WAIT_MS: u32 = 5 * 60 * 1_000;
+
+/// What is wanted of the station.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    Nothing,
+    /// A network that never joined with these credentials, as far as anyone knows.
+    New,
+    /// One that did: it comes from the saved list.
+    Known,
+}
 
 /// What the kernel does now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +99,10 @@ pub enum Halt {
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     wanted: bool,
+    /// The wanted network has joined before.
+    known: bool,
+    /// A known network's passphrase keeps failing: nothing is asked until `retry_at`.
+    auth_wait: bool,
     /// The owner switched Wi-Fi off (#952): the wish is kept and not asked for.
     blocked: bool,
     link: bool,
@@ -109,6 +128,8 @@ impl Policy {
     pub const fn new() -> Self {
         Policy {
             wanted: false,
+            known: false,
+            auth_wait: false,
             blocked: false,
             link: false,
             halted: None,
@@ -124,15 +145,23 @@ impl Policy {
         self.halted
     }
 
+    /// Whether a known network is left alone for a while because its passphrase keeps failing.
+    pub fn auth_waiting(&self) -> bool {
+        self.auth_wait
+    }
+
     /// The kind of the last failure reported (None while nothing failed since the wish changed).
     pub fn last_failure(&self) -> FailKind {
         self.last_kind
     }
 
     /// The wish changed (a new network, a leave, or a person asking again): every failure count starts over.
-    pub fn want(&mut self, wanted: bool) -> Act {
+    pub fn want(&mut self, want: Want) -> Act {
+        let wanted = want != Want::Nothing;
         self.wanted = wanted;
+        self.known = want == Want::Known;
         self.halted = None;
+        self.auth_wait = false;
         self.auth_streak = 0;
         self.fault_streak = 0;
         self.retry_at = None;
@@ -151,6 +180,7 @@ impl Policy {
             return Act::Nothing;
         }
         self.blocked = blocked;
+        self.auth_wait = false;
         self.auth_streak = 0;
         self.fault_streak = 0;
         self.retry_at = None;
@@ -166,6 +196,7 @@ impl Policy {
     /// sent before; a halted wish is a LEAVE.
     pub fn link_up(&mut self) -> Act {
         self.link = true;
+        self.auth_wait = false;
         self.last_fails = 0;
         self.fault_streak = 0;
         self.retry_at = None;
@@ -177,6 +208,7 @@ impl Policy {
 
     pub fn link_down(&mut self) {
         self.link = false;
+        self.auth_wait = false;
         self.retry_at = None;
         self.last_fails = 0;
     }
@@ -192,13 +224,22 @@ impl Policy {
                 Sta::Off | Sta::Fault => Act::Nothing,
             };
         }
+        if self.auth_wait {
+            return match state {
+                // the LEAVE was lost, or is still on its way
+                Sta::Joining | Sta::Retry => Act::Leave,
+                // it got through after all, with the LEAVE behind it
+                Sta::Up => {
+                    self.up();
+                    Act::Join
+                }
+                Sta::Off | Sta::Fault => Act::Nothing,
+            };
+        }
         let kind = classify(reason);
         match state {
             Sta::Up => {
-                self.auth_streak = 0;
-                self.fault_streak = 0;
-                self.retry_at = None;
-                self.last_kind = FailKind::None;
+                self.up();
                 Act::Nothing
             }
             Sta::Fault if self.wanted && self.halted.is_none() => {
@@ -216,6 +257,12 @@ impl Policy {
                 self.last_kind = kind;
                 if kind == FailKind::Auth {
                     self.auth_streak = self.auth_streak.saturating_add(1);
+                    if self.auth_streak >= AUTH_FAILS_MAX && self.known {
+                        self.auth_streak = 0;
+                        self.auth_wait = true;
+                        self.retry_at = Some(now.wrapping_add(AUTH_WAIT_MS));
+                        return Act::Leave;
+                    }
                     if self.auth_streak >= AUTH_FAILS_MAX {
                         self.halted = Some(Halt::BadPassphrase);
                         self.wanted = false;
@@ -230,11 +277,21 @@ impl Policy {
         }
     }
 
-    /// Called every pass: a radio that could not start is asked again when its backoff is over.
+    fn up(&mut self) {
+        self.known = true;
+        self.auth_wait = false;
+        self.auth_streak = 0;
+        self.fault_streak = 0;
+        self.retry_at = None;
+        self.last_kind = FailKind::None;
+    }
+
+    /// Called every pass: a radio that could not start, or a known network left alone, is asked again when its time comes.
     pub fn tick(&mut self, now: u32) -> Act {
         match self.retry_at {
             Some(t) if self.link && self.wanted && !self.blocked && reached(now, t) => {
                 self.retry_at = None;
+                self.auth_wait = false;
                 Act::Join
             }
             _ => Act::Nothing,

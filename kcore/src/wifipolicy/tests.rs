@@ -3,7 +3,7 @@ use super::*;
 
 fn up_with_wish() -> Policy {
     let mut p = Policy::new();
-    assert_eq!(p.want(true), Act::Nothing, "no link yet: nothing to send");
+    assert_eq!(p.want(Want::New), Act::Nothing, "no link yet: nothing to send");
     assert_eq!(p.link_up(), Act::Join, "resent at link-up");
     p
 }
@@ -29,7 +29,7 @@ fn the_wish_is_resent_at_every_link_up_and_a_leave_when_none() {
     let mut p = up_with_wish();
     p.link_down();
     assert_eq!(p.link_up(), Act::Join, "a C6 that rebooted knows nothing");
-    assert_eq!(p.want(false), Act::Leave);
+    assert_eq!(p.want(Want::Nothing), Act::Leave);
     p.link_down();
     assert_eq!(p.link_up(), Act::Leave, "a C6 left joined by an earlier boot goes quiet");
 }
@@ -37,9 +37,9 @@ fn the_wish_is_resent_at_every_link_up_and_a_leave_when_none() {
 #[test]
 fn a_changed_wish_is_sent_at_once_only_with_a_link() {
     let mut p = Policy::new();
-    assert_eq!(p.want(true), Act::Nothing);
+    assert_eq!(p.want(Want::New), Act::Nothing);
     p.link_up();
-    assert_eq!(p.want(true), Act::Join);
+    assert_eq!(p.want(Want::New), Act::Join);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn repeated_auth_failures_stop_the_asking_and_a_new_wish_starts_over() {
     p.link_down();
     assert_eq!(p.link_up(), Act::Leave);
     // asking again (a new passphrase, say) clears it
-    assert_eq!(p.want(true), Act::Join);
+    assert_eq!(p.want(Want::New), Act::Join);
     assert_eq!((p.halted(), p.last_failure()), (None, FailKind::None));
 }
 
@@ -122,7 +122,7 @@ fn a_radio_that_could_not_start_is_asked_again_on_a_growing_backoff() {
     assert_eq!(waited, [1000, 4000, 16_000, 60_000, 60_000, 60_000]);
     // a wish dropped meanwhile cancels the retry
     p.status(Sta::Fault, 0, 0, now);
-    p.want(false);
+    p.want(Want::Nothing);
     assert_eq!(p.tick(now + 1_000_000), Act::Nothing);
 }
 
@@ -158,9 +158,9 @@ fn a_blocked_radio_never_joins_and_leaves_what_it_is_on() {
     // boot with the switch saved off: told before the wish, and before the link
     let mut p = Policy::new();
     assert_eq!(p.block(true), Act::Nothing);
-    assert_eq!(p.want(true), Act::Nothing);
+    assert_eq!(p.want(Want::New), Act::Nothing);
     assert_eq!(p.link_up(), Act::Leave);
-    assert_eq!(p.want(true), Act::Leave, "a person asking again is no way round it");
+    assert_eq!(p.want(Want::New), Act::Leave, "a person asking again is no way round it");
     for st in [Sta::Joining, Sta::Up, Sta::Retry] {
         assert_eq!(p.status(st, 0, 0, 0), Act::Leave, "{st:?}");
     }
@@ -192,4 +192,95 @@ fn switching_off_and_on_again_rejoins_the_kept_wish() {
     p.link_down();
     assert_eq!(p.block(false), Act::Nothing);
     assert_eq!(p.link_up(), Act::Join);
+}
+
+/// Reports `n` more failures with `reason`, counted on from `fails`: the last answer.
+fn failures(p: &mut Policy, fails: &mut u16, reason: u8, n: u8, now: u32) -> Act {
+    let mut last = Act::Nothing;
+    for i in 1..=n {
+        *fails += 1;
+        last = p.status(Sta::Retry, reason, *fails, now);
+        assert!(i == n || last == Act::Nothing, "failure {i}: {last:?}");
+    }
+    last
+}
+
+/// #965: a stranger's access point with the name of a known network and another passphrase.
+#[test]
+fn a_network_that_has_joined_before_is_asked_again_slowly_and_never_given_up() {
+    let mut p = Policy::new();
+    p.want(Want::Known);
+    p.link_up();
+    let (mut now, mut fails) = (0u32, 0u16);
+    for round in 0..30 {
+        assert_eq!(failures(&mut p, &mut fails, 15, AUTH_FAILS_MAX, now), Act::Leave, "round {round}");
+        assert_eq!((p.halted(), p.auth_waiting(), p.last_failure()), (None, true, FailKind::Auth));
+        // the LEAVE is done; the C6 says so with the reason and the count it had
+        assert_eq!(p.status(Sta::Off, 15, fails, now), Act::Nothing);
+        assert_eq!(p.tick(now + AUTH_WAIT_MS - 1), Act::Nothing);
+        now += AUTH_WAIT_MS;
+        assert_eq!(p.tick(now), Act::Join);
+        assert_eq!(p.tick(now), Act::Nothing, "once");
+        assert!(!p.auth_waiting());
+    }
+    // the stranger is gone
+    assert_eq!(p.status(Sta::Up, 0, fails, now), Act::Nothing);
+    assert_eq!(p.last_failure(), FailKind::None);
+}
+
+#[test]
+fn a_new_network_that_was_up_once_is_known_from_then_on() {
+    let mut p = up_with_wish();
+    let mut fails = 0;
+    p.status(Sta::Up, 0, 0, 0);
+    assert_eq!(failures(&mut p, &mut fails, 204, AUTH_FAILS_MAX, 0), Act::Leave);
+    assert_eq!((p.halted(), p.auth_waiting()), (None, true));
+    // the next network a person types is new again: a wrong passphrase ends with an answer
+    assert_eq!(p.want(Want::New), Act::Join);
+    assert_eq!(failures(&mut p, &mut fails, 204, AUTH_FAILS_MAX, 0), Act::Leave);
+    assert_eq!((p.halted(), p.auth_waiting()), (Some(Halt::BadPassphrase), false));
+    assert_eq!(p.tick(AUTH_WAIT_MS), Act::Nothing);
+}
+
+#[test]
+fn whatever_changes_meanwhile_ends_the_slow_wait() {
+    let waiting = || {
+        let mut p = Policy::new();
+        p.want(Want::Known);
+        p.link_up();
+        failures(&mut p, &mut 0, 15, AUTH_FAILS_MAX, 0);
+        assert!(p.auth_waiting());
+        p
+    };
+    // a person asks again, leaves, or switches the radio off and on
+    let mut p = waiting();
+    assert_eq!((p.want(Want::Known), p.auth_waiting()), (Act::Join, false));
+    let mut p = waiting();
+    assert_eq!((p.want(Want::Nothing), p.auth_waiting()), (Act::Leave, false));
+    assert_eq!(p.tick(AUTH_WAIT_MS), Act::Nothing);
+    let mut p = waiting();
+    assert_eq!((p.block(true), p.auth_waiting()), (Act::Leave, false));
+    assert_eq!(p.tick(AUTH_WAIT_MS), Act::Nothing);
+    assert_eq!(p.block(false), Act::Join);
+    // the C6 went away and came back
+    let mut p = waiting();
+    p.link_down();
+    assert!(!p.auth_waiting());
+    assert_eq!(p.link_up(), Act::Join);
+}
+
+#[test]
+fn a_leave_that_was_lost_is_said_again_and_a_join_that_got_through_is_kept() {
+    let mut p = Policy::new();
+    p.want(Want::Known);
+    p.link_up();
+    let mut fails = 0;
+    failures(&mut p, &mut fails, 15, AUTH_FAILS_MAX, 0);
+    for st in [Sta::Joining, Sta::Retry] {
+        assert_eq!(p.status(st, 15, fails + 1, 10), Act::Leave, "{st:?}");
+    }
+    assert!(p.auth_waiting(), "the wait goes on");
+    // it was up just before the LEAVE arrived: the wish is sent again, or nobody would
+    assert_eq!(p.status(Sta::Up, 0, fails + 1, 20), Act::Join);
+    assert!(!p.auth_waiting());
 }

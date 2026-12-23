@@ -16,7 +16,7 @@ use lichen_abi::svc::system::{
 };
 use lichen_abi::{err, wipe, Errno};
 use lichen_kcore::systemsvc::ApRow;
-use lichen_kcore::wifipolicy::{self as wp, Act, Policy};
+use lichen_kcore::wifipolicy::{self as wp, Act, Policy, Want};
 use lichen_kcore::wifistore::{self, DeviceKey, WifiStore};
 use lichen_link::wifi::{Auth, Creds, Request, ScanStatus, StaState, Status};
 use lichen_link_host::Session;
@@ -109,7 +109,17 @@ fn wanted() -> Request {
     Request::Leave
 }
 
-/// The P4's policy (#871): the wish, the resend at link-up, the give-up after repeated auth failures.
+/// What the policy is told of `wanted`: a saved network has joined before.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn want() -> Want {
+    match wanted() {
+        Request::Join(_) if wish().persisted => Want::Known,
+        Request::Join(_) => Want::New,
+        _ => Want::Nothing,
+    }
+}
+
+/// The P4's policy (#871): the wish, the resend at link-up, what follows repeated auth failures.
 static POLICY: Global<Policy> = Global::new(Policy::new());
 static WISH_SET: AtomicU8 = AtomicU8::new(0);
 
@@ -182,7 +192,7 @@ pub fn link_up(s: &mut Session) {
     if WISH_SET.swap(1, Relaxed) == 0 {
         // a reboot: the network joined last time comes back from the sealed list, with no one at the badge (#863)
         restore();
-        policy().want(matches!(wanted(), Request::Join(_)));
+        policy().want(want());
     }
     // the link is not up for the policy yet: this only records the switch, `link_up` says it
     obey();
@@ -243,9 +253,15 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
     if st.state == StaState::Up {
         persist_first_join();
     }
-    let before = policy().halted();
+    let before = (policy().halted(), policy().auth_waiting());
     let act = policy().status(sta, st.reason, st.fails, now_ms);
-    if policy().halted() != before {
+    if policy().auth_waiting() && !before.1 {
+        kprintln!(
+            "c6 wifi: the passphrase of a known network keeps failing; next try in {} s",
+            wp::AUTH_WAIT_MS / 1000
+        );
+    }
+    if policy().halted() != before.0 {
         kprintln!(
             "c6 wifi: giving up: the passphrase or security mode keeps failing (kind={}); `wifi join` tries again",
             wp::FailKind::Auth.name()
@@ -344,7 +360,7 @@ pub fn word(line: &str) {
                 );
             }
             Wifi::Join => {
-                let act = policy().want(matches!(wanted(), Request::Join(_)));
+                let act = policy().want(want());
                 apply(s, act);
                 kreplyln!("wifi join sent={}", act == Act::Join);
             }
@@ -357,7 +373,7 @@ pub fn word(line: &str) {
                 }
             }
             Wifi::Leave => {
-                let act = policy().want(false);
+                let act = policy().want(Want::Nothing);
                 apply(s, act);
                 kreplyln!("wifi leave sent");
             }
@@ -429,11 +445,18 @@ fn wire_auth(a: Auth) -> WifiAuth {
 /// link is up, and at every later link-up.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
+    join_as(ssid, psk, false)
+}
+
+/// `saved`: the credentials come from the saved list.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn join_as(ssid: &[u8], psk: &[u8], saved: bool) -> Result<(), Errno> {
     allowed()?;
     let c = Creds::new(ssid, psk).ok_or(err::EINVAL)?;
     wish().set(&c);
+    wish().persisted = saved;
     WISH_SET.store(1, Relaxed);
-    let act = policy().want(true);
+    let act = policy().want(want());
     let _ = super::super::prodlink::with_session(|s| apply(s, act));
     Ok(())
 }
@@ -445,7 +468,7 @@ pub fn leave() -> Result<(), Errno> {
     // Disconnect: the network stays saved but is no longer joined by itself at the next boot
     saved::deactivate();
     WISH_SET.store(1, Relaxed);
-    let act = policy().want(false);
+    let act = policy().want(Want::Nothing);
     let _ = super::super::prodlink::with_session(|s| apply(s, act));
     Ok(())
 }
@@ -459,6 +482,8 @@ pub fn report() -> WifiStatus {
         Some(StaState::Up) => WifiSta::Up,
         Some(StaState::Retry) => WifiSta::Retry,
         Some(StaState::Fault) => WifiSta::Fault,
+        // off between two rounds of tries: to a person that is a retry, not a radio to wait for
+        _ if policy().auth_waiting() => WifiSta::Retry,
         _ => WifiSta::Off,
     };
     let fail = match policy().last_failure() {
@@ -628,7 +653,7 @@ pub fn join_saved(ssid: &[u8]) -> Result<(), Errno> {
     let mut psk = [0u8; WIFI_PSK_MAX];
     let r = match saved::select(ssid, &mut psk)? {
         None => Err(err::ENOENT),
-        Some(n) => join(ssid, &psk[..n]).map(|()| wish().persisted = true),
+        Some(n) => join_as(ssid, &psk[..n], true),
     };
     wipe(&mut psk);
     r
