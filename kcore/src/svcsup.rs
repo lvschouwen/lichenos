@@ -31,7 +31,7 @@ pub const fn is_core_key(key: u16) -> bool {
 }
 /// A core app whose service is still starting or in backoff is started again after this long (ms), free of restarts.
 pub const DEP_WAIT_MS: u64 = 1_000;
-/// Such waits per core app at most: the services' own restarts (1, 4, 16 s) are over by then, so a service that is still
+/// Such waits per core app at most, without a life of `restart::WELL_MS` in between: the services' own restarts (1, 4, 16 s) are over by then, so a service that is still
 /// not up has failed for good and the core app's end counts (diag screen, #815).
 pub const MAX_DEP_WAITS: u16 = 30;
 /// Deferrals of one start at most: with the kernel's 50 ms pause, ten seconds.
@@ -141,7 +141,7 @@ impl Supervisor {
     /// The next start due at `now`: first starts in table order, then restarts whose backoff has run out.
     pub fn next(&mut self, now: u64) -> Option<Start> {
         self.ents.iter_mut().flatten().find_map(|e| {
-            if !(e.r.begin() || e.r.poll(now)) {
+            if !(e.r.begin(now) || e.r.poll(now)) {
                 return None;
             }
             e.medium = false;
@@ -223,6 +223,10 @@ impl Supervisor {
     pub fn ended(&mut self, index: usize, now: u64) -> Ended {
         let found = self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| e.service);
         let Some(s) = found else { return Ended::Unknown };
+        if let Some(e) = self.by_service(s).filter(|e| e.r.ran_well(now)) {
+            // its waits are for one spell of trouble, as its restarts are
+            e.dep_waits = 0;
+        }
         if is_core_key(s)
             && self.service_pending()
             && let Some(e) = self.by_service(s).filter(|e| e.dep_waits < MAX_DEP_WAITS && !e.r.is_failed())
@@ -238,10 +242,14 @@ impl Supervisor {
 
     /// The boot's GOOD is written (#863): from now on a core app that ends is started again with the services' backoff.
     /// Before GOOD it is not: a Home that ends during a trial is gone for good and withholds GOOD, so a bad image rolls
-    /// back. Call it once, at the moment GOOD is behind the boot.
+    /// back. For the same reason only now does a long life give a service or core app its restarts back (#965): during a
+    /// trial a service out of restarts keeps withholding GOOD. Call it once, at the moment GOOD is behind the boot.
     pub fn good_written(&mut self) {
-        for e in self.ents.iter_mut().flatten().filter(|e| is_core_key(e.service)) {
-            e.r.allow_restarts();
+        for e in self.ents.iter_mut().flatten() {
+            if is_core_key(e.service) {
+                e.r.allow_restarts();
+            }
+            e.r.allow_refunds();
         }
     }
 

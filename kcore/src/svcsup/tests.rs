@@ -652,3 +652,85 @@ fn identity_at_the_shared_place_is_the_pid_the_launcher_started_not_the_place() 
     assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, updater_pid).unwrap_or("?")), None);
     assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, apps_pid).unwrap_or("?")), Some("apps"));
 }
+
+/// #965: a cause from outside must not use up a service's restarts for good, and a trial must gain nothing by that.
+mod refunds {
+    use super::*;
+    use crate::health::{Health, WINDOW_MS};
+    use crate::restart::{BACKOFF_MS, WELL_MS};
+
+    /// Ends `index` after each life of `up` ms, `lives` times at most: how many ends it took to be failed for good.
+    fn ends_until_failed(s: &mut Supervisor, index: usize, key: u16, up: u64, lives: usize) -> Option<usize> {
+        let mut now = 0;
+        for n in 1..=lives {
+            now += up;
+            if matches!(s.ended(index, now), Ended::Failed { .. }) {
+                return Some(n);
+            }
+            now = s.due_of(key).unwrap();
+            assert!(s.next(now).is_some());
+            s.started(key);
+        }
+        None
+    }
+
+    fn up(good: bool) -> Supervisor {
+        let mut s = sup_with_home();
+        while s.next(0).is_some() {}
+        for k in [ECHO, core_key(0), FS] {
+            s.started(k);
+        }
+        if good {
+            s.good_written();
+        }
+        s
+    }
+
+    #[test]
+    fn after_good_what_runs_well_comes_back_and_what_keeps_failing_does_not() {
+        for (index, key) in [(index_of(1), FS), (0, core_key(0))] {
+            assert_eq!(ends_until_failed(&mut up(true), index, key, WELL_MS, 40), None, "{key:#x}");
+            assert_eq!(ends_until_failed(&mut up(true), index, key, WELL_MS / 2, 40), Some(BACKOFF_MS.len() + 1));
+        }
+    }
+
+    #[test]
+    fn during_a_trial_the_restarts_are_per_boot_and_the_fourth_end_withholds_good() {
+        let mut s = up(false);
+        assert_eq!(ends_until_failed(&mut s, index_of(1), FS, 10 * WELL_MS, 40), Some(BACKOFF_MS.len() + 1));
+        let mut h = Health::for_supervisor(&s);
+        let t0 = 100 * WELL_MS;
+        for t in (t0..=t0 + 2 * WINDOW_MS).step_by(500) {
+            h.observe(&s, t);
+        }
+        assert!(!h.may_confirm_good(t0 + 2 * WINDOW_MS));
+    }
+
+    #[test]
+    fn during_a_trial_a_long_life_gives_home_no_waits_back() {
+        let mut s = up(false);
+        s.start_failed(FS, 0); // from here on a service is pending
+        let mut now = 0;
+        for _ in 0..MAX_DEP_WAITS {
+            now += WELL_MS;
+            assert_eq!(s.ended(0, now), Ended::Restarting(core_key(0)));
+            now += DEP_WAIT_MS;
+            while let Some(st) = s.next(now) {
+                if st.service != FS {
+                    s.started(st.service);
+                }
+            }
+        }
+        assert!(matches!(s.ended(0, now + WELL_MS), Ended::Failed { .. }));
+    }
+
+    #[test]
+    fn a_service_that_never_restarts_still_does_not() {
+        let b = table(&[entry("echo", 1, ECHO, 1, 0, 0)]);
+        let mut s = Supervisor::new(&SysTable::parse(&b).unwrap());
+        s.next(0);
+        s.started(ECHO);
+        s.good_written();
+        assert!(matches!(s.ended(index_of(0), WELL_MS), Ended::Failed { .. }));
+    }
+}

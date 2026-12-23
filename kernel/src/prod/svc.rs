@@ -400,7 +400,8 @@ pub(super) fn may_confirm_good() -> bool {
 }
 
 /// Core 0, `health`, once the boot's GOOD is behind it (#863): Home and the other core apps are restarted from here on when
-/// they end. Before it a Home that ends withholds GOOD, as a bad image must.
+/// they end, and what ran well for a while has its restarts back (#965). Before it a Home that ends, or a service out of
+/// restarts, withholds GOOD, as a bad image must.
 pub(super) fn good_written() {
     if let Some(v) = svc() {
         v.sup.good_written();

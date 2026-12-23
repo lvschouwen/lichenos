@@ -91,7 +91,7 @@ A sector crosses in four messages (`MSG_MAX` is 256), in order, through the one 
 | Start | Kernel only, from `SYSTEM_IMAGES`, at boot | Process manager (`proc SPAWN`) |
 | Kill | No process may kill it (proc KILL returns EPERM) | Its parent or the process manager |
 | Rights | Exactly its table entry. The device services (`BLK`, `Netif`) answer their role's process only. | `effective_caps` and `effective_limits`, cut to `SD_CEILING` for SD |
-| Recovery | The kernel re-verifies the image and restarts it with backoff (1, 4, 16 s), at most 3 times per boot, then marks it failed (clients get EPIPE). A new generation invalidates old connections and handles. | Ended and reaped. No restart. |
+| Recovery | The kernel re-verifies the image and restarts it with backoff (1, 4, 16 s), at most 3 times, then marks it failed for this boot (clients get EPIPE). Once the boot's GOOD is written, five minutes of running give the 3 restarts back (#965). A new generation invalidates old connections and handles. | Ended and reaped. No restart. |
 | Resources | Fixed limits from the table (heap, shm, handles, CPU share). Not charged to any app. | Manifest, cut to its origin's ceiling |
 | PMP | The app view (text R+X, data R+W, shm windows 4-7). No MMIO, kernel PSRAM or FB (except Q5). APM stays sealed. | The same |
 | Place | Its own link addresses (Q2) | Places 0-3 (core apps), SD places |

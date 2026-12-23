@@ -1,6 +1,8 @@
 //! The restart policy of a system process (ADR-001 section 6, #782): when it ends the kernel starts it again after a
-//! backoff of 1, 4 and 16 s, at most 3 times per boot, then marks it failed (its clients get EPIPE, the kernel stays
-//! up). Pure state machine driven by the time the caller passes in; nothing here waits (invariant 12), the kernel's
+//! backoff of 1, 4 and 16 s, at most 3 times, then marks it failed for this boot (its clients get EPIPE, the kernel stays
+//! up). Once the boot's GOOD is written, a process that ran for `WELL_MS` has its three restarts back when it ends
+//! (#965): a cause from outside, now and then, cannot use them up for good. Before GOOD they are per boot, so an image on
+//! trial gets nothing extra. Pure state machine driven by the time the caller passes in; nothing here waits (invariant 12), the kernel's
 //! poll asks `poll(now)` and starts the process when it says so.
 //!
 //! The kernel reports every end of the process with `ended` (also a start that failed: `ended` again) and every start
@@ -9,8 +11,10 @@ use crate::sysimg::Restart;
 
 /// The waits before restart 1, 2 and 3, in ms.
 pub const BACKOFF_MS: [u64; 3] = [1_000, 4_000, 16_000];
-/// Restarts at most, per boot.
+/// Restarts at most, without a life of `WELL_MS` in between.
 pub const MAX_RESTARTS: usize = BACKOFF_MS.len();
+/// How long a process must have run to count as well again, in ms: far above the 21 s its restarts take together.
+pub const WELL_MS: u64 = 5 * 60 * 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -34,18 +38,22 @@ pub struct Restarter {
     policy: Restart,
     state: State,
     restarts: u8,
+    /// A life of `WELL_MS` gives the restarts back.
+    refunds: bool,
+    /// When the start of the current life was handed out.
+    since: u64,
 }
 
 impl Restarter {
     pub const fn new(policy: Restart) -> Self {
-        Restarter { policy, state: State::Idle, restarts: 0 }
+        Restarter { policy, state: State::Idle, restarts: 0, refunds: false, since: 0 }
     }
 
     pub const fn state(&self) -> State {
         self.state
     }
 
-    /// Restarts handed out so far (the first start is not one).
+    /// Restarts handed out so far (the first start is not one), since the last life that gave them back.
     pub const fn restarts(&self) -> usize {
         self.restarts as usize
     }
@@ -63,6 +71,16 @@ impl Restarter {
         }
     }
 
+    /// From now on a life of `WELL_MS` gives the restarts back.
+    pub fn allow_refunds(&mut self) {
+        self.refunds = true;
+    }
+
+    /// Whether the process runs, and has for `WELL_MS` at `now`. Always false before `allow_refunds`.
+    pub const fn ran_well(&self, now: u64) -> bool {
+        self.refunds && matches!(self.state, State::Running) && now.saturating_sub(self.since) >= WELL_MS
+    }
+
     /// The process is running (the first start, or a restart `poll` asked for).
     pub fn started(&mut self) {
         if matches!(self.state, State::Idle | State::Starting) {
@@ -74,6 +92,9 @@ impl Restarter {
     pub fn ended(&mut self, now: u64) {
         if matches!(self.state, State::Failed | State::Gone | State::Waiting { .. }) {
             return;
+        }
+        if self.ran_well(now) {
+            self.restarts = 0;
         }
         self.state = match (self.policy, BACKOFF_MS.get(self.restarts as usize)) {
             (Restart::Never, _) => State::Gone,
@@ -90,17 +111,19 @@ impl Restarter {
         match self.state {
             State::Waiting { at } if now >= at => {
                 self.state = State::Starting;
+                self.since = now;
                 true
             }
             _ => false,
         }
     }
 
-    /// The first start of an `Idle` role is under way: true once, then `started` or `ended` follows.
-    pub fn begin(&mut self) -> bool {
+    /// The first start of an `Idle` role is under way at `now`: true once, then `started` or `ended` follows.
+    pub fn begin(&mut self, now: u64) -> bool {
         match self.state {
             State::Idle => {
                 self.state = State::Starting;
+                self.since = now;
                 true
             }
             _ => false,

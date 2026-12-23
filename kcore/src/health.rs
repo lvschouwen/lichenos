@@ -1,7 +1,7 @@
 //! The service-health window (ADR-001 section 3, #783): on a flash boot GOOD may be written only when every
 //! `Service`-role entry of the booted table has been bound and alive for `WINDOW_MS` without a gap in this boot.
-//! A restart resets the window of that service, a service marked failed (restart.rs, after its 3 restarts) blocks
-//! GOOD for the rest of the boot, and a table without services confirms at once, as before.
+//! A restart resets the window of that service, a service marked failed (restart.rs, after its 3 restarts, which no
+//! length of running gives back before GOOD) blocks GOOD for the rest of the boot, and a table without services confirms at once, as before.
 //!
 //! "Alive" means the supervisor says Running: there is no liveness probe (a hung but running service counts as
 //! alive; the heartbeat of its own is a later issue). This is a known limit of #783.
