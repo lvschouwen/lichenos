@@ -38,6 +38,17 @@ enum Todo {
 static REMOVAL: Global<Removal> =
     Global::new(Removal { next: Todo::None, id: [0; lichen_abi::svc::blk::APP_MAX], id_len: 0 });
 
+/// Whether the finished job's `path` is this removal's file. Inlined into its cold caller: as a closure it was a resident
+/// function of its own at opt-level z, calling straight into cold code (#959).
+#[inline(always)]
+fn mine(path: &str, id: &[u8], n: u8, part: Part) -> bool {
+    // a `match`, not `is_ok_and`: the combinator's instance was resident in its own right
+    match core::str::from_utf8(&id[..n as usize]) {
+        Ok(id) => lichen_kcore::appinstall::is_step(path, id, part),
+        Err(_) => false,
+    }
+}
+
 /// A removal's put or remove finished: true, and the next step started. False for any other job.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
@@ -46,12 +57,9 @@ pub(super) fn step_done(job: Job, status: i32) -> bool {
     let rem = unsafe { REMOVAL.get() };
     // the finished job must be the step the kernel started: its path says (a console job that slipped in is not ours)
     let path = queue().path();
-    let mine = |id: &[u8], n: u8, part| {
-        core::str::from_utf8(&id[..n as usize]).is_ok_and(|id| lichen_kcore::appinstall::is_step(path, id, part))
-    };
-    if job == Job::Put && rem.next == Todo::Tomb && mine(&rem.id, rem.id_len, Part::Rec)
-        || job == Job::Remove && rem.next == Todo::Elf && mine(&rem.id, rem.id_len, Part::Elf)
-        || job == Job::Remove && rem.next == Todo::Forget && mine(&rem.id, rem.id_len, Part::Rec)
+    if job == Job::Put && rem.next == Todo::Tomb && mine(path, &rem.id, rem.id_len, Part::Rec)
+        || job == Job::Remove && rem.next == Todo::Elf && mine(path, &rem.id, rem.id_len, Part::Elf)
+        || job == Job::Remove && rem.next == Todo::Forget && mine(path, &rem.id, rem.id_len, Part::Rec)
     {
         remove_step(status);
         true
