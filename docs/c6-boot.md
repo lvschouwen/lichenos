@@ -106,7 +106,7 @@ remove, a format, an app install) is refused `busy` at once, and the repair star
 and no job has changed the card for 5 s, so it does not read a file between two pieces of its upload (#951). `c6up sd`
 and the updater's C6 step take the hold without that wait; while a write is open the updater
 tries again on each pass. The hold is refused too while an app install reads its package or asks
-about its publisher (30 s at most): `c6up sd` answers `fs_busy` and the updater waits for the answer. Without the fs service 30 s after boot it ends
+about its publisher (30 s at most): `c6up sd` answers `fs_busy` and the updater waits for the app install. Without the fs service 30 s after boot it ends
 with `nofs` for the boot. A repair that ends after `GATE_MS` (a stalled card window) costs a trial its GOOD this boot
 (`Timeout`, fail closed). While the repair is still to come or runs, a trial's GOOD gate waits for it (inside
 `GATE_MS`); a repaired pair proves itself and opens it. Bench deploys that write a P4 slot directly put the pair's

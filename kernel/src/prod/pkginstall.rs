@@ -233,6 +233,10 @@ fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
         run.old[..b.len()].copy_from_slice(b);
         run.old_len = b.len() as u8;
     }
+    // between the two reads the slot is idle and an install of the kernel's own may have taken the card (#951)
+    if queue().card_held() {
+        return fail(job, run, "busy");
+    }
     let mut p = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
     let path = appinstall::pkg_path(job.id(), &mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
     match path.map(|path| super::jobs::read_file(path, Why::Pkg)) {
