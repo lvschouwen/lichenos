@@ -683,6 +683,12 @@ impl Session {
         Ok(())
     }
 
+    /// Drops a scan still waiting to leave: the owner switched Wi-Fi off (#952), and a scan transmits.
+    #[cfg(feature = "wifi-scan")]
+    pub fn drop_scan(&mut self) {
+        self.scan_ask = false;
+    }
+
     /// The networks of the last finished scan.
     #[cfg(feature = "wifi-scan")]
     pub fn scan(&self) -> &ScanList {
@@ -709,6 +715,12 @@ impl Session {
         d.copy_from_slice(frame);
         self.net_tx_len = frame.len();
         Ok(())
+    }
+
+    /// Drops a frame still waiting to leave: the owner switched Wi-Fi off (#952).
+    #[cfg(feature = "net")]
+    pub fn drop_net_tx(&mut self) {
+        self.net_tx_len = 0;
     }
 
     /// The Ethernet frame the C6 sent, if one waits. `net_release` frees the slot and returns the credit.
@@ -772,6 +784,7 @@ impl Session {
         // a frame the service already reported refused (link down) must not go out after a re-link
         #[cfg(feature = "lora")]
         self.lora_reset();
+        self.drop_waiting();
         self.out_len = 0;
         self.burst = 0;
         self.last_len = 0;
@@ -779,6 +792,16 @@ impl Session {
             Some(ms) => Phase::Backoff { until: now.wrapping_add(ms) },
             None => Phase::WaitReady,
         };
+    }
+
+    /// What waited for a lost link does not go out on the next one: the kernel says what it wants again at every link-up.
+    fn drop_waiting(&mut self) {
+        self.wifi.fill(0);
+        self.wifi_len = 0;
+        #[cfg(feature = "wifi-scan")]
+        self.drop_scan();
+        #[cfg(feature = "net")]
+        self.drop_net_tx();
     }
 
     fn due(&mut self, now: u32) -> bool {

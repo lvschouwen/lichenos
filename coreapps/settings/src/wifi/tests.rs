@@ -117,6 +117,18 @@ fn a_scan_that_never_answers_ends_with_a_notice() {
 }
 
 #[test]
+fn a_scan_the_kernel_dropped_ends_at_once() {
+    let mut f = scanned();
+    f.status = Some(st(WifiSta::Off, ScanState::Scanning, 0, false));
+    let mut w = Wifi::new(f, 0);
+    w.port().status = Some(st(WifiSta::Off, ScanState::Idle, 0, false));
+    w.poll(600);
+    assert!(!w.scanning());
+    assert!(w.notice().contains("not ready"), "{}", w.notice());
+    assert!(w.nets().is_empty());
+}
+
+#[test]
 fn a_refused_scan_says_why() {
     let mut f = scanned();
     f.status = Some(st(WifiSta::Joining, ScanState::Busy, 0, true));

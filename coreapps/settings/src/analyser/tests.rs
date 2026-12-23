@@ -202,6 +202,17 @@ fn a_scan_that_fails_or_never_ends_says_why_and_keeps_the_last_bars() {
 }
 
 #[test]
+fn a_scan_the_kernel_dropped_ends_at_once() {
+    let mut r = Radio { scan: Some(ScanState::Done), ..Radio::default() };
+    let mut p = Analyser::new();
+    p.open(&mut r, 0);
+    p.rescan(&mut r, SCAN_GAP_MS);
+    r.scan = Some(ScanState::Idle);
+    p.poll(&mut r, SCAN_GAP_MS + POLL_MS);
+    assert!(!p.scanning() && p.notice().contains("not ready"), "{}", p.notice());
+}
+
+#[test]
 fn an_empty_scan_says_what_to_do() {
     let mut r = Radio { scan: Some(ScanState::Done), ..Radio::default() };
     let mut p = Analyser::new();

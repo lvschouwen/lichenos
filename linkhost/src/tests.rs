@@ -624,6 +624,39 @@ fn a_radio_fault_is_reported_and_the_list_is_empty() {
 }
 
 #[test]
+fn a_scan_dropped_because_the_radio_was_switched_off_never_leaves() {
+    let mut r = Rig::up();
+    r.h.request_scan().unwrap();
+    r.h.drop_scan();
+    r.run(200);
+    assert!(!r.s.eng.take_scan());
+    assert_eq!(r.h.request_scan(), Ok(()), "nothing waits any more");
+}
+
+#[test]
+fn an_ethernet_frame_dropped_because_the_radio_was_switched_off_never_leaves() {
+    let mut r = Rig::up();
+    r.h.net_send(&eth(64, 1)).unwrap();
+    r.h.drop_net_tx();
+    r.run(200);
+    assert_eq!(r.h.stats().net_tx, 0);
+}
+
+#[test]
+fn what_waits_for_the_radio_does_not_survive_a_link_loss() {
+    let mut r = Rig::new();
+    r.h.request_scan().unwrap();
+    r.h.net_send(&eth(64, 1)).unwrap();
+    // the link is found dead before either has left
+    r.s.fail_ops = 1;
+    r.until("the link up", 6000, |r| r.h.is_up());
+    r.run(300);
+    assert!(r.h.stats().bus_errors > 0);
+    assert!(!r.s.eng.take_scan(), "the scan of the lost link");
+    assert_eq!(r.h.stats().net_tx, 0, "the frame of the lost link");
+}
+
+#[test]
 #[allow(unsafe_code)]
 fn init_in_place_matches_new() {
     // A session written into dirty memory must equal one built by value, field for field as far as it shows.

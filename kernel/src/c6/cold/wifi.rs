@@ -141,11 +141,19 @@ fn obey() -> Act {
     policy().block(!radios::get().wifi())
 }
 
-/// Before the session is polled: the LEAVE takes the place of a JOIN still waiting there, which then never leaves.
+/// Before the session is polled: the LEAVE takes the place of a JOIN still waiting there, which then never leaves, and
+/// whatever else waits there to be transmitted is dropped.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn before_poll(s: &mut Session) {
     let act = obey();
     apply(s, act);
+    if !radios::get().wifi() {
+        s.drop_scan();
+        #[cfg(feature = "c6-mgr")]
+        s.drop_net_tx();
+        // a scan the C6 already runs ends unheard: the page must not show its networks as if the radio were on
+        SCAN.store(ScanState::Idle as u8, Relaxed);
+    }
 }
 
 /// The radio switched off refuses in the words of a radio that is not there.
@@ -360,6 +368,9 @@ pub fn word(line: &str) {
 /// A scan finished or was refused (`HostEvent::WifiScan`).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn scan_done(st: ScanStatus) {
+    if !radios::get().wifi() {
+        return;
+    }
     let s = match st {
         ScanStatus::Done => ScanState::Done,
         ScanStatus::Busy => ScanState::Busy,

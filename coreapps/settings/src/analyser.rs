@@ -6,7 +6,7 @@
 //! from several access points all take air. It reads the scan through the same `WifiPort` as the list (no new op) and asks
 //! for a scan at most once per `SCAN_GAP_MS` (the radio is shared with the station). Nothing here prints or logs an SSID:
 //! only channels, counts and signal levels leave the model.
-use crate::wifi::{PortError, WifiPort};
+use crate::wifi::{PortError, WifiPort, NOT_READY};
 use lichen_sdk::system::{ScanState, WifiNetwork, WifiStatus};
 
 /// The 2.4 GHz channels (14 is Japan's, shown only when something uses it).
@@ -208,7 +208,7 @@ impl Analyser {
                 ""
             }
             Err(PortError::Busy) => "A scan is still being asked. Try again in a moment.",
-            Err(PortError::Unavailable) => "Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.",
+            Err(PortError::Unavailable) => NOT_READY,
             Err(_) => "Could not start a scan.",
         };
     }
@@ -229,6 +229,8 @@ impl Analyser {
             }
             Some(ScanState::Busy) => self.end("Cannot scan while joining. Try again in a moment."),
             Some(ScanState::Fault) => self.end("The radio could not scan. Try again."),
+            // the kernel dropped the scan: the radio was switched off, or the link to it was lost
+            Some(ScanState::Idle) => self.end(NOT_READY),
             _ if now.wrapping_sub(at) > SCAN_TIMEOUT_MS => {
                 self.end("The scan did not finish. Press Enter to try again.")
             }

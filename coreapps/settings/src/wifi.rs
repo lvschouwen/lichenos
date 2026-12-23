@@ -24,6 +24,7 @@ pub const NETS_MAX: usize = 36;
 pub const SCAN_TIMEOUT_MS: u32 = 20_000;
 /// The state is read this often while the page is open.
 pub const POLL_MS: u32 = 500;
+pub(crate) const NOT_READY: &str = "Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortError {
@@ -372,9 +373,7 @@ impl<P: WifiPort> Wifi<P> {
                 self.clear_notice();
             }
             Err(PortError::Busy) => self.say("A scan is still being asked. Try again in a moment."),
-            Err(PortError::Unavailable) => {
-                self.say("Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.")
-            }
+            Err(PortError::Unavailable) => self.say(NOT_READY),
             Err(_) => self.say("Could not start a scan."),
         }
     }
@@ -450,6 +449,11 @@ impl<P: WifiPort> Wifi<P> {
                 self.scanning = Scanning::No;
                 self.say("The radio could not scan. Try again.");
             }
+            // the kernel dropped the scan: the radio was switched off, or the link to it was lost
+            Some(ScanState::Idle) => {
+                self.scanning = Scanning::No;
+                self.say(NOT_READY);
+            }
             _ if now.wrapping_sub(at) > SCAN_TIMEOUT_MS => {
                 self.scanning = Scanning::No;
                 self.say("The scan did not finish. Choose Scan to try again.");
@@ -500,9 +504,7 @@ impl<P: WifiPort> Wifi<P> {
             }
             Err(PortError::Invalid) => self.say("The name or password is not valid."),
             Err(PortError::Denied) => self.say("Settings may not change the network."),
-            Err(PortError::Unavailable) => {
-                self.say("Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.")
-            }
+            Err(PortError::Unavailable) => self.say(NOT_READY),
             Err(_) => self.say("Could not join. Try again."),
         }
     }
