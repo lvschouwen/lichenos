@@ -130,7 +130,7 @@ fn only_the_files_role_may_ask() {
         if who.system && who.caps & cap::CARD_FORMAT != 0 {
             continue;
         }
-        for req in [Request::Check { deep: false }, Request::Provision { expect: Volume::Ok }] {
+        for req in [Request::Check { deep: false }, Request::Provision { expect: Volume::Ok, generation: 1 }] {
             assert_eq!(ask(&mut s, &who, req), Err(err::EACCES), "{who:?} {req:?}");
         }
     }
@@ -138,7 +138,7 @@ fn only_the_files_role_may_ask() {
     // and it gives that role nothing else of the maintenance
     assert!(inspect(&mut s, Inspect::Status).is_ok());
     assert_eq!(ask(&mut s, &FILES, Request::Check { deep: false }), Err(err::EACCES));
-    assert_eq!(ask(&mut s, &FILES, Request::Provision { expect: Volume::Ok }), Err(err::EACCES));
+    assert_eq!(ask(&mut s, &FILES, Request::Provision { expect: Volume::Ok, generation: 1 }), Err(err::EACCES));
 }
 
 #[test]

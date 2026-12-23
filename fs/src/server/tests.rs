@@ -724,7 +724,7 @@ fn the_updater_may_remove_an_app_and_change_nothing_else_under_apps() {
         assert!(matches!(r, Err(err::EACCES | err::EINVAL)), "{p}: {r:?}");
     }
     assert_eq!(call(&mut s, &up, Request::Check { deep: false }), Err(err::EACCES));
-    assert_eq!(call(&mut s, &up, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &up, Request::Provision { expect: Volume::Blank, generation: 1 }), Err(err::EACCES));
     // the other app is as it was
     assert_eq!(call(&mut s, &up, Request::Stat { path: "/sd/apps/y/app.elf" }), Ok(Out::Stat(FileKind::File, 5)));
 }
@@ -927,7 +927,7 @@ fn a_core_app_sees_only_what_its_role_needs() {
     // destroying or walking the card is for `CARD_FORMAT` alone (maint/tests.rs) and the console's kernel job
     for who in [home, status, role(3, 2, !cap::CARD_FORMAT)] {
         assert_eq!(call(&mut s, &who, Request::Check { deep: false }), Err(err::EACCES));
-        assert_eq!(call(&mut s, &who, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+        assert_eq!(call(&mut s, &who, Request::Provision { expect: Volume::Blank, generation: 1 }), Err(err::EACCES));
     }
 }
 
@@ -954,7 +954,7 @@ fn the_files_role_changes_user_files_and_never_the_system_trees() {
         Err(err::EACCES),
         "a view of the card is no format"
     );
-    assert_eq!(call(&mut s, &files, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
+    assert_eq!(call(&mut s, &files, Request::Provision { expect: Volume::Blank, generation: 1 }), Err(err::EACCES));
     for p in ["/sd/apps/x/app.rec", "/sd/data/state", "/sd/sys/k"] {
         let r = call(&mut s, &files, Request::Open { path: p, flags: open::READ });
         assert!(matches!(r, Ok(Out::Opened(_))), "reads {p}: {r:?}");

@@ -567,6 +567,12 @@ fn mount_reports_blank_unknown_and_corrupt_apart_and_writes_nothing() {
     let good = formatted(32768, Some(FatKind::Fat16));
     let mut cases: Vec<(&str, Ram, MountError)> = Vec::new();
     cases.push(("blank", Ram::new(32768), MountError::Blank));
+    // a file system written straight on the card: ext4 leaves its first 1024 bytes empty
+    for at in [1024, 64 * 1024 - 1] {
+        let mut late = Ram::new(32768);
+        late.data[at] = 0x53;
+        cases.push(("data after an empty sector 0", late, MountError::Foreign));
+    }
     let mut nosig = good.clone();
     nosig.data[510] = 0;
     cases.push(("no signature", nosig, MountError::Foreign));

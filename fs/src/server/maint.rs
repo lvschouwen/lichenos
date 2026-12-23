@@ -93,7 +93,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             return Err(err::EACCES);
         }
         match req {
-            Request::Provision { expect } => self.provision(expect.into(), &CARD_LAYOUT).map(|()| Reply::Provisioned),
+            Request::Provision { expect, generation } => {
+                self.provision_seen(expect.into(), generation, &CARD_LAYOUT).map(|()| Reply::Provisioned)
+            }
+            Request::Generation => Ok(Reply::Generation { generation: self.current_card().map(|c| c.generation)? }),
             Request::Check { deep } => {
                 let (state, report) = self.check(deep)?;
                 let r = report.unwrap_or_default();
@@ -119,6 +122,25 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             return Err(err::ENODEV);
         }
         Ok(card)
+    }
+
+    /// PROVISION of the card a person looked at: the one of `generation`, and only while nothing else uses it.
+    pub(super) fn provision_seen(
+        &mut self,
+        expect: VolumeState,
+        generation: u32,
+        layout: &CardLayout,
+    ) -> Result<(), isize> {
+        // another card of the same size and state is not the one that was shown
+        if self.current_card()?.generation != generation {
+            return Err(err::EBUSY);
+        }
+        // asked before the first write: an install between two writes would be left half done
+        self.medium.erase_claim(true)?;
+        let done = self.provision(expect, layout);
+        // a kernel that does not hear this drops the claim when fs ends
+        let _ = self.medium.erase_claim(false);
+        done
     }
 
     /// Formats the card with `layout`, when its volume is `expect` (see the module docs), and mounts it.

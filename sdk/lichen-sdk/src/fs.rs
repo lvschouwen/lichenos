@@ -19,7 +19,7 @@ pub use crate::abi::svc::fs::{
 };
 
 /// How long `provision` waits: a format takes 35 to 40 s on a 30 GB card, more on a larger one.
-pub const PROVISION_TIMEOUT_US: u32 = 300_000_000;
+pub const PROVISION_TIMEOUT_US: u32 = 1_800_000_000;
 
 /// An open file or directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,13 +196,22 @@ impl<O: Os> Fs<O> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::Check { deep: false }, &mut b)?, Reply::Checked(c) => c.state)
     }
-    /// **Erases the card** and lays it out afresh (`cap::CARD_FORMAT`, system apps only): ask the person first, naming
-    /// the loss. `expect` is what they were shown; a card that is something else by now is `BUSY` and untouched. It
-    /// returns when the card is ready, or `TIMEDOUT` with the card's state unknown.
-    pub fn provision(&mut self, expect: Volume) -> Result<()> {
+    /// Which card is in: the number changes each time a card comes up (`cap::CARD_FORMAT`, system apps only).
+    pub fn card_generation(&mut self) -> Result<u32> {
         let mut b = [0; MSG_MAX];
-        let rep =
-            self.c.call_plain_timeout::<_, Reply>(&Request::Provision { expect }, &mut b, PROVISION_TIMEOUT_US)?;
+        expect!(self.call(&Request::Generation, &mut b)?, Reply::Generation { generation } => generation)
+    }
+    /// **Erases the card** and lays it out afresh (`cap::CARD_FORMAT`, system apps only): ask the person first, naming
+    /// the loss. `expect` and `generation` are what they were shown; a card that is something else or another one by
+    /// now, or one that something else uses, is `BUSY` and untouched. It
+    /// returns when the card is ready, or `TIMEDOUT` with the card's state unknown.
+    pub fn provision(&mut self, expect: Volume, generation: u32) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        let rep = self.c.call_plain_timeout::<_, Reply>(
+            &Request::Provision { expect, generation },
+            &mut b,
+            PROVISION_TIMEOUT_US,
+        )?;
         expect!(rep, Reply::Provisioned => ())
     }
     /// Reads a whole small file into `out`; returns its length. Fails with E2BIG when it does not fit.
@@ -396,15 +405,15 @@ mod tests {
                         crate::abi::svc::fs::Checked { state: Volume::Foreign, dirs: 0, files: 0, bytes: 0, errors: 0 };
                     reply(&h, &Reply::Checked(c), None)
                 }
-                Request::Provision { expect: Volume::Foreign } => reply(&h, &Reply::Provisioned, None),
+                Request::Provision { expect: Volume::Foreign, generation: 3 } => reply(&h, &Reply::Provisioned, None),
                 _ => error(&h, crate::abi::err::EBUSY),
             }
         });
         let mut fs = Fs::connect(&os).unwrap();
         assert_eq!(fs.volume(), Ok(Volume::Foreign));
-        assert_eq!(fs.provision(Volume::Foreign), Ok(()));
+        assert_eq!(fs.provision(Volume::Foreign, 3), Ok(()));
         assert_eq!(os.last_timeout(), Some(PROVISION_TIMEOUT_US));
-        assert_eq!(fs.provision(Volume::Blank), Err(Error::BUSY));
+        assert_eq!(fs.provision(Volume::Blank, 3), Err(Error::BUSY));
     }
 
     #[test]

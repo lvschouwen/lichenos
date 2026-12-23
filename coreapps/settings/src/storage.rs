@@ -1,5 +1,6 @@
-//! What the Storage page knows of the card (#836): read through [`CardPort`], shown by `storagescreen`. A card is offered
-//! for erasing only when it was read: a write-protected card, one too small and one that fails a read never are.
+//! What the Storage page knows of the card (#836): read through [`CardPort`], shown by `storagescreen`. A card that is
+//! write-protected, too small, or that failed one of the reads made here is never offered for erasing; one that fails
+//! only in places nothing here reads still is.
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::fs::{Card, Fs, Volume, CARD_MIN_BYTES};
@@ -9,18 +10,21 @@ use lichen_sdk::Os;
 /// What the page needs of the file service.
 pub trait CardPort {
     fn card(&mut self) -> Result<Card, Error>;
+    /// Which card is in: it changes each time a card comes up.
+    fn generation(&mut self) -> Result<u32, Error>;
     /// What is on a card that is not mounted.
     fn volume(&mut self) -> Result<Volume, Error>;
     /// (free, total) bytes for files; None while the service is still counting.
     fn space(&mut self) -> Result<Option<(u64, u64)>, Error>;
-    /// Erases the card that holds `expect`, and returns when it is ready.
-    fn prepare(&mut self, expect: Volume) -> Result<(), Error>;
+    /// Erases the card of `generation` that holds `expect`, and returns when it is ready.
+    fn prepare(&mut self, expect: Volume, generation: u32) -> Result<(), Error>;
 }
 
 /// The card in the slot as it was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub bytes: u64,
+    pub generation: u32,
     pub read_only: bool,
     /// `Failed` also for a mounted card that does not answer a read.
     pub volume: Volume,
@@ -40,15 +44,22 @@ impl Shown {
         if !c.present {
             return Shown::NoCard;
         }
-        let mut volume = if c.mounted { Volume::Ok } else { port.volume().unwrap_or(Volume::Failed) };
+        // a service that does not answer in time (it is formatting) says nothing about the card
+        let Ok(generation) = port.generation() else { return Shown::NoAnswer };
+        let found = if c.mounted { Ok(Volume::Ok) } else { port.volume() };
+        let mut volume = match found {
+            Err(Error::TIMEDOUT) => return Shown::NoAnswer,
+            v => v.unwrap_or(Volume::Failed),
+        };
         let mut space = None;
         if volume == Volume::Ok {
             match port.space() {
                 Ok(s) => space = s,
+                Err(Error::TIMEDOUT) => return Shown::NoAnswer,
                 Err(_) => volume = Volume::Failed,
             }
         }
-        Shown::Card(Seen { bytes: c.capacity, read_only: c.read_only, volume, space })
+        Shown::Card(Seen { bytes: c.capacity, generation, read_only: c.read_only, volume, space })
     }
 
     /// What may be erased, as the service is to find it: None for a card that is never offered.
@@ -62,7 +73,9 @@ impl Shown {
     /// Whether the person who saw `self` would still be erasing the same card (free space may move).
     pub fn same_card(self, other: Shown) -> bool {
         match (self, other) {
-            (Shown::Card(a), Shown::Card(b)) => (a.bytes, a.read_only, a.volume) == (b.bytes, b.read_only, b.volume),
+            (Shown::Card(a), Shown::Card(b)) => {
+                (a.generation, a.bytes, a.read_only, a.volume) == (b.generation, b.bytes, b.read_only, b.volume)
+            }
             _ => self == other,
         }
     }
@@ -101,6 +114,9 @@ impl<O: Os> CardPort for SystemCard<O> {
     fn card(&mut self) -> Result<Card, Error> {
         self.fs()?.card()
     }
+    fn generation(&mut self) -> Result<u32, Error> {
+        self.fs()?.card_generation()
+    }
     fn volume(&mut self) -> Result<Volume, Error> {
         self.fs()?.volume()
     }
@@ -111,7 +127,7 @@ impl<O: Os> CardPort for SystemCard<O> {
             Err(e) => Err(e),
         }
     }
-    fn prepare(&mut self, expect: Volume) -> Result<(), Error> {
-        self.fs()?.provision(expect)
+    fn prepare(&mut self, expect: Volume, generation: u32) -> Result<(), Error> {
+        self.fs()?.provision(expect, generation)
     }
 }

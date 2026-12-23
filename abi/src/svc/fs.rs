@@ -41,6 +41,8 @@ pub mod op {
     /// The structural check of the FAT volume, which may clear its "not closed" mark (#960): start it, ask how it is,
     /// stop it. A kernel-attested system peer that manages the card's files only.
     pub const INSPECT: u16 = 17;
+    /// Which card is in (#836): it changes each time a card comes up. A kernel-attested system peer that may prepare it.
+    pub const GENERATION: u16 = 18;
 }
 
 /// OPEN's flags (u32); other bits are refused.
@@ -241,7 +243,11 @@ pub enum Request<'a> {
     /// Destroy the volume that is `expect` and lay the card out afresh.
     Provision {
         expect: Volume,
+        /// The card they looked at (GENERATION): another one is left alone.
+        generation: u32,
     },
+    /// Which card is in (#836).
+    Generation,
     /// `deep` reads every file through.
     Check {
         deep: bool,
@@ -268,6 +274,7 @@ impl<'a> Request<'a> {
             Request::Card => op::CARD,
             Request::Sync => op::SYNC,
             Request::Provision { .. } => op::PROVISION,
+            Request::Generation => op::GENERATION,
             Request::Check { .. } => op::CHECK,
             Request::Inspect { .. } => op::INSPECT,
         }
@@ -303,7 +310,11 @@ impl<'a> Request<'a> {
                 w.str(to, PATH_MAX)
             }
             Request::Card | Request::Sync => Ok(()),
-            Request::Provision { expect } => expect.put(w),
+            Request::Provision { expect, generation } => {
+                expect.put(w)?;
+                w.u32(generation)
+            }
+            Request::Generation => Ok(()),
             Request::Check { deep } => w.bool(deep),
             Request::Inspect { act } => act.put(w),
         }
@@ -330,7 +341,8 @@ impl<'a> Request<'a> {
             op::STATFS => Request::StatFs { path: r.str(PATH_MAX)? },
             op::CARD => Request::Card,
             op::SYNC => Request::Sync,
-            op::PROVISION => Request::Provision { expect: Volume::get(r)? },
+            op::PROVISION => Request::Provision { expect: Volume::get(r)?, generation: r.u32()? },
+            op::GENERATION => Request::Generation,
             op::CHECK => Request::Check { deep: r.bool()? },
             op::INSPECT => Request::Inspect { act: Inspect::get(r)? },
             _ => return Err(WireError::UnknownOp),
@@ -367,6 +379,9 @@ pub enum Reply<'a> {
     Synced,
     Provisioned,
     Checked(Checked),
+    Generation {
+        generation: u32,
+    },
     Inspected(Inspection),
 }
 
@@ -388,6 +403,7 @@ impl<'a> Reply<'a> {
             Reply::Synced => op::SYNC,
             Reply::Provisioned => op::PROVISION,
             Reply::Checked(_) => op::CHECK,
+            Reply::Generation { .. } => op::GENERATION,
             Reply::Inspected(_) => op::INSPECT,
         }
     }
@@ -397,6 +413,7 @@ impl<'a> Reply<'a> {
             Reply::Closed | Reply::Made | Reply::Renamed | Reply::Removed | Reply::Synced | Reply::Provisioned => {
                 Ok(())
             }
+            Reply::Generation { generation } => w.u32(generation),
             Reply::Checked(c) => {
                 c.state.put(w)?;
                 w.u32(c.dirs)?;
@@ -473,6 +490,7 @@ impl<'a> Reply<'a> {
             op::REMOVE => Reply::Removed,
             op::SYNC => Reply::Synced,
             op::PROVISION => Reply::Provisioned,
+            op::GENERATION => Reply::Generation { generation: r.u32()? },
             op::CHECK => Reply::Checked(Checked {
                 state: Volume::get(r)?,
                 dirs: r.u32()?,
@@ -506,10 +524,11 @@ mod tests {
 
     const LONG: &str = "/sd/apps/a-rather-long-directory-name/with-another-level/and-a-file-name-that-fills-the-limit-xxxxxxxxxxxxxxxxxxxxxx";
 
-    fn requests() -> [Request<'static>; 17] {
+    fn requests() -> [Request<'static>; 18] {
         [
             Request::Sync,
-            Request::Provision { expect: Volume::Foreign },
+            Request::Provision { expect: Volume::Foreign, generation: 3 },
+            Request::Generation,
             Request::Check { deep: true },
             Request::Inspect { act: Inspect::Start },
             Request::Open { path: "/sd/notes.txt", flags: open::READ | open::WRITE | open::CREATE },
@@ -528,9 +547,10 @@ mod tests {
         ]
     }
 
-    fn replies() -> [Reply<'static>; 17] {
+    fn replies() -> [Reply<'static>; 18] {
         [
             Reply::Provisioned,
+            Reply::Generation { generation: 3 },
             Reply::Checked(Checked { state: Volume::Ok, dirs: 3, files: 1, bytes: 9, errors: 0 }),
             Reply::Inspected(Inspection {
                 state: InspectState::Found,
@@ -559,13 +579,19 @@ mod tests {
     #[test]
     fn fuzz_requests() {
         let ops = check_payload!(Request, &requests());
-        assert!((op::OPEN..=op::CHECK).chain([op::INSPECT]).all(|o| ops[o as usize]), "every op has a sample");
+        assert!(
+            (op::OPEN..=op::CHECK).chain([op::INSPECT, op::GENERATION]).all(|o| ops[o as usize]),
+            "every op has a sample"
+        );
     }
 
     #[test]
     fn fuzz_replies() {
         let ops = check_payload!(Reply, &replies());
-        assert!((op::OPEN..=op::CHECK).chain([op::INSPECT]).all(|o| ops[o as usize]), "every op has a sample");
+        assert!(
+            (op::OPEN..=op::CHECK).chain([op::INSPECT, op::GENERATION]).all(|o| ops[o as usize]),
+            "every op has a sample"
+        );
     }
 
     #[test]

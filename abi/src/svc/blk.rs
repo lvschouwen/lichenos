@@ -49,6 +49,8 @@ pub mod op {
     pub const JOB_WRITE: u16 = 10;
     /// The sync-before-power-off handshake (#631). 6..=10 belong to the storage jobs (#836, #634).
     pub const SHUTDOWN: u16 = 11;
+    /// fs asks for the card before it formats it, and gives it back after (#836).
+    pub const ERASE: u16 = 12;
 }
 
 /// Longest app id in bytes (`svc::proc::NAME_MAX`).
@@ -163,6 +165,10 @@ pub enum Request<'a> {
     Shutdown {
         done: bool,
     },
+    /// `on`: fs is about to format the card; EBUSY while anything else uses it. Off: it is done. Needs no card.
+    Erase {
+        on: bool,
+    },
 }
 
 impl Request<'_> {
@@ -179,6 +185,7 @@ impl Request<'_> {
             Request::Whois { .. } => op::WHOIS,
             Request::JobWrite { .. } => op::JOB_WRITE,
             Request::Shutdown { .. } => op::SHUTDOWN,
+            Request::Erase { .. } => op::ERASE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -213,6 +220,7 @@ impl Request<'_> {
                 w.bytes(data, JOB_DATA_MAX)
             }
             Request::Shutdown { done } => w.bool(done),
+            Request::Erase { on } => w.bool(on),
         }
     }
 }
@@ -247,6 +255,7 @@ impl<'a> Request<'a> {
             op::WHOIS => Request::Whois { pid: r.u32()? },
             op::JOB_WRITE => Request::JobWrite { offset: r.u32()?, data: r.bytes(JOB_DATA_MAX)? },
             op::SHUTDOWN => Request::Shutdown { done: r.bool()? },
+            op::ERASE => Request::Erase { on: r.bool()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -283,6 +292,7 @@ pub enum Reply<'a> {
     Shutdown {
         wanted: bool,
     },
+    Erase,
 }
 
 impl Reply<'_> {
@@ -299,6 +309,7 @@ impl Reply<'_> {
             Reply::Who { .. } => op::WHOIS,
             Reply::JobWritten => op::JOB_WRITE,
             Reply::Shutdown { .. } => op::SHUTDOWN,
+            Reply::Erase => op::ERASE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -311,7 +322,9 @@ impl Reply<'_> {
             }
             Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
             Reply::Part { .. } => Err(WireError::BadValue),
-            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone | Reply::JobWritten => Ok(()),
+            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone | Reply::JobWritten | Reply::Erase => {
+                Ok(())
+            }
             Reply::Who { app } => w.str(app, APP_MAX),
             Reply::Job { kind, arg, path } => {
                 kind.put(w)?;
@@ -341,6 +354,7 @@ impl<'a> Reply<'a> {
             op::WHOIS => Reply::Who { app: r.str(APP_MAX)? },
             op::JOB_WRITE => Reply::JobWritten,
             op::SHUTDOWN => Reply::Shutdown { wanted: r.bool()? },
+            op::ERASE => Reply::Erase,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -372,9 +386,10 @@ mod tests {
                 Request::JobWrite { offset: 224, data: b"elf" },
                 Request::Shutdown { done: false },
                 Request::Shutdown { done: true },
+                Request::Erase { on: true },
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN, op::ERASE]).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -394,9 +409,10 @@ mod tests {
                 Reply::Who { app: "hello" },
                 Reply::JobWritten,
                 Reply::Shutdown { wanted: true },
+                Reply::Erase,
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN]).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN, op::ERASE]).all(|o| ops[o as usize]));
     }
 
     #[test]

@@ -501,3 +501,22 @@ fn the_handshake_needs_no_card() {
     assert_eq!(wanted(&mut s, FS, false), Ok(true));
     assert_eq!(wanted(&mut s, FS, true), Ok(false));
 }
+
+/// #836: fs formats on its own, so it asks for the card first; its death gives it back.
+#[test]
+fn a_format_claims_the_card_from_every_other_user() {
+    let mut s = svc();
+    assert_eq!(call(&mut s, FS, &Request::Erase { on: true }), Err(err::ENOTSUP), "no job source, nothing to guard");
+    s.host().jobs = Some((Ingress::new(), Vec::new()));
+    let claim = |s: &mut BlkSvc<Fake>, on| call(s, FS, &Request::Erase { on }).map(drop);
+    s.host().jobs().unwrap().0.hold_card().unwrap();
+    assert_eq!(claim(&mut s, true), Err(err::EBUSY));
+    s.host().jobs().unwrap().0.release_card();
+    assert_eq!(claim(&mut s, true), Ok(()));
+    assert!(s.host().jobs().unwrap().0.card_held());
+    assert_eq!(claim(&mut s, false), Ok(()));
+    assert!(!s.host().jobs().unwrap().0.card_held());
+    claim(&mut s, true).unwrap();
+    s.closed(id::BLK, &conn(FS));
+    assert!(!s.host().jobs().unwrap().0.card_held());
+}

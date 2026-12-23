@@ -52,7 +52,12 @@ fn words(shown: Shown) -> Words {
     let Shown::Card(c) = shown else {
         return match shown {
             Shown::NoCard => ("No card", None, ["Put an SD card in the badge.", ""]),
-            _ => ("No answer", Some(Hue::Coral), ["Storage is not answering. Restart the badge.", ""]),
+            // a format takes longer than a call waits: a restart now would cut it
+            _ => (
+                "Storage is busy",
+                Some(Hue::Sun),
+                ["Wait a moment.", "If this stays for some minutes, restart the badge."],
+            ),
         };
     };
     match c.volume {
@@ -61,7 +66,7 @@ fn words(shown: Shown) -> Words {
         Volume::Ok => ("Ready", Some(Hue::Sky), ["Apps and files are on this card.", ""]),
         v => {
             let (title, hue, about) = match v {
-                Volume::Blank => ("Blank card", Hue::Sun, "Nothing is on it."),
+                Volume::Blank => ("Blank card", Hue::Sun, "Nothing was found on it."),
                 Volume::Foreign => ("Other layout", Hue::Sun, "It is made for something else."),
                 _ => ("Damaged", Hue::Coral, "Lichen cannot read what is on it."),
             };
@@ -79,11 +84,13 @@ fn words(shown: Shown) -> Words {
 pub fn failure(e: Error) -> [&'static str; 2] {
     const UNTOUCHED: &str = "Nothing was erased.";
     match e {
-        Error::BUSY => ["The card changed or is in use.", UNTOUCHED],
+        Error::BUSY => ["The card is in use. Try again in a minute.", UNTOUCHED],
         Error::NODEV => ["The card is gone.", "Put it back and look again."],
         Error::NOSPC => ["The card is too small.", UNTOUCHED],
         Error::PERM | Error::ACCES => ["Settings may not do this.", UNTOUCHED],
-        Error::TIMEDOUT => ["No answer yet. Leave the card in.", "Wait, then look again."],
+        Error::TIMEDOUT => {
+            ["Storage is still busy. Leave the card in.", "Restart only if this stays for some minutes."]
+        }
         _ => ["The card failed while it was written.", "Prepare it again."],
     }
 }
@@ -161,7 +168,7 @@ fn warn_body(ui: &mut Ui, b: Rect, shown: Shown) {
     };
     let words = ("Everything is erased", Some(Hue::Coral), [lost, "This cannot be undone."]);
     card_box(ui, b, size_of(shown).as_str(), words);
-    line(ui, b, 290, "It takes 35 to 40 seconds.", false);
+    line(ui, b, 290, "It takes about 40 seconds, minutes for a large card.", false);
     line(ui, b, 320, "Do not remove the card or switch off the badge.", false);
     let half = (b.w - 2 * MARGIN - 24) / 2;
     ui.button(0, Rect::new(MARGIN, 500, half, BUTTON_H), "Keep the card", Hue::Sky);
@@ -186,13 +193,14 @@ fn type_body(ui: &mut Ui, b: Rect, typed: &[u8]) {
 fn working_body(ui: &mut Ui, b: Rect, shown: Shown) {
     let lines = ["Leave the card in.", "The badge cannot be used until this is done."];
     card_box(ui, b, size_of(shown).as_str(), ("Do not switch off", Some(Hue::Sun), lines));
-    line(ui, b, 290, "This takes 35 to 40 seconds, more for a large card.", false);
+    line(ui, b, 290, "This takes about 40 seconds, minutes for a large card.", false);
     line(ui, b, 320, "The screen stays as it is while it works.", true);
 }
 
 fn done_body(ui: &mut Ui, b: Rect, shown: Shown, result: Result<(), Error>) {
     let words = match result {
         Ok(()) => ("Card ready", Some(Hue::Sky), ["It is empty.", "Apps and files can go on it now."]),
+        Err(e @ Error::TIMEDOUT) => ("Not finished yet", Some(Hue::Sun), failure(e)),
         Err(e) => ("Not done", Some(Hue::Coral), failure(e)),
     };
     card_box(ui, b, size_of(shown).as_str(), words);
@@ -247,8 +255,14 @@ impl<P: CardPort> StorageScreen<P> {
             return;
         }
         let now = Shown::read(&mut self.port);
-        let result = match self.seen.erasable() {
-            Some(volume) if now.same_card(self.seen) => self.port.prepare(volume),
+        if !now.same_card(self.seen) {
+            self.seen = now;
+            self.go(Page::Card);
+            self.notice = CHANGED;
+            return;
+        }
+        let result = match (self.seen.erasable(), self.seen) {
+            (Some(volume), Shown::Card(c)) => self.port.prepare(volume, c.generation),
             _ => Err(Error::BUSY),
         };
         self.seen = Shown::read(&mut self.port);
@@ -318,6 +332,7 @@ impl<P: CardPort> StorageScreen<P> {
             Page::Type => ("Type ERASE", TYPE_HINT),
             Page::Working => ("Preparing the card", ""),
             Page::Done(Ok(())) => ("Card prepared", DONE_HINT),
+            Page::Done(Err(Error::TIMEDOUT)) => ("Card not ready yet", DONE_HINT),
             Page::Done(Err(_)) => ("Card not prepared", DONE_HINT),
         };
         let notice = if page == Page::Type && typed == WORD { "Press Enter to erase the card." } else { notice };

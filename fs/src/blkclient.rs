@@ -194,6 +194,15 @@ impl<T: Transport> BlkClient<T> {
         self.rpc(&Request::JobDone { status, text }, |r| matches!(r, Reply::JobDone).then_some(()))
     }
 
+    /// Asks the kernel for the card before a format (`on`) or gives it back (#836). Err(EBUSY) while something uses it.
+    pub fn erase_claim(&mut self, on: bool) -> Result<(), isize> {
+        match self.rpc(&Request::Erase { on }, |r| matches!(r, Reply::Erase).then_some(())) {
+            // a kernel with no job source has nothing else that uses the card
+            Err(err::ENOTSUP) => Ok(()),
+            r => r,
+        }
+    }
+
     /// The power-off handshake (#631): says `done` when the volume is flushed; true while a power-off waits for it.
     pub fn shutdown(&mut self, done: bool) -> bool {
         let r = self.rpc(&Request::Shutdown { done }, |r| match r {
@@ -312,6 +321,9 @@ impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
     }
     fn failed(&mut self) {
         self.blk.borrow_mut().reset();
+    }
+    fn erase_claim(&mut self, on: bool) -> Result<(), isize> {
+        self.blk.borrow_mut().erase_claim(on)
     }
     fn faults(&self) -> u32 {
         self.blk.borrow().faults()

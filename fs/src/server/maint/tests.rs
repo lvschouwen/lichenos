@@ -16,6 +16,10 @@ const LAY: CardLayout = CardLayout { sys_sectors: 8 * 1024, min_sectors: SECTORS
 struct Card {
     disk: Disk,
     state: CardState,
+    /// Something else uses the card: the kernel refuses the claim.
+    in_use: bool,
+    /// The claims asked for, and how many writes the disk had seen at each.
+    claims: Vec<(bool, usize)>,
 }
 impl Medium<'static> for Card {
     type Dev = Disk;
@@ -27,6 +31,14 @@ impl Medium<'static> for Card {
         Some((self.disk.clone(), Box::leak(Box::new(HybridToken::new()))))
     }
     fn failed(&mut self) {}
+    fn erase_claim(&mut self, on: bool) -> Result<(), isize> {
+        self.claims.push((on, self.disk.writes()));
+        if on && self.in_use {
+            Err(err::EBUSY)
+        } else {
+            Ok(())
+        }
+    }
     fn faults(&self) -> u32 {
         0
     }
@@ -36,7 +48,7 @@ type Srv = Server<'static, Card, SystemOnly, 4, HybridBackend<'static, Disk, 4>>
 
 fn server(disk: Disk) -> Srv {
     let state = CardState { present: true, sectors: disk.sector_count(), write_protected: false, generation: 1 };
-    Server::new(Card { disk, state }, SystemOnly)
+    Server::new(Card { disk, state, in_use: false, claims: Vec::new() }, SystemOnly)
 }
 
 fn foreign() -> Disk {
@@ -96,7 +108,7 @@ fn a_small_a_protected_or_an_absent_card_is_refused_untouched() {
 }
 
 #[test]
-fn a_cut_format_leaves_a_blank_card_or_the_finished_volumes_never_a_half_one() {
+fn a_cut_format_leaves_no_volume_or_the_finished_volumes_never_a_half_one() {
     // an old FAT volume over the whole card, then a format cut after each of its writes
     let old = Disk::blank(SECTORS);
     crate::format(old.clone()).unwrap();
@@ -107,7 +119,8 @@ fn a_cut_format_leaves_a_blank_card_or_the_finished_volumes_never_a_half_one() {
         let done = server(d.clone()).provision(VolumeState::Ok, &LAY).is_ok();
         let mut after = server(d.fork());
         match after.probe() {
-            VolumeState::Blank => blank += 1,
+            // `Foreign` while the old volume's tables are still in the first 64 KiB
+            VolumeState::Blank | VolumeState::Foreign => blank += 1,
             // the table is written last: with it both volumes are whole
             VolumeState::Ok => {
                 finished += 1;
@@ -194,7 +207,7 @@ fn ask(s: &mut Srv, system: bool, req: Request<'_>) -> (isize, Option<Volume>) {
 fn only_a_system_peer_provisions_or_checks_over_the_protocol() {
     let d = foreign();
     let mut s = server(d.clone());
-    let wipe = Request::Provision { expect: Volume::Foreign };
+    let wipe = Request::Provision { expect: Volume::Foreign, generation: 1 };
     assert_eq!(ask(&mut s, false, wipe).0, err::EACCES);
     assert_eq!(ask(&mut s, false, Request::Check { deep: false }).0, err::EACCES);
     assert_eq!(d.writes(), 0);
@@ -218,7 +231,7 @@ mod settings_page {
 
     fn badge(disk: Disk) -> Badge {
         let state = CardState { present: true, sectors: disk.sector_count(), write_protected: false, generation: 1 };
-        Server::new(Card { disk, state }, CoreRoles)
+        Server::new(Card { disk, state, in_use: false, claims: Vec::new() }, CoreRoles)
     }
 
     fn ask(s: &mut Badge, peer: Peer, req: Request<'_>) -> Result<Option<Volume>, isize> {
@@ -232,7 +245,7 @@ mod settings_page {
         }
     }
 
-    const WIPE: Request<'static> = Request::Provision { expect: Volume::Foreign };
+    const WIPE: Request<'static> = Request::Provision { expect: Volume::Foreign, generation: 1 };
 
     #[test]
     fn a_card_app_never_prepares_a_card_whatever_it_asks_for() {
@@ -288,6 +301,45 @@ mod settings_page {
         // the count comes from an idle step: EAGAIN until then, never a refusal
         while s.idle() {}
         assert_eq!(ask(&mut s, SETTINGS, Request::StatFs { path: "/sd" }), Ok(None));
+    }
+
+    /// The kernel holds the card for an install: refused before the first write; else claimed first and given back.
+    #[test]
+    fn the_card_is_asked_for_before_the_first_write() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        s.medium().in_use = true;
+        assert_eq!(s.provision_seen(VolumeState::Foreign, 1, &LAY), Err(err::EBUSY));
+        assert_eq!((d.writes(), s.medium().claims.clone()), (0, std::vec![(true, 0)]));
+        s.medium().in_use = false;
+        s.medium().claims.clear();
+        assert_eq!(s.provision_seen(VolumeState::Foreign, 1, &LAY), Ok(()));
+        let claims = s.medium().claims.clone();
+        assert_eq!((claims[0], claims[1].0, claims.len()), ((true, 0), false, 2));
+        assert!(claims[1].1 > 0, "given back after the format");
+    }
+
+    #[test]
+    fn another_card_of_the_same_state_is_not_erased() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        assert_eq!(ask(&mut s, SETTINGS, Request::Generation), Ok(None));
+        s.medium().state.generation = 2;
+        assert_eq!(ask(&mut s, SETTINGS, WIPE), Err(err::EBUSY));
+        assert_eq!((d.writes(), s.medium().claims.len()), (0, 0));
+    }
+
+    /// The card page's "Ready" is a mount: the card is read again all the same before it is erased.
+    #[test]
+    fn a_mounted_card_that_started_to_fail_is_not_erased() {
+        let d = Disk::blank(SECTORS);
+        let mut s = badge(d.clone());
+        s.provision(VolumeState::Blank, &LAY).unwrap();
+        assert!(s.mounted());
+        let writes = d.writes();
+        d.fail_read(d.reads());
+        assert_eq!(s.provision(VolumeState::Ok, &LAY), Err(err::EBUSY));
+        assert_eq!(d.writes(), writes);
     }
 
     // These two call `provision` with the test layout: over the wire a 16 MiB card is refused for its size first.

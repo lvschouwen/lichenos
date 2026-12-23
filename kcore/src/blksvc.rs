@@ -222,6 +222,17 @@ impl<H: Host> BlkSvc<H> {
     }
 
     /// One of the job ops, answered into `buf` (whose request, `req`, is dead by the time the answer is written).
+    /// The card for a format of fs's own (#836). A kernel without a job source has nothing to guard.
+    fn erase(&mut self, on: bool) -> Result<Reply<'static>, isize> {
+        let (q, _) = self.host.jobs().ok_or(err::ENOTSUP)?;
+        if on {
+            q.claim_erase().map_err(|_| err::EBUSY)?;
+        } else {
+            q.erase_done();
+        }
+        Ok(Reply::Erase)
+    }
+
     fn job_call(&mut self, req: Request<'_>, h: lichen_abi::msg::Header, buf: &mut [u8; MSG_MAX]) -> SvcOut {
         let r =
             match req {
@@ -376,6 +387,7 @@ impl<H: Host> Services for BlkSvc<H> {
             Request::Flush { generation } => self.ready(generation).map(|_| Reply::Flushed),
             Request::Reset { generation } => self.reset(generation),
             Request::Shutdown { done } => Ok(self.shutdown(done)),
+            Request::Erase { on } => self.erase(on),
             Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
             Request::JobDone { status, text } => self.job_done(status, text),
             Request::JobWrite { offset, data } => self.job_write(offset, data),
@@ -403,7 +415,10 @@ impl<H: Host> Services for BlkSvc<H> {
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         if c.pid == self.owner {
             self.staged = Staged::Nothing;
-            if let Some(job) = self.host.jobs().and_then(|(q, _)| q.consumer_gone()) {
+            if let Some(job) = self.host.jobs().and_then(|(q, _)| {
+                q.erase_done();
+                q.consumer_gone()
+            }) {
                 self.host.job_lost(job);
             }
         }

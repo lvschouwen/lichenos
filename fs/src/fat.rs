@@ -129,18 +129,33 @@ impl<'m, D: BlockDevice, const FILES: usize> FatBackend<'m, D, FILES> {
     }
 }
 
-/// Finds the FAT partition of sector 0. A medium that cannot be FAT at all is `Blank` (sector 0 all zero) or `Foreign`: no
-/// boot signature, or a partition table without a FAT entry (an entry that claims FAT but is refused is `Corrupt`).
+/// How much of a medium without a FAT partition is read before it is called `Blank`: a file system written straight on the
+/// card may leave its first kilobytes empty (ext4 the first 1024 bytes, others more).
+const BLANK_SECTORS: u64 = 64 * 1024 / SECTOR as u64;
+
+/// Finds the FAT partition of sector 0. A medium that cannot be FAT at all is `Blank` (nothing found: its first 64 KiB are
+/// zero) or `Foreign`: no boot signature, or a partition table without a FAT entry (an entry that claims FAT but is refused
+/// is `Corrupt`).
 pub(crate) fn locate<D: BlockDevice>(dev: &mut D) -> Result<crate::mbr::Partition, MountError> {
     let mut s0 = [0u8; SECTOR];
     dev.read_sectors(0, &mut s0).map_err(|_| MountError::Failed(FsError::Io))?;
-    find_fat_partition(&s0, dev.sector_count()).ok_or(if claims_fat(&s0) {
-        MountError::Corrupt
-    } else if s0.iter().all(|b| *b == 0) {
-        MountError::Blank
-    } else {
-        MountError::Foreign
-    })
+    if let Some(part) = find_fat_partition(&s0, dev.sector_count()) {
+        return Ok(part);
+    }
+    if claims_fat(&s0) {
+        return Err(MountError::Corrupt);
+    }
+    let end = BLANK_SECTORS.min(dev.sector_count());
+    for lba in 1.. {
+        if s0.iter().any(|b| *b != 0) {
+            return Err(MountError::Foreign);
+        }
+        if lba >= end {
+            break;
+        }
+        dev.read_sectors(lba, &mut s0).map_err(|_| MountError::Failed(FsError::Io))?;
+    }
+    Err(MountError::Blank)
 }
 
 impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'m, D, FILES> {

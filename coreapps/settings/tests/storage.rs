@@ -21,11 +21,22 @@ struct Slot {
     volume: Volume,
     /// The free space read fails.
     failing: bool,
+    generation: u32,
+    /// The free space and volume questions time out.
+    busy: bool,
     answer: Result<(), Error>,
 }
 
-const SLOT: Slot =
-    Slot { present: true, read_only: false, bytes: GB32, volume: Volume::Foreign, failing: false, answer: Ok(()) };
+const SLOT: Slot = Slot {
+    present: true,
+    read_only: false,
+    bytes: GB32,
+    volume: Volume::Foreign,
+    failing: false,
+    generation: 1,
+    busy: false,
+    answer: Ok(()),
+};
 
 #[derive(Clone)]
 struct Fake(Rc<RefCell<(Slot, Vec<Volume>)>>);
@@ -48,18 +59,28 @@ impl CardPort for Fake {
         let mounted = s.present && s.volume == Volume::Ok;
         Ok(Card { present: s.present, mounted, read_only: s.read_only, capacity: s.bytes })
     }
+    fn generation(&mut self) -> Result<u32, Error> {
+        Ok(self.0.borrow().0.generation)
+    }
     fn volume(&mut self) -> Result<Volume, Error> {
+        if self.0.borrow().0.busy {
+            return Err(Error::TIMEDOUT);
+        }
         Ok(self.0.borrow().0.volume)
     }
     fn space(&mut self) -> Result<Option<(u64, u64)>, Error> {
         let s = self.0.borrow().0;
+        if s.busy {
+            return Err(Error::TIMEDOUT);
+        }
         if s.failing {
             return Err(Error::NODEV);
         }
         Ok(Some((s.bytes / 2, s.bytes)))
     }
-    fn prepare(&mut self, expect: Volume) -> Result<(), Error> {
+    fn prepare(&mut self, expect: Volume, generation: u32) -> Result<(), Error> {
         let mut c = self.0.borrow_mut();
+        assert_eq!(generation, c.0.generation, "the card that was shown");
         c.1.push(expect);
         let answer = c.0.answer;
         if answer.is_ok() {
@@ -206,6 +227,8 @@ fn a_card_that_changes_between_the_page_and_the_check_is_not_erased() {
         |s: &mut Slot| s.bytes /= 2,
         |s: &mut Slot| s.present = false,
         |s: &mut Slot| s.read_only = true,
+        // another card of the same size and state
+        |s: &mut Slot| s.generation += 1,
     ] {
         let card = Fake::new(SLOT);
         let mut p = Screen::open(&card);
@@ -214,7 +237,7 @@ fn a_card_that_changes_between_the_page_and_the_check_is_not_erased() {
         p.key(Key::Enter);
         card.set(change);
         p.finish();
-        assert_eq!(p.s.page(), Page::Done(Err(Error::BUSY)));
+        assert_eq!(p.s.page(), Page::Card);
         assert!(card.prepared().is_empty());
     }
     // while a page is up, the timer takes the person back to what is there now
@@ -226,6 +249,15 @@ fn a_card_that_changes_between_the_page_and_the_check_is_not_erased() {
     assert_eq!(p.s.page(), Page::Card);
     assert!(card.prepared().is_empty());
     assert!(CHANGED.contains("nothing was erased"));
+}
+
+/// The service does not answer while it formats: that is no failed card, and nothing to erase.
+#[test]
+fn a_busy_service_is_not_a_failing_card() {
+    for volume in [Volume::Ok, Volume::Foreign] {
+        let card = Fake::new(Slot { volume, busy: true, ..SLOT });
+        assert_eq!(Shown::read(&mut card.clone()), Shown::NoAnswer);
+    }
 }
 
 #[test]
@@ -306,6 +338,7 @@ fn the_pages_draw() {
         ("protected", Slot { read_only: true, ..SLOT }),
         ("failing", Slot { volume: Volume::Failed, ..SLOT }),
         ("nocard", Slot { present: false, ..SLOT }),
+        ("busy", Slot { busy: true, ..SLOT }),
     ];
     for (name, slot) in cards {
         Screen::open(&Fake::new(slot)).save(name);

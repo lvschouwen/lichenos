@@ -19,6 +19,10 @@
 //! windows. While it holds the card (`hold_card`), no job that changes the card opens, so the file stays the one it
 //! checked. It takes the card only after the slot has been quiet (`settled`): a file uploaded in pieces leaves the slot
 //! idle between them too. Only writes restart that wait. Apps cannot change what the kernel installs from (`/sys`, `server::CoreRoles`).
+//!
+//! The erased card (#836): fs formats a card for Settings on its own, not as a job, so it asks first (`claim_erase`). It
+//! gets the card only when the slot is free and nobody holds it; until `erase_done` no job that changes the card opens
+//! and no install may take it.
 use lichen_abi::err;
 use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX, JOB_WINDOW};
 
@@ -88,6 +92,8 @@ pub struct Ingress {
     step: bool,
     /// An install reads from the card: no job that changes it may open (`hold_card`).
     card_held: bool,
+    /// fs is formatting the card (`claim_erase`).
+    erasing: bool,
     /// A job that changes the card opened since `settled` was last asked: it may be over again by then.
     wrote: bool,
     /// When `settled` last saw the card being written.
@@ -113,6 +119,7 @@ impl Ingress {
             check: false,
             step: false,
             card_held: false,
+            erasing: false,
             wrote: false,
             used_us: None,
         }
@@ -120,7 +127,7 @@ impl Ingress {
 
     fn open(&mut self, job: Job, arg: u32, path: &str, phase: Phase) -> Result<(), Refusal> {
         // a window upload is data for the kernel, not for the card
-        if self.phase != Phase::Idle || (self.card_held && writes(job)) {
+        if self.phase != Phase::Idle || (self.card_held() && writes(job)) {
             return Err(Refusal::Busy);
         }
         let slot = self.path.get_mut(..path.len()).ok_or(Refusal::Path)?;
@@ -135,7 +142,7 @@ impl Ingress {
     /// An install begins to read from the card: `Busy` while a job that changes it is open in any phase, and while an app
     /// install reads or holds a record or package (a trust question): its writes are still to come.
     pub fn hold_card(&mut self) -> Result<(), Refusal> {
-        if self.phase != Phase::Idle && (writes(self.job) || self.record) {
+        if self.erasing || (self.phase != Phase::Idle && (writes(self.job) || self.record)) {
             return Err(Refusal::Busy);
         }
         self.card_held = true;
@@ -147,8 +154,24 @@ impl Ingress {
         self.card_held = false;
     }
 
+    /// Whether an install reads the card or fs is erasing it: nothing else may change it.
     pub fn card_held(&self) -> bool {
-        self.card_held
+        self.card_held || self.erasing
+    }
+
+    /// fs is about to format the card: `Busy` while any job is open (a read, a question and a pending write included) or
+    /// an install holds the card.
+    pub fn claim_erase(&mut self) -> Result<(), Refusal> {
+        if self.phase != Phase::Idle || self.card_held {
+            return Err(Refusal::Busy);
+        }
+        self.erasing = true;
+        Ok(())
+    }
+
+    /// The format is over (or fs is gone).
+    pub fn erase_done(&mut self) {
+        self.erasing = false;
     }
 
     /// Whether the slot is free and no job has written the card for `SETTLE_US` (asked on every pass by an install
@@ -550,6 +573,32 @@ mod tests {
     }
 
     /// #951: an upload of the bundle in two pieces, a boot repair that comes up in its middle, and the repair's read.
+    /// #836: a format over IPC is not a job, so it asks for the card.
+    #[test]
+    fn the_card_is_erased_only_when_nobody_uses_it() {
+        let mut q = Ingress::new();
+        // an install reads the card
+        q.hold_card().unwrap();
+        assert_eq!(q.claim_erase(), Err(Refusal::Busy));
+        q.release_card();
+        // an install is between asking for its write and the end of it, in any phase; a read is open
+        for job in [Job::Put, Job::Load] {
+            q.request(job, 0, "/a").unwrap();
+            assert_eq!(q.claim_erase(), Err(Refusal::Busy), "{job:?} pending");
+            q.take();
+            assert_eq!(q.claim_erase(), Err(Refusal::Busy), "{job:?} taken");
+            q.done(false);
+        }
+        // while it erases: no write, no hold, and the end of another install does not give the card back
+        q.claim_erase().unwrap();
+        assert_eq!(q.request(Job::Put, 0, "/a"), Err(Refusal::Busy));
+        assert_eq!(q.hold_card(), Err(Refusal::Busy));
+        q.release_card();
+        assert!(q.card_held());
+        q.erase_done();
+        assert_eq!(q.hold_card(), Ok(()));
+    }
+
     #[test]
     fn the_card_is_not_taken_between_pieces_and_not_written_while_held() {
         let mut q = Ingress::new();

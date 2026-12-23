@@ -96,6 +96,11 @@ pub trait Medium<'m> {
     /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
     /// block), counted since boot; only its change matters.
     fn faults(&self) -> u32;
+    /// The card is about to be formatted (`on`), or the format is over: Err(EBUSY) while something else uses it (#836).
+    /// A medium that nothing else can reach needs no word.
+    fn erase_claim(&mut self, _on: bool) -> Result<(), isize> {
+        Ok(())
+    }
     /// The installed app behind `pid` as the kernel knows it, its id written into `out`: the length, 0 for none.
     fn app_of(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> usize {
         0
@@ -150,7 +155,7 @@ pub trait Policy {
     fn allows(&self, _p: &Peer, _change: Change<'_>) -> bool {
         true
     }
-    /// Whether `p` may walk or destroy the whole card (CHECK, PROVISION): the holder of the whole card by default.
+    /// Whether `p` may walk or destroy the whole card (CHECK, PROVISION, GENERATION): the holder of the whole card by default.
     fn maintains(&self, p: &Peer) -> bool {
         p.system && self.scope(p) == Some(("/", Rights::READ_WRITE))
     }
@@ -568,7 +573,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }));
         }
         lichen_abi::manifest::permits(c.caps, id::FS, op_of(&req), None)?;
-        if let Request::Provision { .. } | Request::Check { .. } = req {
+        if let Request::Provision { .. } | Request::Check { .. } | Request::Generation = req {
             return self.maintain(c, req);
         }
         if let Request::Inspect { act } = req {
@@ -759,9 +764,11 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 })
             }
             // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
-            Request::Card | Request::Provision { .. } | Request::Check { .. } | Request::Inspect { .. } => {
-                return Err(Fail::Errno(err::ENOTSUP))
-            }
+            Request::Card
+            | Request::Provision { .. }
+            | Request::Check { .. }
+            | Request::Generation
+            | Request::Inspect { .. } => return Err(Fail::Errno(err::ENOTSUP)),
         })
     }
 }
@@ -831,6 +838,7 @@ fn op_of(r: &Request) -> u16 {
         Request::Card => fs::op::CARD,
         Request::Sync => fs::op::SYNC,
         Request::Provision { .. } => fs::op::PROVISION,
+        Request::Generation => fs::op::GENERATION,
         Request::Check { .. } => fs::op::CHECK,
         Request::Inspect { .. } => fs::op::INSPECT,
     }
