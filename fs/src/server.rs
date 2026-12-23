@@ -154,6 +154,10 @@ pub trait Policy {
     fn maintains(&self, p: &Peer) -> bool {
         p.system && self.scope(p) == Some(("/", Rights::READ_WRITE))
     }
+    /// Whether all `p`'s scope is for is asking how much room there is: every other request on a path is refused.
+    fn space_only(&self, _p: &Peer) -> bool {
+        false
+    }
     /// Whether `p` may run the structural check (INSPECT), which changes nothing but the volume's own bookkeeping.
     fn inspects(&self, p: &Peer) -> bool {
         self.maintains(p)
@@ -179,11 +183,13 @@ impl Policy for SystemOnly {
 /// - A `FILES` holder (the Files core app): reads the whole card and changes only what is outside the system's own
 ///   trees (`user_allows`): never `/sys`, `/apps` or `/data`. It may also run the structural check (#960): that one
 ///   changes no file, and the owner asks for it there.
+/// - A `CARD_FORMAT` holder (Settings, the Storage page, #836): asks what is on the card (CHECK), how much room it has
+///   (STATFS) and prepares it (PROVISION, which erases it). It opens, lists and changes no path.
 /// - Every other system process: no path at all (Status only asks about the card).
 ///
-/// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs, format and check are
-/// the kernel's jobs. So a core app cannot put an image beside a record that lowers its version floor. The service does
-/// not parse records: the updater could still write a wrong one.
+/// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs are the kernel's job.
+/// So a core app cannot put an image beside a record that lowers its version floor. The service does not parse records:
+/// the updater could still write a wrong one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoreRoles;
 impl Policy for CoreRoles {
@@ -193,15 +199,19 @@ impl Policy for CoreRoles {
             c if c & cap::FILES != 0 => return Some(("/", Rights::READ_WRITE)),
             c if c & cap::UPDATE != 0 => Rights::READ_WRITE,
             c if c & (cap::SPAWN | cap::SHELL) != 0 => Rights::READ,
+            c if c & cap::CARD_FORMAT != 0 => return Some(("/", Rights::READ)),
             _ => return None,
         };
         Some(("/apps", rights))
     }
 
-    /// Nobody maintains the card through the core roles, the Files app's whole-card view included: its changes are
-    /// narrowed by name, a format or a check is the kernel's job.
-    fn maintains(&self, _p: &Peer) -> bool {
-        false
+    /// Only the role made for it: not even the Files app's whole-card view, whose changes are narrowed by name.
+    fn maintains(&self, p: &Peer) -> bool {
+        p.system && p.caps & cap::CARD_FORMAT != 0
+    }
+
+    fn space_only(&self, p: &Peer) -> bool {
+        p.caps & cap::CARD_FORMAT != 0 && p.caps & (cap::FILES | cap::UPDATE | cap::SPAWN | cap::SHELL) == 0
     }
 
     fn inspects(&self, p: &Peer) -> bool {
@@ -582,6 +592,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     fn vet(&self, c: &Peer, req: &Request<'_>) -> Result<(), isize> {
         if self.policy.scope(c).is_none() {
             return Ok(());
+        }
+        // a request without a path (on a file id) needs no look: this role never gets an id
+        let on_path = matches!(
+            req,
+            Request::Open { .. }
+                | Request::Stat { .. }
+                | Request::MkDir { .. }
+                | Request::Rename { .. }
+                | Request::Remove { .. }
+                | Request::Sync
+        );
+        if on_path && self.policy.space_only(c) {
+            return Err(err::EACCES);
         }
         let vol = |p| volume_path(p).map_err(Fail::errno);
         let change = match *req {

@@ -15,6 +15,8 @@ pub const PATH_MAX: usize = 116;
 pub const NAME_MAX: usize = 100;
 /// Most bytes one READ or WRITE moves.
 pub const IO_MAX: usize = 224;
+/// The smallest card PROVISION takes: 1 MiB before a 1 GiB system partition, and 1 GiB for files at least (#836).
+pub const CARD_MIN_BYTES: u64 = (1 << 20) + (2 << 30);
 
 pub mod op {
     pub const OPEN: u16 = 1;

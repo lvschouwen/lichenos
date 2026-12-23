@@ -924,8 +924,8 @@ fn a_core_app_sees_only_what_its_role_needs() {
     );
     assert!(matches!(call(&mut s, &status, Request::Card), Ok(Out::Card(_))));
 
-    // destroying or walking the card is nobody's over the wire: the console's kernel job does that
-    for who in [home, status, role(3, 2, u32::MAX)] {
+    // destroying or walking the card is for `CARD_FORMAT` alone (maint/tests.rs) and the console's kernel job
+    for who in [home, status, role(3, 2, !cap::CARD_FORMAT)] {
         assert_eq!(call(&mut s, &who, Request::Check { deep: false }), Err(err::EACCES));
         assert_eq!(call(&mut s, &who, Request::Provision { expect: Volume::Blank }), Err(err::EACCES));
     }

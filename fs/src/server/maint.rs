@@ -133,6 +133,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
         let named =
             matches!(expect, VolumeState::Blank | VolumeState::Foreign | VolumeState::Corrupt | VolumeState::Ok);
+        // the card is read again now: what the person saw may be minutes old, and a card that fails at this read
+        // (`Failed`) or holds something else by now is not erased
+        self.drop_mount();
+        self.refused = None;
         if !named || self.probe() != expect {
             return Err(err::EBUSY);
         }

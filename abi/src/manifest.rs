@@ -93,7 +93,10 @@ pub mod cap {
     /// Every app's notices, texts included (#953): gfx NOTICE_READ, NOTICE_REMOVE and NOTICE_OPEN (the Notices core app) and system
     /// ALERT_STATE (the gfx service, which keeps them). Outside `SD_CEILING`: an app never reads or removes another's.
     pub const NOTICES: u32 = 1 << 17;
-    pub const ALL: u32 = (1 << 19) - 1;
+    /// fs: CHECK and PROVISION, the whole card's state and preparing it, which erases it (#836, Settings' Storage page).
+    /// Nothing else on the card comes with it. Outside `SD_CEILING`: an app from the card never holds it.
+    pub const CARD_FORMAT: u32 = 1 << 19;
+    pub const ALL: u32 = (1 << 20) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | LORA_SWEEP | BACKGROUND;

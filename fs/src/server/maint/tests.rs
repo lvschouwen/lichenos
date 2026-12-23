@@ -203,3 +203,118 @@ fn only_a_system_peer_provisions_or_checks_over_the_protocol() {
     assert_eq!(ask(&mut s, true, wipe).0, err::ENOSPC);
     assert_eq!(d.writes(), 0);
 }
+
+/// The badge's policy (`CoreRoles`) and who asks: the Storage page of Settings is the one role that prepares a card.
+mod settings_page {
+    use super::*;
+    use crate::server::CoreRoles;
+    use lichen_abi::manifest::{cap, effective_caps, Origin};
+    use lichen_abi::svc::fs::open;
+
+    type Badge = Server<'static, Card, CoreRoles, 4, HybridBackend<'static, Disk, 4>>;
+
+    /// What Settings' manifest gives it on the card: nothing but this.
+    const SETTINGS: Peer = Peer { badge: 1, pid: 1, caps: cap::SETTINGS_WRITE | cap::CARD_FORMAT, system: true };
+
+    fn badge(disk: Disk) -> Badge {
+        let state = CardState { present: true, sectors: disk.sector_count(), write_protected: false, generation: 1 };
+        Server::new(Card { disk, state }, CoreRoles)
+    }
+
+    fn ask(s: &mut Badge, peer: Peer, req: Request<'_>) -> Result<Option<Volume>, isize> {
+        let mut buf = [0u8; MSG_MAX];
+        let n = encode(&req, 7, &mut buf).unwrap();
+        let n = s.serve(&peer, &mut buf, n);
+        match decode::<Reply>(&buf[..n]).unwrap().1 {
+            Ok(Reply::Checked(c)) => Ok(Some(c.state)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(e as isize),
+        }
+    }
+
+    const WIPE: Request<'static> = Request::Provision { expect: Volume::Foreign };
+
+    #[test]
+    fn a_card_app_never_prepares_a_card_whatever_it_asks_for() {
+        assert_eq!(effective_caps(cap::ALL, Origin::Sd) & cap::CARD_FORMAT, 0);
+        let d = foreign();
+        let mut s = badge(d.clone());
+        // even a kernel that handed an app every bit: without the system flag it is nobody here
+        let app = Peer { badge: 2, pid: 2, caps: u32::MAX, system: false };
+        for req in [WIPE, Request::Check { deep: false }] {
+            assert_eq!(ask(&mut s, app, req), Err(err::EACCES));
+        }
+        assert_eq!(d.writes(), 0);
+    }
+
+    #[test]
+    fn no_other_core_app_prepares_a_card() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        for (n, caps) in [cap::FILES, cap::UPDATE, cap::SPAWN, cap::SHELL, cap::SETTINGS_WRITE].into_iter().enumerate()
+        {
+            let who = Peer { badge: 3 + n as u32, pid: 3, caps, system: true };
+            assert_eq!(ask(&mut s, who, WIPE), Err(err::EACCES), "{caps:#x}");
+        }
+        assert_eq!(d.writes(), 0);
+    }
+
+    #[test]
+    fn a_mount_that_failed_never_formats_the_card() {
+        let d = foreign();
+        let before = d.image();
+        let mut s = badge(d.clone());
+        assert_eq!(ask(&mut s, SETTINGS, Request::StatFs { path: "/sd" }), Err(err::EIO));
+        assert_eq!(ask(&mut s, SETTINGS, Request::Check { deep: false }), Ok(Some(Volume::Foreign)));
+        assert_eq!((d.writes(), d.image() == before), (0, true));
+    }
+
+    #[test]
+    fn the_role_asks_about_the_room_and_opens_no_path() {
+        let d = Disk::blank(SECTORS);
+        let mut s = badge(d.clone());
+        s.provision(VolumeState::Blank, &LAY).unwrap();
+        for req in [
+            Request::Open { path: "/sd", flags: open::DIR },
+            Request::Open { path: "/sd/apps/a/app.rec", flags: open::READ },
+            Request::Stat { path: "/sd/data" },
+            Request::Remove { path: "/sd/a" },
+            Request::Rename { from: "/sd/a", to: "/sd/b" },
+            Request::MkDir { path: "/sd/a" },
+            Request::Sync,
+        ] {
+            assert_eq!(ask(&mut s, SETTINGS, req), Err(err::EACCES), "{req:?}");
+        }
+        // the count comes from an idle step: EAGAIN until then, never a refusal
+        while s.idle() {}
+        assert_eq!(ask(&mut s, SETTINGS, Request::StatFs { path: "/sd" }), Ok(None));
+    }
+
+    // These two call `provision` with the test layout: over the wire a 16 MiB card is refused for its size first.
+    #[test]
+    fn a_card_that_is_something_else_by_now_is_not_erased() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        assert_eq!(ask(&mut s, SETTINGS, Request::Check { deep: false }), Ok(Some(Volume::Foreign)));
+        // it changed after the page was read
+        d.poke(0, |s| s.fill(0));
+        let before = d.image();
+        assert_eq!(s.provision(VolumeState::Foreign, &LAY), Err(err::EBUSY));
+        assert_eq!((d.writes(), d.image() == before), (0, true));
+    }
+
+    #[test]
+    fn a_card_that_fails_when_it_is_read_again_is_not_erased() {
+        let d = foreign();
+        let mut s = badge(d.clone());
+        assert_eq!(ask(&mut s, SETTINGS, Request::Check { deep: false }), Ok(Some(Volume::Foreign)));
+        d.fail_read(d.reads());
+        assert_eq!(s.provision(VolumeState::Foreign, &LAY), Err(err::EBUSY));
+        assert_eq!(d.writes(), 0);
+    }
+}
+
+#[test]
+fn the_floor_apps_are_told_is_the_layouts() {
+    assert_eq!(CARD_LAYOUT.min_sectors * SECTOR as u64, lichen_abi::svc::fs::CARD_MIN_BYTES);
+}
