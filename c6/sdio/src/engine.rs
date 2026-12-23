@@ -43,6 +43,9 @@ pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
 pub const LOSS_MS: u32 = 5000;
+/// The least time between the end of a scan and the start of the next (a scan sends probe requests on every channel). A scan
+/// asked earlier waits.
+pub const SCAN_PAUSE_MS: u32 = 3000;
 /// esp_chip_id_t ESP_CHIP_ID_ESP32C6.
 pub const CHIP_ESP32C6: u8 = 13;
 /// Diag channel bodies start with one byte naming their kind (rev-736 L4; #636 left the bodies open). Host to device:
@@ -245,6 +248,8 @@ pub struct Engine<B: Backlight> {
     wifi_last: Option<Status>,
     /// A scan the host asked for and the radio thread has not taken; the pages of a finished one waiting for the host (#871).
     scan_ask: bool,
+    /// When the last scan ended; a new session does not forget it.
+    scan_ended: Option<u32>,
     scan_out: Fifo<ScanPage, SCAN_MAX_PAGES>,
     /// This build runs the station ([`Engine::with_station`]).
     station: bool,
@@ -296,6 +301,7 @@ impl<B: Backlight> Engine<B> {
             wifi_out: None,
             wifi_last: None,
             scan_ask: false,
+            scan_ended: None,
             scan_out: Fifo::new(),
             station: false,
             quiesce_hold: None,
@@ -734,13 +740,15 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
-    /// The radio thread: a scan was asked for (once per request).
+    /// The radio thread: a scan was asked for (once per request) and the last one is long enough ago.
     pub fn take_scan(&mut self) -> bool {
-        core::mem::take(&mut self.scan_ask)
+        let rested = self.scan_ended.is_none_or(|at| self.now_ms.wrapping_sub(at) >= SCAN_PAUSE_MS);
+        rested && core::mem::take(&mut self.scan_ask)
     }
 
     /// The radio thread: the scan's networks, strongest first and at most `SCAN_MAX_APS` of them, paged for the host.
     pub fn put_scan(&mut self, found: &[ScanEntry]) {
+        self.scan_ended = Some(self.now_ms);
         let found = found.get(..found.len().min(SCAN_MAX_APS)).unwrap_or(&[]);
         let pages = found.len().div_ceil(SCAN_PAGE_ENTRIES).max(1);
         for (i, chunk) in (0..pages).zip(found.chunks(SCAN_PAGE_ENTRIES).chain(core::iter::repeat(&[][..]))) {
@@ -752,6 +760,7 @@ impl<B: Backlight> Engine<B> {
 
     /// The radio thread: the scan could not run.
     pub fn put_scan_fault(&mut self) {
+        self.scan_ended = Some(self.now_ms);
         let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Fault));
     }
 

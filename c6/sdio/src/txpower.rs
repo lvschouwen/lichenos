@@ -13,7 +13,7 @@
 //!
 //! A full failed round (a climbing failure at the cap) starts the next round at the start level again. Down, one rung:
 //! after [`CALM_MS`] with the signal at least [`SPARE_DB`] above [`USABLE_DBM`], never below the level a join needed.
-//! The floor rises with every level a join needed or a drop earned and resets only at a leave, a new network or a full
+//! The floor rises with every level a join needed or a drop earned and resets only for another network or after a full
 //! failed round, so a calm step down happens only above a floor nothing earned (rare by construction: it keeps the
 //! level from oscillating). A [`Ladder::fixed`] ladder never moves (the bench build that runs the first join row at 20 dBm).
 
@@ -133,7 +133,7 @@ impl Ladder {
         core::mem::take(&mut self.changed)
     }
 
-    /// A new network or a LEAVE: the next join starts from the start level.
+    /// Another network: the next join starts from the start level.
     pub fn reset(&mut self) {
         if !self.fixed && self.idx != START {
             self.idx = START;

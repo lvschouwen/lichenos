@@ -5,17 +5,21 @@
 //! Rules (#637's carried-over facts and main's 2026-12-11 decision):
 //! - The radio transmits only while the host wants a network: nothing starts before a JOIN, and LEAVE (or a QUIESCE)
 //!   stops the station.
-//! - A JOIN for the network in use is a no-op; a JOIN for another network leaves the current one first.
+//! - A JOIN for the network in use is a no-op; a JOIN for another network leaves the current one first, and the new one is
+//!   tried after a pause ([`PAUSE_MS`]).
 //! - A failed join or a lost link is retried after a backoff of 1, 4, 16, then 60 s for every later attempt; a join
 //!   resets the backoff. The driver never retries on its own past one attempt (the thread asks it once per `Join`).
 //! - The TX power follows [`crate::txpower`]: a failed join or a lost link may raise it, a calm link lowers it again.
 //! - Every change of what [`Station::status`] reports is published once ([`Station::take_status`]), and a STATUS_REQ
 //!   publishes it again.
 use crate::txpower::Ladder;
-use lichen_link::wifi::{Creds, Request, StaState, Status};
+use lichen_link::wifi::{Creds, Request, SSID_MAX, StaState, Status};
 
 /// Backoff before attempt n+1 after n failures in a row (the last entry repeats).
 pub const BACKOFF_MS: [u32; 4] = [1_000, 4_000, 16_000, 60_000];
+/// The least time the radio is quiet after an attempt or an association, whatever the host asks next: JOINs of one network
+/// after another cannot make it send probes without a pause.
+pub const PAUSE_MS: u32 = 1_000;
 
 /// What the radio thread does now.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -38,15 +42,30 @@ pub struct Station {
     /// Failures since the last successful join: the backoff index.
     streak: usize,
     retry_at: u32,
+    /// When the last attempt or association ended.
+    ended_at: Option<u32>,
     status: Status,
     publish: bool,
     tx: Ladder,
+    /// The name of the network the ladder stands for: a LEAVE and a JOIN of the same one keep the level its air needed.
+    tx_for: Option<Name>,
 }
 
 impl Default for Station {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A network's name, without its passphrase.
+type Name = ([u8; SSID_MAX], usize);
+
+fn name(c: &Creds) -> Name {
+    let mut n = [0; SSID_MAX];
+    for (to, from) in n.iter_mut().zip(c.ssid()) {
+        *to = *from;
+    }
+    (n, c.ssid().len())
 }
 
 /// `now` is at or past `t` on a wrapping ms clock (within half the range).
@@ -62,9 +81,11 @@ impl Station {
             state: StaState::Off,
             streak: 0,
             retry_at: 0,
+            ended_at: None,
             status: Status::OFF,
             publish: false,
             tx: Ladder::new(),
+            tx_for: None,
         }
     }
 
@@ -111,7 +132,9 @@ impl Station {
             Request::Join(c) => {
                 let same = self.want.as_ref() == Some(&c);
                 // a JOIN after a fault, or for a new network, is tried at once; the same network keeps its backoff
-                if !same {
+                let name = name(&c);
+                if self.tx_for != Some(name) {
+                    self.tx_for = Some(name);
                     self.tx.reset();
                 }
                 if !same || self.state == StaState::Fault {
@@ -126,6 +149,10 @@ impl Station {
         }
     }
 
+    fn rested(&self, now: u32) -> bool {
+        self.ended_at.is_none_or(|at| now.wrapping_sub(at) >= PAUSE_MS)
+    }
+
     /// The next step.
     pub fn next(&self, now: u32) -> Do {
         let switching = self.active.is_some() && self.want != self.active;
@@ -133,7 +160,9 @@ impl Station {
             return Do::Leave;
         }
         match (&self.want, self.state) {
-            (Some(c), StaState::Off | StaState::Retry) if reached(now, self.retry_at) => Do::Join(c.clone()),
+            (Some(c), StaState::Off | StaState::Retry) if reached(now, self.retry_at) && self.rested(now) => {
+                Do::Join(c.clone())
+            }
             _ => Do::Idle,
         }
     }
@@ -166,6 +195,7 @@ impl Station {
         let wait = BACKOFF_MS.get(self.streak).or(BACKOFF_MS.last()).copied().unwrap_or(60_000);
         self.streak = self.streak.saturating_add(1);
         self.retry_at = now.wrapping_add(wait);
+        self.ended_at = Some(now);
         self.status.fails = self.status.fails.saturating_add(1);
         self.status.reason = u8::try_from(reason).unwrap_or(u8::MAX);
         self.status.channel = 0;
@@ -186,10 +216,10 @@ impl Station {
         self.active = None;
         self.status.channel = 0;
         self.status.rssi = 0;
-        // switching networks: the new one is tried at once
+        self.ended_at = Some(now);
+        // switching networks: the new one is tried after the pause
         self.retry_at = now;
         self.streak = 0;
-        self.tx.reset();
         self.set(StaState::Off);
     }
 
@@ -292,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn another_network_leaves_first_then_joins_at_once() {
+    fn another_network_leaves_first_then_joins_after_the_pause() {
         let mut s = Station::new();
         s.request(Request::Join(net(b"a")), 0);
         s.joining(&net(b"a"));
@@ -300,7 +330,8 @@ mod tests {
         s.request(Request::Join(net(b"b")), 50);
         assert_eq!(s.next(50), Do::Leave);
         s.left(60);
-        assert_eq!(s.next(60), Do::Join(net(b"b")));
+        assert_eq!(s.next(60 + PAUSE_MS - 1), Do::Idle);
+        assert_eq!(s.next(60 + PAUSE_MS), Do::Join(net(b"b")));
     }
 
     #[test]
@@ -377,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_network_or_a_leave_starts_the_tx_power_quiet_and_fixed_holds_the_cap() {
+    fn a_new_network_starts_the_tx_power_quiet_and_fixed_holds_the_cap() {
         let mut s = Station::new();
         s.request(Request::Join(net(b"a")), 0);
         s.joining(&net(b"a"));
@@ -390,6 +421,44 @@ mod tests {
         f.joining(&net(b"a"));
         f.failed(2, 0);
         assert_eq!(f.tx().level(), 80);
+    }
+
+    #[test]
+    fn joins_of_two_networks_in_turn_leave_the_radio_its_pauses() {
+        let mut s = Station::new();
+        let mut attempts = std::vec::Vec::new();
+        for now in 0..60_000u32 {
+            s.request(Request::Join(net(if now % 2 == 0 { b"a" } else { b"b" })), now);
+            match s.next(now) {
+                Do::Join(c) => {
+                    attempts.push(now);
+                    s.joining(&c);
+                    s.failed(2, now);
+                }
+                Do::Leave => s.left(now),
+                Do::Idle => {}
+            }
+        }
+        assert!(attempts.windows(2).all(|w| w[1] - w[0] >= PAUSE_MS), "{attempts:?}");
+        assert!(attempts.len() > 10, "and it does try: {attempts:?}");
+    }
+
+    #[test]
+    fn a_leave_and_a_join_of_the_same_network_keep_the_tx_power_its_air_needed() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.failed(2, 0);
+        assert_eq!(s.tx().level(), 44);
+        s.request(Request::Leave, 1);
+        s.left(1);
+        s.request(Request::Join(net(b"a")), 2);
+        assert_eq!(s.tx().level(), 44);
+        // another passphrase is still the same air
+        s.request(Request::Join(Creds::new(b"a", b"another one").unwrap()), 3);
+        assert_eq!(s.tx().level(), 44);
+        s.request(Request::Join(net(b"b")), 4);
+        assert_eq!(s.tx().level(), 34);
     }
 
     #[test]

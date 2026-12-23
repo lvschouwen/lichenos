@@ -917,7 +917,11 @@ fn an_empty_scan_is_one_empty_page_and_no_more_than_36_networks_are_sent() {
     let pages = scan_pages(&mut s);
     assert_eq!(pages.len(), 1);
     assert_eq!((pages[0].pages, pages[0].entries().count()), (1, 0));
+    // the next one waits for its pause
     s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(!s.eng.take_scan());
+    s.now += SCAN_PAUSE_MS;
     s.pump();
     assert!(s.eng.take_scan());
     s.eng.put_scan(&(0..50u8).map(|i| ap(b"x", -(i as i8))).collect::<Vec<_>>());

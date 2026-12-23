@@ -605,7 +605,8 @@ fn a_scan_goes_to_the_radio_and_its_pages_come_back_as_one_list() {
     assert_eq!(got.len(), 14);
     assert_eq!(got[0], (b"a".to_vec(), -30), "strongest first, as sent");
     assert_eq!(got[13], (b"n".to_vec(), -43));
-    // and a second scan starts a fresh list
+    // and a second scan, after its pause, starts a fresh list
+    r.run(lichen_c6_sdio::engine::SCAN_PAUSE_MS);
     r.h.request_scan().unwrap();
     scan_at_radio(&mut r);
     r.s.eng.put_scan(&found[..2]);

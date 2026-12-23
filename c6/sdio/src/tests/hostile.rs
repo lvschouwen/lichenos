@@ -164,6 +164,22 @@ impl Bench {
     }
 }
 
+#[test]
+fn scans_leave_the_radio_its_pauses_whatever_the_host_asks_and_across_sessions() {
+    let mut b = Bench::up();
+    for i in 0..1200 {
+        // refused without a credit, or answered Busy: what counts is when the radio scans
+        let _ = b.s.send(Channel::Wifi, &[W_SCAN_REQ]);
+        b.run(50, true);
+        if i % 100 == 99 {
+            b.resync();
+            b.s.hello();
+        }
+    }
+    assert!(b.r.scans.windows(2).all(|w| w[1] - w[0] >= SCAN_PAUSE_MS), "{:?}", b.r.scans);
+    assert!(b.r.scans.len() > 10, "and it does scan: {:?}", b.r.scans);
+}
+
 // ---- the host is gone, or another one is there ----
 
 #[test]
