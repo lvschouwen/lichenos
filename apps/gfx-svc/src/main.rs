@@ -270,7 +270,7 @@ fn serve_notice(kept: &mut Notices<Sys>, d: &IpcDesc, buf: &[u8]) {
     reply(&mut r);
 }
 
-/// The answer to a message that could not be read.
+/// The answer to a message that could not be read, or that came with a handle.
 fn refuse(buf: &[u8], out: &mut [u8; MSG_MAX]) -> abi::wire::WireResult<usize> {
     let h = Header::peek(buf).unwrap_or_else(|_| fallback_header());
     msg::encode_error(&h, abi::err::EINVAL, out)
@@ -345,6 +345,38 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
     }
 }
 
+/// One wake of the receive: a notice of the kernel, a message, or both.
+fn serve(svc: &mut Service<Shm, Disp>, kept: &mut Notices<Sys>, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
+    if d.out_flags & recv::PEER_CLOSED != 0 {
+        svc.peer_closed(d.out_badge);
+    }
+    if d.out_flags & recv::PEER_LOST != 0 {
+        // the lost notices name no connection: fail closed, every surface goes and clients recreate
+        svc.peer_lost(|_| false);
+    }
+    if d.out_handle != 0 {
+        // no request carries a handle: close what came, one-way messages included, so this table stays the service's own
+        abi::handle_close(d.out_handle as usize);
+    }
+    if d.out_reply == 0 {
+        return;
+    }
+    let len = (d.out_len as usize).min(buf.len());
+    if d.out_handle != 0 {
+        let mut out = [0u8; MSG_MAX];
+        let mut r = IpcDesc { reply: d.out_reply, ..IpcDesc::default() };
+        if let Ok(n) = refuse(&buf[..len], &mut out) {
+            (r.send_ptr, r.send_len) = (out.as_ptr() as u32, n as u32);
+        }
+        reply(&mut r);
+    } else if is_notice(&buf[..len]) {
+        serve_notice(kept, d, &buf[..len]);
+        show_banner(svc, kept);
+    } else {
+        serve_one(svc, d, buf, len);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("gfx-svc: up\n");
@@ -362,22 +394,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, wait) == 0 {
-            if d.out_flags & recv::PEER_CLOSED != 0 {
-                svc.peer_closed(d.out_badge);
-            }
-            if d.out_flags & recv::PEER_LOST != 0 {
-                // the lost notices name no connection: fail closed, every surface goes and clients recreate
-                svc.peer_lost(|_| false);
-            }
-            if d.out_reply != 0 {
-                let len = (d.out_len as usize).min(buf.len());
-                if is_notice(&buf[..len]) {
-                    serve_notice(&mut kept, &d, &buf[..len]);
-                    show_banner(&mut svc, &kept);
-                } else {
-                    serve_one(&mut svc, &d, &mut buf, len);
-                }
-            }
+            serve(&mut svc, &mut kept, &d, &mut buf);
         }
         // after every wake: compose what is damaged; poll without waiting while there is more to do
         wait = match svc.step() {

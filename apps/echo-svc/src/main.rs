@@ -30,7 +30,12 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     let mut buf = [0u8; 64];
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, abi::calls::TIMEOUT_FOREVER as usize) != 0 || d.out_reply == 0 {
+        let got = ipc(abi::sys::IPC_RECV, recv_handle, &mut d, abi::calls::TIMEOUT_FOREVER as usize) == 0;
+        if got && d.out_handle != 0 {
+            // only the bytes are echoed: a handle that came along is closed
+            abi::handle_close(d.out_handle as usize);
+        }
+        if !got || d.out_reply == 0 {
             // a notice (a client closed) carries no reply to give
             abi::yield_now();
             continue;
