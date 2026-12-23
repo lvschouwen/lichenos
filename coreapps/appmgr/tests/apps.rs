@@ -174,6 +174,20 @@ fn an_empty_card_and_a_refused_remove_say_why() {
     assert!(AppsScreen::new(g).notice().contains("SD card"));
 }
 
+/// #975: what does not fit is not listed, and the page says so.
+#[test]
+fn a_list_past_its_end_is_said_to_be_cut() {
+    let page = |n: usize| {
+        let mut px = buf();
+        let mut s = AppsScreen::new(fake((0..n).map(|i| app(&format!("a{i:03}"), Health::Ready)).collect()));
+        press(&mut s, &mut px, None);
+        (s.apps().len(), px)
+    };
+    let ((all, whole), (cut, said)) = (page(128), page(129));
+    assert_eq!((all, cut), (128, 128));
+    assert!(whole != said, "the two pages list the same rows: only the note differs");
+}
+
 /// The real platform: a card without `/apps` has no apps, and no fs service is said as such.
 #[test]
 fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
@@ -229,7 +243,7 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
 
 mod card {
     //! A scripted fs service: files by path, for the real platform.
-    use lichen_appmgr::platform::Platform;
+    use lichen_appmgr::platform::{Platform, MAX_APPS};
     use lichen_appmgr::SdkPlatform;
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
     use lichen_sdk::abi::manifest::Limits;
@@ -377,5 +391,19 @@ mod card {
         p.remove("e-hand").unwrap();
         assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
         assert_eq!(p.list().unwrap().len(), 3);
+    }
+
+    /// #975: far more than Home lists, and one past the page's end so it can tell.
+    #[test]
+    fn the_real_platform_lists_more_apps_than_home_does() {
+        for (on_card, listed) in [(40, 40), (MAX_APPS + 40, MAX_APPS + 1)] {
+            let files: Files = Rc::default();
+            for i in 0..on_card {
+                files.borrow_mut().insert(format!("/sd/apps/a{i:03}/app.elf"), vec![0; 10]);
+            }
+            let os = MockOs::new();
+            serve(&os, files);
+            assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), Ok(listed));
+        }
     }
 }

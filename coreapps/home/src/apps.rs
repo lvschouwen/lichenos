@@ -3,7 +3,7 @@ use lichen_sdk::system::clip;
 
 /// Longest app name, as in its manifest (`proc::NAME_MAX`).
 pub const NAME_MAX: usize = lichen_sdk::abi::svc::proc::NAME_MAX;
-/// Apps Home lists; more are ignored, with `AppList::full` set so the screen can say so.
+/// Apps Home lists; more are counted (`AppList::over`), so the screen can say so.
 pub const MAX_APPS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,25 +31,26 @@ impl AppName {
 pub struct AppList {
     items: [AppName; MAX_APPS],
     n: usize,
-    pub full: bool,
+    /// Apps that did not fit.
+    pub over: u16,
 }
 
 impl AppList {
     pub const fn new() -> Self {
-        AppList { items: [AppName { buf: [0; NAME_MAX], len: 0 }; MAX_APPS], n: 0, full: false }
+        AppList { items: [AppName { buf: [0; NAME_MAX], len: 0 }; MAX_APPS], n: 0, over: 0 }
     }
     pub fn clear(&mut self) {
         self.n = 0;
-        self.full = false;
+        self.over = 0;
     }
-    /// Adds `name`; false when it is empty, already listed, or the list is full.
+    /// Adds `name`; false when it is empty, already listed, or the list is full (then counted).
     pub fn push(&mut self, name: &str) -> bool {
         let name = AppName::new(name);
         if name.as_str().is_empty() || self.position(name.as_str()).is_some() {
             return false;
         }
         if self.n == MAX_APPS {
-            self.full = true;
+            self.over = self.over.saturating_add(1);
             return false;
         }
         self.items[self.n] = name;
@@ -78,6 +79,6 @@ impl Default for AppList {
 
 impl PartialEq for AppList {
     fn eq(&self, o: &Self) -> bool {
-        self.n == o.n && self.full == o.full && (0..self.n).all(|i| self.items[i].as_str() == o.items[i].as_str())
+        self.n == o.n && self.over == o.over && (0..self.n).all(|i| self.items[i].as_str() == o.items[i].as_str())
     }
 }

@@ -11,8 +11,8 @@ use lichen_sdk::secret::Secret;
 use lichen_sdk::system::System;
 use lichen_sdk::{Error, Os};
 
-/// How many apps the page shows.
-pub const MAX_APPS: usize = 16;
+/// How many apps the page shows: all that Home can list and many more, held in the app's 128 KiB heap (#975).
+pub const MAX_APPS: usize = 4 * lichen_home::apps::MAX_APPS;
 /// The volume's `/apps` as the fs service names it (#891): it maps only paths under `/sd`.
 const APPS_DIR: &str = "/sd/apps";
 const PATH_CAP: usize = 9 + NAME_MAX + 1 + 8;
@@ -101,7 +101,7 @@ impl App {
 }
 
 pub trait Platform {
-    /// The installed apps (at most `MAX_APPS`); a card with no `/sd/apps` yet has none.
+    /// The installed apps (at most `MAX_APPS`, and one more when there are more); a card with no `/sd/apps` yet has none.
     fn list(&mut self) -> Result<Vec<App>, Error>;
     fn remove(&mut self, id: &str) -> Result<(), Error>;
 }
@@ -144,7 +144,8 @@ impl<O: Os> Platform for SdkPlatform<O> {
             Err(Error::NOENT) => return Ok(out),
             Err(e) => return Err(e),
         };
-        while out.len() < MAX_APPS {
+        // one past the end says that there are more
+        while out.len() <= MAX_APPS {
             let Some(e) = self.fs.as_mut().ok_or(Error::NODEV)?.read_dir(dir)? else { break };
             if e.kind != FileKind::Dir || e.truncated {
                 continue;

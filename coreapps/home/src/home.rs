@@ -612,6 +612,12 @@ impl<P: Platform> Home<P> {
             if let Some(text) = empty_note(ready, installed).filter(|_| notice.as_str().is_empty()) {
                 ui.label(line(2), text, TextSize::Body, true);
             }
+            let mut more = Line::new();
+            if apps.over != 0 && notice.as_str().is_empty() {
+                let all = apps.len() + usize::from(apps.over);
+                let _ = write!(more, "{} of {all} apps shown.", apps.len());
+                ui.label(line(2), more.as_str(), TextSize::Body, true);
+            }
             parts(ui, line(0), strip_line.as_str(), 0);
             ui.label(line(1), notice.as_str(), TextSize::Body, false);
             parts(ui, line(3), hint_line.as_str(), 8);

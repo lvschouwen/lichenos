@@ -198,7 +198,7 @@ fn many_apps_and_long_names_never_overflow_the_widget_table() {
     f.apps.iter_mut().for_each(|a| a.push_str("-with-a-very-long-name-indeed"));
     let mut h = Home::new(f);
     assert_eq!(h.apps().len(), 32);
-    assert!(h.apps().full);
+    assert_eq!(h.apps().over, 8, "what does not fit is counted, to be said");
     run(&mut h, &mut buf(), &[Key::Down, Key::Down, Key::Down, Key::Up]);
 }
 

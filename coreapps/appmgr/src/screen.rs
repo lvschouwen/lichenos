@@ -2,7 +2,10 @@
 //! why, R6 Back clears the question before it leaves, R11 an empty list explains): the list of apps, one app's details,
 //! Remove. The page's logic is `browse`, shared with the Publishers page.
 use crate::browse::{Browse, Detail, Items, Meta, View, DETAIL_LINES};
-use crate::platform::{App, Platform};
+use crate::platform::{App, Platform, MAX_APPS};
+
+// the number is written out on the page
+const _: () = assert!(MAX_APPS == 128);
 use crate::text;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -32,7 +35,7 @@ impl<P: Platform> Items for Apps<P> {
             subject: "Installed apps",
             detail_kind: "Apps",
             empty: ["No apps are installed.", "Install one with its signed package."],
-            aux: "",
+            aux: if self.apps.len() > MAX_APPS { "Only the first 128 apps are shown." } else { "" },
             hint: HINT,
             detail_hint: DETAIL_HINT,
             act: "Remove this app",
@@ -45,7 +48,7 @@ impl<P: Platform> Items for Apps<P> {
         Ok(())
     }
     fn count(&self) -> usize {
-        self.apps.len()
+        self.apps.len().min(MAX_APPS)
     }
     fn row(&self, i: usize) -> (Line, Line) {
         (self.apps[i].title, text::summary(&self.apps[i]))
@@ -81,8 +84,9 @@ impl<P: Platform> AppsScreen<P> {
         self.page.invalidate();
     }
 
+    /// The apps the page lists.
     pub fn apps(&self) -> &[App] {
-        &self.items.apps
+        &self.items.apps[..self.items.count()]
     }
 
     pub fn notice(&self) -> &str {
