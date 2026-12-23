@@ -8,7 +8,8 @@
 //!   drops it, a dead connection's assembly is dropped (`release`).
 //! - **An all-zero service is a fresh one** (a kcore test pins it): the kernel keeps it in a zeroed PSRAM block, so no field
 //!   has a zero that is not valid (slots carry a `used` flag, enums are stored as their wire byte).
-//! - **Bounded everywhere:** a small transmit queue (`TXQ`; full is `EBUSY`), a receive ring of the last `RXQ` frames with the
+//! - **Bounded everywhere:** a small transmit queue (`TXQ`, of which one process holds at most `TX_PER_PROC`, and the
+//!   processes that wait take turns; full is `EBUSY`), a receive ring of the last `RXQ` frames with the
 //!   loss counted per reader, the last `STATUSES` frame results kept for `TX_STATUS`.
 //! - **A radio that is not ready answers with its state**, never with a stale frame: off is `ENODEV`, a fault `EIO`, and
 //!   losing the link empties the transmit queue and fails what was pending.
@@ -31,6 +32,10 @@ pub const BOOT_WAIT_MS: u32 = 3_000;
 pub const SWEEP_WAIT_MS: u32 = 2_000;
 pub const RXQ: usize = 16;
 pub const TXQ: usize = 4;
+/// The places of `TXQ` one process may hold (#968), so that another can always queue a frame. MeshCore beside one other
+/// sending app needs no more: a frame leaves the queue as soon as the link takes it.
+pub const TX_PER_PROC: usize = 2;
+const _: () = assert!(TX_PER_PROC < TXQ);
 pub const STATUSES: usize = 16;
 /// Connections that may be assembling a frame at once.
 pub const ASSEMBLERS: usize = 4;
@@ -64,12 +69,14 @@ pub struct TxOut {
     used: bool,
     /// The id the C6 echoes in TX_ACK and TX_DONE (the link's `seq`).
     pub id: u16,
+    /// The process that queued it.
+    pid: u32,
     prio: u8,
     len: u8,
     data: [u8; FRAME_MAX],
 }
 
-const NO_TX: TxOut = TxOut { used: false, id: 0, prio: 0, len: 0, data: [0; FRAME_MAX] };
+const NO_TX: TxOut = TxOut { used: false, id: 0, pid: 0, prio: 0, len: 0, data: [0; FRAME_MAX] };
 
 impl TxOut {
     pub fn prio(&self) -> Prio {
@@ -120,6 +127,8 @@ pub struct LoraSvc {
     asm: [Assembly; ASSEMBLERS],
     tx: [TxOut; TXQ],
     next_id: u16,
+    /// The process whose frame the driver took last: the turn passes on from it.
+    last_pid: u32,
     statuses: [Status; STATUSES],
     status_next: usize,
     /// The parameters an app asked for, valid while `params_want`.
@@ -239,6 +248,7 @@ impl LoraSvc {
             asm: [NO_ASM; ASSEMBLERS],
             tx: [NO_TX; TXQ],
             next_id: 1,
+            last_pid: 0,
             statuses: [NO_STATUS; STATUSES],
             status_next: 0,
             wanted: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
@@ -611,14 +621,17 @@ impl LoraSvc {
     }
 
     /// The next frame for the C6, if any (it stays queued until `took_tx`; one is in flight to the C6 at a time is the
-    /// driver's choice).
+    /// driver's choice). The processes that wait take turns (#968), by rising pid from the last one served; a priority
+    /// only orders one process's own frames.
     pub fn peek_tx(&self) -> Option<&TxOut> {
-        self.tx.iter().filter(|t| t.used).min_by_key(|t| (t.prio, t.id))
+        let turn = self.last_pid.wrapping_add(1);
+        self.tx.iter().filter(|t| t.used).min_by_key(|t| (t.pid.wrapping_sub(turn), t.prio, t.id))
     }
 
     /// The driver sent the frame `id` over the link: it leaves the queue (the C6 now owns it).
     pub fn took_tx(&mut self, id: u16) {
         for slot in self.tx.iter_mut().filter(|t| t.used && t.id == id) {
+            self.last_pid = slot.pid;
             *slot = NO_TX;
         }
     }
@@ -742,11 +755,14 @@ impl LoraSvc {
             return Ok(Reply::TxMore);
         }
         self.asm[i] = NO_ASM;
+        if self.tx.iter().filter(|t| t.used && t.pid == pid).count() >= TX_PER_PROC {
+            return Err(err::EBUSY);
+        }
         let slot = self.tx.iter().position(|t| !t.used).ok_or(err::EBUSY)?;
         // a zeroed service starts at 0: ids are never 0
         let id = self.next_id.max(1);
         self.next_id = id.wrapping_add(1).max(1);
-        self.tx[slot] = TxOut { used: true, id, prio: a.prio, len: a.total, data: a.data };
+        self.tx[slot] = TxOut { used: true, id, pid, prio: a.prio, len: a.total, data: a.data };
         self.record(id, TxState::Pending);
         Ok(Reply::TxQueued { id })
     }

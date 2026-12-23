@@ -146,25 +146,55 @@ fn a_radio_that_is_not_ready_says_so_and_sends_nothing() {
 }
 
 #[test]
-fn the_transmit_queue_is_bounded_and_goes_out_by_priority_then_age() {
+fn the_transmit_queue_is_bounded_and_one_process_goes_out_by_priority_then_age() {
     let mut s = ready();
-    let ids: std::vec::Vec<u16> = [Prio::Advert, Prio::Message, Prio::Path, Prio::Message]
-        .iter()
-        .map(|p| send(&mut s, 1, *p, &[*p as u8]).unwrap())
-        .collect();
-    assert_eq!(s.handle(1, TX, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[9] }), Err(err::EBUSY));
+    let advert = send(&mut s, 1, Prio::Advert, &[1]).unwrap();
+    let path = send(&mut s, 1, Prio::Path, &[2]).unwrap();
+    send(&mut s, 2, Prio::Message, &[3]).unwrap();
+    send(&mut s, 2, Prio::Message, &[4]).unwrap();
+    assert_eq!(s.handle(3, TX, &Request::Tx { prio: Prio::Message, total: 1, off: 0, part: &[9] }), Err(err::EBUSY));
     let mut order = std::vec::Vec::new();
     while let Some(t) = s.peek_tx() {
         let id = t.id;
         order.push(id);
         s.took_tx(id);
     }
-    assert_eq!(
-        order,
-        [ids[1], ids[3], ids[2], ids[0]],
-        "messages first (oldest first), then the path, then the advert"
-    );
+    assert!(order.iter().position(|&i| i == path) < order.iter().position(|&i| i == advert));
     assert!(send(&mut s, 1, Prio::Message, &[1]).is_ok(), "room again");
+}
+
+#[test]
+fn one_process_holds_at_most_two_places_for_sending() {
+    let mut s = ready();
+    send(&mut s, 1, Prio::Message, &[1]).unwrap();
+    let second = send(&mut s, 1, Prio::Message, &[2]).unwrap();
+    assert_eq!(send(&mut s, 1, Prio::Message, &[3]), Err(err::EBUSY));
+    assert!(send(&mut s, 2, Prio::Message, &[4]).is_ok(), "another app still gets a place");
+    assert!(send(&mut s, 2, Prio::Message, &[5]).is_ok());
+    // one of its own left the queue: it may send again
+    s.took_tx(second);
+    assert!(send(&mut s, 1, Prio::Message, &[3]).is_ok());
+}
+
+#[test]
+fn processes_that_wait_take_turns_whatever_priority_they_ask_for() {
+    let mut s = ready();
+    send(&mut s, 1, Prio::Message, &[1]).unwrap();
+    send(&mut s, 1, Prio::Message, &[1]).unwrap();
+    send(&mut s, 2, Prio::Advert, &[2]).unwrap();
+    send(&mut s, 2, Prio::Advert, &[2]).unwrap();
+    let mut order = std::vec::Vec::new();
+    for _ in 0..8 {
+        let Some(t) = s.peek_tx() else { break };
+        let (id, who) = (t.id, t.frame()[0]);
+        s.took_tx(id);
+        order.push(who);
+        // the greedy one fills its place again at once
+        if who == 1 && order.len() < 4 {
+            send(&mut s, 1, Prio::Message, &[1]).unwrap();
+        }
+    }
+    assert_eq!(&order[..4], [1, 2, 1, 2]);
 }
 
 #[test]
@@ -173,7 +203,7 @@ fn the_c6s_answers_become_the_frames_status() {
     let (a, b, c) = (
         send(&mut s, 1, Prio::Message, &[1]).unwrap(),
         send(&mut s, 1, Prio::Message, &[2]).unwrap(),
-        send(&mut s, 1, Prio::Message, &[3]).unwrap(),
+        send(&mut s, 2, Prio::Message, &[3]).unwrap(),
     );
     s.on_ack(a, Ok(()));
     s.on_done(a, 211_456);
