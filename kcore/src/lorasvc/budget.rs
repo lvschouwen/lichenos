@@ -256,13 +256,13 @@ impl Accounts {
     }
 
     /// Seconds until a frame of `cost` goes for `pid`'s app if nobody sends meanwhile (0: now); None when it does not
-    /// within the hour.
+    /// within the window.
     pub fn wait_s(&self, pid: u32, meter: Meter, cost: u64) -> Option<u16> {
         let name = self.name_of_pid(pid);
         let me = self.account_of(&name).unwrap_or(ACCOUNTS);
-        // at most 61 rounds, each over the apps and the accounts once
+        // at most 62 rounds, each over the apps and the accounts once
         let (others, mut used) = (self.others(&name), self.used_now());
-        let m = (0..=60u64).find(|&m| {
+        let m = (0..=61u64).find(|&m| {
             for (u, a) in used.iter_mut().zip(&self.accounts).filter(|_| m > 0) {
                 *u = u.saturating_sub(a.ledger.leaving_us(m));
             }

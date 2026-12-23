@@ -1,8 +1,9 @@
 //! The C6's airtime meter (#637, #638): how much of the air the LoRa radio may use, enforced on the device whatever the host
 //! asks. Pure and host-tested; the C6 firmware feeds it the clock and the frame lengths.
 //!
-//! **Windows, not bursts.** Duty cycle is a law per hour, so the meter keeps a sliding one-hour ledger (sixty one-minute
-//! slots) instead of a refilling bucket that would allow a burst on top of a full hour's share. Three ledgers:
+//! **Windows, not bursts.** Duty cycle is a law per hour, so the meter keeps a sliding one-hour ledger (one-minute
+//! slots, each gone when the last millisecond of its minute is an hour old) instead of a refilling bucket that would allow a
+//! burst on top of a full hour's share. Three ledgers:
 //!
 //! - **total**: everything sent in the window, at most the region's cap (`region_cap_pm`, 100 = 10 % for the 869.4 to
 //!   869.65 MHz sub-band the mesh uses). Nothing below this can raise it: the cap is clamped into every policy.
@@ -22,7 +23,8 @@ use crate::lora::{AirtimeStatus, Class, ClassAirtime, RadioState};
 /// The window the law counts over.
 pub const WINDOW_S: u16 = 3600;
 const SLOT_MS: u64 = 60_000;
-const SLOTS: usize = 60;
+/// One more than the window has minutes: the running minute is not over, so the sixty before it do not cover an hour.
+const SLOTS: usize = WINDOW_S as usize / 60 + 1;
 const WINDOW_US: u64 = WINDOW_S as u64 * 1_000_000;
 
 /// The mesh's cap: 10 % in the 869.4 to 869.65 MHz sub-band (869.618 MHz is inside it).
@@ -75,8 +77,8 @@ pub enum Refuse {
     Airtime,
 }
 
-/// Airtime used per one-minute slot over the last hour. All zero is an empty one. The P4 keeps one per app with the same
-/// window (#974).
+/// Airtime used per one-minute slot over the last hour: never less than what the hour holds, and at most what a minute more
+/// holds. All zero is an empty one. The P4 keeps one per app with the same window (#974).
 #[derive(Clone, Copy)]
 pub struct Ledger {
     slots: [u32; SLOTS],
@@ -89,10 +91,14 @@ impl Ledger {
     pub const fn new() -> Ledger {
         Ledger { slots: [0; SLOTS], total_us: 0, minute: 0 }
     }
-    /// The whole window's `limit_us` as already used, spread evenly: one slot's share ages out every minute.
+    /// The whole window's `limit_us` as already used, spread evenly over the hour before the clock's zero: a sixtieth ages
+    /// out at every minute from the first on.
     const fn used_up(limit_us: u64) -> Ledger {
-        let share = limit_us / SLOTS as u64;
-        Ledger { slots: [share as u32; SLOTS], total_us: share * SLOTS as u64, minute: 0 }
+        let share = limit_us / (SLOTS as u64 - 1);
+        let mut slots = [share as u32; SLOTS];
+        // the running minute has used nothing itself
+        slots[0] = 0;
+        Ledger { slots, total_us: share * (SLOTS as u64 - 1), minute: 0 }
     }
     /// Microseconds in the window.
     pub fn used_us(&self) -> u64 {
@@ -102,7 +108,7 @@ impl Ledger {
     pub fn minute(&self) -> u64 {
         self.minute
     }
-    /// What leaves the window at the `k`th slot change from now (1..=60).
+    /// What leaves the window at the `k`th slot change from now (1..=61: the running minute's own).
     pub fn leaving_us(&self, k: u64) -> u64 {
         let i = (self.minute.wrapping_add(k) % SLOTS as u64) as usize;
         u64::from(self.slots.get(i).copied().unwrap_or(0))
@@ -112,7 +118,7 @@ impl Ledger {
         if m <= self.minute {
             return;
         }
-        // an hour or more passed: everything has aged out
+        // the whole window passed: everything has aged out
         if m - self.minute >= SLOTS as u64 {
             self.slots = [0; SLOTS];
             self.total_us = 0;

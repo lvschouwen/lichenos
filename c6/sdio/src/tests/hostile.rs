@@ -381,6 +381,25 @@ fn a_flood_gets_the_airtime_its_uptime_earned_whatever_else_the_host_does() {
 }
 
 #[test]
+fn no_hour_holds_more_than_the_share_however_the_host_times_its_frames() {
+    let mut b = Bench::up();
+    b.lora(&Lora::Radio { mode: RadioMode::Rx });
+    // the whole share is there; use it at the end of a minute, then take whatever comes back the moment it does
+    b.run_by(65 * 60_000 + 10_000, 1000, true);
+    for _ in 0..3 * 3600 {
+        b.lora(&TX);
+        b.run_by(1000, 1000, true);
+    }
+    let shots = &b.r.shots;
+    let in_hour = |t: u32| -> u64 {
+        shots.iter().filter(|s| s.at_ms <= t && t - s.at_ms < 3_600_000).map(|s| u64::from(s.us)).sum()
+    };
+    let most = shots.iter().map(|s| in_hour(s.at_ms)).max().unwrap();
+    assert!(most <= 36_000_000, "{most} us in one hour");
+    assert!(most > 35_000_000, "and the share is really there: {most} us");
+}
+
+#[test]
 fn bulk_is_refused() {
     let mut b = Bench::up();
     b.lora(&Lora::Radio { mode: RadioMode::Rx });

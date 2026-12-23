@@ -58,15 +58,42 @@ fn what_was_used_ages_out_a_minute_slot_at_a_time_and_never_early() {
         Err(Refuse::Airtime),
         "just under an hour later it still counts"
     );
-    assert!(m.try_spend(Class::Mesh, sec(1), HOUR).is_ok(), "an hour later the first minute's slot is gone");
-    // spending spread over the hour frees up as the slots leave: 0.6 s in each of the sixty minutes
+    assert!(
+        m.try_spend(Class::Mesh, sec(1), HOUR + MIN).is_ok(),
+        "a slot goes when its last millisecond is an hour old"
+    );
+    // spending spread over the hour frees up as the slots leave: 0.6 s in each of sixty minutes
     let mut m = Meter::new(Policy::default());
     for k in 0..60 {
         m.try_spend(Class::Mesh, 600_000, k * MIN).unwrap();
     }
     assert!(m.try_spend(Class::Mesh, 1, 59 * MIN + 1).is_err(), "the hour is full");
-    assert!(m.try_spend(Class::Mesh, 600_000, 60 * MIN).is_ok(), "the first minute's 0.6 s came back");
-    assert!(m.try_spend(Class::Mesh, 1, 60 * MIN).is_err(), "and only that much");
+    assert!(m.try_spend(Class::Mesh, 1, 61 * MIN - 1).is_err(), "part of the first minute is still inside");
+    assert!(m.try_spend(Class::Mesh, 600_000, 61 * MIN).is_ok(), "the first minute's 0.6 s came back");
+    assert!(m.try_spend(Class::Mesh, 1, 61 * MIN).is_err(), "and only that much");
+}
+
+#[test]
+fn a_charge_counts_for_a_whole_hour_wherever_in_its_minute_it_was_made() {
+    for at in [0, 1, 30_000, 59_999, 60_000, 119_999] {
+        let mut m = Meter::new(Policy::default());
+        m.try_spend(Class::Mesh, sec(36), at).unwrap();
+        assert_eq!(m.try_spend(Class::Mesh, 1, at + HOUR - 1), Err(Refuse::Airtime), "charged at {at} ms");
+        assert_eq!(m.try_spend(Class::Mesh, 1, at + HOUR + MIN), Ok(()), "and a minute later at the most it is gone");
+    }
+}
+
+#[test]
+fn what_leaves_a_ledger_is_told_for_every_minute_of_its_window() {
+    let mut l = Ledger::new();
+    l.advance(7 * MIN);
+    l.add(5);
+    assert_eq!((1..=SLOTS as u64).map(|k| l.leaving_us(k)).collect::<std::vec::Vec<_>>().iter().sum::<u64>(), 5);
+    assert_eq!(l.leaving_us(61), 5, "the running minute's leaves last");
+    l.advance(67 * MIN);
+    assert_eq!(l.used_us(), 5);
+    l.sub_in(7, 5);
+    assert_eq!(l.used_us(), 0, "a refund reaches as far back as the window");
 }
 
 #[test]
@@ -99,8 +126,8 @@ fn a_bulk_sender_that_never_stops_cannot_starve_ordinary_mesh_traffic() {
         if m.try_spend(Class::Bulk, 300_000, now).is_ok() {
             bulk_us += 300_000;
         }
-        // a mesh frame of 200 ms every 20 s: 1 % of the hour is 36 s = 180 frames, and 180 frames an hour is every 20 s
-        if tick % 20 == 0 {
+        // a mesh frame of 200 ms every 21 s: 1 % of the hour is 36 s = 180 frames, which the ledger spreads over 61 minutes
+        if tick % 21 == 0 {
             match m.try_spend(Class::Mesh, 200_000, now) {
                 Ok(()) => mesh_us += 200_000,
                 Err(_) => mesh_refused_early += 1,
@@ -108,7 +135,7 @@ fn a_bulk_sender_that_never_stops_cannot_starve_ordinary_mesh_traffic() {
         }
     }
     assert_eq!(mesh_refused_early, 0, "the mesh frames always went out");
-    assert_eq!(mesh_us, 5 * 180 * 200_000, "all of class 0's 1 %");
+    assert_eq!(mesh_us, (5 * 3600u64).div_ceil(21) * 200_000);
     // the whole of what went out in any hour stays under the 10 % cap
     assert!(mesh_us + bulk_us <= 5 * HOUR * 1000 / 10 + 36_000_000, "5 hours of cap plus the first window's edge");
     assert!(bulk_us > 0, "bulk used what the cap left");
@@ -129,10 +156,9 @@ fn the_total_in_every_window_stays_under_the_region_cap_whatever_the_mix() {
             log.push((now, cost));
         }
     }
-    // any sliding hour: sum of what was spent in (t - 1 h, t] at every logged t, at slot granularity (one slot of slack)
+    // any sliding hour: the sum of what was spent in (t - 1 h, t] at every logged t
     for (i, &(t, _)) in log.iter().enumerate() {
-        let from = t.saturating_sub(HOUR - SLOT_MS);
-        let used: u64 = log[..=i].iter().filter(|(u, _)| *u >= from).map(|(_, c)| u64::from(*c)).sum();
+        let used: u64 = log[..=i].iter().filter(|(u, _)| u + HOUR > t).map(|(_, c)| u64::from(*c)).sum();
         assert!(used <= HOUR * 1000 / 10, "at {t} ms the last hour holds {used} us");
     }
     assert!(log.len() > 100);

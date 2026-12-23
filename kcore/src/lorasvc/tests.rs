@@ -1120,7 +1120,8 @@ fn an_app_is_told_how_long_to_wait() {
     assert_eq!(a.budget(10, 255).wait_s, 0);
     a.flood(10);
     let b = a.budget(10, 255);
-    assert!((3_000..=3_600).contains(&b.wait_s), "{b:?}");
+    // the charge leaves when the last millisecond of its minute is an hour old
+    assert!((3_600..=3_660).contains(&b.wait_s), "{b:?}");
     a.minutes(u64::from(b.wait_s) / 60 + 1);
     assert!(a.send(10, &LONG));
 }
