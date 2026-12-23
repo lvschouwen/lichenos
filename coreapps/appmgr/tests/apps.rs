@@ -32,6 +32,7 @@ fn app(id: &str, health: Health) -> App {
         services: 0,
         heap: 1 << 20,
         shm: 256 << 10,
+        by_hand: false,
     }
 }
 
@@ -244,14 +245,16 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
 mod card {
     //! A scripted fs service: files by path, for the real platform.
     use lichen_appmgr::platform::{Platform, MAX_APPS};
+    use lichen_appmgr::text;
     use lichen_appmgr::SdkPlatform;
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
-    use lichen_sdk::abi::manifest::Limits;
+    use lichen_sdk::abi::manifest::{cap, Limits};
     use lichen_sdk::abi::msg::{self, Payload};
     use lichen_sdk::abi::svc::fs::{open, Card, DirEntry, FileKind, Reply, Request, Stat};
     use lichen_sdk::abi::svc::id;
     use lichen_sdk::mock::{Answer, MockOs};
     use lichen_sdk::Error;
+    use lichen_ui::{Surface, TextSize};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -290,8 +293,9 @@ mod card {
                 Request::Read { file, len } => {
                     let (p, at) = &mut handles[file as usize - 1];
                     let d = &fs[p.as_str()];
-                    let end = (*at + len as usize).min(d.len());
-                    let chunk = &d[*at..end];
+                    let start = (*at).min(d.len());
+                    let end = (start + len as usize).min(d.len());
+                    let chunk = &d[start..end];
                     *at = end;
                     reply(&h, &Reply::Data { data: chunk })
                 }
@@ -314,6 +318,10 @@ mod card {
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
                 },
                 Request::Close { .. } => reply(&h, &Reply::Closed),
+                Request::Seek { file, offset, .. } => {
+                    handles[file as usize - 1].1 = offset as usize;
+                    reply(&h, &Reply::Sought { pos: offset as u64 })
+                }
                 Request::Card => {
                     reply(&h, &Reply::Card(Card { present: true, mounted: true, read_only: false, capacity: 1 }))
                 }
@@ -391,6 +399,33 @@ mod card {
         p.remove("e-hand").unwrap();
         assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
         assert_eq!(p.list().unwrap().len(), 3);
+    }
+
+    /// #968: an app copied by hand says what its ELF asks for, as much of it as a card app gets.
+    #[test]
+    fn an_app_copied_by_hand_says_what_it_gets() {
+        const HELLO: &[u8] = include_bytes!("../../../kcore/src/elf/hello-place8.elf");
+        let at = HELLO.windows(4).position(|w| w == b"LMAN").expect("the manifest");
+        let mut elf = HELLO.to_vec();
+        for (off, v) in [(10, cap::NET | cap::UPDATE), (14, 1 << id::LORA), (18, 3 << 20), (22, u32::MAX)] {
+            elf[at + off..at + off + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        let files: Files = Rc::default();
+        files.borrow_mut().insert("/sd/apps/hand/app.elf".into(), elf);
+        files.borrow_mut().insert("/sd/apps/junk/app.elf".into(), vec![0x7f; 200]);
+        let os = MockOs::new();
+        serve(&os, files);
+        let apps = SdkPlatform::connect(&os).list().unwrap();
+        let (hand, junk) = (&apps[0], &apps[1]);
+        assert_eq!((hand.by_hand, hand.caps, hand.services), (true, cap::NET, 1 << id::LORA));
+        assert_eq!((hand.heap, hand.shm), (4 << 20, 1 << 20));
+        let d = text::details(hand);
+        assert_eq!(d[1].as_str(), "You are not asked about it: it gets all of this.");
+        assert_eq!(d[3].as_str(), "May use: network, hear LoRa");
+        assert_eq!(d[4].as_str(), "Memory: 4096 KiB, graphics 1024 KiB");
+        assert!(Surface::text_width(d[1].as_str(), TextSize::Body) <= 720 - 2 * 36);
+        // a file that says nothing is told nothing about
+        assert!(!junk.by_hand && text::details(junk)[3].as_str().is_empty());
     }
 
     /// #975: far more than Home lists, and one past the page's end so it can tell.

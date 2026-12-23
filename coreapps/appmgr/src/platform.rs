@@ -1,4 +1,5 @@
 //! What the page reads and does, as one seam: the installed apps (from their records) and remove.
+use crate::elfask;
 use alloc::vec::Vec;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE};
@@ -53,6 +54,8 @@ pub struct App {
     /// The memory granted in bytes: the heap block if it has one.
     pub heap: u32,
     pub shm: u32,
+    /// An app without a record whose ELF said what it asks for: the four above are that.
+    pub by_hand: bool,
 }
 
 fn line(s: &str) -> Line {
@@ -76,6 +79,7 @@ impl App {
             services: 0,
             heap: 0,
             shm: 0,
+            by_hand: false,
         };
         let Some(bytes) = rec else { return elf.then_some(a) };
         let Ok(r) = AppRecord::decode(bytes) else {
@@ -134,6 +138,19 @@ impl<O: Os> SdkPlatform<O> {
     }
 }
 
+impl<O: Os> SdkPlatform<O> {
+    /// What the app copied by hand at `path` gets; `a` stays as it is when its file does not say.
+    fn by_hand(&mut self, path: &str, a: &mut App) {
+        let Some(fs) = self.fs.as_mut() else { return };
+        let Ok(f) = fs.open(path, open::READ) else { return };
+        if let Some(m) = elfask::asked(fs, f) {
+            (a.caps, a.heap, a.shm) = (m.caps, m.heap, m.shm);
+            (a.services, a.by_hand) = (told_services(m.services, m.caps), true);
+        }
+        let _ = fs.close(f);
+    }
+}
+
 impl<O: Os> Platform for SdkPlatform<O> {
     fn list(&mut self) -> Result<Vec<App>, Error> {
         card_ready(self.fs.as_mut())?;
@@ -160,7 +177,11 @@ impl<O: Os> Platform for SdkPlatform<O> {
                 Err(Error::NOENT) => false,
                 Err(err) => return Err(err),
             };
-            out.extend(App::from_record(e.name(), n.map(|n| &buf[..n]), elf));
+            let mut app = App::from_record(e.name(), n.map(|n| &buf[..n]), elf);
+            if let Some(a) = app.as_mut().filter(|a| a.health == Health::Unregistered) {
+                self.by_hand(path, a);
+            }
+            out.extend(app);
         }
         let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
         Ok(out)

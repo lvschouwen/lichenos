@@ -102,11 +102,12 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
     let _ = o[0].write_str(state(a.health));
     // how many lines the rights took beyond the first: what follows them moves down
     let mut more = 0;
-    if let Some(p) = a.publisher {
-        let _ = write!(o[1], "Version {}", a.version.as_str());
-        let _ = o[2].write_str("Publisher ");
-        for b in p {
-            let _ = write!(o[2], "{b:02x}");
+    if a.publisher.is_some() || a.by_hand {
+        if let Some(p) = a.publisher {
+            let _ = write!(o[1], "Version {}", a.version.as_str());
+            let _ = write!(o[2], "Publisher {}", publisher_id(&p).as_str());
+        } else {
+            let _ = o[1].write_str("You are not asked about it: it gets all of this.");
         }
         let [first, second] = may_use(a.caps, a.services);
         more = usize::from(!second.as_str().is_empty());
@@ -137,8 +138,11 @@ pub fn failure(e: Error) -> &'static str {
 /// A publisher id as the pages show it: sixteen hex digits.
 pub fn publisher_id(id: &[u8; 8]) -> Line {
     let mut l = Line::new();
+    // without `{:02x}`: the padding code behind it is half a kilobyte of the image (#968)
     for b in id {
-        let _ = write!(l, "{b:02x}");
+        for nibble in [b >> 4, b & 15] {
+            let _ = l.write_char(char::from(b"0123456789abcdef"[usize::from(nibble)]));
+        }
     }
     l
 }
