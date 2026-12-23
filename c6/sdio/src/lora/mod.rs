@@ -19,7 +19,7 @@ use crate::fifo::Fifo;
 use lichen_link::airtime::{DEFAULT_DUTY_PM, Meter, Policy, REGION_CAP_PM, Refuse, frame_airtime_us};
 use lichen_link::lora::{
     BODY_MAX, Bad, Class, Event, FRAME_MAX, L_RADIO, L_TX, ParamsRefusal, RadioMode, RadioParams, RadioState, Request,
-    TxRefusal,
+    SWEEP_EVERY_MS, SWEEP_STEPS_MAX, SweepEnd, SweepPlan, SweepRefusal, TxRefusal,
 };
 
 /// Accepted frames waiting for the radio thread.
@@ -64,7 +64,31 @@ pub enum Pick {
     Done,
     Heard,
     Params,
+    Sweep,
     Airtime,
+}
+
+/// Where a band sweep (#954) stands between the host's request and the radio thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SweepSt {
+    Idle,
+    /// Accepted; the radio thread has not started it.
+    Asked,
+    Running,
+}
+
+struct Sweep {
+    st: SweepSt,
+    /// The last sweep accepted.
+    plan: SweepPlan,
+    levels: [u8; SWEEP_STEPS_MAX],
+    end: SweepEnd,
+    took_ms: u16,
+    /// SWEEP_STATUS is owed to the host.
+    owed: bool,
+    /// When the last one was accepted, on the path's clock; 0 is the device's start, so a reset buys no sweep. A new
+    /// session leaves it alone.
+    last_ms: u64,
 }
 
 pub struct LoraPath {
@@ -93,6 +117,7 @@ pub struct LoraPath {
     /// PARAMS_STATUS is owed to the host, and how the last PARAMS ended.
     params_owed: bool,
     params_status: Result<(), ParamsRefusal>,
+    sweep: Sweep,
     /// The device's monotonic clock as of the last `tick`: the meter's ledgers are minutes of it.
     now_ms: u64,
     /// The clock at the first `tick`: the meter's zero.
@@ -135,6 +160,16 @@ impl LoraPath {
             // the session's first body: tells the host that this device knows PARAMS
             params_owed: true,
             params_status: Ok(()),
+            sweep: Sweep {
+                st: SweepSt::Idle,
+                plan: SweepPlan { start_khz: 0, step_khz: 0, count: 0 },
+                levels: [0; SWEEP_STEPS_MAX],
+                end: SweepEnd::Idle,
+                took_ms: 0,
+                // as for PARAMS: tells the host that this device knows sweeps
+                owed: true,
+                last_ms: 0,
+            },
             base_ms: None,
             now_ms: 0,
             dropped: 0,
@@ -169,6 +204,10 @@ impl LoraPath {
             }
             Ok(Request::Params(p)) => {
                 self.set_params(p);
+                true
+            }
+            Ok(Request::Sweep(p)) => {
+                self.ask_sweep(p);
                 true
             }
             Ok(Request::Tx { seq, class, frame, .. }) => {
@@ -238,6 +277,33 @@ impl LoraPath {
         };
     }
 
+    /// A host's SWEEP (#954): what it may measure, when and how often is decided here, whatever the host checked.
+    fn ask_sweep(&mut self, plan: SweepPlan) {
+        let idle = self.jobs.is_empty() && self.inflight.is_none() && self.sweep.st == SweepSt::Idle;
+        let refused = match self.reported() {
+            RadioState::Off => Some(SweepRefusal::Off),
+            RadioState::Fault => Some(SweepRefusal::Fault),
+            RadioState::Ready if !idle => Some(SweepRefusal::Busy),
+            RadioState::Ready => plan.check().err().or((self.sweep_wait_ms() != 0).then_some(SweepRefusal::TooSoon)),
+        };
+        if let Some(why) = refused {
+            // a sweep that runs goes on, and its own answer follows
+            self.sweep.end = SweepEnd::Refused(why);
+            self.sweep.took_ms = 0;
+            self.sweep.owed = true;
+            return;
+        }
+        self.sweep.plan = plan;
+        self.sweep.last_ms = self.now_ms;
+        self.sweep.st = SweepSt::Asked;
+    }
+
+    /// How long until the next sweep may be asked.
+    fn sweep_wait_ms(&self) -> u16 {
+        let since = self.now_ms.saturating_sub(self.sweep.last_ms);
+        SWEEP_EVERY_MS.saturating_sub(u16::try_from(since).unwrap_or(u16::MAX))
+    }
+
     /// The parameters in force.
     pub fn params(&self) -> RadioParams {
         self.params
@@ -274,6 +340,11 @@ impl LoraPath {
             self.params = RadioParams::DEFAULT;
             self.params_dirty = true;
         }
+        // a sweep the old session asked for stops (the radio thread sees it); the time of the last one stays
+        self.sweep.st = SweepSt::Idle;
+        self.sweep.end = SweepEnd::Idle;
+        self.sweep.took_ms = 0;
+        self.sweep.owed = true;
         // nobody is left to tell
         self.refund_jobs();
         self.failed.clear();
@@ -307,6 +378,7 @@ impl LoraPath {
         self.airtime_owed = true;
         if mode == RadioMode::Off {
             self.drop_jobs(TxRefusal::Off);
+            self.sweep_end(Err(SweepRefusal::Off), 0);
             self.heard.clear();
         }
     }
@@ -340,14 +412,53 @@ impl LoraPath {
         }
         match s {
             RadioState::Ready => {}
-            RadioState::Off => self.drop_jobs(TxRefusal::Off),
-            RadioState::Fault => self.drop_jobs(TxRefusal::Failed),
+            RadioState::Off => {
+                self.drop_jobs(TxRefusal::Off);
+                self.sweep_end(Err(SweepRefusal::Off), 0);
+            }
+            RadioState::Fault => {
+                self.drop_jobs(TxRefusal::Failed);
+                self.sweep_end(Err(SweepRefusal::Fault), 0);
+            }
         }
     }
 
-    /// The next frame to send, if the radio is `Ready` and idle. One at a time: it stays in flight until `job_done`.
+    /// The sweep to start now, if one was accepted.
+    pub fn sweep_start(&mut self) -> Option<SweepPlan> {
+        if self.sweep.st != SweepSt::Asked || !self.on_air_allowed() {
+            return None;
+        }
+        self.sweep.st = SweepSt::Running;
+        Some(self.sweep.plan)
+    }
+
+    /// Whether the sweep the radio thread started is still wanted: not after the mode went off or the session ended.
+    /// Another cannot have taken its place, they are `SWEEP_EVERY_MS` apart.
+    pub fn sweep_wanted(&self) -> bool {
+        self.sweep.st == SweepSt::Running
+    }
+
+    /// The level of step `i`, as the chip gives it (`-v / 2` dBm).
+    pub fn sweep_level(&mut self, i: u8, v: u8) {
+        if let Some(l) = self.sweep.levels.get_mut(usize::from(i)) {
+            *l = v;
+        }
+    }
+
+    /// The sweep is over and the radio is where it belongs. Without one asked or running this does nothing.
+    pub fn sweep_end(&mut self, end: Result<(), SweepRefusal>, took_ms: u16) {
+        if core::mem::replace(&mut self.sweep.st, SweepSt::Idle) == SweepSt::Idle {
+            return;
+        }
+        self.sweep.end = end.map_or_else(SweepEnd::Refused, |()| SweepEnd::Done);
+        self.sweep.took_ms = took_ms;
+        self.sweep.owed = true;
+    }
+
+    /// The next frame to send, if the radio is `Ready` and idle. One at a time: it stays in flight until `job_done`. A frame
+    /// accepted after a sweep was goes out when the sweep is over.
     pub fn next_job(&mut self) -> Option<Job> {
-        if !self.on_air_allowed() || self.inflight.is_some() || self.params_dirty {
+        if !self.on_air_allowed() || self.inflight.is_some() || self.params_dirty || self.sweep.st != SweepSt::Idle {
             return None;
         }
         let j = self.jobs.pop()?;
@@ -411,6 +522,7 @@ impl LoraPath {
             || !self.done.is_empty()
             || !self.heard.is_empty()
             || self.params_owed
+            || self.sweep.owed
             || self.airtime_owed
     }
 
@@ -434,6 +546,16 @@ impl LoraPath {
             let (status, params) = (self.params_status, self.params);
             return Event::Params { status, params }.encode(out).map(|n| (Pick::Params, n));
         }
+        if self.sweep.owed {
+            let s = &self.sweep;
+            let levels = match s.end {
+                SweepEnd::Done => s.levels.get(..usize::from(s.plan.count))?,
+                _ => &[],
+            };
+            let (end, took_ms, plan) = (s.end, s.took_ms, s.plan);
+            let wait_ms = self.sweep_wait_ms();
+            return Event::Sweep { end, wait_ms, took_ms, plan, levels }.encode(out).map(|n| (Pick::Sweep, n));
+        }
         if self.airtime_owed {
             let st = self.meter.status(self.reported(), self.now_ms);
             return Event::Airtime(st).encode(out).map(|n| (Pick::Airtime, n));
@@ -455,6 +577,7 @@ impl LoraPath {
                 self.heard.pop();
             }
             Pick::Params => self.params_owed = false,
+            Pick::Sweep => self.sweep.owed = false,
             Pick::Airtime => self.airtime_owed = false,
         }
         false

@@ -29,6 +29,11 @@ struct Chip {
     errors: u16,
     /// The DIO1 wire is open: the driver never sees the pin high.
     dio1_open: bool,
+    /// The carrier word last set, and whether the chip receives: a level is read only while it does.
+    word: u32,
+    receiving: bool,
+    /// The level at a carrier word (`-v / 2` dBm); anything else reads 220.
+    levels: std::collections::BTreeMap<u32, u8>,
 }
 
 impl Chip {
@@ -61,6 +66,12 @@ impl Bus for Chip {
         if head[0] == SET_STANDBY {
             self.order.push("standby");
         }
+        match head[0] {
+            SET_STANDBY | SET_SLEEP | SET_TX => self.receiving = false,
+            SET_RX => self.receiving = true,
+            SET_RF_FREQUENCY => self.word = u32::from_be_bytes([head[1], head[2], head[3], head[4]]),
+            _ => {}
+        }
         let mut all = head.to_vec();
         all.extend_from_slice(data);
         let addr = || u16::from_be_bytes([head[1], head[2]]);
@@ -83,6 +94,10 @@ impl Bus for Chip {
             READ_BUFFER => out.copy_from_slice(&self.rx[..out.len()]),
             // -97 dBm, SNR -3 dB
             GET_PACKET_STATUS => out.copy_from_slice(&[194, (-12i8) as u8, 0]),
+            GET_RSSI_INST => {
+                assert!(self.receiving, "a level read while the chip does not receive");
+                out.fill(self.levels.get(&self.word).copied().unwrap_or(220));
+            }
             GET_STATUS => out.fill(self.status),
             GET_DEVICE_ERRORS => out.copy_from_slice(&self.errors.to_be_bytes()),
             _ => {}
@@ -490,4 +505,201 @@ fn a_chip_brought_up_again_runs_the_parameters_in_force_not_the_default() {
     s.step(&mut c, &mut p, 2_000 + RETRY_US + 1);
     let new = &c.log[n..];
     assert!(new.contains(&vec![SET_MODULATION, 11, 0x05, 1, 0]), "{new:?}");
+}
+
+// ---- the band sweep (#954) ----
+
+use lichen_link::lora::{Event, SWEEP_EVERY_MS, SweepEnd};
+
+const BAND: SweepPlan = SweepPlan::BAND;
+
+fn ask_sweep(p: &mut Direct) {
+    let mut b = [0u8; lichen_link::lora::BODY_MAX];
+    let n = lichen_link::lora::Request::Sweep(BAND).encode(&mut b).unwrap();
+    p.0.from_host(&b[..n]);
+}
+
+/// How the last sweep ended, its time and levels, from the bodies owed; the others are dropped.
+fn sweep_status(p: &mut Direct) -> Option<(SweepEnd, u16, Vec<u8>)> {
+    let mut out = [0u8; lichen_link::lora::BODY_MAX];
+    let mut last = None;
+    while let Some((pick, n)) = p.0.peek(&mut out) {
+        p.0.sent(pick);
+        if let Ok(Event::Sweep { end, took_ms, levels, .. }) = Event::decode(&out[..n]) {
+            last = Some((end, took_ms, levels.to_vec()));
+        }
+    }
+    last
+}
+
+/// A radio in the middle of a sweep, `steps` levels in, at `t`: passes 3 ms apart as in the C6's thread.
+fn sweeping(steps: usize) -> (Chip, Direct, Service, u64) {
+    let (mut c, mut p, mut s) = listening();
+    let _ = sweep_status(&mut p);
+    ask_sweep(&mut p);
+    let mut t = 10_000;
+    s.step(&mut c, &mut p, t);
+    while c.count(GET_RSSI_INST) < steps * usize::from(SAMPLES) {
+        t += 3_000;
+        s.step(&mut c, &mut p, t);
+    }
+    assert!(matches!(s.st, St::Sweep { .. }));
+    (c, p, s, t)
+}
+
+/// The chip receives at `want` as `bring_up` or `reconfigure` leaves it, and nothing was ever sent.
+fn back_at(c: &Chip, want: &RadioParams) {
+    let last = |op: u8| c.log.iter().rev().find(|l| l[0] == op).unwrap().clone();
+    assert_eq!(c.word, frf(want.freq_khz));
+    let bw = bandwidth_code(want.bw_hz).unwrap();
+    assert_eq!(last(SET_MODULATION)[..4], [SET_MODULATION, want.sf, bw, want.cr - 4]);
+    assert_eq!(c.log.last().unwrap(), &[SET_RX, 0xFF, 0xFF, 0xFF]);
+    silent(c);
+}
+
+fn silent(c: &Chip) {
+    assert_eq!((c.count(SET_TX), c.txen, c.ignored), (0, false, 0));
+    assert!(!c.order.contains(&"txen+"), "TXEN never rose");
+}
+
+#[test]
+fn a_sweep_measures_every_step_sends_nothing_and_returns_to_the_mesh() {
+    let (mut c, mut p, mut s) = listening();
+    for i in 0..BAND.count {
+        c.levels.insert(frf(BAND.khz(i)), 180 + i);
+    }
+    let _ = sweep_status(&mut p);
+    ask_sweep(&mut p);
+    let mut t = 10_000;
+    s.step(&mut c, &mut p, t);
+    assert!(c.log.contains(&vec![SET_MODULATION, 7, 0x01, 1, 0]), "the 15.6 kHz filter");
+    while matches!(s.st, St::Sweep { .. }) {
+        t += 3_000;
+        s.step(&mut c, &mut p, t);
+    }
+    // one step per 3 ms pass
+    assert_eq!(sweep_status(&mut p), Some((SweepEnd::Done, 24 * 3, (180..204).collect())));
+    back_at(&c, &RadioParams::DEFAULT);
+    // and it hears the mesh again
+    c.hear(&[9, 8, 7], true);
+    s.step(&mut c, &mut p, t + 3_000);
+    assert!(owed(&mut p).iter().any(|m| m.contains("Rx")));
+}
+
+#[test]
+fn a_level_is_not_read_before_the_receiver_has_settled() {
+    let (mut c, mut p, mut s, t) = sweeping(0);
+    s.step(&mut c, &mut p, t + SETTLE_US - 1);
+    assert_eq!(c.count(GET_RSSI_INST), 0);
+    s.step(&mut c, &mut p, t + SETTLE_US);
+    assert_eq!(c.count(GET_RSSI_INST), usize::from(SAMPLES));
+}
+
+#[test]
+fn a_sweep_that_takes_too_long_is_given_up_and_the_mesh_is_back() {
+    let (mut c, mut p, mut s, _) = sweeping(5);
+    let n = c.count(GET_RSSI_INST);
+    s.step(&mut c, &mut p, 10_000 + u64::from(SWEEP_LIMIT_MS) * 1000);
+    assert_eq!(c.count(GET_RSSI_INST), n, "no further step");
+    assert_eq!(sweep_status(&mut p), Some((SweepEnd::Refused(SweepRefusal::Timeout), SWEEP_LIMIT_MS, vec![])));
+    back_at(&c, &RadioParams::DEFAULT);
+}
+
+#[test]
+fn the_mode_off_or_a_lost_session_during_a_sweep_puts_the_chip_to_sleep() {
+    for lost in [false, true] {
+        let (mut c, mut p, mut s, t) = sweeping(5);
+        if lost {
+            p.0.session_reset();
+        } else {
+            mode(&mut p, RadioMode::Off);
+        }
+        s.step(&mut c, &mut p, t + 3_000);
+        assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
+        assert_eq!(p.0.state(), RadioState::Off);
+        silent(&c);
+        let want = if lost { SweepEnd::Idle } else { SweepEnd::Refused(SweepRefusal::Off) };
+        assert_eq!(sweep_status(&mut p).unwrap().0, want);
+        // switched on again it listens to the mesh
+        mode(&mut p, RadioMode::Rx);
+        s.step(&mut c, &mut p, t + 6_000);
+        back_at(&c, &RadioParams::DEFAULT);
+    }
+}
+
+#[test]
+fn a_mode_or_session_that_ends_and_returns_between_two_passes_still_ends_the_sweep() {
+    for lost in [false, true] {
+        let (mut c, mut p, mut s, t) = sweeping(5);
+        if lost {
+            p.0.session_reset();
+        } else {
+            mode(&mut p, RadioMode::Off);
+        }
+        mode(&mut p, RadioMode::Rx);
+        s.step(&mut c, &mut p, t + 3_000);
+        assert_eq!(s.st, St::Rx);
+        back_at(&c, &RadioParams::DEFAULT);
+    }
+}
+
+#[test]
+fn a_chip_that_fails_during_a_sweep_or_on_the_way_back_is_a_fault_and_comes_back_at_the_mesh() {
+    for on_the_way_back in [false, true] {
+        let (mut c, mut p, mut s, mut t) = sweeping(if on_the_way_back { 23 } else { 5 });
+        if on_the_way_back {
+            c.errors = 0x0040; // the PLL did not lock: the restore's check sees it
+        } else {
+            c.dead = true;
+        }
+        t += 3_000;
+        s.step(&mut c, &mut p, t);
+        assert_eq!(p.0.state(), RadioState::Fault);
+        assert_eq!(sweep_status(&mut p).unwrap(), (SweepEnd::Refused(SweepRefusal::Fault), 0, vec![]));
+        silent(&c);
+        (c.errors, c.dead) = (0, false);
+        s.step(&mut c, &mut p, t + RETRY_US);
+        assert_eq!(p.0.state(), RadioState::Ready);
+        back_at(&c, &RadioParams::DEFAULT);
+    }
+}
+
+#[test]
+fn a_refused_sweep_does_not_touch_the_chip() {
+    let (mut c, mut p, mut s, mut t) = sweeping(23);
+    t += 3_000;
+    s.step(&mut c, &mut p, t);
+    let _ = sweep_status(&mut p);
+    let n = c.log.len();
+    ask_sweep(&mut p);
+    s.step(&mut c, &mut p, t + 3_000);
+    assert_eq!(sweep_status(&mut p).unwrap().0, SweepEnd::Refused(SweepRefusal::TooSoon));
+    assert_eq!(c.log.len(), n);
+    // and a radio kept busy asking is deaf once per interval
+    let mut sweeps = 0;
+    for ms in (0..60_000u64).step_by(3) {
+        p.0.tick(3_600_000 + ms);
+        ask_sweep(&mut p);
+        let was = matches!(s.st, St::Sweep { .. });
+        s.step(&mut c, &mut p, t + ms * 1000);
+        sweeps += u32::from(!was && matches!(s.st, St::Sweep { .. }));
+        let _ = sweep_status(&mut p);
+    }
+    assert_eq!(sweeps, 60_000 / u32::from(SWEEP_EVERY_MS) - 1);
+}
+
+#[test]
+fn a_preset_and_a_frame_that_come_during_a_sweep_follow_it_in_that_order() {
+    let (mut c, mut p, mut s, mut t) = sweeping(5);
+    let sf11 = preset(869_525, 250_000, 11, 5);
+    ask_params(&mut p, sf11);
+    queue(&mut p, 1, b"hi");
+    while c.count(SET_TX) == 0 {
+        assert!(!c.txen && t < 1_000_000);
+        t += 3_000;
+        s.step(&mut c, &mut p, t);
+    }
+    assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "the sweep was finished first");
+    assert_eq!((c.word, c.txen), (frf(sf11.freq_khz), true), "sent at the parameters it was charged for");
+    assert!(c.log.contains(&vec![SET_MODULATION, 11, 0x05, 1, 0]));
 }

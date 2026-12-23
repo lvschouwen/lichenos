@@ -1,6 +1,8 @@
 use super::*;
 use lichen_link::airtime::MESH_PARAMS;
-use lichen_link::lora::{AIRTIME_STATUS_LEN, ParamsRefusal, Prio, RadioParams};
+use lichen_link::lora::{
+    AIRTIME_STATUS_LEN, ParamsRefusal, Prio, RadioParams, SWEEP_EVERY_MS, SweepEnd, SweepPlan, SweepRefusal,
+};
 
 fn tx_body(seq: u16, class: Class, frame: &[u8]) -> ([u8; BODY_MAX], usize) {
     let mut b = [0u8; BODY_MAX];
@@ -19,11 +21,11 @@ fn ready() -> LoraPath {
     p
 }
 
-/// Takes the parameters' status off the queue when it is the next body.
+/// Takes the parameters' status and the word on sweeps (#954) off the queue when they are next.
 fn drain_params(p: &mut LoraPath) {
     let mut out = [0u8; BODY_MAX];
-    if let Some((Pick::Params, _)) = p.peek(&mut out) {
-        p.sent(Pick::Params);
+    while let Some((pick @ (Pick::Params | Pick::Sweep), _)) = p.peek(&mut out) {
+        p.sent(pick);
     }
 }
 
@@ -32,7 +34,7 @@ fn drain_params(p: &mut LoraPath) {
 fn next(p: &mut LoraPath) -> Option<(Pick, std::vec::Vec<u8>)> {
     loop {
         let (pick, body) = next_any(p)?;
-        if pick != Pick::Params {
+        if !matches!(pick, Pick::Params | Pick::Sweep) {
             return Some((pick, body));
         }
     }
@@ -215,6 +217,9 @@ fn a_new_session_forgets_what_the_old_one_asked() {
     let mut out = [0u8; BODY_MAX];
     let (pick, _) = p.peek(&mut out).expect("the new session is told where the radio stands");
     assert_eq!(pick, Pick::Params, "first that this device knows PARAMS");
+    p.sent(pick);
+    let (pick, _) = p.peek(&mut out).expect("then that it knows sweeps");
+    assert_eq!(pick, Pick::Sweep);
     p.sent(pick);
     let (pick, _) = p.peek(&mut out).expect("then where the radio stands");
     assert_eq!(pick, Pick::Airtime);
@@ -499,4 +504,151 @@ fn a_second_preset_that_arrives_while_the_first_is_being_applied_is_not_forgotte
     p.params_applied(p2);
     assert!(p.params_change().is_none());
     assert_eq!(p.next_job().unwrap().cost_us, frame_airtime_us(20, &p2.airtime()));
+}
+
+// ---- the band sweep (#954) ----
+
+fn ask_sweep(p: &mut LoraPath, plan: SweepPlan) {
+    let mut b = [0u8; BODY_MAX];
+    let n = Request::Sweep(plan).encode(&mut b).unwrap();
+    assert!(p.from_host(&b[..n]), "the credit goes back at once");
+}
+
+/// The SWEEP_STATUS owed, consumed: how it ended, the wait and the levels.
+fn sweep_status(p: &mut LoraPath) -> Option<(SweepEnd, u16, std::vec::Vec<u8>)> {
+    while let Some((pick, body)) = next_any(p) {
+        if pick == Pick::Sweep {
+            let Ok(Event::Sweep { end, wait_ms, levels, .. }) = Event::decode(&body) else { panic!("{body:?}") };
+            return Some((end, wait_ms, levels.to_vec()));
+        }
+    }
+    None
+}
+
+#[test]
+fn a_session_says_it_knows_sweeps_after_the_parameters_and_before_the_radio_state() {
+    let mut p = LoraPath::new();
+    for _ in 0..2 {
+        p.session_reset();
+        let picks: std::vec::Vec<_> = core::iter::from_fn(|| next_any(&mut p).map(|(k, _)| k)).collect();
+        assert_eq!(picks, [Pick::Params, Pick::Sweep, Pick::Airtime]);
+    }
+}
+
+#[test]
+fn a_sweep_is_run_once_reported_and_the_next_one_has_to_wait() {
+    let mut p = ready();
+    ask_sweep(&mut p, SweepPlan::BAND);
+    assert_eq!(sweep_status(&mut p), None, "nothing to say until it is over");
+    assert_eq!(p.sweep_start(), Some(SweepPlan::BAND));
+    assert_eq!(p.sweep_start(), None, "once");
+    for i in 0..24 {
+        p.sweep_level(i, 200 + i);
+    }
+    p.sweep_level(200, 1); // a step no plan has is ignored
+    p.tick(3_600_100);
+    p.sweep_end(Ok(()), 100);
+    assert_eq!(sweep_status(&mut p), Some((SweepEnd::Done, SWEEP_EVERY_MS - 100, (200..224).collect())));
+    // too soon, however often it is asked, across a new session too
+    let refused = |w| Some((SweepEnd::Refused(SweepRefusal::TooSoon), w, std::vec![]));
+    ask_sweep(&mut p, SweepPlan::BAND);
+    assert_eq!(sweep_status(&mut p), refused(SWEEP_EVERY_MS - 100));
+    p.session_reset();
+    p.from_host(&[L_RADIO, RadioMode::Rx as u8]);
+    assert_eq!(sweep_status(&mut p).unwrap().0, SweepEnd::Idle);
+    p.tick(3_600_000 + u64::from(SWEEP_EVERY_MS) - 1);
+    ask_sweep(&mut p, SweepPlan::BAND);
+    assert_eq!(sweep_status(&mut p), refused(1));
+    p.tick(3_600_000 + u64::from(SWEEP_EVERY_MS));
+    ask_sweep(&mut p, SweepPlan::BAND);
+    assert!(p.sweep_start().is_some());
+}
+
+#[test]
+fn a_reset_of_the_device_buys_no_sweep() {
+    let mut p = LoraPath::new();
+    p.tick(500_000); // the timer ran on through the reset
+    p.set_state(RadioState::Ready);
+    p.from_host(&[L_RADIO, RadioMode::Rx as u8]);
+    drain_params(&mut p);
+    ask_sweep(&mut p, SweepPlan::BAND);
+    assert_eq!(sweep_status(&mut p).unwrap().0, SweepEnd::Refused(SweepRefusal::TooSoon));
+}
+
+#[test]
+fn a_hostile_plan_or_a_radio_that_is_off_or_busy_is_refused_and_nothing_reaches_the_radio() {
+    let refusal = |p: &mut LoraPath, plan| {
+        ask_sweep(p, plan);
+        assert_eq!(p.sweep_start(), None);
+        match sweep_status(p) {
+            Some((SweepEnd::Refused(r), _, l)) if l.is_empty() => r,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut p = ready();
+    let band = SweepPlan::BAND;
+    assert_eq!(refusal(&mut p, SweepPlan { start_khz: 868_100, ..band }), SweepRefusal::Band);
+    assert_eq!(refusal(&mut p, SweepPlan { count: 255, step_khz: 1, ..band }), SweepRefusal::Range);
+    let (b, n) = tx_body(1, Class::Mesh, &[1; 20]);
+    p.from_host(&b[..n]);
+    assert_eq!(refusal(&mut p, band), SweepRefusal::Busy, "queued");
+    p.next_job().unwrap();
+    assert_eq!(refusal(&mut p, band), SweepRefusal::Busy, "on air");
+    p.job_done(true);
+    p.set_state(RadioState::Fault);
+    assert_eq!(refusal(&mut p, band), SweepRefusal::Fault);
+    p.set_state(RadioState::Ready);
+    p.from_host(&[L_RADIO, RadioMode::Off as u8]);
+    assert_eq!(refusal(&mut p, band), SweepRefusal::Off);
+    // none of these used up the interval
+    p.from_host(&[L_RADIO, RadioMode::Rx as u8]);
+    ask_sweep(&mut p, band);
+    assert!(p.sweep_start().is_some());
+}
+
+#[test]
+fn a_frame_asked_for_during_a_sweep_waits_for_its_end_and_a_second_sweep_does_not_disturb_it() {
+    let mut p = ready();
+    ask_sweep(&mut p, SweepPlan::BAND);
+    let (b, n) = tx_body(4, Class::Mesh, &[1; 20]);
+    p.from_host(&b[..n]);
+    assert_eq!(ack_of(&mut p), (4, Ok(())), "accepted");
+    assert!(p.next_job().is_none(), "not before the sweep it came after");
+    p.sweep_start().unwrap();
+    assert!(p.next_job().is_none(), "nor during it");
+    ask_sweep(&mut p, SweepPlan { count: 2, ..SweepPlan::BAND });
+    assert_eq!(sweep_status(&mut p).unwrap().0, SweepEnd::Refused(SweepRefusal::Busy));
+    assert!(p.sweep_wanted());
+    p.sweep_end(Ok(()), 90);
+    let (end, _, levels) = sweep_status(&mut p).unwrap();
+    assert_eq!((end, levels.len()), (SweepEnd::Done, 24), "the plan of the sweep that ran");
+    assert_eq!(p.next_job().unwrap().seq, 4);
+}
+
+#[test]
+fn a_sweep_ends_with_the_mode_the_radio_or_the_session() {
+    for (stop, want) in [
+        (
+            (|p| {
+                p.from_host(&[L_RADIO, RadioMode::Off as u8]);
+            }) as fn(&mut LoraPath),
+            SweepEnd::Refused(SweepRefusal::Off),
+        ),
+        (|p| p.set_state(RadioState::Fault), SweepEnd::Refused(SweepRefusal::Fault)),
+        (|p| p.set_state(RadioState::Off), SweepEnd::Refused(SweepRefusal::Off)),
+        (LoraPath::session_reset, SweepEnd::Idle),
+    ] {
+        for started in [false, true] {
+            let mut p = ready();
+            ask_sweep(&mut p, SweepPlan::BAND);
+            assert_eq!(p.sweep_start().is_some() && started, started);
+            stop(&mut p);
+            assert!(!p.sweep_wanted());
+            assert!(p.sweep_start().is_none());
+            assert_eq!(sweep_status(&mut p).unwrap().0, want);
+            // the radio thread's late report says nothing more
+            p.sweep_end(Ok(()), 50);
+            assert_eq!(sweep_status(&mut p), None);
+        }
+    }
 }

@@ -93,8 +93,8 @@ fn rows_and_details_are_in_words() {
     // every right an SD app can hold is readable within the margins, and retuning the radio is named apart from using it
     // (#936)
     let [first, second] = text::may_use(cap::SD_CEILING);
-    assert_eq!(first.as_str(), "May use: network, LoRa radio, radio settings, stored secrets,");
-    assert_eq!(second.as_str(), "background, other apps");
+    assert_eq!(first.as_str(), "May use: network, LoRa radio, radio settings, radio scan,");
+    assert_eq!(second.as_str(), "stored secrets, background, other apps");
     let mut all = app("all", Health::Ready);
     all.caps = cap::SD_CEILING;
     let d = text::details(&all);

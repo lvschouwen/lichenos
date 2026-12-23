@@ -28,6 +28,14 @@
 //! `EAGAIN` until the C6 has said it knows parameters (a device that predates them never does: `GET_PARAMS` keeps saying
 //! `known: false`) and `EBUSY` while an earlier request is out. The kernel saves a preset the C6 took and asks for it again at every boot.
 //!
+//! **Band sweep (#954), receive only.** `SWEEP` (needs `cap::LORA_SWEEP`) asks for one measurement of the signal level across
+//! the band plan; the call only queues it, `GET_SWEEP` (needs nothing) has `pending` while it runs, then how it ended and the
+//! last measurement, which every app reads: `seq` counts them. The mesh is not heard during a sweep (about a tenth of a
+//! second), so the C6 takes one per 10 s whoever asks: `SWEEP` is `EBUSY` for the `wait_ms` that `GET_SWEEP` names, and an app
+//! that asks while one is pending shares it. `ENODEV` without the link or with the radio off, `EIO` on a radio fault, `EAGAIN`
+//! while the radio is being turned on or for a C6 that has not said it knows sweeps. The C6 says so before it reports its
+//! radio, so `INFO` saying `Ready` while `known` is false means a C6 firmware too old for it.
+//!
 //! **The radio listens while somebody holds the service:** from a connection's first request until it closes (airplane mode
 //! wins). `TX` right after the first request may answer `EAGAIN` while the radio is being turned on: ask again.
 use super::{id, payload};
@@ -39,6 +47,9 @@ pub const VERSION_MIN: u8 = 1;
 
 /// A MeshCore frame on air.
 pub const FRAME_MAX: usize = 255;
+/// The most steps in one sweep, and the width of the filter each is measured through.
+pub const SWEEP_STEPS_MAX: usize = 32;
+pub const SWEEP_BW_HZ: u32 = 15_625;
 /// Frame bytes in one part.
 pub const CHUNK: usize = 200;
 
@@ -51,7 +62,11 @@ pub mod op {
     pub const SET_PARAMS: u16 = 5;
     /// The parameters in force and how the last request ended (#936).
     pub const GET_PARAMS: u16 = 6;
-    pub const LAST: u16 = 6;
+    /// Measure the signal level across the band (#954); append-only.
+    pub const SWEEP: u16 = 7;
+    /// The last measurement and how the last request ended (#954).
+    pub const GET_SWEEP: u16 = 8;
+    pub const LAST: u16 = 8;
 }
 
 wire_enum! {
@@ -97,6 +112,28 @@ wire_enum! {
         Busy = 3,
         /// The link to the C6 went down before it answered.
         Lost = 4,
+    }
+}
+
+wire_enum! {
+    /// Why a sweep gave no measurement (`lichen_link::lora::SweepRefusal`, plus the kernel's own).
+    pub enum SweepRefusal {
+        /// The radio is off, or was switched off during the sweep.
+        Off = 1,
+        /// The radio is not working, or failed during the sweep.
+        Fault = 2,
+        /// Outside the C6's band plan.
+        Band = 3,
+        /// Steps the C6 does not take.
+        Range = 4,
+        /// A frame was queued or on air: ask again.
+        Busy = 5,
+        /// Too soon after the last one.
+        TooSoon = 6,
+        /// It took too long and was given up.
+        Timeout = 7,
+        /// The C6 did not answer, or the link to it went down.
+        Lost = 8,
     }
 }
 
@@ -146,6 +183,42 @@ pub struct ParamsInfo {
     pub params: Params,
 }
 
+/// How the last `SWEEP` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepLast {
+    /// Nothing was asked since the kernel started.
+    None,
+    Done,
+    Refused(SweepRefusal),
+}
+
+/// `GET_SWEEP`'s answer. Wire: known bool, pending bool, last u8 (0 none, 1 done, 1 + refusal), seq u32, wait_ms u16,
+/// took_ms u16, start_khz u32, step_khz u16, the levels (length-prefixed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SweepInfo<'a> {
+    /// The C6 said in this session that it knows sweeps.
+    pub known: bool,
+    /// One is asked for and not answered yet.
+    pub pending: bool,
+    pub last: SweepLast,
+    /// Counts the measurements: 0 is none yet, and a change means the fields below are new. A refusal leaves them.
+    pub seq: u32,
+    /// How long until `SWEEP` is taken again.
+    pub wait_ms: u16,
+    /// How long the mesh was not heard for this measurement.
+    pub took_ms: u16,
+    /// The carrier of the first level, and the distance to the next.
+    pub start_khz: u32,
+    pub step_khz: u16,
+    /// One per step: `-v / 2` dBm (`sweep_dbm`).
+    pub levels: &'a [u8],
+}
+
+/// A sweep's level in whole dBm.
+pub const fn sweep_dbm(v: u8) -> i16 {
+    -((v as i16) / 2)
+}
+
 /// Airtime of the ordinary mesh class in the current window, as the C6 reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
@@ -189,6 +262,8 @@ pub enum Request<'a> {
     },
     SetParams(Params),
     GetParams,
+    Sweep,
+    GetSweep,
 }
 
 fn part_ok(total: u8, off: u8, len: usize) -> WireResult<()> {
@@ -209,6 +284,8 @@ impl Request<'_> {
             Request::TxStatus { .. } => op::TX_STATUS,
             Request::SetParams(_) => op::SET_PARAMS,
             Request::GetParams => op::GET_PARAMS,
+            Request::Sweep => op::SWEEP,
+            Request::GetSweep => op::GET_SWEEP,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -227,7 +304,7 @@ impl Request<'_> {
             }
             Request::TxStatus { id } => w.u16(id),
             Request::SetParams(p) => p.put(w),
-            Request::GetParams => Ok(()),
+            Request::GetParams | Request::Sweep | Request::GetSweep => Ok(()),
         }
     }
 }
@@ -247,6 +324,8 @@ impl<'a> Request<'a> {
             op::TX_STATUS => Request::TxStatus { id: r.u16()? },
             op::SET_PARAMS => Request::SetParams(Params::get(r)?),
             op::GET_PARAMS => Request::GetParams,
+            op::SWEEP => Request::Sweep,
+            op::GET_SWEEP => Request::GetSweep,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -276,6 +355,9 @@ pub enum Reply<'a> {
     /// `SET_PARAMS` was queued for the C6; read the outcome with `GET_PARAMS`.
     ParamsQueued,
     Params(ParamsInfo),
+    /// `SWEEP` was queued (or one already was); read the outcome with `GET_SWEEP`.
+    SweepQueued,
+    Sweep(SweepInfo<'a>),
 }
 
 impl Reply<'_> {
@@ -287,6 +369,8 @@ impl Reply<'_> {
             Reply::TxStatus(_) => op::TX_STATUS,
             Reply::ParamsQueued => op::SET_PARAMS,
             Reply::Params(_) => op::GET_PARAMS,
+            Reply::SweepQueued => op::SWEEP,
+            Reply::Sweep(_) => op::GET_SWEEP,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -324,7 +408,7 @@ impl Reply<'_> {
                     r.put(w)
                 }
             },
-            Reply::ParamsQueued => Ok(()),
+            Reply::ParamsQueued | Reply::SweepQueued => Ok(()),
             Reply::Params(i) => {
                 w.bool(i.known)?;
                 w.bool(i.pending)?;
@@ -334,6 +418,21 @@ impl Reply<'_> {
                     ParamsLast::Refused(r) => 2 + r as u8,
                 })?;
                 i.params.put(w)
+            }
+            Reply::Sweep(i) => {
+                w.bool(i.known)?;
+                w.bool(i.pending)?;
+                w.u8(match i.last {
+                    SweepLast::None => 0,
+                    SweepLast::Done => 1,
+                    SweepLast::Refused(r) => 1 + r as u8,
+                })?;
+                w.u32(i.seq)?;
+                w.u16(i.wait_ms)?;
+                w.u16(i.took_ms)?;
+                w.u32(i.start_khz)?;
+                w.u16(i.step_khz)?;
+                w.bytes(i.levels, SWEEP_STEPS_MAX)
             }
         }
     }
@@ -382,6 +481,26 @@ impl<'a> Reply<'a> {
                 };
                 Reply::Params(ParamsInfo { known, pending, last, params: Params::get(r)? })
             }
+            op::SWEEP => Reply::SweepQueued,
+            op::GET_SWEEP => {
+                let (known, pending) = (r.bool()?, r.bool()?);
+                let last = match r.u8()? {
+                    0 => SweepLast::None,
+                    1 => SweepLast::Done,
+                    n => SweepLast::Refused(SweepRefusal::from_u8(n - 1).ok_or(WireError::BadValue)?),
+                };
+                Reply::Sweep(SweepInfo {
+                    known,
+                    pending,
+                    last,
+                    seq: r.u32()?,
+                    wait_ms: r.u16()?,
+                    took_ms: r.u16()?,
+                    start_khz: r.u32()?,
+                    step_khz: r.u16()?,
+                    levels: r.bytes(SWEEP_STEPS_MAX)?,
+                })
+            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -410,6 +529,8 @@ mod tests {
                 Request::TxStatus { id: 7 },
                 Request::SetParams(Params { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: -2 }),
                 Request::GetParams,
+                Request::Sweep,
+                Request::GetSweep,
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]), "every op has a sample");
@@ -455,6 +576,29 @@ mod tests {
                     last: ParamsLast::Taken,
                     params: Params::default()
                 }),
+                Reply::SweepQueued,
+                Reply::Sweep(SweepInfo {
+                    known: true,
+                    pending: false,
+                    last: SweepLast::Done,
+                    seq: 3,
+                    wait_ms: 9_900,
+                    took_ms: 96,
+                    start_khz: 869_410,
+                    step_khz: 10,
+                    levels: &long[..SWEEP_STEPS_MAX],
+                }),
+                Reply::Sweep(SweepInfo {
+                    known: false,
+                    pending: true,
+                    last: SweepLast::Refused(SweepRefusal::Lost),
+                    seq: 0,
+                    wait_ms: 0,
+                    took_ms: 0,
+                    start_khz: 0,
+                    step_khz: 0,
+                    levels: &[],
+                }),
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]));
@@ -476,8 +620,18 @@ mod tests {
     }
 
     #[test]
-    fn only_transmitting_and_choosing_the_preset_need_a_capability() {
+    fn only_transmitting_choosing_the_preset_and_sweeping_need_a_capability() {
         use crate::manifest::{cap, op_needs, permits};
+        // a sweep (#954) has its own too: no other right brings it, and it brings no other
+        assert_eq!(op_needs(id::LORA, op::SWEEP), cap::LORA_SWEEP);
+        assert_eq!(
+            permits(cap::ALL & !cap::LORA_SWEEP, id::LORA, op::SWEEP, None),
+            Err(crate::err::EPERM),
+            "neither sending nor retuning is sweeping"
+        );
+        assert_eq!(permits(cap::SD_CEILING, id::LORA, op::SWEEP, None), Ok(()), "an SD app may hold it");
+        assert_eq!(permits(cap::LORA_SWEEP, id::LORA, op::TX, None), Err(crate::err::EPERM), "it never transmits");
+        assert_eq!(op_needs(id::LORA, op::GET_SWEEP), 0);
         assert_eq!(op_needs(id::LORA, op::SET_PARAMS), cap::LORA_CONFIG, "the preset has its own capability");
         assert_ne!(cap::LORA, cap::LORA_CONFIG);
         assert_eq!(

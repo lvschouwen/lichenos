@@ -2,6 +2,7 @@
 //! radio: the "radio thread" is the test, which takes the frames the policy accepted and reports them sent or not.
 use super::*;
 use lichen_link::lora::{Prio, RadioMode, RadioState, TxRefusal};
+use std::vec;
 
 fn acks(r: &Rig) -> Vec<(u16, Result<(), TxRefusal>)> {
     r.events
@@ -219,4 +220,55 @@ fn a_receive_mode_still_waiting_when_the_radio_is_switched_off_never_leaves() {
     r.run(100);
     assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
     assert_eq!(r.h.stats().lora_tx, sent + 1, "the Off alone");
+}
+
+// ---- the band sweep (#954) ----
+
+fn sweep(r: &mut Rig) -> Option<(lichen_link::lora::SweepEnd, Vec<u8>)> {
+    r.h.lora_sweep_take().map(|s| (s.end, s.levels.to_vec()))
+}
+
+#[test]
+fn the_device_says_once_per_session_that_it_knows_sweeps_and_a_measurement_crosses_the_link() {
+    use lichen_link::lora::{SweepEnd, SweepPlan, SweepRefusal};
+    let mut r = listening();
+    assert_eq!(sweep(&mut r), Some((SweepEnd::Idle, vec![])));
+    assert_eq!(sweep(&mut r), None, "once");
+    r.h.lora_sweep(SweepPlan::BAND).unwrap();
+    assert_eq!(r.h.lora_sweep(SweepPlan::BAND), Err(ReqError::Busy), "one request slot");
+    r.run(50);
+    let plan = r.s.eng.lora.sweep_start().expect("accepted: the radio thread has it");
+    for i in 0..plan.count {
+        r.s.eng.lora.sweep_level(i, 200 + i);
+    }
+    r.s.eng.lora.sweep_end(Ok(()), 90);
+    r.run(50);
+    assert_eq!(sweep(&mut r), Some((SweepEnd::Done, (200..224).collect())));
+    // the C6 keeps the pace whatever the host does
+    r.h.lora_sweep(SweepPlan::BAND).unwrap();
+    r.run(50);
+    assert_eq!(sweep(&mut r), Some((SweepEnd::Refused(SweepRefusal::TooSoon), vec![])));
+    assert_eq!(r.h.stats().lora_bad, 0);
+    // a report nobody took does not outlive its session
+    r.h.lora_sweep(SweepPlan::BAND).unwrap();
+    r.run(50);
+    r.s.reset_c6(50);
+    r.until("the link down", 6000, |r| !r.h.is_up());
+    assert_eq!(sweep(&mut r), None);
+    r.until("the link up again", 6000, |r| r.h.is_up());
+    r.run(300);
+    assert_eq!(sweep(&mut r), Some((SweepEnd::Idle, vec![])));
+}
+
+#[test]
+fn the_word_on_sweeps_that_arrives_before_the_slots_is_kept_for_them() {
+    let mut r = Rig::without_slots();
+    r.until("the link up", 500, |r| r.h.is_up());
+    r.run(300);
+    assert_eq!(sweep(&mut r), None);
+    r.attach();
+    assert_eq!(sweep(&mut r), Some((lichen_link::lora::SweepEnd::Idle, vec![])));
+    assert_eq!(params_events(&r).len(), 0, "the parameters' report is an event of the next pass");
+    r.run(20);
+    assert_eq!(params_events(&r).len(), 1);
 }

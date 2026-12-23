@@ -86,10 +86,14 @@ pub mod cap {
     /// radio. Inside `SD_CEILING`: MeshCore asks for it and the user approves it at install, named in the consent. The C6
     /// still checks every value against its band plan.
     pub const LORA_CONFIG: u32 = 1 << 16;
-    pub const ALL: u32 = (1 << 17) - 1;
+    /// lora SWEEP (#954): measuring the signal level across the LoRa band, receive only. The mesh is not heard meanwhile, for
+    /// every app, so it is asked for on its own; the C6 bounds how long and how often. Inside `SD_CEILING`: the user approves
+    /// it at install. Reading the last measurement needs nothing. Bit 17 is #953's.
+    pub const LORA_SWEEP: u32 = 1 << 18;
+    pub const ALL: u32 = (1 << 19) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
-    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | BACKGROUND;
+    pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | LORA_SWEEP | BACKGROUND;
 }
 
 /// Where an image was loaded from, as the kernel knows it (never as the image claims).
@@ -157,6 +161,7 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::LORA, svc::lora::op::TX) => cap::LORA,
         // choosing the preset changes what the badge transmits for every app and the next boot: its own capability
         (id::LORA, svc::lora::op::SET_PARAMS) => cap::LORA_CONFIG,
+        (id::LORA, svc::lora::op::SWEEP) => cap::LORA_SWEEP,
         _ => 0,
     }
 }

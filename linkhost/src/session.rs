@@ -24,7 +24,7 @@ use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX a
 use lichen_link::wifi::{ScanEntry, ScanPage, ScanStatus, SCAN_MAX_APS, W_SCAN_RESULT};
 use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
 #[cfg(feature = "lora")]
-pub use lora::{Heard, Slots};
+pub use lora::{Heard, Slots, Sweep};
 
 /// How long to wait for register 0 or the boot generation to change after the interrupt: the contract's 20 ms and
 /// some margin for the polling interval.
@@ -412,9 +412,9 @@ pub struct Session {
     /// The LoRa channel's frame slots, in the kernel's PSRAM (`lora_attach`): a few bytes here, not 0.5 KB of SRAM.
     #[cfg(feature = "lora")]
     lora: Option<&'static mut lora::Slots>,
-    /// This session's parameter report while there are no slots yet (`lora_attach` hands it on).
+    /// What this session's device said of parameters and sweeps while there are no slots yet (`lora_attach` hands it on).
     #[cfg(feature = "lora")]
-    lora_early: Option<lora::Report>,
+    lora_early: lora::Early,
     #[cfg(feature = "wifi-scan")]
     scan_ask: bool,
     #[cfg(feature = "wifi-scan")]
@@ -543,7 +543,7 @@ impl Session {
             #[cfg(feature = "lora")]
             f!((*dst).lora).write(None);
             #[cfg(feature = "lora")]
-            f!((*dst).lora_early).write(None);
+            f!((*dst).lora_early).write(lora::Early::NONE);
             #[cfg(feature = "wifi-scan")]
             {
                 f!((*dst).scan_ask).write(false);
@@ -588,7 +588,7 @@ impl Session {
             #[cfg(feature = "lora")]
             lora: None,
             #[cfg(feature = "lora")]
-            lora_early: None,
+            lora_early: lora::Early::NONE,
             #[cfg(feature = "wifi-scan")]
             scan_ask: false,
             #[cfg(feature = "wifi-scan")]

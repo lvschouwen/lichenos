@@ -18,8 +18,8 @@ use lichen_abi::manifest::permits;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::lora::{
-    op, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request, TxState, CHUNK,
-    FRAME_MAX,
+    op, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request, SweepInfo,
+    SweepLast, SweepRefusal, TxState, CHUNK, FRAME_MAX, SWEEP_STEPS_MAX,
 };
 use lichen_abi::svc::system::RadioState as Radio;
 use lichen_abi::wire::{WireEnum, WireError};
@@ -27,6 +27,8 @@ use lichen_abi::wire::{WireEnum, WireError};
 /// How long a session's radio is kept from listening while the saved preset is applied (#936): a C6 that does not answer in
 /// that time keeps the default and the radio listens.
 pub const BOOT_WAIT_MS: u32 = 3_000;
+/// How long the C6's answer to a sweep (#954) is waited for: the longest sweep is a quarter of a second.
+pub const SWEEP_WAIT_MS: u32 = 2_000;
 pub const RXQ: usize = 16;
 pub const TXQ: usize = 4;
 pub const STATUSES: usize = 16;
@@ -153,6 +155,54 @@ pub struct LoraSvc {
     unsaved_due: bool,
     saved_once: bool,
     saved_at: u32,
+    sweep: Sweep,
+}
+
+/// The band sweep (#954): one at a time and one result, for every app.
+struct Sweep {
+    /// The C6 has said in this session that it knows sweeps.
+    known: bool,
+    /// An app's `SWEEP` waits for the driver to send it (`want`) or for the C6's answer (`sent`), since `since`.
+    want: bool,
+    sent: bool,
+    since: u32,
+    /// How the last request ended: 0 none yet, 1 done, 1 + a `SweepRefusal`.
+    last: u8,
+    /// The C6 takes no other one before `wait_ms` after `wait_from`.
+    wait_ms: u16,
+    wait_from: u32,
+    /// The last measurement: `seq` 0 is none.
+    seq: u32,
+    took_ms: u16,
+    start_khz: u32,
+    step_khz: u16,
+    count: u8,
+    levels: [u8; SWEEP_STEPS_MAX],
+}
+
+const NO_SWEEP: Sweep = Sweep {
+    known: false,
+    want: false,
+    sent: false,
+    since: 0,
+    last: 0,
+    wait_ms: 0,
+    wait_from: 0,
+    seq: 0,
+    took_ms: 0,
+    start_khz: 0,
+    step_khz: 0,
+    count: 0,
+    levels: [0; SWEEP_STEPS_MAX],
+};
+
+/// A finished measurement from the C6, for `on_sweep`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Measured<'a> {
+    pub took_ms: u16,
+    pub start_khz: u32,
+    pub step_khz: u16,
+    pub levels: &'a [u8],
 }
 
 /// The least time between two presets handed out for saving: an app asking for one after another must not wear the settings
@@ -209,6 +259,7 @@ impl LoraSvc {
             unsaved_due: false,
             saved_once: false,
             saved_at: 0,
+            sweep: NO_SWEEP,
         }
     }
 
@@ -282,6 +333,9 @@ impl LoraSvc {
         if !up {
             self.info = OFF;
             self.awaiting = false;
+            // before `fail_pending`, which would call it switched off
+            self.end_sweep(SweepRefusal::Lost);
+            self.sweep.known = false;
             self.fail_pending();
             // the next session starts again at the C6's default, and a request that was out is lost with it
             self.params_known = false;
@@ -309,6 +363,9 @@ impl LoraSvc {
     /// The clock, once per pass. True when the wait for the saved preset just ran out (the glue logs it).
     pub fn tick(&mut self, now_ms: u32) -> bool {
         self.now_ms = now_ms;
+        if self.sweep.want && now_ms.wrapping_sub(self.sweep.since) >= SWEEP_WAIT_MS {
+            self.end_sweep(SweepRefusal::Lost);
+        }
         if self.boot != 2 && now_ms.wrapping_sub(self.boot_since) >= BOOT_WAIT_MS {
             let had = self.saved_valid;
             self.boot_end();
@@ -415,9 +472,98 @@ impl LoraSvc {
         self.params_known.then_some(self.params)
     }
 
+    // ---- the band sweep (#954) ----
+
+    /// A sweep an app asked for is to be sent to the C6 now (until `took_sweep`). Never to one that has not said it knows
+    /// sweeps, nor to a radio that is not listening.
+    pub fn wants_sweep(&self) -> bool {
+        self.sweep.want && !self.sweep.sent && self.sweep.known && self.info.state == RadioState::Ready
+    }
+
+    pub fn took_sweep(&mut self) {
+        self.sweep.sent = true;
+    }
+
+    fn end_sweep(&mut self, why: SweepRefusal) {
+        if self.sweep.want {
+            self.sweep.want = false;
+            self.sweep.sent = false;
+            self.sweep.last = 1 + why as u8;
+        }
+    }
+
+    /// SWEEP_STATUS from the C6, which also says that it knows sweeps: `None` is that alone, else how one ended. A
+    /// measurement whose request was given up on is kept all the same: it is the newest.
+    pub fn on_sweep(&mut self, end: Option<Result<Measured<'_>, SweepRefusal>>, wait_ms: u16) {
+        self.sweep.known = true;
+        self.sweep.wait_ms = wait_ms;
+        self.sweep.wait_from = self.now_ms;
+        match end {
+            None => {}
+            Some(Err(why)) => self.end_sweep(why),
+            Some(Ok(m)) => {
+                let n = m.levels.len().min(SWEEP_STEPS_MAX);
+                let s = &mut self.sweep;
+                s.levels[..n].copy_from_slice(&m.levels[..n]);
+                s.count = n as u8;
+                (s.took_ms, s.start_khz, s.step_khz) = (m.took_ms, m.start_khz, m.step_khz);
+                s.seq = s.seq.wrapping_add(1).max(1);
+                (s.want, s.sent, s.last) = (false, false, 1);
+            }
+        }
+    }
+
+    fn sweep_wait(&self) -> u16 {
+        let since = self.now_ms.wrapping_sub(self.sweep.wait_from);
+        self.sweep.wait_ms.saturating_sub(u16::try_from(since).unwrap_or(u16::MAX))
+    }
+
+    /// `SWEEP`: queued for the driver; one that is already out serves this caller too. The C6 keeps the pace in earnest, the
+    /// kernel only mirrors it to answer early.
+    fn ask_sweep(&mut self) -> Result<Reply<'static>, isize> {
+        if !self.link_up {
+            return Err(err::ENODEV);
+        }
+        self.ready()?;
+        if !self.sweep.known {
+            return Err(err::EAGAIN);
+        }
+        if self.sweep.want {
+            return Ok(Reply::SweepQueued);
+        }
+        if self.sweep_wait() != 0 {
+            return Err(err::EBUSY);
+        }
+        (self.sweep.want, self.sweep.sent, self.sweep.since) = (true, false, self.now_ms);
+        Ok(Reply::SweepQueued)
+    }
+
+    fn sweep_info(&self) -> SweepInfo<'_> {
+        let s = &self.sweep;
+        SweepInfo {
+            known: s.known,
+            pending: s.want,
+            last: match s.last {
+                0 => SweepLast::None,
+                1 => SweepLast::Done,
+                n => SweepLast::Refused(SweepRefusal::from_u8(n - 1).unwrap_or(SweepRefusal::Lost)),
+            },
+            seq: s.seq,
+            wait_ms: self.sweep_wait(),
+            took_ms: s.took_ms,
+            start_khz: s.start_khz,
+            step_khz: s.step_khz,
+            levels: s.levels.get(..usize::from(s.count)).unwrap_or(&[]),
+        }
+    }
+
     /// Everything queued or pending is refused `Off`: the radio is not available, and the C6 has no body that says a frame it
     /// dropped was dropped.
     fn fail_pending(&mut self) {
+        // one the C6 has is ended by its own answer
+        if !self.sweep.sent {
+            self.end_sweep(SweepRefusal::Off);
+        }
         {
             for i in 0..TXQ {
                 if self.tx[i].used {
@@ -524,6 +670,8 @@ impl LoraSvc {
             Request::TxStatus { .. } => op::TX_STATUS,
             Request::SetParams(_) => op::SET_PARAMS,
             Request::GetParams => op::GET_PARAMS,
+            Request::Sweep => op::SWEEP,
+            Request::GetSweep => op::GET_SWEEP,
         };
         permits(out_caps, id::LORA, o, None)?;
         match *req {
@@ -536,6 +684,8 @@ impl LoraSvc {
                 Ok(Reply::TxStatus(s.state()))
             }
             Request::SetParams(p) => self.set_params(p),
+            Request::Sweep => self.ask_sweep(),
+            Request::GetSweep => Ok(Reply::Sweep(self.sweep_info())),
             Request::GetParams => Ok(Reply::Params(ParamsInfo {
                 known: self.params_known,
                 pending: self.params_want,

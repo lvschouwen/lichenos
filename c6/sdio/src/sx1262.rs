@@ -12,9 +12,17 @@
 //! standby from the receiving state only, never while a frame is queued or on air. Board: crystal (no TCXO), DC-DC, over-current 140 mA, boosted
 //! receive gain, TXEN on a GPIO (DIO2 is not the RF switch), BUSY and DIO1 wired. Register and command numbers: the SX1261/2
 //! datasheet (chapters 9, 13 and the known limitations of chapter 15).
+//!
+//! **Band sweep (#954).** From the receiving state only: for each step standby, carrier, receive, and [`SETTLE_US`] later the
+//! mean of a few instantaneous levels. One step per pass, so a mode switched off or a session that ended stops it between two
+//! steps, and [`SWEEP_LIMIT_MS`] bounds it. It issues no SetTx and leaves TXEN low, and every end goes through
+//! [`reconfigure`] (the parameters in force), the sleep of a mode that is off, or a fault's reset.
+//! Datasheet rev. 1.2: GetRssiInst is 0x15, answers status then level (-v / 2 dBm) and is valid in receive only (13.5.4,
+//! table 13-81); the 15.63 kHz bandwidth is code 0x01 (table 13-48); the bring-up's image calibration 0xD7, 0xDB covers 863 to
+//! 870 MHz (table 9-2), so a sweep inside the band plan needs none of its own. It states no settling time for the level.
 use crate::lora::{Job, LoraPath};
 use lichen_link::airtime::{PREAMBLE, frame_airtime_us, low_data_rate};
-use lichen_link::lora::{FRAME_MAX, RadioMode, RadioParams, RadioState};
+use lichen_link::lora::{FRAME_MAX, RadioMode, RadioParams, RadioState, SWEEP_LIMIT_MS, SweepPlan, SweepRefusal};
 
 /// The synthesizer word for a carrier in kHz (32 MHz / 2^25 per step), computed exactly in integers (#637, the rule carried
 /// over from #370: floats drift). The band plan keeps the carrier under 1 GHz, so the word fits 32 bits.
@@ -59,6 +67,7 @@ const WRITE_BUFFER: u8 = 0x0E;
 const READ_BUFFER: u8 = 0x1E;
 const GET_RX_BUFFER: u8 = 0x13;
 const GET_PACKET_STATUS: u8 = 0x14;
+const GET_RSSI_INST: u8 = 0x15;
 const GET_STATUS: u8 = 0xC0;
 const GET_DEVICE_ERRORS: u8 = 0x17;
 const CLEAR_DEVICE_ERRORS: u8 = 0x07;
@@ -87,6 +96,15 @@ const DEVICE_ERRORS: u16 = 0x017F;
 
 /// How long after a failed bring-up or a fault the radio is tried again.
 pub const RETRY_US: u64 = 5_000_000;
+
+/// From tuning a sweep's step to reading its level, about 20 times the 64 us a 15.625 kHz filter needs for one independent
+/// sample. Counted from the start of the pass that tuned, whose commands take a few 0.1 ms and whose switch from standby to
+/// receive typically takes 83 us (table 8-2). Our own choice: the datasheet gives no settling time, so the bench compares the
+/// levels with those at twice the wait.
+const SETTLE_US: u64 = 1_500;
+/// Levels averaged per step, and the time between them.
+const SAMPLES: u16 = 8;
+const SAMPLE_GAP_US: u64 = 64;
 
 /// The chip's pins. Every call is bounded: a chip that does not answer is `wait_ready` false, never a hang.
 pub trait Bus {
@@ -181,6 +199,34 @@ pub fn reconfigure<B: Bus>(b: &mut B, p: &RadioParams) -> Result<(), Fault> {
     apply_params(b, p)?;
     check_errors(b)?;
     listen(b)
+}
+
+/// Prepares the chip for a sweep: standby and the narrow filter (`SWEEP_BW_HZ`; the spreading factor plays no part in a
+/// level). Sends nothing.
+fn sweep_filter<B: Bus>(b: &mut B) -> Result<(), Fault> {
+    b.txen(false);
+    cmd(b, &[SET_STANDBY, 0])?;
+    cmd(b, &[SET_MODULATION, 7, 0x01, 1, 0])
+}
+
+/// Receives at `khz`, for the level only.
+fn sweep_tune<B: Bus>(b: &mut B, khz: u32) -> Result<(), Fault> {
+    cmd(b, &[SET_STANDBY, 0])?;
+    let [f3, f2, f1, f0] = frf(khz).to_be_bytes();
+    cmd(b, &[SET_RF_FREQUENCY, f3, f2, f1, f0])?;
+    cmd(b, &[SET_RX, 0xFF, 0xFF, 0xFF])
+}
+
+/// The mean instantaneous level now, in the chip's unit (`-v / 2` dBm).
+fn level<B: Bus>(b: &mut B) -> Result<u8, Fault> {
+    let mut sum = 0u16;
+    for _ in 0..SAMPLES {
+        let mut v = [0u8; 1];
+        read(b, &[GET_RSSI_INST, 0], &mut v)?;
+        sum = sum.saturating_add(u16::from(v[0]));
+        b.delay_us(SAMPLE_GAP_US);
+    }
+    Ok(u8::try_from(sum / SAMPLES).unwrap_or(u8::MAX))
 }
 
 /// Reset and put to sleep: at boot, for a chip a reset C6 left receiving or sending. Sends nothing.
@@ -301,6 +347,13 @@ enum St {
     Tx {
         deadline_us: u64,
     },
+    /// The band is being measured (#954): step `at` was tuned at `tuned_us`. The mesh is not heard.
+    Sweep {
+        plan: SweepPlan,
+        at: u8,
+        since_us: u64,
+        tuned_us: u64,
+    },
 }
 
 pub struct Service {
@@ -386,6 +439,29 @@ impl Service {
                 Ok(())
             }
             St::Tx { deadline_us } => self.finish(b, port, now_us, deadline_us),
+            St::Sweep { plan, at, since_us, tuned_us } => {
+                if !port.path(|p| p.sweep_wanted()) {
+                    // the mode went off and on again, or the session ended: the path has said so already
+                    return self.sweep_over(b, port, Ok(()), since_us, now_us);
+                }
+                if now_us.saturating_sub(since_us) >= u64::from(SWEEP_LIMIT_MS) * 1000 {
+                    return self.sweep_over(b, port, Err(SweepRefusal::Timeout), since_us, now_us);
+                }
+                if now_us.saturating_sub(tuned_us) < SETTLE_US {
+                    return Ok(());
+                }
+                let v = level(b)?;
+                port.path(|p| p.sweep_level(at, v));
+                let at = at.saturating_add(1);
+                if at >= plan.count {
+                    return self.sweep_over(b, port, Ok(()), since_us, now_us);
+                }
+                sweep_tune(b, plan.khz(at))?;
+                // the levels just read took part of this pass: count from its start plus their time
+                let tuned_us = now_us.saturating_add(u64::from(SAMPLES) * SAMPLE_GAP_US);
+                self.st = St::Sweep { plan, at, since_us, tuned_us };
+                Ok(())
+            }
             St::Rx => {
                 if b.dio1() {
                     self.receive(b, port)?;
@@ -396,12 +472,39 @@ impl Service {
                     self.cur = p;
                     port.path(|path| path.params_applied(p));
                 }
+                if let Some(plan) = port.path(LoraPath::sweep_start) {
+                    self.st = St::Sweep { plan, at: 0, since_us: now_us, tuned_us: now_us };
+                    sweep_filter(b)?;
+                    return sweep_tune(b, plan.khz(0));
+                }
                 match port.path(LoraPath::next_job) {
                     Some(job) => self.start(b, port, &job, now_us),
                     None => Ok(()),
                 }
             }
         }
+    }
+
+    /// Ends a sweep: back to the parameters in force (which may have changed meanwhile) and receiving, then the report. A chip
+    /// that does not follow is a fault, and the path reports the sweep as that.
+    fn sweep_over<B: Bus, P: Port>(
+        &mut self,
+        b: &mut B,
+        port: &mut P,
+        end: Result<(), SweepRefusal>,
+        since_us: u64,
+        now_us: u64,
+    ) -> Result<(), Fault> {
+        let p = port.path(|p| p.params());
+        reconfigure(b, &p)?;
+        self.cur = p;
+        self.st = St::Rx;
+        let took_ms = u16::try_from(now_us.saturating_sub(since_us) / 1000).unwrap_or(u16::MAX);
+        port.path(|path| {
+            path.params_applied(p);
+            path.sweep_end(end, took_ms);
+        });
+        Ok(())
     }
 
     fn start<B: Bus, P: Port>(&mut self, b: &mut B, port: &mut P, job: &Job, now_us: u64) -> Result<(), Fault> {

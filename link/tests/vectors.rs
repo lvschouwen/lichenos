@@ -671,6 +671,9 @@ fn describe_lora(p: &[u8]) -> String {
             Ok(Request::Params(p)) => {
                 format!("PARAMS freq_khz={} bw_hz={} sf={} cr={} tx_dbm={}", p.freq_khz, p.bw_hz, p.sf, p.cr, p.tx_dbm)
             }
+            Ok(Request::Sweep(p)) => {
+                format!("SWEEP start_khz={} step_khz={} count={}", p.start_khz, p.step_khz, p.count)
+            }
             Err(e) => format!("refuse {e:?}"),
         }
     } else {
@@ -687,6 +690,10 @@ fn describe_lora(p: &[u8]) -> String {
             Ok(Event::Params { status, params: p }) => format!(
                 "PARAMS_STATUS {status:?} freq_khz={} bw_hz={} sf={} cr={} tx_dbm={}",
                 p.freq_khz, p.bw_hz, p.sf, p.cr, p.tx_dbm
+            ),
+            Ok(Event::Sweep { end, wait_ms, took_ms, plan: p, levels }) => format!(
+                "SWEEP_STATUS {end:?} wait_ms={wait_ms} took_ms={took_ms} start_khz={} step_khz={} count={} levels={levels:?}",
+                p.start_khz, p.step_khz, p.count
             ),
             Err(e) => format!("refuse {e:?}"),
         }
@@ -706,6 +713,10 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
         let n = e.encode(&mut b).unwrap();
         b[..n].to_vec()
     };
+    let sweep = |end, took_ms, plan, levels: &[u8]| {
+        enc_e(Event::Sweep { end, wait_ms: if end == SweepEnd::Idle { 0 } else { 9_900 }, took_ms, plan, levels })
+    };
+    let three = SweepPlan { start_khz: 869_410, step_khz: 10, count: 3 };
     let frame = [0x11u8, 0x00, 0xAA, 0xBB, 0xCC];
     let big = [0x5Au8; FRAME_MAX];
     let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -755,6 +766,15 @@ fn lora_vectors_are_byte_stable_and_decode_as_written() {
         ("params-status-taken", enc_e(Event::Params { status: Ok(()), params: RadioParams::DEFAULT })),
         ("params-status-busy", enc_e(Event::Params { status: Err(ParamsRefusal::Busy), params: RadioParams::DEFAULT })),
         ("params-status-unknown-refusal", vec![0x85, 9, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 7, 5, 22]),
+        // #954, appended: the band sweep
+        ("sweep-band", enc_r(Request::Sweep(SweepPlan::BAND))),
+        ("sweep-short", vec![5, 0x22, 0x44, 0x0D, 0, 10, 0]),
+        ("sweep-trailing-byte", vec![5, 0x22, 0x44, 0x0D, 0, 10, 0, 3, 0]),
+        ("sweep-status-known", sweep(SweepEnd::Idle, 0, SweepPlan::default(), &[])),
+        ("sweep-status-done", sweep(SweepEnd::Done, 100, three, &[230, 231, 200])),
+        ("sweep-status-too-soon", sweep(SweepEnd::Refused(SweepRefusal::TooSoon), 0, three, &[])),
+        ("sweep-status-unknown-refusal", vec![0x86, 9, 0, 0, 0, 0, 0x22, 0x44, 0x0D, 0, 10, 0, 3]),
+        ("sweep-status-level-missing", vec![0x86, 1, 0, 0, 0, 0, 0x22, 0x44, 0x0D, 0, 10, 0, 3, 230, 231]),
     ];
     let hexed = |b: &[u8]| if b.len() > 24 { format!("{}...({} bytes)", hex(&b[..8]), b.len()) } else { hex(b) };
     let lines: Vec<String> = cases.iter().map(|(n, b)| format!("{n} | {} | {}", hexed(b), describe_lora(b))).collect();

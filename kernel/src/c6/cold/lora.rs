@@ -19,6 +19,9 @@
 //!   dispatch, and at a bounded rate) and sent again at every link-up before the radio listens (every C6 session starts at the default): the
 //!   sequencing is `lichen_kcore::lorasvc`'s (host-tested), this glue loads, sends and saves. A saved preset the C6 now
 //!   refuses leaves the default in force and is logged. The mesh default is stored as nothing.
+//! - **Band sweep (#954):** an app's `SWEEP` waits in the service, which holds the rules it can check; this glue names the
+//!   carriers (the whole band plan, so every app reads the same measurement) and sends it when no frame waits, only to a C6
+//!   that has said it knows sweeps. The C6 decides, measures and answers; the result lives in the service's PSRAM block.
 //! - **Pace:** one frame each way per serve pass. The link is polled at
 //!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
 use crate::c6::cold::radios;
@@ -28,7 +31,7 @@ use lichen_abi::svc::id;
 use lichen_abi::svc::lora as abi;
 use lichen_abi::svc::system::{Radio, RadioState};
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
-use lichen_kcore::lorasvc::LoraSvc;
+use lichen_kcore::lorasvc::{LoraSvc, Measured};
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_link::lora as link;
 use lichen_link_host::{HostEvent, Session, Slots};
@@ -204,6 +207,40 @@ fn save_preset(p: &link::RadioParams) {
     }
 }
 
+fn sweep_refusal(r: link::SweepRefusal) -> abi::SweepRefusal {
+    match r {
+        link::SweepRefusal::Off => abi::SweepRefusal::Off,
+        link::SweepRefusal::Fault => abi::SweepRefusal::Fault,
+        link::SweepRefusal::Band => abi::SweepRefusal::Band,
+        link::SweepRefusal::Range => abi::SweepRefusal::Range,
+        link::SweepRefusal::Busy => abi::SweepRefusal::Busy,
+        link::SweepRefusal::TooSoon => abi::SweepRefusal::TooSoon,
+        link::SweepRefusal::Timeout => abi::SweepRefusal::Timeout,
+    }
+}
+
+/// What the C6 said about sweeps (#954) to the service: that it knows them, or how one ended (one log line).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn take_sweep(s: &mut Session, svc: &mut LoraSvc) {
+    let Some(w) = s.lora_sweep_take() else { return };
+    let end = match w.end {
+        link::SweepEnd::Idle => None,
+        link::SweepEnd::Refused(r) => {
+            kprintln!("lora: sweep refused, {r:?}");
+            Some(Err(sweep_refusal(r)))
+        }
+        link::SweepEnd::Done => {
+            // a level is -v / 2 dBm: the largest byte is the quietest step
+            let quiet = w.levels.iter().copied().max().unwrap_or(0) / 2;
+            let loud = w.levels.iter().copied().min().unwrap_or(0) / 2;
+            kprintln!("lora: sweep done, {} steps, {} ms, -{quiet} to -{loud} dBm", w.levels.len(), w.took_ms);
+            let (took_ms, start_khz, step_khz) = (w.took_ms, w.plan.start_khz, w.plan.step_khz);
+            Some(Ok(Measured { took_ms, start_khz, step_khz, levels: w.levels }))
+        }
+    };
+    svc.on_sweep(end, w.wait_ms);
+}
+
 fn state(s: link::RadioState) -> abi::RadioState {
     match s {
         link::RadioState::Off => abi::RadioState::Off,
@@ -284,6 +321,7 @@ pub fn pump(s: &mut Session, now_ms: u32) {
     if svc.tick(now_ms) {
         kprintln!("lora: no answer to the saved preset");
     }
+    take_sweep(s, svc);
     let mut moved = false;
     if let Some(h) = s.lora_take() {
         // a frame longer than 255 cannot arrive (the session bounds it); a refused one is dropped, never kept
@@ -323,6 +361,9 @@ pub fn pump(s: &mut Session, now_ms: u32) {
             kprintln!("lora: frame {id} to the c6, {n} bytes");
             moved = true;
         }
+    } else if svc.wants_sweep() && s.lora_sweep(link::SweepPlan::BAND).is_ok() {
+        svc.took_sweep();
+        moved = true;
     }
     if moved {
         HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);

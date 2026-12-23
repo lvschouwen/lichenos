@@ -9,11 +9,13 @@
 //! | 2    | AIRTIME_REQ    | host to device | nothing                                                                 |
 //! | 3    | RADIO          | host to device | mode u8 (0 off, 1 receive)                                              |
 //! | 4    | PARAMS         | host to device | [`RadioParams`]: freq_khz u32, bw_hz u32, sf u8, cr u8 (5..=8), tx_dbm i8 (#936)  |
+//! | 5    | SWEEP          | host to device | [`SweepPlan`]: start_khz u32, step_khz u16, count u8 (#954)              |
 //! | 0x81 | TX_ACK         | device to host | seq u16, status u8 (0 queued, else a [`TxRefusal`])                     |
 //! | 0x82 | TX_DONE        | device to host | seq u16, airtime_us u32 (what the meter charged for the frame)          |
 //! | 0x83 | RX             | device to host | rssi i16 (dBm), snr_q4 i8, len u8 (1..=255), frame                      |
 //! | 0x84 | AIRTIME_STATUS | device to host | state u8, region_cap_pm u16, window_s u16, class 0 and class 1 (used_ms u32, left_ms u32 each) |
 //! | 0x85 | PARAMS_STATUS  | device to host | status u8 (0 in force, else a [`ParamsRefusal`]), the [`RadioParams`] now in force (#936) |
+//! | 0x86 | SWEEP_STATUS   | device to host | status u8 (0 nothing asked, 1 done, else 1 + a [`SweepRefusal`]), wait_ms u16, took_ms u16, the [`SweepPlan`], one level u8 per step when done (#954) |
 //!
 //! **Who decides.** The device. A TX that is out of policy (a class or priority it does not know, a bulk class while bulk is
 //! off, an empty or oversize frame) is refused `Policy`/`TooLong` whatever the host's own checks said; a frame that does not
@@ -40,6 +42,16 @@
 //! against the band plan ([`BANDS`]) and the allowed bandwidths, spreading factors, coding rates and powers, refuses while a
 //! frame is queued or on air (`Busy`: their cost was charged at the old parameters), and charges every later frame at the
 //! parameters in force. The meter is never reset by a change.
+//!
+//! **Band sweep (#954), receive only.** SWEEP asks for the signal level at `count` carriers from `start_khz`, `step_khz` apart,
+//! each measured through a [`SWEEP_BW_HZ`] wide filter that must lie inside a band of the plan. The mesh is deaf meanwhile, so
+//! the device alone decides: one sweep per [`SWEEP_EVERY_MS`] (counted from its boot, so neither a session nor a reset buys
+//! one), at most [`SWEEP_STEPS_MAX`] steps and [`SWEEP_LIMIT_MS`] long, none while a frame is queued or on air. A frame
+//! accepted during a sweep goes out after it, and every end leaves the radio at the parameters in force (or off). Every SWEEP
+//! is answered by a SWEEP_STATUS (a later one replaces one not sent yet): `wait_ms` is how long until the next may be asked,
+//! `took_ms` how long the mesh was deaf, a level `v` is `-v / 2` dBm. The device also sends SWEEP_STATUS (status 0) once per
+//! session, after PARAMS_STATUS and before the first AIRTIME_STATUS: **an older device never does and drops SWEEP as an
+//! unknown kind, so a host that has not seen one in the session does not send SWEEP**; an older host drops the body.
 
 // Every index below follows a length check on the same body (`rest.len() == ...`), and the fuzz tests run every kind.
 #![allow(clippy::indexing_slicing)]
@@ -48,11 +60,13 @@ pub const L_TX: u8 = 1;
 pub const L_AIRTIME_REQ: u8 = 2;
 pub const L_RADIO: u8 = 3;
 pub const L_PARAMS: u8 = 4;
+pub const L_SWEEP: u8 = 5;
 pub const L_TX_ACK: u8 = 0x81;
 pub const L_TX_DONE: u8 = 0x82;
 pub const L_RX: u8 = 0x83;
 pub const L_AIRTIME_STATUS: u8 = 0x84;
 pub const L_PARAMS_STATUS: u8 = 0x85;
+pub const L_SWEEP_STATUS: u8 = 0x86;
 
 /// A MeshCore frame is at most this long on air.
 pub const FRAME_MAX: usize = 255;
@@ -180,6 +194,123 @@ impl ParamsRefusal {
             2 => Some(ParamsRefusal::Range),
             3 => Some(ParamsRefusal::Busy),
             _ => None,
+        }
+    }
+}
+
+/// The filter a sweep measures through: narrow enough to tell the mesh channels of the sub-band apart.
+pub const SWEEP_BW_HZ: u32 = 15_625;
+/// The most carriers in one sweep.
+pub const SWEEP_STEPS_MAX: usize = 32;
+/// The device gives a sweep up after this long, whatever is left of it.
+pub const SWEEP_LIMIT_MS: u16 = 250;
+/// The least time between the starts of two sweeps, and between the device's boot and its first.
+pub const SWEEP_EVERY_MS: u16 = 10_000;
+
+/// The carriers of a sweep (#954).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SweepPlan {
+    pub start_khz: u32,
+    pub step_khz: u16,
+    pub count: u8,
+}
+
+impl SweepPlan {
+    /// The whole sub-band of [`BANDS`], 10 kHz apart: 869.410 to 869.640 MHz.
+    pub const BAND: SweepPlan = SweepPlan { start_khz: 869_410, step_khz: 10, count: 24 };
+    const LEN: usize = 7;
+
+    /// The carrier of step `i`.
+    pub fn khz(&self, i: u8) -> u32 {
+        self.start_khz.saturating_add(u32::from(self.step_khz).saturating_mul(u32::from(i)))
+    }
+
+    /// Whether the device may measure this: the count in range, distinct carriers, and all of them, the filter's width
+    /// included, inside one band.
+    pub fn check(&self) -> Result<(), SweepRefusal> {
+        if self.count == 0 || usize::from(self.count) > SWEEP_STEPS_MAX || (self.count > 1 && self.step_khz == 0) {
+            return Err(SweepRefusal::Range);
+        }
+        let half = u64::from(SWEEP_BW_HZ).div_ceil(2);
+        let hz = |khz: u32| u64::from(khz).saturating_mul(1000);
+        let (lo, hi) = (hz(self.start_khz).saturating_sub(half), hz(self.khz(self.count - 1)).saturating_add(half));
+        if BANDS.iter().any(|b| lo >= u64::from(b.low_hz) && hi <= u64::from(b.high_hz)) {
+            Ok(())
+        } else {
+            Err(SweepRefusal::Band)
+        }
+    }
+
+    fn encode(&self, out: &mut [u8], at: usize) -> Option<usize> {
+        let n = put(out, at, &self.start_khz.to_le_bytes())?;
+        let n = put(out, n, &self.step_khz.to_le_bytes())?;
+        put(out, n, &[self.count])
+    }
+
+    fn decode(b: &[u8; SweepPlan::LEN]) -> SweepPlan {
+        SweepPlan { start_khz: u32le(b), step_khz: u16::from_le_bytes([b[4], b[5]]), count: b[6] }
+    }
+}
+
+/// Why there is no measurement.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum SweepRefusal {
+    /// The radio is off, or was switched off during the sweep.
+    Off = 1,
+    /// The radio is not working, or failed during the sweep.
+    Fault = 2,
+    /// A carrier outside the band plan.
+    Band = 3,
+    /// No steps, too many, or no distance between them.
+    Range = 4,
+    /// A frame is queued or on air, or a sweep is running.
+    Busy = 5,
+    /// Too soon after the last one: `wait_ms` says how long.
+    TooSoon = 6,
+    /// It took longer than [`SWEEP_LIMIT_MS`] and was given up.
+    Timeout = 7,
+}
+
+impl SweepRefusal {
+    pub const fn from_u8(n: u8) -> Option<SweepRefusal> {
+        match n {
+            1 => Some(SweepRefusal::Off),
+            2 => Some(SweepRefusal::Fault),
+            3 => Some(SweepRefusal::Band),
+            4 => Some(SweepRefusal::Range),
+            5 => Some(SweepRefusal::Busy),
+            6 => Some(SweepRefusal::TooSoon),
+            7 => Some(SweepRefusal::Timeout),
+            _ => None,
+        }
+    }
+}
+
+/// How the last SWEEP of the session ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SweepEnd {
+    /// None was asked: the device's word at the start of a session that it knows sweeps.
+    #[default]
+    Idle,
+    Done,
+    Refused(SweepRefusal),
+}
+
+impl SweepEnd {
+    const fn to_u8(self) -> u8 {
+        match self {
+            SweepEnd::Idle => 0,
+            SweepEnd::Done => 1,
+            SweepEnd::Refused(r) => 1 + r as u8,
+        }
+    }
+
+    fn from_u8(n: u8) -> Option<SweepEnd> {
+        match n {
+            0 => Some(SweepEnd::Idle),
+            1 => Some(SweepEnd::Done),
+            n => SweepRefusal::from_u8(n - 1).map(SweepEnd::Refused),
         }
     }
 }
@@ -332,6 +463,8 @@ pub enum Request<'a> {
     },
     /// Use these radio parameters (#936); the answer is `Event::Params`.
     Params(RadioParams),
+    /// Measure the band (#954); the answer is `Event::Sweep`.
+    Sweep(SweepPlan),
 }
 
 /// What the device sends.
@@ -356,6 +489,14 @@ pub enum Event<'a> {
         status: Result<(), ParamsRefusal>,
         params: RadioParams,
     },
+    /// How a sweep ended (#954); `levels` has one entry per step when it is `Done`, else none.
+    Sweep {
+        end: SweepEnd,
+        wait_ms: u16,
+        took_ms: u16,
+        plan: SweepPlan,
+        levels: &'a [u8],
+    },
 }
 
 fn put(out: &mut [u8], at: usize, b: &[u8]) -> Option<usize> {
@@ -372,6 +513,10 @@ impl Request<'_> {
             Request::Radio { mode } => put(out, 0, &[L_RADIO, mode as u8]),
             Request::Params(p) => {
                 let n = put(out, 0, &[L_PARAMS])?;
+                p.encode(out, n)
+            }
+            Request::Sweep(p) => {
+                let n = put(out, 0, &[L_SWEEP])?;
                 p.encode(out, n)
             }
             Request::Tx { seq, class, prio, frame } => {
@@ -411,6 +556,10 @@ impl<'a> Request<'a> {
             L_PARAMS => {
                 let b: &[u8; PARAMS_LEN] = rest.try_into().map_err(|_| Bad::Length)?;
                 Ok(Request::Params(RadioParams::decode(b)))
+            }
+            L_SWEEP => {
+                let b: &[u8; SweepPlan::LEN] = rest.try_into().map_err(|_| Bad::Length)?;
+                Ok(Request::Sweep(SweepPlan::decode(b)))
             }
             L_TX => {
                 let [s0, s1, class, prio, len, frame @ ..] = rest else { return Err(Bad::Length) };
@@ -465,7 +614,26 @@ impl Event<'_> {
                 let n = put(out, 0, &[L_PARAMS_STATUS, status.err().map_or(0, |r| r as u8)])?;
                 params.encode(out, n)
             }
+            Event::Sweep { end, wait_ms, took_ms, plan, levels } => {
+                if levels.len() != sweep_levels(end, &plan)? {
+                    return None;
+                }
+                let ([w0, w1], [t0, t1]) = (wait_ms.to_le_bytes(), took_ms.to_le_bytes());
+                let n = put(out, 0, &[L_SWEEP_STATUS, end.to_u8(), w0, w1, t0, t1])?;
+                let n = plan.encode(out, n)?;
+                put(out, n, levels)
+            }
         }
+    }
+}
+
+/// How many levels a SWEEP_STATUS carries; `None` for a finished sweep no device can have made.
+fn sweep_levels(end: SweepEnd, plan: &SweepPlan) -> Option<usize> {
+    let n = usize::from(plan.count);
+    match end {
+        SweepEnd::Done if n == 0 || n > SWEEP_STEPS_MAX => None,
+        SweepEnd::Done => Some(n),
+        _ => Some(0),
     }
 }
 
@@ -521,6 +689,16 @@ impl<'a> Event<'a> {
                     n => Err(ParamsRefusal::from_u8(n).ok_or(Bad::Value)?),
                 };
                 Ok(Event::Params { status, params: RadioParams::decode(p) })
+            }
+            L_SWEEP_STATUS => {
+                let [st, w0, w1, t0, t1, tail @ ..] = rest else { return Err(Bad::Length) };
+                let (plan, levels) = tail.split_first_chunk::<{ SweepPlan::LEN }>().ok_or(Bad::Length)?;
+                let (end, plan) = (SweepEnd::from_u8(*st).ok_or(Bad::Value)?, SweepPlan::decode(plan));
+                if levels.len() != sweep_levels(end, &plan).ok_or(Bad::Value)? {
+                    return Err(Bad::Length);
+                }
+                let (wait_ms, took_ms) = (u16::from_le_bytes([*w0, *w1]), u16::from_le_bytes([*t0, *t1]));
+                Ok(Event::Sweep { end, wait_ms, took_ms, plan, levels })
             }
             _ => Err(Bad::UnknownKind),
         }
@@ -601,6 +779,61 @@ mod tests {
         assert_eq!(Request::decode(&[4; 13]), Err(Bad::Length), "trailing bytes");
         assert_eq!(Event::decode(&[0x85, 0, 1]), Err(Bad::Length));
         assert_eq!(Event::decode(&[0x85, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Err(Bad::Value), "an unknown refusal");
+    }
+
+    #[test]
+    fn a_sweep_and_its_answer_round_trip_with_the_documented_layout() {
+        let plan = SweepPlan { start_khz: 869_410, step_khz: 10, count: 3 };
+        let b = enc_req(&Request::Sweep(plan));
+        // kind 5, 869410 = 0x000D_4422, 10, 3
+        assert_eq!(b, [5, 0x22, 0x44, 0x0D, 0, 10, 0, 3]);
+        assert_eq!(Request::decode(&b), Ok(Request::Sweep(plan)));
+        assert_eq!(Request::decode(&b[..7]), Err(Bad::Length));
+        assert_eq!(Request::decode(&[&b[..], &[0]].concat()), Err(Bad::Length), "trailing bytes");
+        let done = Event::Sweep { end: SweepEnd::Done, wait_ms: 9_900, took_ms: 100, plan, levels: &[230, 231, 200] };
+        let b = enc_ev(&done);
+        assert_eq!(b, [0x86, 1, 0xAC, 0x26, 100, 0, 0x22, 0x44, 0x0D, 0, 10, 0, 3, 230, 231, 200]);
+        assert_eq!(Event::decode(&b), Ok(done));
+        assert_eq!(Event::decode(&b[..15]), Err(Bad::Length), "a level short");
+        for end in
+            [SweepEnd::Idle].into_iter().chain((1..=7).map(|n| SweepEnd::Refused(SweepRefusal::from_u8(n).unwrap())))
+        {
+            let e = Event::Sweep { end, wait_ms: 1, took_ms: 0, plan, levels: &[] };
+            assert_eq!(Event::decode(&enc_ev(&e)), Ok(e));
+            assert_eq!(
+                Event::Sweep { end, wait_ms: 1, took_ms: 0, plan, levels: &[1, 2, 3] }.encode(&mut [0; 64]),
+                None
+            );
+        }
+        let mut b = enc_ev(&Event::Sweep { end: SweepEnd::Idle, wait_ms: 0, took_ms: 0, plan, levels: &[] });
+        b[1] = 9;
+        assert_eq!(Event::decode(&b), Err(Bad::Value), "an unknown refusal");
+        b[1] = 1;
+        for count in [0, SWEEP_STEPS_MAX as u8 + 1] {
+            b[12] = count;
+            assert_eq!(Event::decode(&b), Err(Bad::Value), "a finished sweep of {count} steps");
+        }
+    }
+
+    #[test]
+    fn a_sweep_stays_inside_the_band_plan_with_its_filter_and_its_step_count() {
+        let ok = SweepPlan::BAND;
+        assert_eq!(ok.check(), Ok(()));
+        assert_eq!(ok.khz(ok.count - 1), 869_640);
+        for (start_khz, step_khz, count, want) in [
+            (869_408, 7, 32, Ok(())),
+            (869_407, 10, 2, Err(SweepRefusal::Band)), // the filter's lower half is outside
+            (869_410, 10, 25, Err(SweepRefusal::Band)),
+            (868_100, 10, 5, Err(SweepRefusal::Band)),
+            (0, 1, 2, Err(SweepRefusal::Band)),
+            (u32::MAX, u16::MAX, 32, Err(SweepRefusal::Band)),
+            (869_410, 10, 0, Err(SweepRefusal::Range)),
+            (869_410, 1, 33, Err(SweepRefusal::Range)),
+            (869_410, 0, 2, Err(SweepRefusal::Range)),
+            (869_410, 0, 1, Ok(())),
+        ] {
+            assert_eq!(SweepPlan { start_khz, step_khz, count }.check(), want, "{start_khz} {step_khz} {count}");
+        }
     }
 
     #[test]
@@ -708,7 +941,7 @@ mod tests {
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     if i == 0 {
-                        [1, 2, 4, 0x81, 0x82, 0x83, 0x84, 0x85][(seed >> 16) as usize % 8]
+                        [1, 2, 4, 5, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86][(seed >> 16) as usize % 10]
                     } else {
                         (seed >> 16) as u8
                     }
@@ -724,12 +957,12 @@ mod tests {
         let mut seed = 7u32;
         for _ in 0..20_000 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let n = (seed >> 24) as usize % 12;
+            let n = (seed >> 24) as usize % 18;
             let b: Vec<u8> = (0..n)
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     if i == 0 {
-                        [1, 0x81, 0x83, 4, 0x85][(seed >> 16) as usize % 5]
+                        [1, 0x81, 0x83, 4, 0x85, 5, 0x86][(seed >> 16) as usize % 7]
                     } else {
                         (seed >> 18) as u8 % 4
                     }

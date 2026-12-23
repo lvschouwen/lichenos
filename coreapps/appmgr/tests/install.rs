@@ -213,7 +213,7 @@ fn the_question_is_shown_and_the_page_never_answers_it() {
     assert_eq!(lines[2].as_str(), "May use: network");
     // every right an SD app can hold: two lines, and the question keeps all of its own (#936)
     let most = text::question(&PkgStatus { caps: cap::SD_CEILING, ..q });
-    assert_eq!(most[3].as_str(), "background, other apps");
+    assert_eq!(most[3].as_str(), "stored secrets, background, other apps");
     assert_eq!(most[6].as_str(), "Any other key: do not install.");
     // keys while it asks start nothing and leave the page where it is (the kernel decides from its own scan)
     for k in [Key::Enter, Key::Enter, Key::Down] {

@@ -550,6 +550,13 @@ pub fn lora_dry_step() {
         if l.next_job().is_some() {
             l.job_done(true);
         }
+        // a flat -110 dBm
+        if let Some(plan) = l.sweep_start() {
+            for i in 0..plan.count {
+                l.sweep_level(i, 220);
+            }
+            l.sweep_end(Ok(()), 0);
+        }
     });
 }
 

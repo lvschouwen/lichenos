@@ -228,6 +228,8 @@ byte its kind, fields little endian, no padding, consumed exactly (bytes left ov
 | 0x84 | AIRTIME_STATUS | device to host | state u8 (0 off, 1 ready, 2 fault), region_cap_pm u16, window_s u16, class 0 (used_ms u32, left_ms u32), class 1 (used_ms u32, left_ms u32): 22 bytes with the kind |
 | 4    | PARAMS         | host to device | freq_khz u32, bw_hz u32, sf u8, cr u8 (5..=8 for 4/5..4/8), tx_dbm i8 (#936, appended) |
 | 0x85 | PARAMS_STATUS  | device to host | status u8 (0 in force; 1 band, 2 range, 3 busy), then the parameters in force as in PARAMS (#936, appended) |
+| 5    | SWEEP          | host to device | start_khz u32, step_khz u16, count u8 (1..=32) (#954, appended) |
+| 0x86 | SWEEP_STATUS   | device to host | status u8 (0 nothing asked, 1 done; 2 off, 3 fault, 4 band, 5 range, 6 busy, 7 too soon, 8 timeout), wait_ms u16, took_ms u16, start_khz u32, step_khz u16, count u8, then count levels u8 (-dBm * 2) only when done (#954, appended) |
 
 The device decides: a TX out of policy (unknown class or priority, bulk while it is off, an empty or oversize frame) is
 refused whatever the host checked, a frame that does not fit the airtime left is refused before it is queued, a full queue
@@ -242,6 +244,12 @@ kind 4 as an unknown kind and never sends kind 0x85, so a host that has not seen
 on the device against the band plan (the whole channel inside the 869.4 to 869.65 MHz sub-band the 10 % cap is for), the
 bandwidths 62.5, 125 and 250 kHz, SF 7 to 12, CR 4/5 to 4/8 and 2 to 22 dBm; it is refused `busy` while a frame is queued
 or on air, and the answer always carries the parameters in force. The meter is never reset by a change.
+**Band sweep (#954), receive only.** The device measures the level at each carrier through a 15.625 kHz filter, all of it
+inside the band plan, and never transmits for it. It takes one sweep per 10 s (also counted from its boot), of at most 32
+steps and 250 ms, refuses one while a frame is queued or on air, sends a frame accepted meanwhile afterwards, and returns to
+the parameters in force whatever ended it. It sends SWEEP_STATUS with status 0 once per session, after PARAMS_STATUS and
+before the first AIRTIME_STATUS: a host that has not seen it does not send SWEEP (an older device drops kind 5 as unknown),
+and an older host drops kind 0x86.
 A queued frame that is then dropped is reported by a second TX_ACK (off or failed). After a reset the device's airtime
 meter counts the hour's share as used and earns it back by the minute.
 

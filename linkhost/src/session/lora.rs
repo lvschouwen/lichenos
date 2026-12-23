@@ -8,7 +8,10 @@
 //! [`Session::lora_attach`], and until then the channel takes nothing (requests are `Busy`, heard frames are dropped), except that a parameter
 //! report is kept.
 use super::{HostEvent, ReqError, Results, Session, Stats};
-use lichen_link::lora::{Class, Event, ParamsRefusal, Prio, RadioMode, RadioParams, Request, BODY_MAX, FRAME_MAX};
+use lichen_link::lora::{
+    Class, Event, ParamsRefusal, Prio, RadioMode, RadioParams, Request, SweepEnd, SweepPlan, SweepRefusal, BODY_MAX,
+    FRAME_MAX, SWEEP_STEPS_MAX,
+};
 use lichen_link::Channel;
 
 /// What the channel holds. All-zero is a valid empty one: the kernel takes it from a zeroed PSRAM block.
@@ -19,6 +22,15 @@ pub struct Slots {
     rx_len: usize,
     rx_rssi: i16,
     rx_snr: i8,
+    /// A SWEEP_STATUS waits (`Session::lora_sweep_take`); a later one replaces it.
+    sweep_new: bool,
+    /// Whether it carries a measurement; if not, `sweep_why` is a `SweepRefusal`'s byte, or 0 for the session's own word.
+    sweep_done: bool,
+    sweep_why: u8,
+    sweep_wait: u16,
+    sweep_took: u16,
+    sweep_plan: SweepPlan,
+    sweep_levels: [u8; SWEEP_STEPS_MAX],
 }
 
 impl Default for Slots {
@@ -29,12 +41,46 @@ impl Default for Slots {
 
 impl Slots {
     pub const fn new() -> Slots {
-        Slots { tx: [0; BODY_MAX], tx_len: 0, rx: [0; FRAME_MAX], rx_len: 0, rx_rssi: 0, rx_snr: 0 }
+        Slots {
+            tx: [0; BODY_MAX],
+            tx_len: 0,
+            rx: [0; FRAME_MAX],
+            rx_len: 0,
+            rx_rssi: 0,
+            rx_snr: 0,
+            sweep_new: false,
+            sweep_done: false,
+            sweep_why: 0,
+            sweep_wait: 0,
+            sweep_took: 0,
+            sweep_plan: SweepPlan { start_khz: 0, step_khz: 0, count: 0 },
+            sweep_levels: [0; SWEEP_STEPS_MAX],
+        }
     }
 }
 
-/// A PARAMS_STATUS kept for the slots' arrival: how the last PARAMS ended and what is in force.
-pub(super) type Report = (Result<(), ParamsRefusal>, RadioParams);
+/// What a device says once per session, kept for the slots' arrival.
+#[derive(Clone, Copy)]
+pub(super) struct Early {
+    /// PARAMS_STATUS: how the last PARAMS ended and what is in force.
+    params: Option<(Result<(), ParamsRefusal>, RadioParams)>,
+    /// SWEEP_STATUS came: the device knows sweeps (#954).
+    sweep: bool,
+}
+
+impl Early {
+    pub(super) const NONE: Early = Early { params: None, sweep: false };
+}
+
+/// How a sweep ended (#954), borrowed from the session's slot; `levels` are `-v / 2` dBm, one per step when it is `Done`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sweep<'a> {
+    pub end: SweepEnd,
+    pub wait_ms: u16,
+    pub took_ms: u16,
+    pub plan: SweepPlan,
+    pub levels: &'a [u8],
+}
 
 /// A heard frame, borrowed from the session's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +113,10 @@ impl Session {
     /// them follows as an event: the device says it once per session, often before the caller has seen the link up (#936).
     pub fn lora_attach(&mut self, slots: &'static mut Slots) {
         if self.lora.is_none() {
+            let early = core::mem::replace(&mut self.lora_early, Early::NONE);
+            slots.sweep_new |= early.sweep;
             self.lora = Some(slots);
-            if let Some((status, params)) = self.lora_early.take() {
+            if let Some((status, params)) = early.params {
                 self.res.push(HostEvent::LoraParams { status, params });
             }
         }
@@ -124,6 +172,33 @@ impl Session {
         Ok(())
     }
 
+    /// Ask the device to measure the band (#954). Only when a `lora_sweep_take` has given something in this session: an older
+    /// device drops the body unread. The answer comes the same way.
+    pub fn lora_sweep(&mut self, plan: SweepPlan) -> Result<(), ReqError> {
+        let l = self.lora.as_deref_mut().ok_or(ReqError::Busy)?;
+        if l.tx_len != 0 {
+            return Err(ReqError::Busy);
+        }
+        l.tx_len = Request::Sweep(plan).encode(&mut l.tx).ok_or(ReqError::TooLong)?;
+        Ok(())
+    }
+
+    /// The device's latest word on sweeps, once: `Idle` at the start of a session (it knows them), else how one ended.
+    pub fn lora_sweep_take(&mut self) -> Option<Sweep<'_>> {
+        let l = self.lora.as_deref_mut()?;
+        if !core::mem::take(&mut l.sweep_new) {
+            return None;
+        }
+        let n = if l.sweep_done { usize::from(l.sweep_plan.count) } else { 0 };
+        let end = match SweepRefusal::from_u8(l.sweep_why) {
+            _ if l.sweep_done => SweepEnd::Done,
+            Some(r) => SweepEnd::Refused(r),
+            None => SweepEnd::Idle,
+        };
+        let (wait_ms, took_ms, plan) = (l.sweep_wait, l.sweep_took, l.sweep_plan);
+        Some(Sweep { end, wait_ms, took_ms, plan, levels: l.sweep_levels.get(..n).unwrap_or(&[]) })
+    }
+
     /// Ask for the meter's status (the answer is `HostEvent::LoraAirtime`).
     pub fn lora_airtime_req(&mut self) -> Result<(), ReqError> {
         let l = self.lora.as_deref_mut().ok_or(ReqError::Busy)?;
@@ -157,10 +232,13 @@ impl Session {
     }
 
     pub(super) fn lora_reset(&mut self) {
-        self.lora_early = None;
+        self.lora_early = Early::NONE;
         if let Some(l) = self.lora.as_deref_mut() {
             l.tx_len = 0;
             l.rx_len = 0;
+            l.sweep_new = false;
+            l.sweep_done = false;
+            l.sweep_why = 0;
         }
     }
 
@@ -196,18 +274,18 @@ impl Session {
 /// it is taken is dropped and counted, the ring above keeps the newest), the rest become events.
 pub(super) fn on_body(
     lora: Option<&mut Slots>,
-    early: &mut Option<Report>,
+    early: &mut Early,
     stats: &mut Stats,
     res: &mut Results,
     payload: &[u8],
 ) -> bool {
     let Some(lora) = lora else {
-        // no slots yet: only the parameter report is kept (it does not come again), the credit goes back
-        if let Ok(Event::Params { status, params }) = Event::decode(payload) {
-            *early = Some((status, params));
-            return true;
+        // no slots yet: only what the device says once per session is kept, the credit goes back
+        match Event::decode(payload) {
+            Ok(Event::Params { status, params }) => early.params = Some((status, params)),
+            Ok(Event::Sweep { .. }) => early.sweep = true,
+            _ => stats.lora_dropped = stats.lora_dropped.saturating_add(1),
         }
-        stats.lora_dropped = stats.lora_dropped.saturating_add(1);
         return true;
     };
     match Event::decode(payload) {
@@ -228,6 +306,15 @@ pub(super) fn on_body(
         Ok(Event::TxDone { seq, airtime_us }) => res.push(HostEvent::LoraDone { seq, airtime_us }),
         Ok(Event::Airtime(a)) => res.push(HostEvent::LoraAirtime(a)),
         Ok(Event::Params { status, params }) => res.push(HostEvent::LoraParams { status, params }),
+        Ok(Event::Sweep { end, wait_ms, took_ms, plan, levels }) => {
+            (lora.sweep_new, lora.sweep_done) = (true, end == SweepEnd::Done);
+            lora.sweep_why = if let SweepEnd::Refused(r) = end { r as u8 } else { 0 };
+            (lora.sweep_wait, lora.sweep_took, lora.sweep_plan) = (wait_ms, took_ms, plan);
+            // the decoder has checked the count against the levels and the most a sweep has
+            if let Some(d) = lora.sweep_levels.get_mut(..levels.len()) {
+                d.copy_from_slice(levels);
+            }
+        }
         Err(_) => stats.lora_bad = stats.lora_bad.saturating_add(1),
     }
     true

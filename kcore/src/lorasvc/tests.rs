@@ -685,3 +685,133 @@ fn a_report_that_comes_before_the_session_is_started_still_gets_the_saved_preset
     s.took_params();
     assert_eq!(s.on_params(Ok(()), SF11), ParamsOutcome::Boot(Ok(())));
 }
+
+// ---- the band sweep (#954) ----
+
+const SWEEP: u32 = cap::LORA_SWEEP;
+
+fn sweep_info(s: &mut LoraSvc) -> (bool, bool, SweepLast, u32, u16, std::vec::Vec<u8>) {
+    match s.handle(9, 0, &Request::GetSweep) {
+        Ok(Reply::Sweep(i)) => (i.known, i.pending, i.last, i.seq, i.wait_ms, i.levels.to_vec()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn measured(levels: &[u8]) -> Option<Result<Measured<'_>, SweepRefusal>> {
+    Some(Ok(Measured { took_ms: 96, start_khz: 869_410, step_khz: 10, levels }))
+}
+
+/// A listening radio whose C6 knows sweeps, at `t`.
+fn sweeper(t: u32) -> LoraSvc {
+    let mut s = ready();
+    s.tick(t);
+    s.on_sweep(None, 0);
+    s
+}
+
+#[test]
+fn a_c6_that_never_said_it_knows_sweeps_is_never_sent_one() {
+    let mut s = ready();
+    for t in 0..100 {
+        s.tick(t * 100);
+        assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::EAGAIN));
+        assert!(!s.wants_sweep());
+    }
+    // the app tells it apart from a radio still starting: ready, and still not known
+    assert_eq!(s.info.state, RadioState::Ready);
+    assert_eq!(sweep_info(&mut s), (false, false, SweepLast::None, 0, 0, std::vec![]));
+}
+
+#[test]
+fn a_sweep_is_sent_once_and_its_measurement_is_for_every_app() {
+    let mut s = sweeper(1_000);
+    assert_eq!(s.handle(1, cap::ALL & !SWEEP, &Request::Sweep), Err(err::EPERM), "its own capability");
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Ok(Reply::SweepQueued));
+    assert_eq!(s.handle(2, SWEEP, &Request::Sweep), Ok(Reply::SweepQueued), "a second app shares it");
+    assert!(s.wants_sweep());
+    s.took_sweep();
+    assert!(!s.wants_sweep());
+    assert_eq!(s.handle(2, SWEEP, &Request::Sweep), Ok(Reply::SweepQueued));
+    assert!(!s.wants_sweep(), "still one");
+    assert!(sweep_info(&mut s).1);
+    s.on_sweep(measured(&[230, 231, 200]), 9_900);
+    assert_eq!(sweep_info(&mut s), (true, false, SweepLast::Done, 1, 9_900, std::vec![230, 231, 200]));
+}
+
+#[test]
+fn asking_too_often_reaches_the_c6_once_per_interval_whoever_asks() {
+    let mut s = sweeper(0);
+    let mut sent = 0;
+    for t in (0..60_000).step_by(10) {
+        s.tick(t);
+        for pid in 1..=3 {
+            let _ = s.handle(pid, SWEEP, &Request::Sweep);
+        }
+        if s.wants_sweep() {
+            s.took_sweep();
+            s.on_sweep(measured(&[1]), 10_000);
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 6);
+    // the C6's refusal sets the pace as well, and leaves the measurement
+    s.tick(60_000);
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Ok(Reply::SweepQueued));
+    s.took_sweep();
+    s.on_sweep(Some(Err(SweepRefusal::TooSoon)), 4_000);
+    s.tick(61_000);
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::EBUSY));
+    let refused = SweepLast::Refused(SweepRefusal::TooSoon);
+    assert_eq!(sweep_info(&mut s), (true, false, refused, 6, 3_000, std::vec![1]));
+}
+
+#[test]
+fn a_radio_that_is_off_starting_or_faulty_says_which() {
+    let mut s = LoraSvc::new();
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::ENODEV), "no link");
+    let mut s = sweeper(0);
+    s.info.state = RadioState::Off;
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::ENODEV));
+    s.awaiting = true;
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::EAGAIN));
+    s.info.state = RadioState::Fault;
+    assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::EIO));
+}
+
+#[test]
+fn every_request_ends_when_the_radio_goes_the_link_drops_or_the_c6_is_silent() {
+    let off = Info { state: RadioState::Off, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 0 };
+    let asked = |sent: bool| {
+        let mut s = sweeper(5_000);
+        s.handle(1, SWEEP, &Request::Sweep).unwrap();
+        if sent {
+            s.took_sweep();
+        }
+        s
+    };
+    let ended = |s: &mut LoraSvc, why| {
+        let i = sweep_info(s);
+        assert_eq!((i.1, i.2, i.3), (false, SweepLast::Refused(why), 0));
+        assert!(!s.wants_sweep());
+    };
+    // not sent yet: ended here; sent: the C6 says how it ended
+    let mut s = asked(false);
+    s.on_status(off);
+    ended(&mut s, SweepRefusal::Off);
+    let mut s = asked(true);
+    s.on_status(off);
+    assert!(sweep_info(&mut s).1);
+    s.on_sweep(Some(Err(SweepRefusal::Off)), 10_000);
+    ended(&mut s, SweepRefusal::Off);
+    for sent in [false, true] {
+        let mut s = asked(sent);
+        s.set_link(false);
+        ended(&mut s, SweepRefusal::Lost);
+        assert!(!sweep_info(&mut s).0, "the next C6 has to say so itself");
+        let mut s = asked(sent);
+        s.tick(5_000 + SWEEP_WAIT_MS - 1);
+        assert!(sweep_info(&mut s).1);
+        s.tick(5_000 + SWEEP_WAIT_MS);
+        ended(&mut s, SweepRefusal::Lost);
+    }
+}
