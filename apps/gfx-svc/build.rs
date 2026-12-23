@@ -6,9 +6,10 @@ use lichen_abi::svc::id;
 fn main() {
     let m = Manifest {
         abi: lichen_abi::ABI_VERSION,
-        caps: 0,
-        // the kernel's display side, which no other manifest names (`SD_SERVICES`)
-        services: 1 << id::DISPLAY,
+        // it keeps the notices and shows them as a banner (#953): the kernel tells it who posted and when it may
+        caps: lichen_abi::manifest::cap::NOTICES,
+        // the kernel's display side, which no other manifest names (`SD_SERVICES`), and the system service for the notices
+        services: 1 << id::DISPLAY | 1 << id::SYSTEM,
         heap_max: 0,
         // four surfaces of at most a screen each (the object table's per-process cap), with the room a pool needs
         shm_max: 4 * 1_048_576,

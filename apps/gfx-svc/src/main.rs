@@ -11,11 +11,12 @@
 
 use abi::calls::prot;
 use abi::kobj::{recv, IpcDesc};
-use abi::msg::{self, Header, MSG_MAX};
+use abi::msg::{self, Header, Payload, MSG_MAX};
 use abi::rights;
 use abi::svc::display::{self, FRAME_ADDR, FRAME_BYTES};
-use abi::svc::{gfx, id};
+use abi::svc::{gfx, id, notice, system};
 use lichen_abi as abi;
+use lichen_gfx::notices::{Desk, Name, Notices};
 use lichen_gfx::service::{Caller, Scanout, Service, Step, SurfMem, MAPPED};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -28,6 +29,9 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 const IDLE_WAIT_US: usize = 2_000;
 /// Passes between two asks of the kernel for the hold-Esc system raise (about 64 ms idle: a 2 s hold needs no faster).
 const RECLAIM_EVERY: u32 = 32;
+/// How long the system service may take over an answer about the notices, microseconds: composing waits for it, so well
+/// under a frame. Without an answer a notice is only listed.
+const SYSTEM_WAIT_US: usize = 8_000;
 /// The rights a client's copy of a surface has: map, read and write; never REVOKE, DUP or TRANSFER, so it cannot hand
 /// the surface on.
 const CLIENT_RIGHTS: u32 = rights::MAP | rights::READ | rights::WRITE;
@@ -117,25 +121,65 @@ impl Disp {
         matches!(self.call(&display::Request::Reclaim), Ok(display::Reply::Reclaim { due: true }))
     }
     fn call(&self, req: &display::Request) -> Result<display::Reply, isize> {
-        let mut out = [0u8; MSG_MAX];
-        let n = msg::encode(req, 1, &mut out).map_err(|_| abi::err::EINVAL)?;
         let mut inb = [0u8; MSG_MAX];
-        let mut d = IpcDesc {
-            send_ptr: out.as_ptr() as u32,
-            send_len: n as u32,
-            recv_ptr: inb.as_mut_ptr() as u32,
-            recv_cap: inb.len() as u32,
-            ..IpcDesc::default()
-        };
-        let r = ipc(abi::sys::IPC_CALL, self.ep as usize, &mut d, abi::calls::TIMEOUT_FOREVER as usize);
-        if r < 0 {
-            return Err(r);
+        ask(self.ep, req, &mut inb, abi::calls::TIMEOUT_FOREVER as usize)
+    }
+}
+
+/// One call to a service of the kernel's: the answer borrows `inb`.
+fn ask<'a, Q: Payload<'a>, R: Payload<'a>>(
+    ep: u32,
+    req: &Q,
+    inb: &'a mut [u8; MSG_MAX],
+    wait: usize,
+) -> Result<R, isize> {
+    let mut out = [0u8; MSG_MAX];
+    let n = msg::encode(req, 1, &mut out).map_err(|_| abi::err::EINVAL)?;
+    let mut d = IpcDesc {
+        send_ptr: out.as_ptr() as u32,
+        send_len: n as u32,
+        recv_ptr: inb.as_mut_ptr() as u32,
+        recv_cap: inb.len() as u32,
+        ..IpcDesc::default()
+    };
+    let r = ipc(abi::sys::IPC_CALL, ep as usize, &mut d, wait);
+    if r < 0 {
+        return Err(r);
+    }
+    match msg::decode::<R>(&inb[..d.out_len as usize]) {
+        Ok((_, Ok(rep))) => Ok(rep),
+        Ok((_, Err(code))) => Err(code as isize),
+        Err(_) => Err(abi::err::EPROTO),
+    }
+}
+
+/// The notices' view of the machine: the system service (None without one: notices are listed as
+/// from an unknown app and show no banner, everything else works).
+struct Sys(Option<u32>);
+
+impl Desk for Sys {
+    fn alert_state(&mut self, pid: u32, unread: bool) -> Result<(bool, Name), isize> {
+        let mut inb = [0u8; MSG_MAX];
+        let ep = self.0.ok_or(abi::err::ENODEV)?;
+        match ask(ep, &system::Request::AlertState { pid, unread }, &mut inb, SYSTEM_WAIT_US)? {
+            system::Reply::Alert { clear, name } => Ok((clear, Name::clean(name))),
+            _ => Err(abi::err::EPROTO),
         }
-        match msg::decode::<display::Reply>(&inb[..d.out_len as usize]) {
-            Ok((_, Ok(rep))) => Ok(rep),
-            Ok((_, Err(code))) => Err(code as isize),
-            Err(_) => Err(abi::err::EPROTO),
+    }
+    fn setting_is(&mut self, key: &str, value: &str) -> Result<bool, isize> {
+        let mut inb = [0u8; MSG_MAX];
+        let req = system::Request::SettingGet { key };
+        let ep = self.0.ok_or(abi::err::ENODEV)?;
+        match ask(ep, &req, &mut inb, SYSTEM_WAIT_US) {
+            Ok(system::Reply::Setting { value: v }) => Ok(v == value.as_bytes()),
+            // never set: the default holds
+            Err(e) if e == abi::err::ENOENT => Ok(false),
+            Ok(_) => Err(abi::err::EPROTO),
+            Err(e) => Err(e),
         }
+    }
+    fn now_us(&self) -> u64 {
+        abi::time_mono().unwrap_or(0)
     }
 }
 
@@ -188,6 +232,50 @@ fn reply(r: &mut IpcDesc) -> bool {
         }
     }
     false
+}
+
+/// Answer one request about the notices (#953): its ops are the gfx service's, its payload types its own. The caller is
+/// who the kernel says it is. Kept apart from `serve_one`: both hold message buffers.
+#[inline(never)]
+fn serve_notice(kept: &mut Notices<Sys>, d: &IpcDesc, buf: &[u8]) {
+    let mut out = [0u8; MSG_MAX];
+    let n = match msg::decode::<notice::Request>(buf) {
+        Ok((h, Ok(req))) => match kept.call(d.out_pid, d.out_caps, req) {
+            Ok(rep) => {
+                if rep == notice::Reply::Posted {
+                    abi::write("gfx-svc: notice kept\n");
+                }
+                msg::encode_at(&rep, h.version, h.txn, &mut out)
+            }
+            Err(code) => msg::encode_error(&h, code, &mut out),
+        },
+        Ok((h, Err(_))) => msg::encode_error(&h, abi::err::EINVAL, &mut out),
+        Err(_) => {
+            let h = Header::peek(buf).unwrap_or_else(|_| fallback_header());
+            msg::encode_error(&h, abi::err::EINVAL, &mut out)
+        }
+    };
+    let mut r = IpcDesc { reply: d.out_reply, ..IpcDesc::default() };
+    if let Ok(n) = n {
+        (r.send_ptr, r.send_len) = (out.as_ptr() as u32, n as u32);
+    }
+    // nothing to take back when the caller is gone: a kept notice stays
+    reply(&mut r);
+}
+
+/// Whether a message is about the notices, in the protocol version this service speaks.
+fn is_notice(buf: &[u8]) -> bool {
+    Header::peek(buf).is_ok_and(|h| {
+        h.service == id::GFX && h.version == gfx::VERSION && (notice::op::POST..=notice::op::REMOVE).contains(&h.op)
+    })
+}
+
+/// Put the banner the notices ask for on the screen, or take it off.
+fn show_banner(svc: &mut Service<Shm, Disp>, kept: &Notices<Sys>) {
+    let card = kept.banner();
+    if svc.set_banner(card) {
+        abi::write(if card.is_some() { "gfx-svc: banner on\n" } else { "gfx-svc: banner off\n" });
+    }
 }
 
 /// Answer one request message in `buf` (`len` bytes) from `d`'s sender; the reply is built in place.
@@ -255,6 +343,8 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         return -1;
     }
     let mut svc = Service::new(Shm { maps: [None; MAPPED] }, Disp { ep: ep as u32, back: None });
+    let sys = abi::syscall(abi::sys::SVC_CONNECT, id::SYSTEM as usize, 0, 0);
+    let mut kept = Notices::new(Sys((sys > 0).then_some(sys as u32)));
     let mut buf = [0u8; MSG_MAX];
     let mut wait = IDLE_WAIT_US;
     let mut passes = 0u32;
@@ -269,7 +359,13 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
                 svc.peer_lost(|_| false);
             }
             if d.out_reply != 0 {
-                serve_one(&mut svc, &d, &mut buf, d.out_len as usize);
+                let len = (d.out_len as usize).min(buf.len());
+                if is_notice(&buf[..len]) {
+                    serve_notice(&mut kept, &d, &buf[..len]);
+                    show_banner(&mut svc, &kept);
+                } else {
+                    serve_one(&mut svc, &d, &mut buf, len);
+                }
             }
         }
         // after every wake: compose what is damaged; poll without waiting while there is more to do
@@ -285,7 +381,14 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         }
         // hold-Esc is the OS's: put the shell's surface on top and give it the keys, whatever the focused app does
         passes = passes.wrapping_add(1);
-        if passes.is_multiple_of(RECLAIM_EVERY) && svc.out.reclaim_due() && svc.system_raise().is_err() {
+        if !passes.is_multiple_of(RECLAIM_EVERY) {
+            abi::yield_now();
+            continue;
+        }
+        // before the raise below, which may put the lock's cover on the screen: no banner lies over that
+        kept.poll();
+        show_banner(&mut svc, &kept);
+        if svc.out.reclaim_due() && svc.system_raise().is_err() {
             abi::write("gfx-svc: hold-Esc: no shell surface to raise\n");
         }
         abi::yield_now();

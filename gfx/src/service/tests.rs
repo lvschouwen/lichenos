@@ -635,3 +635,75 @@ fn a_present_with_nothing_to_show_is_still_reported() {
     assert_eq!(s.step(), Step::Idle);
     assert!(matches!(poll(&mut s, A), Some(Event::PresentDone { .. })));
 }
+
+// ---- the banner (#953) ----
+
+fn card(id: u32, title: &str) -> Card {
+    use crate::words::Words;
+    Card { id, light: false, app: Words::clean("poster"), title: Words::clean(title), text: Words::clean("hello") }
+}
+
+/// Step until nothing is left to compose; every flip lands.
+fn settle(s: &mut Service<Mem, Out>) {
+    while let Step::Flipped { .. } = s.step() {
+        s.out.land();
+    }
+}
+
+#[test]
+fn a_banner_covers_a_running_app_takes_nothing_from_it_and_leaves_its_frame_whole() {
+    let mut s = service();
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
+    let (app, _) = create(&mut s, B, 720, 720);
+    paint(&mut s, B, app, 0x2222);
+    s.call(HOME, Request::Focus { pid: 20 }).unwrap();
+    settle(&mut s);
+    let whole = |s: &Service<Mem, Out>, c: u16| s.out.bufs.iter().all(|b| b.iter().all(|&p| p == c));
+    assert!(whole(&s, 0x2222));
+    let focus = s.focus_pid();
+
+    let c = card(1, "Town square");
+    let r = banner::rect(&c);
+    assert!(s.set_banner(Some(c)));
+    assert!(!s.set_banner(Some(c)), "the same banner costs nothing");
+    settle(&mut s);
+    let (x, y) = (r.x as u32, r.y as u32);
+    for b in 0..2 {
+        assert_ne!(at(&s.out, b, x, y), 0x2222, "buffer {b} shows it");
+        assert_eq!(at(&s.out, b, x, y + r.h), 0x2222, "and only it");
+    }
+    assert_eq!((s.focus_pid(), s.comp.damage_of(0).is_empty()), (focus, true));
+
+    // the app keeps drawing under it, in part and whole
+    paint(&mut s, B, app, 0x3333);
+    settle(&mut s);
+    let mut drawn = std::vec![0x3333u16; (WIDTH * HEIGHT) as usize];
+    banner::draw(&mut drawn, &c, Rect::SCREEN);
+    assert!(s.out.bufs.iter().all(|b| *b == drawn));
+    // ... and neither a surface raised over it nor hold-Esc takes its place in the stack
+    s.system_raise().unwrap();
+    settle(&mut s);
+    assert_ne!(at(&s.out, 0, x, y), 0x1111);
+    s.call(HOME, Request::Focus { pid: 20 }).unwrap();
+
+    assert!(s.set_banner(None));
+    settle(&mut s);
+    assert!(whole(&s, 0x3333), "the app's own screen, unharmed");
+}
+
+#[test]
+fn a_shorter_banner_after_a_taller_one_leaves_no_rest_of_it() {
+    let mut s = service();
+    let (id, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, id, 0x1111);
+    s.set_banner(Some(card(1, "Town square")));
+    settle(&mut s);
+    let mut bare = card(2, "");
+    bare.text = crate::words::Words::EMPTY;
+    s.set_banner(Some(bare));
+    settle(&mut s);
+    let mut want = std::vec![0x1111u16; (WIDTH * HEIGHT) as usize];
+    banner::draw(&mut want, &bare, Rect::SCREEN);
+    assert!(s.out.bufs.iter().all(|b| *b == want));
+}

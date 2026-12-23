@@ -141,6 +141,9 @@ mod light {
         false
     }
     pub(super) fn unread(_: bool) {}
+    pub(super) fn uncovered() -> bool {
+        false
+    }
     #[cfg(feature = "kcold")]
     pub(super) fn led_off() {}
 }
@@ -178,6 +181,9 @@ pub(crate) mod pkginstall;
 pub(crate) mod pkginstall {
     pub(super) fn on_key(_: &lichen_kcore::input::KeyEvent, _: Option<u32>) {}
     pub(super) fn process_ended(_: usize) {}
+    pub(super) fn asking() -> bool {
+        false
+    }
 }
 /// Apps from the card (#634); the images without the card have none.
 #[cfg(all(
@@ -252,6 +258,9 @@ pub(crate) mod plaunch {
     }
     pub(in crate::prod) fn name(_: usize) -> &'static str {
         "?"
+    }
+    pub(in crate::prod) fn app_name(_: u32, _: &mut [u8; lichen_abi::svc::proc::NAME_MAX]) -> Result<usize, isize> {
+        Ok(0)
     }
     pub(in crate::prod) fn next_start(_: u32) -> Option<Launch<'static>> {
         None

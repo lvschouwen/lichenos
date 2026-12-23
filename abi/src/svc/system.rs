@@ -33,7 +33,7 @@ pub const RADIO_SWITCHES: [&str; 3] = [RADIO_AIRPLANE, RADIO_WIFI, RADIO_LORA];
 /// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
 /// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
 /// separate from write protection: most radio keys are read-only for everyone yet may still be secret.
-pub const PUBLIC_KEYS: [&str; 13] = [
+pub const PUBLIC_KEYS: [&str; 15] = [
     "radio.airplane",
     "radio.wifi",
     "radio.lora",
@@ -47,6 +47,8 @@ pub const PUBLIC_KEYS: [&str; 13] = [
     "input.pocket_lock",
     "display.screensaver",
     "display.status_led",
+    "ui.alerts",
+    "ui.alert_text",
 ];
 
 pub const fn key_class(key: &str) -> KeyClass {
@@ -131,6 +133,8 @@ pub mod op {
     /// What covers the screen (#863, #948, `Reply::Screen`): LOCK_STATE's two fields and whether the clock screensaver
     /// is on. Any caller; Home polls it.
     pub const SCREEN_STATE: u16 = 34;
+    /// What the keeper of the notices (the gfx service, #953) needs of the kernel, `Reply::Alert`: needs `cap::NOTICES`.
+    pub const ALERT_STATE: u16 = 35;
 }
 
 /// How many processes may hold a notice at once.
@@ -518,6 +522,11 @@ pub enum Request<'a> {
     },
     LockState,
     ScreenState,
+    /// `pid`: whose name to answer (0: nobody's). `unread`: whether any kept notice is unread, for the status LED.
+    AlertState {
+        pid: u32,
+        unread: bool,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -535,6 +544,7 @@ impl<'a> Request<'a> {
             Request::LogRead { .. } => op::LOG_READ,
             Request::LockState => op::LOCK_STATE,
             Request::ScreenState => op::SCREEN_STATE,
+            Request::AlertState { .. } => op::ALERT_STATE,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -563,6 +573,10 @@ impl<'a> Request<'a> {
         match *self {
             Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus => Ok(()),
             Request::LockState | Request::ScreenState => Ok(()),
+            Request::AlertState { pid, unread } => {
+                w.u32(pid)?;
+                w.bool(unread)
+            }
             Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
             Request::Publishers { index } => w.u8(index),
             Request::PublisherRevoke { id } => w.raw(&id),
@@ -609,6 +623,7 @@ impl<'a> Request<'a> {
             op::LOG_READ => Request::LogRead { offset: r.u32()? },
             op::LOCK_STATE => Request::LockState,
             op::SCREEN_STATE => Request::ScreenState,
+            op::ALERT_STATE => Request::AlertState { pid: r.u32()?, unread: r.bool()? },
             op::PUBLISHER_REVOKE => {
                 let mut id = [0u8; pkginstall::ID_LEN];
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
@@ -708,6 +723,12 @@ pub enum Reply<'a> {
         progress: u8,
         saver: bool,
     },
+    /// ALERT_STATE. `clear`: a banner may show now (no lock cover, no clock, no open trust question, the screen is lit).
+    /// `name`: the process asked about as the kernel knows it, empty when it knows none.
+    Alert {
+        clear: bool,
+        name: &'a str,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -725,6 +746,7 @@ impl<'a> Reply<'a> {
             Reply::LogChunk { .. } => op::LOG_READ,
             Reply::Lock { .. } => op::LOCK_STATE,
             Reply::Screen { .. } => op::SCREEN_STATE,
+            Reply::Alert { .. } => op::ALERT_STATE,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -767,6 +789,10 @@ impl<'a> Reply<'a> {
                 w.bool(locked)?;
                 w.u8(progress)?;
                 w.bool(saver)
+            }
+            Reply::Alert { clear, name } => {
+                w.bool(clear)?;
+                w.str(name, crate::svc::proc::NAME_MAX)
             }
             Reply::LogChunk { at, total, data } => {
                 w.u32(at)?;
@@ -864,6 +890,7 @@ impl<'a> Reply<'a> {
             op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
             op::LOCK_STATE => Reply::Lock { locked: r.bool()?, progress: r.u8()? },
             op::SCREEN_STATE => Reply::Screen { locked: r.bool()?, progress: r.u8()?, saver: r.bool()? },
+            op::ALERT_STATE => Reply::Alert { clear: r.bool()?, name: r.str(crate::svc::proc::NAME_MAX)? },
             op::LOG_READ => Reply::LogChunk { at: r.u32()?, total: r.u32()?, data: r.bytes(LOG_CHUNK)? },
             op::LOG => Reply::Logged,
             op::SYSINFO => Reply::SysInfo(SysInfo {
@@ -1315,5 +1342,21 @@ mod tests {
             encode(&Request::WifiJoin { ssid: &long[..WIFI_SSID_MAX + 1], psk: Psk(b"") }, 1, &mut buf),
             Err(WireError::TooLong)
         );
+    }
+
+    #[test]
+    fn the_alert_state_round_trips_and_is_for_the_keeper_of_the_notices() {
+        use crate::manifest::{cap, op_needs};
+        let ops = check_payload!(Request, &[Request::AlertState { pid: 0x0101_0007, unread: true }]);
+        assert!(ops[op::ALERT_STATE as usize]);
+        let ops = check_payload!(
+            Reply,
+            &[Reply::Alert { clear: true, name: "lichen-meshcore" }, Reply::Alert { clear: false, name: "" }]
+        );
+        assert!(ops[op::ALERT_STATE as usize]);
+        assert_eq!(op::ALERT_STATE, op::SCREEN_STATE + 1);
+        assert_eq!(cap::NOTICES, cap::LORA_CONFIG << 1);
+        assert_eq!(op_needs(id::SYSTEM, op::ALERT_STATE), cap::NOTICES);
+        assert_eq!((key_class("ui.alerts"), key_class("ui.alert_text")), (KeyClass::Public, KeyClass::Public));
     }
 }

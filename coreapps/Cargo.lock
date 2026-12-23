@@ -139,6 +139,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-notices"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
+name = "lichen-notices-app"
+version = "0.1.0"
+dependencies = [
+ "lichen-home",
+ "lichen-notices",
+ "lichen-sdk",
+ "lichen-ui",
+]
+
+[[package]]
 name = "lichen-sdk"
 version = "0.1.0"
 dependencies = [

@@ -332,6 +332,18 @@ fn the_status_led_row_is_a_public_toggle_that_is_on_until_switched_off() {
     assert_eq!(get(s.store(), "display.status_led").as_deref(), Some("0"));
 }
 
+#[test]
+fn the_alert_rows_are_public_toggles_that_are_on_until_switched_off() {
+    for key in ["ui.alerts", "ui.alert_text"] {
+        let i = DEFS.iter().position(|d| d.key == key).unwrap();
+        assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 1));
+        assert!(lichen_abi_public(key));
+        let mut s = Settings::new(MemStore::new());
+        assert_eq!(s.change(i, Dir::Up, true), Ok(0));
+        assert_eq!(get(s.store(), key).as_deref(), Some("0"));
+    }
+}
+
 fn lichen_abi_public(key: &str) -> bool {
     lichen_sdk::abi::svc::system::PUBLIC_KEYS.contains(&key)
 }

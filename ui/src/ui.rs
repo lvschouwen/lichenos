@@ -14,6 +14,9 @@ use embedded_graphics::pixelcolor::Rgb565;
 pub const MAX_WIDGETS: usize = 48;
 const BORDER: i32 = 2;
 const PAD: i32 = 12;
+/// The coloured stripe of a `note` and the height it needs.
+const STRIPE: i32 = 16;
+pub const NOTE_H: i32 = 122;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -302,6 +305,44 @@ impl<'a, 'b> Ui<'a, 'b> {
             s.text(r.x.saturating_add(PAD), y, label, t, ink());
             s.set_clip(r.inset(BORDER));
             s.text(r.right().saturating_sub(PAD + vw), y, value, t, dim());
+        });
+    }
+
+    /// A message card (#953), `NOTE_H` high: `from` and `when` small and dim on the first line, the title large when it fits
+    /// (else at body size, never cut), the text in up to two lines. The stripe at its left is `hue` for a new one. Focusable.
+    pub fn note(&mut self, id: u16, r: Rect, hue: Option<Hue>, (from, when): (&str, &str), title: &str, text: &str) {
+        let sig = sig(10, id, &[hue.map_or(9, |h| h as u32)], from)
+            ^ sig(11, id, &[], when)
+            ^ sig(12, id, &[], title)
+            ^ sig(13, id, &[], text);
+        self.widget(id, r, sig, |s, r, focus| {
+            frame(s, r, paper(), focus);
+            let inner = r.inset(BORDER);
+            s.fill_rect(
+                Rect::new(inner.x, inner.y, STRIPE, inner.h),
+                hue.map_or(lichen_gfx::palette().rule, Hue::colour),
+            );
+            let t = TextSize::Body;
+            let x = inner.x.saturating_add(STRIPE + PAD);
+            let w = inner.right().saturating_sub(PAD).saturating_sub(x).max(0);
+            let mut y = r.y.saturating_add(8);
+            let ww = Surface::text_width(when, t);
+            s.set_clip(Rect::new(x, r.y, w.saturating_sub(ww + PAD).max(0), r.h));
+            s.text(x, y, from, t, dim());
+            s.set_clip(Rect::new(x, r.y, w, r.h));
+            s.text(inner.right().saturating_sub(PAD + ww), y, when, t, dim());
+            y += t.height() + 2;
+            let big = TextSize::Heading;
+            if Surface::text_width(title, big) <= w {
+                s.text(x, y, title, big, ink());
+            } else {
+                s.text(x, y + (big.height() - t.height()) / 2, title, t, ink());
+            }
+            y += big.height() + 2;
+            let cols = (w / Surface::text_width("0", t).max(1)) as usize;
+            let (one, two) = lichen_gfx::two_lines(text, cols);
+            s.text(x, y, one, t, ink());
+            s.text(x, y + t.height() + 2, two, t, ink());
         });
     }
 

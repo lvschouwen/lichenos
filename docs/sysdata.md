@@ -49,6 +49,8 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `input.pocket_lock`   | `0` or `1`                | `0`     | the key that wakes a dark screen locks the badge; hold Esc and Backspace to unlock |
 | `display.screensaver` | `0` or `1`                | `1`     | a clock covers an idle screen at the dim level (rule below); the next key ends it and does nothing else |
 | `display.status_led`  | `0` or `1`                | `1`     | the blue LED (GPIO51): a short pulse every 3 s for unread notices, a fast blink while an update is written; dark in power-off and sleep |
+| `ui.alerts`           | `0` or `1`                | `1`     | a new notice shows as a banner over the running app; it is in the Notices list either way (#953) |
+| `ui.alert_text`       | `0` or `1`                | `1`     | the banner shows the title and text, or only the app's name   |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
 | `radio.airplane`      | `0` or `1`                | `0`     | the radio switches (below): on, both radios are off           |

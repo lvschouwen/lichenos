@@ -15,6 +15,7 @@ pub mod input;
 pub mod lora;
 pub mod net;
 pub mod netlink;
+pub mod notice;
 pub mod pkginstall;
 pub mod proc;
 pub mod rng;

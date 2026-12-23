@@ -160,6 +160,19 @@ meet it. The bench fps row is open.
 
 `lichen_sdk::lora::Lora` sends and hears MeshCore frames (`send(frame, prio)`, `recv(after, buf)`, `tx_status(id)`, `info()`); frames cross in parts, which the client hides. Sending needs the `LORA` capability, which is inside the SD ceiling (the user approves it at install); listening and reading the airtime need none. Choosing the radio preset (`set_params`) needs its own `LORA_CONFIG`, also inside the ceiling. Measuring the signal level across the band (`sweep`, then `sweep_result`) needs `LORA_SWEEP`, inside the ceiling too: receive only, but the mesh is not heard for about a tenth of a second, so the C6 takes one per 10 s for all apps together; `known` false while `info()` says `Ready` means the C6 firmware is too old for it. The raw-radio `RADIO_TX` stays outside the ceiling. The C6 enforces the airtime policy and answers refusals (`TxState::Refused`).
 
+## Notices (#953): telling the person something from behind another app
+
+`lichen_sdk::notices::Notices` posts a short title and a line of text: `Notices::connect(Sys)?.post("Town square", "Ada: tea?")`. It shows
+as a banner over the app in front for a few seconds and stays in the Notices app until it is removed or the badge restarts, also after
+the app that posted it ended. It needs `cap::BACKGROUND` and `id::GFX` in the manifest. The system adds the app's name, takes out control
+characters and cuts what is too long (32 bytes of title, 80 of text). `Error::AGAIN` means too many in a short time (five in 10 s), or that the app has only just
+started and the system has not booked it yet: drop it, or try again a little later.
+`Error::INVAL` means an empty title, or a Lichen from before notices: carry on without. The count on Home's strip is `System::notify`, on its own.
+Post only while the app is not in front (`Event::FocusLost`): what is on the screen needs no banner.
+
+`sdk/examples/src/bin/noticetool.rs` is the bench tool: launch it, open another app within 20 s, and it posts one notice, a series of three
+(one with hostile text) and a flood, and ends `noticetool: RESULT PASS` when it was refused the list and held to the limit.
+
 ## Packaging an app for install (#875)
 The badge installs a signed package, `app.pkg`: a package manifest (title, icon, publisher id, minimum ABI, the ELF's length and SHA-256; the name and version are the ELF manifest's own), the publisher's Ed25519 signature, then the ELF. From an app's own directory:
 

@@ -1,0 +1,174 @@
+//! Notices (#953): a short title and a line of text for the person, shown as a banner over whatever is in front and kept in
+//! the Notices app. For an app that works behind another one (a message came in, a job ended).
+//!
+//! `post` needs `cap::BACKGROUND` in the manifest and the gfx service among its services. Beside it, `System::notify` keeps the
+//! count on Home's strip; the count goes when the app ends, a notice stays until it is removed or the badge restarts. The
+//! system adds the app's name itself, takes out control characters and cuts long text. `Error::AGAIN`: too many in a short
+//! time (drop it or put several in one), or the app has only just started (try again a little later). `Error::INVAL`: an empty title, or a Lichen from before notices.
+use crate::abi::msg::MSG_MAX;
+use crate::abi::svc::id;
+use crate::abi::svc::notice::{Item, Reply, Request, TEXT_MAX, TEXT_WIRE, TITLE_MAX, TITLE_WIRE};
+use crate::abi::svc::proc::NAME_MAX;
+use crate::client::Client;
+use crate::os::{Error, Os, Result, Sys};
+
+pub use crate::abi::svc::notice::KEEP;
+
+#[derive(Debug)]
+pub struct Notices<O: Os = Sys> {
+    c: Client<O>,
+}
+
+/// One kept notice, an owned copy (`read`, the Notices app).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Notice {
+    pub id: u32,
+    pub age_s: u32,
+    /// Nobody had read it yet.
+    pub new: bool,
+    app: Text<NAME_MAX>,
+    title: Text<TITLE_MAX>,
+    text: Text<TEXT_MAX>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Text<const N: usize>([u8; N], u8);
+
+impl<const N: usize> Text<N> {
+    fn new(s: &str) -> Self {
+        let s = clip(s, N);
+        let mut t = Text([0; N], s.len() as u8);
+        t.0[..s.len()].copy_from_slice(s.as_bytes());
+        t
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0[..usize::from(self.1)]).unwrap_or("")
+    }
+}
+
+/// The start of `s` that fits `max` bytes, ended before a NUL (the wire takes none).
+fn clip(s: &str, max: usize) -> &str {
+    let s = s.split('\0').next().unwrap_or("");
+    let mut n = s.len().min(max);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+impl Notice {
+    pub fn new(i: &Item) -> Self {
+        let (app, title, text) = (Text::new(i.app), Text::new(i.title), Text::new(i.text));
+        Notice { id: i.id, age_s: i.age_s, new: i.new, app, title, text }
+    }
+    /// The sender, as the kernel names it.
+    pub fn app(&self) -> &str {
+        self.app.as_str()
+    }
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl core::fmt::Debug for Notice {
+    /// Without the texts: they may be somebody's message.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Notice {{ id: {}, new: {} }}", self.id, self.new)
+    }
+}
+
+impl<O: Os> Notices<O> {
+    pub fn connect(os: O) -> Result<Self> {
+        Ok(Notices { c: Client::connect(os, id::GFX, None)? })
+    }
+
+    /// Leaves a notice: `title` says who or where (kept to 32 bytes), `text` what (80 bytes, may be empty).
+    pub fn post(&mut self, title: &str, text: &str) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        let req = Request::Post { title: clip(title, TITLE_WIRE), text: clip(text, TEXT_WIRE) };
+        match self.c.call_plain::<_, Reply>(&req, &mut b)? {
+            Reply::Posted => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// The newest notice older than id `before` (0: the newest), None past the last. `seen` marks it read. The Notices app
+    /// only (`cap::NOTICES`; PERM for anyone else).
+    pub fn read(&mut self, before: u32, seen: bool) -> Result<Option<Notice>> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Read { before, seen }, &mut b) {
+            Ok(Reply::Item(i)) => Ok(Some(Notice::new(&i))),
+            Ok(_) => Err(Error::PROTO),
+            Err(Error::NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes notice `id` away, or all of them with 0. The Notices app only.
+    pub fn remove(&mut self, id: u32) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Remove { id }, &mut b)? {
+            Reply::Removed => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::msg;
+    use crate::client::testutil::{error, reply};
+    use crate::mock::MockOs;
+    use std::cell::RefCell;
+    use std::format;
+    use std::rc::Rc;
+    use std::string::String;
+
+    #[test]
+    fn a_notice_is_posted_read_and_removed() {
+        let os = MockOs::new();
+        let kept = Rc::new(RefCell::new(None::<(String, String)>));
+        let k = kept.clone();
+        os.serve(id::GFX, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let mut k = k.borrow_mut();
+            match req.unwrap() {
+                Request::Post { title: "", .. } => error(&h, crate::abi::err::EINVAL),
+                Request::Post { title, text } => {
+                    *k = Some((title.into(), text.into()));
+                    reply(&h, &Reply::Posted, None)
+                }
+                Request::Read { before: 0, seen } => match &*k {
+                    Some((title, text)) => {
+                        reply(&h, &Reply::Item(Item { id: 4, age_s: 2, new: !seen, app: "me", title, text }), None)
+                    }
+                    None => error(&h, crate::abi::err::ENOENT),
+                },
+                Request::Read { .. } => error(&h, crate::abi::err::ENOENT),
+                Request::Remove { .. } => {
+                    *k = None;
+                    reply(&h, &Reply::Removed, None)
+                }
+            }
+        });
+        let mut n = Notices::connect(&os).unwrap();
+        assert_eq!(n.read(0, true), Ok(None));
+        n.post("Ada", "tea?").unwrap();
+        let got = n.read(0, false).unwrap().unwrap();
+        assert_eq!((got.id, got.age_s, got.new, got.app(), got.title(), got.text()), (4, 2, true, "me", "Ada", "tea?"));
+        assert!(!format!("{got:?}").contains("tea"), "a debug print holds no text");
+        assert_eq!(n.read(4, true), Ok(None));
+        n.remove(4).unwrap();
+        assert_eq!(n.read(0, true), Ok(None));
+        assert_eq!(n.post("", "x"), Err(Error::INVAL));
+        // longer than the wire takes, cut on a character; a NUL ends it
+        n.post(&"\u{e9}".repeat(200), &"y".repeat(500)).unwrap();
+        assert_eq!(kept.borrow().as_ref().map(|k| (k.0.len(), k.1.len())), Some((TITLE_WIRE, TEXT_WIRE)));
+        n.post("a\0b", "").unwrap();
+        assert_eq!(kept.borrow().as_ref().unwrap().0, "a");
+    }
+}

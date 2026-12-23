@@ -28,4 +28,4 @@ pub use theme::{
     bg, dim, ink, mode, on_hue, palette, paper, set_from_setting, set_mode, Hue, Mode, Palette, TextSize, DARK, LIGHT,
     SETTING_KEY, SHADOW,
 };
-pub use ui::{Output, State, Ui, MAX_WIDGETS};
+pub use ui::{Output, State, Ui, MAX_WIDGETS, NOTE_H};

@@ -8,7 +8,7 @@ use std::string::String;
 use std::vec::Vec;
 
 const N: usize = 16;
-const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps", "wifi", "files", "logs"];
+const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps", "wifi", "files", "logs", "notices"];
 
 /// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-15 (0-3 core apps, 4-7 services).
 #[test]
@@ -110,7 +110,8 @@ fn sd_apps_never_take_a_system_place() {
     for &i in &sd_places {
         assert_eq!(p.begin(i, &std::format!("sd{i}"), sd(), BUILTIN), Ok(()), "SD app at place {i}");
     }
-    for (i, name) in BUILTIN.iter().enumerate() {
+    // there are more core apps than system places: the ones that share a place never run at once
+    for (i, name) in BUILTIN.iter().enumerate().filter(|&(i, _)| !sd_place(i)) {
         assert_eq!(p.begin(i, name, grant(Origin::System, 0), BUILTIN), Ok(()), "{name} at its place {i}");
     }
     assert_eq!(p.begin(N, "far", sd(), BUILTIN), Err(ProcError::SystemPlace));

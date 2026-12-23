@@ -47,6 +47,9 @@ const LOAD_DEFERRED: u32 = 16;
 const LOAD_REFUSED: u32 = 17;
 const IDENTITY: u32 = 18;
 const NAME_OF: u32 = 19;
+const IDENTITY_OF: u32 = 20;
+/// IDENTITY_OF's answer while an app starts there: no length.
+const STARTING: usize = usize::MAX;
 
 /// An app id as the cold entry hands it out.
 pub(super) type Id = [u8; lichen_abi::svc::blk::APP_MAX];
@@ -123,6 +126,7 @@ crate::kcold_fn!(6, __kcold_entry_6, cold(op: u32, a: usize, b: usize, p: *mut (
             LOAD_DEFERRED => l.load_deferred(a as u32),
             LOAD_REFUSED => l.load_refused(a as isize),
             IDENTITY => return copy_id(l.identity(a), &mut *(p as *mut Id)),
+            IDENTITY_OF => return l.identity_of(a, b as u32).map_or(STARTING, |s| copy_id(s, &mut *(p as *mut Id))),
             NAME_OF => *(p as *mut &'static str) = l.table_name_of(a, b as u32).unwrap_or("?"),
             NEXT => *(p as *mut Option<Launch<'static>>) = l.next_start(a as u32),
             DEFERRED => l.deferred(a, b as u32),
@@ -190,6 +194,20 @@ pub(super) fn load_refused(e: lichen_abi::Errno) {
 /// The installed app at process index `i`, its id in `out`: the length, 0 for none.
 pub(super) fn identity(i: usize, out: &mut Id) -> usize {
     op(IDENTITY, i, 0, out as *mut _ as *mut ())
+}
+/// The kernel's name of the app that is process `pid`, in `out`: its length, 0 for none (a service, a child of a card app,
+/// a process gone), EAGAIN while a card app starts at its place. Two core apps can share a place (#864), so the book is asked, never the place alone.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn app_name(pid: u32, out: &mut Id) -> Result<usize, isize> {
+    let place = usize::from(lichen_abi::kobj::pid_place(pid));
+    let Some(i) = place.checked_sub(crate::sched::MAX_PROCS) else { return Ok(0) };
+    match lichen_kcore::procman::core_app_at(i, name_of(i, pid)) {
+        Some(name) => Ok(copy_id(Some(name), out)),
+        None => match op(IDENTITY_OF, i, pid as usize, out as *mut _ as *mut ()) {
+            STARTING => Err(lichen_abi::err::EAGAIN),
+            n => Ok(n),
+        },
+    }
 }
 /// The next booked launch at `now` (ms, wrapping).
 pub(super) fn next_start(now: u32) -> Option<Launch<'static>> {

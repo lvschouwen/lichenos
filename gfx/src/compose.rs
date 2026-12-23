@@ -317,6 +317,12 @@ impl Compositor {
         self.damage.iter_mut().for_each(|d| d.add(r));
     }
 
+    /// Repaint `r` of the screen in both buffers: what is drawn over the surfaces there (the banner, #953) came, changed
+    /// or went.
+    pub fn repaint(&mut self, r: Rect) {
+        self.book(r);
+    }
+
     /// A new surface of `w x h` for `owner` at the screen's top-left, on top of the others, hidden until presented.
     pub fn create(&mut self, owner: u32, w: u32, h: u32) -> Result<u32, Error> {
         self.create_as(owner, w, h, false)

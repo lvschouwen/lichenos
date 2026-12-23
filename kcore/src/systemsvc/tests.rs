@@ -76,6 +76,9 @@ struct TestHost<'a> {
     job: crate::instjob::InstallJob,
     /// What `notices_changed` was last told.
     unread: bool,
+    /// What `alert_clear` answers, and the processes `name_of` knows.
+    clear: bool,
+    names: Vec<(u32, &'static str)>,
     /// Whether the last question about the screensaver came with `cap::SHELL`.
     asked_as_shell: Option<bool>,
 }
@@ -97,6 +100,17 @@ impl<'a> Host for TestHost<'a> {
     }
     fn lock_state(&mut self) -> Option<(bool, u8)> {
         Some((false, 0))
+    }
+    fn alert_clear(&mut self) -> bool {
+        self.clear
+    }
+    fn name_of(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::proc::NAME_MAX]) -> Result<usize, isize> {
+        if pid == STARTING {
+            return Err(err::EAGAIN);
+        }
+        let name = self.names.iter().find(|n| n.0 == pid).map_or("", |n| n.1);
+        out[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(name.len())
     }
     fn saving(&mut self, shell: bool) -> bool {
         self.asked_as_shell = Some(shell);
@@ -280,6 +294,8 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
         unread: false,
+        clear: false,
+        names: Vec::new(),
         asked_as_shell: None,
     })
 }
@@ -416,6 +432,8 @@ fn store_errors_map_to_errnos() {
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
         unread: false,
+        clear: false,
+        names: Vec::new(),
         asked_as_shell: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
@@ -1013,6 +1031,61 @@ fn the_host_hears_whether_any_notice_is_left() {
     assert!(s.host().unread, "another still waits");
     s.closed(id::SYSTEM, &ConnInfo { conn: 2, client: 0, pid: 8, badge: 0, caps: BG });
     assert!(!s.host().unread, "the process that held the last one ended");
+}
+
+// ---- the notices' keeper (#953) ----
+
+/// A process whose app is still starting.
+const STARTING: u32 = 99;
+
+/// ALERT_STATE as a process holding `caps`: `(clear, name)`.
+fn alert(s: &mut SystemSvc<TestHost<'_>>, caps: u32, pid: u32, unread: bool) -> Result<(bool, String), isize> {
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::AlertState { pid, unread }, 9, &mut buf).unwrap();
+    let c = ConnInfo { conn: 3, client: 0, pid: 4, badge: 0, caps };
+    match s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, false) {
+        SvcOut::Reply { len, .. } => match decode::<Reply>(&buf[..len as usize]).unwrap().1.unwrap() {
+            Reply::Alert { clear, name } => Ok((clear, name.into())),
+            other => panic!("{other:?}"),
+        },
+        SvcOut::Fail(e) => Err(e),
+        SvcOut::Hold => panic!("held"),
+    }
+}
+
+#[test]
+fn the_keeper_of_the_notices_learns_a_senders_name_from_the_kernel_and_whether_the_screen_is_free() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let keeper = effective_caps(cap::NOTICES, Origin::System);
+    s.host().names = vec![(7, "lichen-meshcore")];
+    assert_eq!(alert(&mut s, keeper, 7, false), Ok((false, "lichen-meshcore".into())), "something covers the screen");
+    s.host().clear = true;
+    assert_eq!(alert(&mut s, keeper, 0, false), Ok((true, String::new())));
+    assert_eq!(alert(&mut s, keeper, 8, false), Ok((true, String::new())), "a process without a name");
+    assert_eq!(alert(&mut s, keeper, STARTING, false), Err(err::EAGAIN));
+    for caps in [0, BG, SHELL, effective_caps(cap::NOTICES, Origin::Sd)] {
+        assert_eq!(alert(&mut s, caps, 7, true), Err(err::EPERM), "{caps:#x}");
+    }
+    assert!(!s.host().unread, "a refused caller moved nothing");
+}
+
+#[test]
+fn the_led_waits_for_an_unread_notice_as_for_a_count() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let keeper = effective_caps(cap::NOTICES, Origin::System);
+    alert(&mut s, keeper, 0, true).unwrap();
+    assert!(s.host().unread);
+    // a count that comes and goes with its app leaves the unread notice waiting: it outlives the app
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 4 }).unwrap();
+    s.closed(id::SYSTEM, &ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps: BG });
+    assert!(s.host().unread);
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 4 }).unwrap();
+    alert(&mut s, keeper, 0, false).unwrap();
+    assert!(s.host().unread, "read, but the count still waits");
+    call_as(&mut s, 7, 1, BG, Request::NotifySet { count: 0 }).unwrap();
+    assert!(!s.host().unread);
 }
 
 /// The hub as the kernel has it, with the service itself behind the entry.

@@ -476,7 +476,13 @@ fn a_card_app_is_loaded_placed_started_and_named_to_services() {
     assert!(s.launcher.owns(HELLO_PLACE) && !s.launcher.owns(HELLO_PLACE + 1));
     assert_eq!(s.launcher.name(HELLO_PLACE), Some("hello"));
     assert_eq!(s.launcher.identity(HELLO_PLACE), Some("hello"), "from before its first instruction");
+    // whose message it is cannot be told while it starts
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1008), Err(err::EAGAIN));
     s.launcher.started(HELLO_PLACE, 0x1018);
+    // a late message of the place's last tenant does not get this app's name (#953)
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1018), Ok(Some("hello")));
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1008), Ok(None));
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE + 1, 0x1018), Ok(None));
     assert_eq!(polled(&mut s), [(0, Ok(Reply::Spawned { pid: 0x1018 }))]);
     assert_eq!(spawn_card(&mut s, "other", 2), SvcOut::Fail(err::EBUSY), "one card app at a time");
     let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::Kill { pid: 0x1018 }, 3);

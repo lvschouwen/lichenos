@@ -6,10 +6,12 @@
 //! strided buffer loses pixels but never panics and never writes elsewhere.
 #![cfg_attr(not(test), no_std)]
 
+mod banner;
 mod bench;
 mod commit;
 mod compose;
 mod frame;
+pub mod notices;
 mod palette;
 mod patterns;
 pub mod service;
@@ -17,7 +19,9 @@ mod splash;
 mod status;
 mod text;
 mod upright;
+mod words;
 
+pub use banner::{draw as draw_banner, rect as banner_rect};
 pub use bench::{bench_fill, bench_status, fill_rect, frame_crc, Crc32, Fill, BAND_PX, BENCH_CRC};
 pub use commit::{span, FrameMut, WriteBack, LINE};
 pub use compose::{Canvas, Caps, Compositor, Damage, Error, Flip, Layout, Rect, BACKGROUND, DAMAGE_RECTS, SURFACES};
@@ -34,3 +38,4 @@ pub use status::{
 };
 pub use text::{draw_text, text_width, Target};
 pub use upright::{blit_text_panel, blit_text_upright, Clip};
+pub use words::{split_line, two_lines, Words};

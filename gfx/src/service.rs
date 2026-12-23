@@ -11,8 +11,10 @@
 //!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
 //! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
 //!   surface (refused, not clipped), ids are the caller's own, a process (its attested pid, whatever its connections) holds `PER_CONN` surfaces at most, and the last free slot is the shell's.
+use crate::banner;
 use crate::compose::{Compositor, Layout, Rect, SURFACES};
 use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::notices::Card;
 use lichen_abi::err;
 use lichen_abi::svc::gfx::{
     surface_bytes, DisplayInfo, Event, PixelFormat, Reply, Request, Rotation, SurfaceInfo, DIM_MAX,
@@ -115,6 +117,8 @@ pub struct Service<M: SurfMem, S: Scanout> {
     /// The focus pid last handed to `take_focus_change`: None until the first.
     sent_focus: Option<u32>,
     events: [Option<(u32, Event)>; EVENTS],
+    /// Drawn over every surface (#953); no surface itself, so focus, stacking and the slots know nothing of it.
+    banner: Option<Card>,
     pub mem: M,
     pub out: S,
 }
@@ -128,6 +132,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             want_focus: None,
             sent_focus: None,
             events: [None; EVENTS],
+            banner: None,
             mem,
             out,
         }
@@ -364,6 +369,19 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         self.comp.user_focus(id).map_err(|_| err::EINVAL)
     }
 
+    /// The banner over the screen from the next step on, or none. What the old one covered is composed again from the
+    /// surfaces. True when it changed.
+    pub fn set_banner(&mut self, card: Option<Card>) -> bool {
+        if card == self.banner {
+            return false;
+        }
+        for c in [self.banner, card].iter().flatten() {
+            self.comp.repaint(banner::rect(c));
+        }
+        self.banner = card;
+        true
+    }
+
     /// The input focus changed since the last call: the pid that now has it (0: nobody). The glue sends it to the
     /// kernel's display service (FOCUS), which routes keys to it; `refocus` re-arms it after a failed send.
     pub fn take_focus_change(&mut self) -> Option<u32> {
@@ -405,7 +423,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
 
     /// One serve round: compose what the back buffer has not seen and queue the flip.
     pub fn step(&mut self) -> Step {
-        let Service { comp, slots, mem, out, .. } = self;
+        let Service { comp, slots, mem, out, banner, .. } = self;
         let Some((b, back)) = out.back() else { return Step::Idle };
         if !comp.dirty(b) {
             // nothing left to show: every present so far is on the glass or queued
@@ -447,6 +465,12 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             first = false;
             if chunks.len() == 0 {
                 break;
+            }
+        }
+        if let Some(card) = banner {
+            // only the damaged part of it: the rest is in this buffer since the banner came
+            for r in comp.damage_of(b).rects() {
+                banner::draw(frame.raw_pixels(), card, *r);
             }
         }
         match out.flip(rows.0, rows.1) {

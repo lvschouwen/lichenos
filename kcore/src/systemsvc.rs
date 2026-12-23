@@ -24,6 +24,7 @@ use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
+use lichen_abi::svc::proc::NAME_MAX;
 use lichen_abi::svc::system::{
     wifi_creds_ok, Health, Level, Net, PowerOp, Radio, Reply, Request, SyncInfo, SyncOutcome, SysInfo, TimeInfo,
     TimeSource, WifiAp, WifiAuth, WifiStatus, C6, RADIO_AIRPLANE, RADIO_SWITCHES, VALUE_MAX, WIFI_SSID_MAX,
@@ -73,6 +74,16 @@ pub trait Host {
     }
     /// Whether any process holds a notice now (#880): told after every change, for the status LED (#949).
     fn notices_changed(&mut self, _any: bool) {}
+    /// Whether a banner may show over the screen now (ALERT_STATE, #953): nothing covers it, no trust question is open and
+    /// it is lit.
+    fn alert_clear(&mut self) -> bool {
+        false
+    }
+    /// The name of process `pid` as the kernel knows it, into `out`: its length, 0 for none (a service, a process gone).
+    /// EAGAIN while an app is starting where that process is or was.
+    fn name_of(&mut self, _pid: u32, _out: &mut [u8; NAME_MAX]) -> Result<usize, isize> {
+        Ok(0)
+    }
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
         None
@@ -238,6 +249,8 @@ pub struct SystemSvc<H: Host> {
     notices: Notices,
     /// The store is damaged and airplane mode is not saved over it yet: no other write may clean the damage away first.
     repair: bool,
+    /// The keeper of the notices (#953) says one is unread.
+    unread: bool,
 }
 
 impl<H: Host> SystemSvc<H> {
@@ -251,6 +264,7 @@ impl<H: Host> SystemSvc<H> {
             sync: None,
             notices: Notices::new(),
             repair: false,
+            unread: false,
         }
     }
 
@@ -451,6 +465,15 @@ impl<H: Host> SystemSvc<H> {
                 let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
                 Reply::Lock { locked, progress }
             }
+            Request::AlertState { pid, unread } => {
+                self.unread = unread;
+                self.tell_unread();
+                let mut name = [0u8; NAME_MAX];
+                let n = if pid == 0 { 0 } else { self.host.name_of(pid, &mut name)?.min(NAME_MAX) };
+                let dst = val.get_mut(..n).ok_or(err::EINVAL)?;
+                dst.copy_from_slice(&name[..n]);
+                Reply::Alert { clear: self.host.alert_clear(), name: core::str::from_utf8(&val[..n]).unwrap_or("") }
+            }
             Request::LogRead { offset } => {
                 let (at, n, total) = self.host.log_read(offset, val).ok_or(err::ENOTSUP)?;
                 Reply::LogChunk { at, total, data: &val[..n] }
@@ -570,6 +593,12 @@ impl<H: Host> SystemSvc<H> {
         })
     }
 
+    /// The status LED's word (#949): a count is held or a notice is unread.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn tell_unread(&mut self) {
+        self.host.notices_changed(self.unread || !self.notices.is_empty());
+    }
+
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn screen_state(&mut self, shell: bool) -> Result<Reply<'static>, Errno> {
         let (locked, progress) = self.host.lock_state().ok_or(err::ENOTSUP)?;
@@ -611,7 +640,7 @@ impl<H: Host> Services for SystemSvc<H> {
 
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         self.notices.conn_closed(c.conn);
-        self.host.notices_changed(!self.notices.is_empty());
+        self.tell_unread();
     }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}
@@ -661,7 +690,7 @@ impl<H: Host> SystemSvc<H> {
             // the notices are keyed by the caller's kernel-attested pid and connection, which `serve` does not take
             let served = match req {
                 Request::NotifySet { count } => self.notices.set(c.pid, c.conn, count).map(|()| {
-                    self.host.notices_changed(!self.notices.is_empty());
+                    self.tell_unread();
                     Reply::NotifySet
                 }),
                 Request::NotifyGet { index } => self.notices.get(index).map(Reply::Notice).ok_or(err::ENOENT),

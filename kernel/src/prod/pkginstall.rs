@@ -94,6 +94,13 @@ pub(super) fn restore(store: TrustStore) {
     unsafe { JOB.get() }.restore(store);
 }
 
+/// A trust question is open: nothing may be drawn over it (#953).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn asking() -> bool {
+    // SAFETY: core 0 only (the system service's cold entry); the read ends the borrow.
+    unsafe { RUN.get() }.stage == Stage::Asking
+}
+
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn publishers() -> TrustStore {
     // SAFETY: core 0 only (the system service's cold entry); the copy ends the borrow.

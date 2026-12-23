@@ -157,6 +157,7 @@ fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
             CORE_APPS[4],
             CORE_APPS[5],
             CORE_APPS[6],
+            CORE_APPS[7],
             "doom",
             "notes",
             "fine"

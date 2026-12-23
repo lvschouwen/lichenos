@@ -98,6 +98,12 @@ pub(super) fn saving(shell: bool) -> bool {
     with(|l| l.model.saving()) || unseen
 }
 
+/// Whether a banner may show (#953): no lock cover, no clock, and the screen is lit. Asking uses nothing up.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn uncovered() -> bool {
+    !screen_dark() && with(|l| !l.lock.locked() && !l.model.saving())
+}
+
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn unread(any: bool) {
     UNREAD.store(any, Relaxed);

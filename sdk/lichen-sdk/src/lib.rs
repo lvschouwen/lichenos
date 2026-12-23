@@ -33,6 +33,7 @@ pub mod manifest;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod net;
+pub mod notices;
 pub mod os;
 pub mod pkginstall;
 pub mod proc;

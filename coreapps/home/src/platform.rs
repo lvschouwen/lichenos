@@ -13,7 +13,7 @@ use lichen_sdk::utc::zone::{Name, Zone};
 use lichen_sdk::{Error, Os};
 
 /// The apps in flash: always there, whatever the SD card does (storage policy: flash holds the core apps only).
-pub const CORE_APPS: [&str; 7] = ["Apps", "Status", "Settings", "Updater", "WiFi", "Files", "Logs"];
+pub const CORE_APPS: [&str; 8] = ["Apps", "Status", "Settings", "Updater", "WiFi", "Files", "Logs", "Notices"];
 /// Where installed apps live, one directory per app (`/apps/<id>/app.elf` and its record, #640).
 pub const APPS_DIR: &str = "/sd/apps";
 

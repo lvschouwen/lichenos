@@ -68,7 +68,7 @@ FILE_MAX = 384 * 1024
 # 0-3, 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. The Updater and Apps share
 # place 3 (#864: neither fits the other's 64 KiB, and places 8-15 are the SD apps'); the launcher runs one of them at a
 # time. The system window is services only.
-CORE_PLACE_LIST = (0, 1, 2, 3, 3, 3, 3, 3)
+CORE_PLACE_LIST = (0, 1, 2, 3, 3, 3, 3, 3, 3)
 CORE_PLACES = len(set(CORE_PLACE_LIST))
 EXEC_LINK = 0x300000
 DATA_LINK = 0x600000

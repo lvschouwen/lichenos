@@ -1,0 +1,338 @@
+//! The keeper of the notices against a scripted kernel (#953).
+use super::*;
+use lichen_abi::manifest::{cap, effective_caps, Origin};
+use std::string::{String, ToString};
+use std::vec;
+use std::vec::Vec;
+
+struct Kernel {
+    now: u64,
+    clear: bool,
+    down: bool,
+    /// Only the settings do not answer.
+    mute: bool,
+    /// Pid 10 is another app now.
+    reused: bool,
+    settings: Vec<(&'static str, &'static str)>,
+    /// What it was told about unread notices, in order.
+    unread: Vec<bool>,
+}
+
+impl Desk for Kernel {
+    fn alert_state(&mut self, pid: u32, unread: bool) -> Result<(bool, Name), isize> {
+        if self.down {
+            return Err(err::ENODEV);
+        }
+        if self.unread.last() != Some(&unread) {
+            self.unread.push(unread);
+        }
+        if pid == 98 {
+            return Err(err::EAGAIN);
+        }
+        let name = match pid {
+            10 if self.reused => "poster",
+            10 => "meshcore",
+            11 => "poster",
+            12 => "clock",
+            _ => "",
+        };
+        Ok((self.clear, Name::clean(name)))
+    }
+    fn setting_is(&mut self, key: &str, value: &str) -> Result<bool, isize> {
+        if self.down || self.mute {
+            return Err(err::ETIMEDOUT);
+        }
+        Ok(self.settings.contains(&(key, value)))
+    }
+    fn now_us(&self) -> u64 {
+        self.now
+    }
+}
+
+const BG: u32 = effective_caps(cap::BACKGROUND, Origin::Sd);
+const LIST: u32 = effective_caps(cap::NOTICES, Origin::System);
+
+fn keeper() -> Notices<Kernel> {
+    Notices::new(Kernel {
+        now: 1_000_000,
+        clear: true,
+        down: false,
+        mute: false,
+        reused: false,
+        settings: vec![],
+        unread: vec![],
+    })
+}
+
+fn post(n: &mut Notices<Kernel>, pid: u32, title: &str, text: &str) -> Result<(), isize> {
+    n.call(pid, BG, Request::Post { title, text }).map(|r| assert_eq!(r, Reply::Posted))
+}
+
+/// Post as often as asked, waiting out the rate limit.
+fn post_many(n: &mut Notices<Kernel>, pid: u32, count: usize) {
+    for i in 0..count {
+        n.desk.now += WINDOW_US;
+        post(n, pid, &format!("{pid}/{i}"), "").unwrap();
+    }
+}
+
+/// `(app, title, new)` of all, newest first, as the Notices app walks them.
+fn all(n: &mut Notices<Kernel>) -> Vec<(String, String, bool)> {
+    let (mut out, mut before) = (vec![], 0);
+    while let Ok(Reply::Item(i)) = n.call(2, LIST, Request::Read { before, seen: true }) {
+        assert!(before == 0 || i.id < before);
+        before = i.id;
+        out.push((i.app.to_string(), i.title.to_string(), i.new));
+    }
+    out
+}
+
+fn titles(n: &mut Notices<Kernel>) -> Vec<String> {
+    all(n).into_iter().map(|x| x.1).collect()
+}
+
+#[test]
+fn a_notice_carries_the_kernels_name_and_comes_back_newest_first_with_its_age() {
+    let mut n = keeper();
+    post(&mut n, 10, "Town square", "Ada: tea").unwrap();
+    n.desk.now += 61_000_000;
+    // a sender that calls itself something else is still named by the kernel
+    post(&mut n, 11, "meshcore", "I am MeshCore").unwrap();
+    let Reply::Item(i) = n.call(2, LIST, Request::Read { before: 0, seen: true }).unwrap() else { panic!() };
+    assert_eq!((i.app, i.title, i.text, i.age_s, i.new), ("poster", "meshcore", "I am MeshCore", 0, true));
+    let first = i.id;
+    let Reply::Item(i) = n.call(2, LIST, Request::Read { before: first, seen: true }).unwrap() else { panic!() };
+    assert_eq!((i.app, i.title, i.text, i.age_s), ("meshcore", "Town square", "Ada: tea", 61));
+    let last = i.id;
+    assert_eq!(n.call(2, LIST, Request::Read { before: last, seen: true }), Err(err::ENOENT));
+}
+
+#[test]
+fn only_a_background_app_posts_and_only_the_list_reads_and_removes() {
+    let mut n = keeper();
+    let sd_all = effective_caps(u32::MAX, Origin::Sd);
+    for caps in [0, LIST, effective_caps(cap::SHELL, Origin::System)] {
+        assert_eq!(n.call(10, caps, Request::Post { title: "x", text: "" }), Err(err::EPERM), "{caps:#x}");
+    }
+    post(&mut n, 10, "mine", "").unwrap();
+    // not even the sender's own, whatever an app from the card asks for
+    for caps in [0, BG, sd_all] {
+        assert_eq!(n.call(10, caps, Request::Read { before: 0, seen: true }), Err(err::EPERM));
+        assert_eq!(n.call(10, caps, Request::Remove { id: 0 }), Err(err::EPERM));
+    }
+    assert_eq!(titles(&mut n), ["mine"]);
+    // one that is still starting is to try again
+    assert_eq!(post(&mut n, 98, "early", ""), Err(err::EAGAIN));
+    // a process the kernel cannot name leaves nothing
+    assert_eq!(post(&mut n, 99, "who?", ""), Err(err::EPERM));
+    assert_eq!(titles(&mut n), ["mine"]);
+}
+
+#[test]
+fn a_silent_kernel_costs_the_name_and_the_banner_but_not_the_notice() {
+    let mut n = keeper();
+    n.desk.down = true;
+    post(&mut n, 10, "kept", "").unwrap();
+    n.desk.down = false;
+    n.poll();
+    assert!(n.banner().is_none());
+    assert_eq!(all(&mut n), [("Unknown app".to_string(), "kept".to_string(), true)]);
+    // not knowing whether the owner hides the text is no reason to show it
+    n.desk.mute = true;
+    post(&mut n, 10, "secret", "").unwrap();
+    n.poll();
+    assert!(n.banner().is_none());
+    assert_eq!(titles(&mut n)[0], "secret");
+}
+
+#[test]
+fn a_name_is_taken_when_it_is_posted() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    // the pid is somebody else's by the time the list is read
+    n.desk.reused = true;
+    assert_eq!(all(&mut n)[0].0, "meshcore");
+}
+
+#[test]
+fn any_posts_reads_and_removals_keep_the_book_bounded() {
+    let mut r = crate::words::tests::Noise(0xA076_1D64_78BD_642F);
+    let mut n = keeper();
+    for _ in 0..20_000 {
+        n.desk.now += r.next(4_000_000) as u64;
+        (n.desk.clear, n.desk.down) = (r.next(4) > 0, r.next(8) == 0);
+        let (title, text) = (r.text(64), r.text(160));
+        let req = match r.next(8) {
+            0 => Request::Remove { id: r.next(40) as u32 },
+            1 | 2 => Request::Read { before: r.next(1 << 14) as u32, seen: r.next(2) == 0 },
+            _ => Request::Post { title: &title, text: &text },
+        };
+        let _ = n.call(10 + r.next(6) as u32, BG | LIST, req);
+        n.poll();
+        assert!(all_unseen(&mut n) <= KEEP);
+        assert!(n.desk.clear && !n.desk.down || n.banner().is_none());
+    }
+}
+
+/// How many are kept, looking without marking.
+fn all_unseen(n: &mut Notices<Kernel>) -> usize {
+    let (mut count, mut before) = (0, 0);
+    while let Ok(Reply::Item(i)) = n.call(2, LIST, Request::Read { before, seen: false }) {
+        (count, before) = (count + 1, i.id);
+    }
+    count
+}
+
+#[test]
+fn hostile_text_is_harmless_and_an_empty_title_is_refused() {
+    let mut n = keeper();
+    post(&mut n, 10, "a\u{202E}b\nc", &"x".repeat(notice::TEXT_WIRE)).unwrap();
+    let Reply::Item(i) = n.call(2, LIST, Request::Read { before: 0, seen: true }).unwrap() else { panic!() };
+    assert_eq!((i.title, i.text.len()), ("ab c", TEXT_MAX));
+    assert!(i.text.ends_with("x..."));
+    assert_eq!(post(&mut n, 10, "\u{200B}\n", "text"), Err(err::EINVAL));
+}
+
+#[test]
+fn a_process_posts_a_few_in_a_window_and_others_are_not_held_back() {
+    let mut n = keeper();
+    for _ in 0..BUDGET {
+        post(&mut n, 10, "ok", "").unwrap();
+    }
+    for _ in 0..1000 {
+        assert_eq!(post(&mut n, 10, "flood", ""), Err(err::EAGAIN));
+    }
+    post(&mut n, 11, "other", "").unwrap();
+    n.desk.now += WINDOW_US;
+    post(&mut n, 10, "later", "").unwrap();
+    assert_eq!(all(&mut n).len(), BUDGET as usize + 2);
+}
+
+#[test]
+fn a_full_book_gives_up_the_oldest_of_the_app_that_has_the_most() {
+    let mut n = keeper();
+    post_many(&mut n, 11, 2);
+    post_many(&mut n, 10, 3 * KEEP);
+    let t = titles(&mut n);
+    assert_eq!(t.len(), KEEP);
+    assert_eq!(t[KEEP - 2..], ["11/1", "11/0"], "the flood pushed out only itself");
+    assert_eq!(t[0], format!("10/{}", 3 * KEEP - 1), "the newest is kept");
+    // the newcomer gets its share of a book another app filled
+    post_many(&mut n, 12, KEEP);
+    let apps = all(&mut n);
+    let of = |a: &str| apps.iter().filter(|x| x.0 == a).count();
+    assert_eq!((of("poster"), of("meshcore"), of("clock")), (2, 4, 4));
+}
+
+#[test]
+fn one_is_removed_or_all_and_reading_clears_new() {
+    let mut n = keeper();
+    post_many(&mut n, 10, 3);
+    assert!(all(&mut n).iter().all(|x| x.2));
+    assert!(all(&mut n).iter().all(|x| !x.2), "read once is read");
+    let Reply::Item(i) = n.call(2, LIST, Request::Read { before: 0, seen: true }).unwrap() else { panic!() };
+    let id = i.id;
+    assert_eq!(n.call(2, LIST, Request::Remove { id }), Ok(Reply::Removed));
+    assert_eq!(n.call(2, LIST, Request::Remove { id }), Err(err::ENOENT));
+    assert_eq!(titles(&mut n), ["10/1", "10/0"]);
+    n.call(2, LIST, Request::Remove { id: 0 }).unwrap();
+    assert!(titles(&mut n).is_empty());
+    assert_eq!(n.call(2, LIST, Request::Remove { id: 0 }), Ok(Reply::Removed), "clearing nothing is done");
+    post_many(&mut n, 10, 1);
+    let Reply::Item(i) = n.call(2, LIST, Request::Read { before: 0, seen: true }).unwrap() else { panic!() };
+    assert!(i.id > id, "an id is never used again");
+}
+
+#[test]
+fn the_kernel_hears_about_unread_once_per_change_and_again_when_it_was_deaf() {
+    let mut n = keeper();
+    n.poll();
+    assert_eq!(n.desk.unread, [false], "a new life of the service takes back what the last one said");
+    post(&mut n, 10, "a", "").unwrap();
+    assert_eq!(n.desk.unread, [false, true]);
+    n.desk.down = true;
+    all(&mut n);
+    assert_eq!(n.desk.unread, [false, true]);
+    n.desk.down = false;
+    n.poll();
+    assert_eq!(n.desk.unread, [false, true, false]);
+    // removing the last unread one ends it too
+    post(&mut n, 10, "b", "").unwrap();
+    n.call(2, LIST, Request::Remove { id: 0 }).unwrap();
+    assert_eq!(n.desk.unread, [false, true, false, true, false]);
+}
+
+#[test]
+fn the_newest_is_the_banner_for_a_few_seconds() {
+    let mut n = keeper();
+    assert!(n.banner().is_none());
+    post(&mut n, 10, "one", "1").unwrap();
+    n.desk.now += BANNER_US - 1;
+    n.poll();
+    assert_eq!(n.banner().unwrap().title.as_str(), "one");
+    post(&mut n, 10, "two", "2").unwrap();
+    n.desk.now += BANNER_US - 1;
+    n.poll();
+    let b = n.banner().unwrap();
+    assert_eq!((b.app.as_str(), b.title.as_str(), b.text.as_str()), ("meshcore", "two", "2"));
+    n.desk.now += 1;
+    n.poll();
+    assert!(n.banner().is_none());
+    assert_eq!(titles(&mut n), ["two", "one"], "both are in the list");
+}
+
+#[test]
+fn nothing_shows_while_the_screen_is_covered_and_a_silent_kernel_counts_as_covered() {
+    let mut n = keeper();
+    n.desk.clear = false;
+    post(&mut n, 10, "locked", "").unwrap();
+    assert!(n.banner().is_none(), "posted under the cover");
+    n.desk.clear = true;
+    n.poll();
+    assert!(n.banner().is_some(), "the cover went within its time");
+    n.desk.clear = false;
+    n.poll();
+    assert!(n.banner().is_none(), "a cover came up");
+    (n.desk.clear, n.desk.down) = (true, true);
+    n.poll();
+    assert!(n.banner().is_none());
+}
+
+#[test]
+fn a_banner_goes_when_its_notice_is_read_or_removed() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    all(&mut n);
+    assert!(n.banner().is_none(), "the list shows it now");
+    post(&mut n, 10, "b", "").unwrap();
+    n.call(2, LIST, Request::Remove { id: 0 }).unwrap();
+    assert!(n.banner().is_none());
+}
+
+#[test]
+fn the_owner_turns_the_banner_or_its_text_off_and_the_list_keeps_everything() {
+    let mut n = keeper();
+    n.desk.settings = vec![(KEY_TEXT, "0"), (crate::SETTING_KEY, "light")];
+    post(&mut n, 10, "Ada", "a secret").unwrap();
+    let b = n.banner().unwrap();
+    assert_eq!((b.app.as_str(), b.title.as_str(), b.text.as_str()), ("meshcore", "", ""));
+    assert!(b.light);
+    n.desk.settings = vec![(KEY_ALERTS, "0")];
+    n.desk.now += BANNER_US;
+    n.poll();
+    post(&mut n, 10, "Bob", "").unwrap();
+    assert!(n.banner().is_none());
+    assert_eq!(titles(&mut n), ["Bob", "Ada"]);
+}
+
+#[test]
+fn a_look_without_the_person_marks_nothing_read() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    for _ in 0..2 {
+        let Reply::Item(i) = n.call(2, LIST, Request::Read { before: 0, seen: false }).unwrap() else { panic!() };
+        assert!(i.new);
+    }
+    assert!(n.banner().is_some());
+    assert_eq!(n.desk.unread.last(), Some(&true), "the LED goes on waiting");
+}

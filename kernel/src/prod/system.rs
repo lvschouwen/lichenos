@@ -122,6 +122,14 @@ impl Host for Badge {
     fn saving(&mut self, shell: bool) -> bool {
         super::light::saving(shell)
     }
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn alert_clear(&mut self) -> bool {
+        !super::pkginstall::asking() && super::light::uncovered()
+    }
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn name_of(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::proc::NAME_MAX]) -> Result<usize, isize> {
+        super::plaunch::app_name(pid, out)
+    }
     fn log_read(&mut self, from: u32, out: &mut [u8]) -> Option<(u32, usize, u32)> {
         platform::log_history(from, out)
     }

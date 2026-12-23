@@ -210,6 +210,18 @@ impl<'a> Launcher<'a> {
         (r.place != NO_PLACE).then(|| self.sd_name())
     }
 
+    /// `identity` for a message of process `pid`, which may be answered after its sender ended and another card app took
+    /// the place: only that very process gets the name (a pid carries its generation). EAGAIN while an app starts there:
+    /// its pid is not booked yet, so the message may be its own or a late one of the tenant before it.
+    pub fn identity_of(&self, index: usize, pid: u32) -> Result<Option<&str>, isize> {
+        let Some(name) = self.identity(index) else { return Ok(None) };
+        match self.recs[SD].map(|r| r.st) {
+            Some(St::Sent) => Err(err::EAGAIN),
+            Some(St::Running(p)) if p == pid => Ok(Some(name)),
+            _ => Ok(None),
+        }
+    }
+
     /// Books a Spawn of `name`: a table app, else the card app of that id.
     pub(crate) fn book_spawn(&mut self, parent: u32, name: &str, held: Held) -> Result<(), Errno> {
         let fresh = |entry: u8, place: u8, text: &'a str| Rec {
