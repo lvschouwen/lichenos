@@ -16,7 +16,7 @@ use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
 use lichen_abi::svc::pkginstall::Question;
 use lichen_abi::svc::proc::NAME_MAX;
-use lichen_gfx::Words;
+use lichen_abi::words::{glyph, Glyph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -35,7 +35,8 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ask {
     pub publisher: [u8; ID_LEN],
-    title: Words<TITLE_MAX>,
+    title: [u8; TITLE_MAX],
+    title_len: u8,
     version: [u8; VERSION_MAX],
     version_len: u8,
     pub question: Question,
@@ -48,7 +49,7 @@ pub struct Ask {
 
 impl Ask {
     pub fn title(&self) -> &str {
-        self.title.as_str()
+        core::str::from_utf8(&self.title[..usize::from(self.title_len)]).unwrap_or("")
     }
     pub fn version(&self) -> &str {
         core::str::from_utf8(&self.version[..usize::from(self.version_len)]).unwrap_or("")
@@ -495,12 +496,34 @@ fn record_digest(old: Option<&AppRecord<'_>>) -> [u8; 32] {
     old.and_then(|r| r.encode(&mut b).ok()).map_or([0; 32], |n| sha256_parts(&[&b[..n]]))
 }
 
+/// The publisher's title as one line: a break in it would write into the rows below the title. What comes out is never
+/// longer than what went in (a blank of any size is one space, at most).
+fn one_line(s: &str, out: &mut [u8; TITLE_MAX]) -> u8 {
+    let (mut n, mut gap) = (0, false);
+    for c in s.chars() {
+        match glyph(c) {
+            Glyph::Blank => gap = n > 0,
+            Glyph::Invisible => {}
+            Glyph::Shown => {
+                let at = n + usize::from(gap);
+                let Some(room) = out.get_mut(at..at + c.len_utf8()) else { break };
+                c.encode_utf8(room);
+                if gap {
+                    out[n] = b' ';
+                }
+                (n, gap) = (at + c.len_utf8(), false);
+            }
+        }
+    }
+    n as u8
+}
+
 fn ask_of(s: &Signed<'_>, u: Unapproved) -> Ask {
     let m = s.manifest();
     let mut a = Ask {
         publisher: m.publisher,
-        // the publisher's words are one line: a break in them would write into the rows below
-        title: Words::clean(m.title),
+        title: [0; TITLE_MAX],
+        title_len: 0,
         version: [0; VERSION_MAX],
         version_len: m.version.len() as u8,
         question: u.question,
@@ -509,6 +532,7 @@ fn ask_of(s: &Signed<'_>, u: Unapproved) -> Ask {
         shm: u.shm,
         services: u.services,
     };
+    a.title_len = one_line(m.title, &mut a.title);
     a.version[..m.version.len()].copy_from_slice(m.version.as_bytes());
     a
 }

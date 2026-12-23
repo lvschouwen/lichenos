@@ -1,5 +1,6 @@
 //! Short texts from strangers (#953): a fixed-size string, what is made of hostile text before it is kept, and the break
 //! into lines of a fixed width. Everything here takes any UTF-8 and never fails.
+use lichen_abi::words::{glyph, Glyph};
 
 /// A string of at most `N` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,23 +47,14 @@ impl<const N: usize> Words<N> {
         let mut out = Self::EMPTY;
         let mut gap = false;
         for c in s.chars() {
-            match c {
+            match glyph(c) {
                 // a break or a blank of any kind is one space, and none at the start
-                '\0'..=' '
-                | '\u{7F}'..='\u{A0}'
-                | '\u{2000}'..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{1680}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{2800}'
-                | '\u{3000}' => {
+                Glyph::Blank => {
                     gap = out.len > 0;
                     continue;
                 }
-                c if invisible(c) => continue,
-                _ => {}
+                Glyph::Invisible => continue,
+                Glyph::Shown => {}
             }
             if (gap && !out.push(' ')) || !out.push(c) {
                 out.cut_to(N - DOTS.len());
@@ -75,14 +67,6 @@ impl<const N: usize> Words<N> {
         }
         out
     }
-}
-
-/// Characters that show nothing but change what is read: bidirectional controls, joiners, tags, variation selectors.
-fn invisible(c: char) -> bool {
-    matches!(c,
-        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
-        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
-        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// `s` split into its first line of at most `cols` characters and the rest: at the last space that fits, or in the
@@ -153,7 +137,7 @@ pub(crate) mod tests {
             let w = Words::<80>::clean(&s);
             let t = w.as_str();
             assert!(t.len() <= 80 && t.trim() == t && !t.contains("  "), "{s:?}");
-            assert!(!t.chars().any(|c| c.is_control() || invisible(c)), "{s:?}");
+            assert!(!t.chars().any(|c| c.is_control() || glyph(c) == Glyph::Invisible), "{s:?}");
             assert_eq!(Words::<80>::clean(t), w);
             let cols = r.next(60) + 1;
             let (a, b) = two_lines(t, cols);

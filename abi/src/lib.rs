@@ -24,6 +24,7 @@ pub mod svc;
 mod testkit;
 pub mod version;
 pub mod wire;
+pub mod words;
 
 /// The ABI version an image header carries and this kernel runs. Additive changes (new syscalls, new service ops)
 /// keep it and are discovered through `version::features`; only an incompatible change bumps it. build.sh reads this
