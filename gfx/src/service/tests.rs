@@ -707,3 +707,39 @@ fn a_shorter_banner_after_a_taller_one_leaves_no_rest_of_it() {
     banner::draw(&mut want, &bare, Rect::SCREEN);
     assert!(s.out.bufs.iter().all(|b| *b == want));
 }
+
+/// What is on the glass in the middle of the screen once everything is drawn, and who has the keys.
+fn seen(s: &mut Service<Mem, Out>) -> (u16, Option<u32>) {
+    settle(s);
+    s.out.land();
+    (at(&s.out, s.out.front, 360, 360), s.focus_pid())
+}
+
+/// Focus that falls back to Home brings Home's picture along (#968): keys never go to a screen nobody can see.
+#[test]
+fn home_is_on_top_whenever_the_focus_falls_back_to_it() {
+    let mut s = service();
+    let core = Caller { conn: 3, pid: 30, shell: false };
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
+    // B is opened and then parked
+    let (b, _) = create(&mut s, B, 720, 720);
+    s.call(HOME, Request::Focus { pid: B.pid }).unwrap();
+    paint(&mut s, B, b, 0x2222);
+    s.system_raise().unwrap();
+    // another app is in front, and B swaps its surface behind it
+    let (c, _) = create(&mut s, core, 720, 720);
+    s.call(HOME, Request::Focus { pid: core.pid }).unwrap();
+    paint(&mut s, core, c, 0x3333);
+    s.call(B, Request::SurfaceRelease { surface: b }).unwrap();
+    let (b, _) = create(&mut s, B, 720, 720);
+    paint(&mut s, B, b, 0x4444);
+    assert_eq!(seen(&mut s), (0x3333, Some(core.pid)), "the app in front is not covered");
+    s.peer_closed(core.conn);
+    assert_eq!(seen(&mut s), (0x1111, Some(HOME.pid)));
+    paint(&mut s, B, b, 0x5555);
+    assert_eq!(seen(&mut s), (0x1111, Some(HOME.pid)));
+    // Home still brings it to the front on purpose, as after a choice in Notices (#956)
+    s.call(HOME, Request::Focus { pid: B.pid }).unwrap();
+    assert_eq!(seen(&mut s), (0x5555, Some(B.pid)));
+}

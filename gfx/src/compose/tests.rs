@@ -197,6 +197,8 @@ fn two_surfaces_compose_in_order_into_both_buffers() {
     let (mut pa, pb) = (picture(ra.w, ra.h, 0x1111), picture(rb.w, rb.h, 0x2222));
     c.present(a, 1).unwrap();
     c.present(b, 2).unwrap();
+    // the shell's surface went on top with the focus
+    c.raise(b, 2, Caps::SHELL).unwrap();
     let mut bufs = [vec![SENTINEL; (WIDTH * HEIGHT) as usize], vec![SENTINEL; (WIDTH * HEIGHT) as usize]];
     for (i, px) in bufs.iter_mut().enumerate() {
         let pics = [(a, pa.clone()), (b, pb.clone())];

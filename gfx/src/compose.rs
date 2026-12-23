@@ -384,12 +384,16 @@ impl Compositor {
     }
 
     /// Keep `focused` valid without ever taking it from a valid holder: when the holder is gone, hidden or off the
-    /// screen (or nothing held it), the topmost shown shell surface takes it, and with none nobody does.
+    /// screen (or nothing held it), the topmost shown shell surface takes it, and with none nobody does. It also goes on
+    /// top, as with every other move of the focus: an app's surface may lie over it, and who has the keys must be seen.
     fn settle_focus(&mut self) {
         let valid = self.focused.is_some_and(|id| self.stack().any(|s| s.id == id && Self::focusable(s)));
         if !valid {
-            let next = self.stack().rev().find(|s| s.shell && Self::focusable(s)).map(|s| s.id);
-            self.focused = next;
+            self.focused = None;
+            // the errors say "not there" and "not focusable", which `shell_top` has just ruled out
+            if let Some(id) = self.shell_top() {
+                let _ = self.user_focus(id);
+            }
         }
     }
 
