@@ -215,6 +215,10 @@ pub struct Home<P: Platform> {
     visible: bool,
     /// The child just started: ask the compositor to give it the screen (kept until a request got through).
     raise: Option<u32>,
+    /// The app last raised, until it takes the focus: it has shown nothing yet, so Home still gets the keys (#964).
+    unseen: Option<u32>,
+    /// Since when Home has waited for `unseen` (`poll_unseen`'s clock).
+    unseen_since: Option<u64>,
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
@@ -244,6 +248,9 @@ pub struct Home<P: Platform> {
 pub const RELIST_TICKS: u32 = 15;
 /// Ticks after which a list that broke off is read again: 10 s, so a card that keeps failing does not leave Home deaf.
 pub const RETRY_TICKS: u32 = 5;
+/// How long a raised app may show nothing before Home takes its screen and keys back (#964). It counts from the launch's
+/// answer, so a card app's slow start is not in it; an app that shows itself later still gets the screen.
+pub const UNSEEN_US: u64 = 3_000_000;
 
 impl<P: Platform> Home<P> {
     pub fn new(platform: P) -> Self {
@@ -257,6 +264,8 @@ impl<P: Platform> Home<P> {
             child: None,
             visible: true,
             raise: None,
+            unseen: None,
+            unseen_since: None,
             regain: false,
             poll_noted: false,
             cover: None,
@@ -317,6 +326,7 @@ impl<P: Platform> Home<P> {
         }
         self.visible = gained;
         if !gained {
+            self.app_shows();
             return;
         }
         self.ui.invalidate();
@@ -384,9 +394,10 @@ impl<P: Platform> Home<P> {
         self.ui.invalidate();
         if want.is_some() {
             self.visible = true;
+            // a raise not sent yet would put the app over the cover: `resume` sends it afterwards
+            self.raise = None;
         } else if let Some(pid) = self.resume.take() {
-            self.visible = false;
-            self.raise = Some(pid);
+            self.give_screen(pid);
         }
     }
 
@@ -424,6 +435,10 @@ impl<P: Platform> Home<P> {
     /// compositor moving the screen's focus to the child is what takes the keys from Home (FOCUS_LOST), and moving it
     /// back (the child ended, or hold-Esc) is FOCUS_GAINED. A `focus` that fails is tried again on the next call.
     pub fn sync_focus(&mut self, f: &mut impl Focus) {
+        // the cover may have come on during a launch, which blocks for seconds
+        if self.raise.is_some() {
+            self.poll_cover();
+        }
         // a failed raise is tried again on the next call: the child's keys depend on it
         if let Some(pid) = self.raise
             && f.raise(pid).is_ok()
@@ -526,7 +541,13 @@ impl<P: Platform> Home<P> {
     }
 
     /// One frame: applies `key`, draws what changed, launches on Enter. The returned damage is for the compositor.
-    pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
+    pub fn frame(&mut self, s: &mut Surface, mut key: Option<Key>) -> Output {
+        // The app shows nothing yet, so its Esc comes here and no focus change will: this press brings Home back, and
+        // is not also the Back that stops the app (#964).
+        if !self.visible && self.unseen.is_some() && key == Some(Key::Back) {
+            self.on_focus(true);
+            key = None;
+        }
         if !self.visible {
             return Output { activated: None, back: false, damage: None, overflow: false };
         }
@@ -652,8 +673,7 @@ impl<P: Platform> Home<P> {
                 self.child = Some((pid, name));
                 self.poll_noted = false;
                 self.notice = Line::new();
-                self.visible = false;
-                self.raise = Some(pid);
+                self.give_screen(pid);
             }
             Err(e) => self.notice = launch_failure(name.as_str(), e),
         }
@@ -680,8 +700,7 @@ impl<P: Platform> Home<P> {
         };
         let Some(pid) = running else { return false };
         self.notice = Line::new();
-        self.visible = false;
-        self.raise = Some(pid);
+        self.give_screen(pid);
         true
     }
 
@@ -723,6 +742,45 @@ impl<P: Platform> Home<P> {
 }
 
 impl<P: Platform> Home<P> {
+    /// Home steps back for app `pid`: it is raised, and takes the focus with the first thing it shows.
+    fn give_screen(&mut self, pid: u32) {
+        self.visible = false;
+        self.raise = Some(pid);
+        self.unseen = Some(pid);
+        self.unseen_since = None;
+    }
+
+    /// The raised app took the focus. When Home had parked it meanwhile, it is the child in front again.
+    fn app_shows(&mut self) {
+        let shown = self.unseen.take();
+        if self.child.is_none() && self.parked.is_some_and(|(pid, _)| Some(pid) == shown) {
+            self.child = self.parked.take();
+            self.parked_count = 0;
+        }
+    }
+
+    /// Looks whether the app Home stepped back for has shown nothing for `UNSEEN_US`: then Home is back as after a held
+    /// Esc, the app parked or still the child, and says why (#964). `now_us` is any clock that only goes forward.
+    pub fn poll_unseen(&mut self, now_us: u64) {
+        let Some(pid) = self.unseen.filter(|_| !self.visible) else { return };
+        let since = *self.unseen_since.get_or_insert(now_us);
+        if now_us.saturating_sub(since) < UNSEEN_US {
+            return;
+        }
+        self.on_focus(true);
+        if self.cover.is_some() {
+            return;
+        }
+        // gone in this very look: "ended" stands
+        let (name, then) = match (self.child, self.parked) {
+            (Some((p, n)), _) if p == pid => (n, "Press Back to stop it."),
+            (_, Some((p, n))) if p == pid => (n, "It keeps running behind Home."),
+            _ => return,
+        };
+        self.notice = Line::new();
+        let _ = write!(self.notice, "{} has no screen. {then}", name.as_str());
+    }
+
     /// The process just stopped (or found gone) was the parked app or the child.
     fn forget(&mut self, parked: bool) {
         if parked {

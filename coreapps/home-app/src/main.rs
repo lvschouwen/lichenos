@@ -71,16 +71,15 @@ fn main(_: Args) -> Result<()> {
                 Event::Key(_) => {}
             })?;
         }
-        if fired(bits, tick) {
-            let now = clock.now()?.as_micros();
-            if now >= next_refresh {
-                home.tick();
-                next_refresh = now + REFRESH_US;
-            }
+        let now = clock.now()?.as_micros();
+        if fired(bits, tick) && now >= next_refresh {
+            home.tick();
+            next_refresh = now + REFRESH_US;
         }
         home.poll_cover();
         home.poll_child();
         home.poll_parked();
+        home.poll_unseen(now);
         for key in keys.iter() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
             // a card app takes seconds to start: show "Starting" first, then start it
@@ -114,7 +113,8 @@ fn draw(
     surface: &mut lichen_sdk::gfx::Surface,
     key: Option<Key>,
 ) -> Result<()> {
-    if !home.visible() {
+    // a key is Home's also while it waits for an app that shows nothing yet (#964)
+    if !home.visible() && key.is_none() {
         return Ok(());
     }
     let (w, h) = surface.size();

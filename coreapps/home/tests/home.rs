@@ -1,6 +1,6 @@
 //! Home's behaviour on a scripted platform: grid, paging, focus across a refresh, launch and its failure, SD missing.
 use lichen_home::apps::AppList;
-use lichen_home::home::{hint, launch_failure, strip, Focus, PER_PAGE, SEP};
+use lichen_home::home::{hint, launch_failure, strip, Focus, PER_PAGE, SEP, UNSEEN_US};
 use lichen_home::platform::{Child, LaunchError, Radio, Sd, Status};
 use lichen_home::{Home, Platform};
 use lichen_ui::{Key, Surface};
@@ -1116,4 +1116,149 @@ fn every_launch_notice_fits_its_line_for_a_name_like_meshcores() {
     assert_eq!(name, "", "the name comes last");
     fits(why);
     fits(&format!("{why}meshcore"));
+    fits("meshcore has no screen. It keeps running behind Home.");
+}
+
+/// #964: Home stepped back for `app0`, which shows nothing; the wait runs from the first look after the launch.
+fn waiting_for_app0(background: bool) -> Home<Fake> {
+    let mut h = with_child_in_front(background);
+    h.poll_unseen(1_000_000);
+    h
+}
+
+const LATE: u64 = 1_000_000 + UNSEEN_US;
+
+#[test]
+fn an_app_that_shows_nothing_gives_the_keys_back_and_home_says_so() {
+    let mut h = waiting_for_app0(false);
+    h.poll_unseen(LATE - 1);
+    assert!(!h.visible(), "it still has time");
+    h.poll_unseen(LATE);
+    assert!(h.visible());
+    assert_eq!((h.child(), h.notice()), (Some("app0"), "app0 has no screen. Press Back to stop it."));
+    let mut px = buf();
+    assert!(draw_clock(&mut h, &mut px).is_some(), "the words get on the screen");
+    // the keys work while it runs, and Back stops it as the words say
+    run(&mut h, &mut px, &[Key::Right]);
+    assert_eq!(h.focused(), Some(1));
+    h.poll_unseen(LATE * 2);
+    assert_eq!(h.notice(), "app0 has no screen. Press Back to stop it.", "said once, not again each look");
+    run(&mut h, &mut px, &[Key::Back]);
+    assert_eq!((h.platform().stopped.clone(), h.child()), (vec![41], None));
+}
+
+#[test]
+fn a_background_app_without_a_screen_is_parked_and_another_app_opens() {
+    let mut h = waiting_for_app0(true);
+    h.poll_unseen(LATE);
+    assert_eq!((h.child(), h.parked()), (None, Some(("app0", 0))));
+    assert_eq!(h.notice(), "app0 has no screen. It keeps running behind Home.");
+    run(&mut h, &mut buf(), &[Key::Right, Key::Enter]);
+    assert_eq!((h.platform().launched.len(), h.child()), (2, Some("app1")));
+    assert_eq!(h.parked(), Some(("app0", 0)));
+}
+
+#[test]
+fn a_second_app_without_a_screen_stays_the_child_beside_the_parked_one() {
+    let mut f = Fake::new(3);
+    f.background = vec!["app0".into(), "app1".into()];
+    let mut h = Home::new(f);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.on_focus(false);
+    h.on_focus(true);
+    run(&mut h, &mut b, &[Key::Right, Key::Enter]);
+    h.poll_unseen(0);
+    h.poll_unseen(UNSEEN_US);
+    assert_eq!((h.child(), h.parked()), (Some("app1"), Some(("app0", 0))));
+    assert_eq!(h.notice(), "app1 has no screen. Press Back to stop it.");
+}
+
+#[test]
+fn an_app_that_shows_itself_late_still_gets_the_screen() {
+    for background in [false, true] {
+        let mut h = waiting_for_app0(background);
+        h.poll_unseen(LATE);
+        assert!(h.visible());
+        // its first present takes the focus, which the compositor kept for it
+        h.on_focus(false);
+        assert!(!h.visible());
+        assert_eq!((h.child(), h.parked()), (Some("app0"), None), "in front, not behind");
+        h.poll_unseen(LATE * 3);
+        assert!(!h.visible(), "it has shown itself: no more waiting");
+        // and as the app in front it gets the screen back after a cover
+        h.platform().lock = SAVER;
+        h.on_focus(true);
+        h.platform().lock = Default::default();
+        h.poll_cover();
+        assert_eq!(raised_after(&mut h), [41]);
+    }
+}
+
+#[test]
+fn an_app_that_shows_itself_in_time_is_left_alone() {
+    let mut h = waiting_for_app0(false);
+    h.on_focus(false);
+    h.poll_unseen(LATE * 3);
+    assert!(!h.visible());
+    assert_eq!(h.notice(), "");
+}
+
+#[test]
+fn a_held_esc_brings_home_back_when_it_never_lost_the_focus() {
+    let mut px = buf();
+    for background in [false, true] {
+        let mut h = waiting_for_app0(background);
+        let mut s = Surface::new(&mut px, N, N, N as usize).unwrap();
+        // any other key is not taken
+        assert_eq!(h.frame(&mut s, Some(Key::Enter)).damage, None);
+        // Esc reaches Home, which has the focus, and no focus event ever comes
+        assert!(h.frame(&mut s, Some(Key::Back)).damage.is_some());
+        assert!(h.visible());
+        assert!(h.platform().stopped.is_empty(), "this press does not stop the app");
+        assert_eq!((h.child().is_some(), h.parked().is_some()), (!background, background));
+        h.frame(&mut s, Some(Key::Right));
+        assert_eq!(h.focused(), Some(1));
+    }
+}
+
+/// The Esc was typed before the app took the focus and is read together with that change: it is not Home's any more.
+#[test]
+fn an_esc_read_after_the_app_took_the_focus_leaves_the_app_in_front() {
+    let mut h = waiting_for_app0(false);
+    h.on_focus(false);
+    let mut px = buf();
+    let mut s = Surface::new(&mut px, N, N, N as usize).unwrap();
+    h.frame(&mut s, Some(Key::Back));
+    assert!(!h.visible());
+}
+
+#[test]
+fn a_screenless_app_that_ended_first_is_said_to_have_ended() {
+    let mut h = waiting_for_app0(false);
+    h.platform().child = Child::Exited;
+    h.poll_unseen(LATE);
+    assert!(h.visible());
+    assert_eq!((h.child(), h.notice()), (None, "app0 ended."));
+}
+
+#[test]
+fn a_cover_during_the_start_waits_with_the_raise_and_the_time() {
+    // the lock came on while the launch blocked: the raise must not put the app over the cover
+    let mut h = Home::new(Fake::new(3));
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    h.platform().lock = SAVER;
+    assert!(raised_after(&mut h).is_empty());
+    assert!(h.covered() && h.visible());
+    h.poll_unseen(LATE);
+    assert_eq!(h.notice(), "", "nobody waits for the app under a cover");
+    // the cover goes: now the app is raised, with its whole time
+    h.platform().lock = Default::default();
+    h.poll_cover();
+    assert_eq!(raised_after(&mut h), [41]);
+    h.poll_unseen(LATE * 2);
+    h.poll_unseen(LATE * 2 + UNSEEN_US - 1);
+    assert!(!h.visible());
+    h.poll_unseen(LATE * 2 + UNSEEN_US);
+    assert_eq!(h.notice(), "app0 has no screen. Press Back to stop it.");
 }
