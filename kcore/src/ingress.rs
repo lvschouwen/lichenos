@@ -132,9 +132,10 @@ impl Ingress {
         Ok(())
     }
 
-    /// An install begins to read from the card: `Busy` while a job that changes it is open in any phase.
+    /// An install begins to read from the card: `Busy` while a job that changes it is open in any phase, and while an app
+    /// install reads or holds a record or package (a trust question): its writes are still to come.
     pub fn hold_card(&mut self) -> Result<(), Refusal> {
-        if self.phase != Phase::Idle && writes(self.job) {
+        if self.phase != Phase::Idle && (writes(self.job) || self.record) {
             return Err(Refusal::Busy);
         }
         self.card_held = true;
@@ -619,6 +620,23 @@ mod tests {
         q.request(Job::Sum, 0, "/x").unwrap();
         assert!(q.abort());
         assert!(q.settled(later + 2));
+    }
+
+    /// #951: an app install reads its record and its package, then holds the package while it asks about the publisher;
+    /// a card held in that time would refuse its writes after the answer.
+    #[test]
+    fn the_card_is_not_taken_from_an_install_that_has_yet_to_write() {
+        let mut q = Ingress::new();
+        q.request_record("/apps/a/app.pkg").unwrap();
+        assert_eq!(q.hold_card(), Err(Refusal::Busy), "asked for");
+        q.take();
+        assert_eq!(q.hold_card(), Err(Refusal::Busy), "being read");
+        q.done(true);
+        assert!(q.held_record().is_some());
+        assert_eq!(q.hold_card(), Err(Refusal::Busy), "held for the question");
+        assert!(!q.card_held());
+        q.release();
+        q.hold_card().unwrap();
     }
 
     /// #734: a window upload (a C6 image over USB) is digest-checked as a Put and then held for the kernel, never
