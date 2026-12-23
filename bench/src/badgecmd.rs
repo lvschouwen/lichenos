@@ -583,9 +583,9 @@ fn region_arg(m: &ArgMatches) -> Result<Option<(usize, usize, usize, usize)>> {
     }
 }
 
-/// Write the PNG of `text`'s capture and say what came of it: 0 whole, 1 rows missing or the screen moved.
-fn shot_to_png(text: &str, out: &Path, panel: bool) -> Result<(i32, String)> {
-    let s = crate::screenshot::decode(text).map_err(BenchError::Bench)?;
+/// Write the PNG of a capture and say what came of it: 0 whole, 1 rows missing or the screen moved. `why` is what
+/// kept missing rows from being asked for again.
+fn shot_to_png(s: crate::screenshot::Shot, why: Option<&str>, out: &Path, panel: bool) -> Result<(i32, String)> {
     let s = if panel { s } else { s.upright() };
     write_file(out, &crate::screenshot::png(s.w, s.h, &s.rgb))?;
     let mut note = format!("{}x{} written to {}", s.w, s.h, out.display());
@@ -599,6 +599,9 @@ fn shot_to_png(text: &str, out: &Path, panel: bool) -> Result<(i32, String)> {
     if s.still.is_none() {
         note += ", no end line (cut off)";
     }
+    if let Some(why) = why {
+        note += &format!(", {why}");
+    }
     println!("screenshot: {note}");
     Ok((i32::from(!s.missing.is_empty() || s.still != Some(true)), note))
 }
@@ -611,13 +614,17 @@ pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
     let mut b = badge(m, env)?;
     let port = b.port.clone();
     logged(&mut b.ssh, Via::Console, "screenshot", &line, |t| {
-        let o = t.run(&crate::remote::Remote::Screen { port, line: line.clone() })?;
-        match o.code {
-            0 => {}
-            3 => return crate::error::bench("the serial logger's console socket is not usable for this port"),
-            c => return crate::error::bench(format!("console client exit {c} for '{line}'")),
-        }
-        shot_to_png(&o.text(), out, m.get_flag("panel"))
+        let mut ask = |line: &str| {
+            let o = t.run(&crate::remote::Remote::Screen { port: port.clone(), line: line.to_string() })?;
+            match o.code {
+                0 => Ok(o.text()),
+                3 => crate::error::bench("the serial logger's console socket is not usable for this port"),
+                c => crate::error::bench(format!("console client exit {c} for '{line}'")),
+            }
+        };
+        let mut s = crate::screenshot::decode(&ask(&line)?).map_err(BenchError::Bench)?;
+        let why = crate::screenshot::repair(&mut s, |again| ask(again).ok());
+        shot_to_png(s, why, out, m.get_flag("panel"))
     })
 }
 
@@ -625,8 +632,8 @@ pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
 pub fn cmd_screenshot_decode(m: &ArgMatches) -> Result<i32> {
     let log = m.get_one::<PathBuf>("log").expect("required");
     let text = read_file(log)?;
-    shot_to_png(&String::from_utf8_lossy(&text), m.get_one::<PathBuf>("out").expect("required"), m.get_flag("panel"))
-        .map(|(c, _)| c)
+    let s = crate::screenshot::decode(&String::from_utf8_lossy(&text)).map_err(BenchError::Bench)?;
+    shot_to_png(s, None, m.get_one::<PathBuf>("out").expect("required"), m.get_flag("panel")).map(|(c, _)| c)
 }
 
 #[cfg(test)]

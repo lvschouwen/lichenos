@@ -4,7 +4,7 @@
 //!
 //! The decoder looks for `screen ...` anywhere in a line (a saved log has a time stamp in front), skips every other
 //! line, and takes the last capture in the text. A damaged or missing line costs its row only: the row stays magenta
-//! and is reported.
+//! and is reported. A live capture asks again for those rows ([`repair`]).
 #[path = "../../kcore/src/fbcap.rs"]
 #[allow(dead_code)]
 pub mod fbcap;
@@ -19,20 +19,34 @@ pub struct Shot {
     pub missing: Vec<usize>,
     /// The screen was unchanged during the capture (`still` of the end line); None without an end line.
     pub still: Option<bool>,
+    /// Where the image came from, what a second request for some of its rows needs.
+    pub from: Origin,
+}
+
+/// The `x y scale buf` of a `screen begin` line: the region's origin in glass pixels and the buffer on the glass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    pub x: usize,
+    pub y: usize,
+    pub scale: usize,
+    pub buf: usize,
 }
 
 const BAD_ROW: [u8; 3] = [255, 0, 255];
 
-fn parse_begin(s: &str) -> Option<(usize, usize)> {
+fn parse_begin(s: &str) -> Option<(usize, usize, Origin)> {
     let mut t = s.strip_prefix("screen begin ")?.split(' ');
     let (w, h) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-    ((1..=4096).contains(&w) && (1..=4096).contains(&h)).then_some((w, h))
+    let mut n = || t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let from = Origin { x: n(), y: n(), scale: n(), buf: n() };
+    ((1..=4096).contains(&w) && (1..=4096).contains(&h)).then_some((w, h, from))
 }
 
 /// The capture in `text`.
 pub fn decode(text: &str) -> Result<Shot, String> {
     let lines = || text.lines().filter_map(|l| l.find("screen ").map(|i| l[i..].trim_end()));
-    let Some((begin, (w, h))) = lines().enumerate().filter_map(|(i, l)| parse_begin(l).map(|d| (i, d))).last() else {
+    let Some((begin, (w, h, from))) = lines().enumerate().filter_map(|(i, l)| parse_begin(l).map(|d| (i, d))).last()
+    else {
         // a refusal comes before any `begin`: say it, not "no answer"
         if let Some(e) = lines().find_map(|l| l.strip_prefix("screen err ")) {
             return Err(format!("the badge refused: {e}"));
@@ -77,7 +91,7 @@ pub fn decode(text: &str) -> Result<Shot, String> {
             rgb.extend([r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]);
         }
     }
-    Ok(Shot { w, h, rgb, missing, still })
+    Ok(Shot { w, h, rgb, missing, still, from })
 }
 
 impl Shot {
@@ -94,8 +108,86 @@ impl Shot {
             }
         }
         // a missing row is an upright column: the rows are named by the panel's y, which is what the badge sent
-        Shot { w: h, h: w, rgb, missing: self.missing.clone(), still: self.still }
+        Shot { w: h, h: w, rgb, missing: self.missing.clone(), still: self.still, from: self.from }
     }
+}
+
+/// How often [`repair`] goes over the rows still missing.
+const ROUNDS: usize = 3;
+
+/// The runs of consecutive rows in `rows` (ascending), as `(first, count)`.
+fn runs(rows: &[usize]) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = Vec::new();
+    for &r in rows {
+        match v.last_mut() {
+            Some((first, n)) if *first + *n == r => *n += 1,
+            _ => v.push((r, 1)),
+        }
+    }
+    v
+}
+
+/// Copy into `shot` the missing rows that `part` (rows `first..` of it, captured again) has. Refused when the screen is
+/// not the one `shot` shows: another buffer, a redraw during the capture, or a row both captures hold that differs.
+fn patch(shot: &mut Shot, part: &Shot, first: usize) -> Result<(), &'static str> {
+    const CHANGED: &str = "the screen changed before the missing rows came again, take it again";
+    let want = Origin { y: shot.from.y + first * shot.from.scale, ..shot.from };
+    if part.still != Some(true) || part.w != shot.w || first + part.h > shot.h || part.from != want {
+        return Err(CHANGED);
+    }
+    let n = shot.w * 3;
+    let (mut held, mut checked) = (false, false);
+    for i in 0..part.h {
+        let y = first + i;
+        if shot.missing.contains(&y) {
+            continue;
+        }
+        held = true;
+        if !part.missing.contains(&i) {
+            checked = true;
+            if shot.rgb[y * n..(y + 1) * n] != part.rgb[i * n..(i + 1) * n] {
+                return Err(CHANGED);
+            }
+        }
+    }
+    // the rows around a run are the proof: without one of them this answer is not used
+    if held && !checked {
+        return Ok(());
+    }
+    for i in (0..part.h).filter(|i| !part.missing.contains(i)) {
+        let y = first + i;
+        if let Some(k) = shot.missing.iter().position(|&m| m == y) {
+            shot.rgb[y * n..(y + 1) * n].copy_from_slice(&part.rgb[i * n..(i + 1) * n]);
+            shot.missing.remove(k);
+        }
+    }
+    Ok(())
+}
+
+/// Ask the badge again for the rows `shot` lacks (#963: the console path loses a few bytes of some captures), a region
+/// per run of rows with the row on either side. `ask` sends one `screen` word and returns the console text, None when
+/// it could not. Only a capture whose screen stood still is filled in; the answer says why rows stay missing.
+pub fn repair(shot: &mut Shot, mut ask: impl FnMut(&str) -> Option<String>) -> Option<&'static str> {
+    for _ in 0..ROUNDS {
+        if shot.missing.is_empty() || shot.still != Some(true) || shot.from.scale == 0 {
+            break;
+        }
+        for (first, n) in runs(&shot.missing) {
+            let (top, end) = (first.saturating_sub(1), (first + n + 1).min(shot.h));
+            let Origin { x, y, scale, .. } = shot.from;
+            let region = (x, y + top * scale, shot.w * scale, (end - top) * scale);
+            let Some(text) = ask(&word(Some(region), scale)) else {
+                return Some("asking for the missing rows again failed");
+            };
+            // a refused or unanswered request is tried again in the next round
+            if let Ok(part) = decode(&text)
+                && let Err(why) = patch(shot, &part, top)
+            {
+                return Some(why);
+            }
+        }
+    }
+    None
 }
 
 fn crc32(data: impl IntoIterator<Item = u8>) -> u32 {
@@ -212,6 +304,71 @@ mod tests {
         assert_eq!(&s.rgb[bad * w * 3..bad * w * 3 + 3], &BAD_ROW);
     }
 
+    /// The badge for [`repair`]: it answers a `screen` word from `px`, losing the data lines of the rows in `lose`.
+    fn answer(px: &[u16], w: usize, word: &str, buf: usize, lose: &[usize]) -> String {
+        let h = px.len() / w;
+        let r = fbcap::parse(word, w, h).unwrap();
+        let (ow, oh) = r.out_size();
+        let mut v = format!("screen begin {ow} {oh} {} {} {} {buf}\n", r.x, r.y, r.scale);
+        for y in 0..oh {
+            let at = r.y + y * r.scale;
+            fbcap::emit_row(
+                y as u16,
+                |i| px[at * w + r.x + i * r.scale],
+                ow,
+                |l| {
+                    if !lose.contains(&at) {
+                        v += &format!("{l}\n");
+                    }
+                },
+            );
+        }
+        v + &format!("screen end {oh} 1\n")
+    }
+
+    #[test]
+    fn missing_rows_are_asked_for_again_and_filled_in() {
+        let (w, h) = (90, 40);
+        let px = frame(w, h);
+        for first in ["screen", "screen 2", "screen 10 4 60 30 2"] {
+            let whole = decode(&answer(&px, w, first, 1, &[])).unwrap();
+            let y = |row| whole.from.y + row * whole.from.scale;
+            let mut s = decode(&answer(&px, w, first, 1, &[y(0), y(7), y(8), y(whole.h - 1)])).unwrap();
+            assert_eq!(s.missing, [0, 7, 8, whole.h - 1]);
+            let mut asked = Vec::new();
+            // the first answer for rows 7 and 8 loses one of them again
+            let why = repair(&mut s, |word| {
+                asked.push(word.to_string());
+                let lose = if asked.len() == 2 { vec![y(8)] } else { vec![] };
+                Some(answer(&px, w, word, 1, &lose))
+            });
+            assert_eq!((why, asked.len()), (None, 4), "{first}: {asked:?}");
+            assert_eq!(s, whole, "{first}");
+        }
+    }
+
+    #[test]
+    fn rows_of_another_screen_are_never_mixed_in() {
+        let (w, h) = (90, 40);
+        let px = frame(w, h);
+        let cut = decode(&answer(&px, w, "screen", 0, &[7])).unwrap();
+        let mut other = px.clone();
+        other[6 * w] ^= 1; // the row above the missing one
+                           // the other buffer, a neighbour that differs, a redraw during the second capture
+        let answers: [&dyn Fn(&str) -> String; 3] =
+            [&|word| answer(&px, w, word, 1, &[]), &|word| answer(&other, w, word, 0, &[]), &|word| {
+                answer(&px, w, word, 0, &[]).replace("screen end 3 1", "screen end 3 0")
+            }];
+        for a in answers {
+            let mut s = decode(&answer(&px, w, "screen", 0, &[7])).unwrap();
+            assert!(repair(&mut s, |word| Some(a(word))).unwrap().contains("changed"));
+            assert_eq!(s, cut);
+        }
+        // a first capture the screen moved under is not filled in at all
+        let mut s = Shot { still: Some(false), ..cut };
+        assert_eq!(repair(&mut s, |_| panic!("asked")), None);
+    }
+
     #[test]
     fn the_last_capture_wins_and_a_refusal_is_the_error() {
         let mut lines = badge_says(&[0; 4], 2, 2);
@@ -226,7 +383,7 @@ mod tests {
         // a 3 x 2 panel image: row 0 = a b c, row 1 = d e f; upright (c, r) = panel (x = r, y = h - 1 - c)
         let px = |v: u8| [v, 0, 0];
         let rgb: Vec<u8> = [1u8, 2, 3, 4, 5, 6].iter().flat_map(|&v| px(v)).collect();
-        let s = Shot { w: 3, h: 2, rgb, missing: vec![], still: Some(true) }.upright();
+        let s = Shot { w: 3, h: 2, rgb, missing: vec![], still: Some(true), from: Origin::default() }.upright();
         assert_eq!((s.w, s.h), (2, 3));
         let got: Vec<u8> = s.rgb.chunks(3).map(|p| p[0]).collect();
         assert_eq!(got, [4, 1, 5, 2, 6, 3]);
