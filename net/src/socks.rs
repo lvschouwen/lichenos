@@ -19,6 +19,10 @@ pub(crate) struct Owner {
     pub dns: u8,
 }
 
+/// How long a peer has to finish the handshake it started with a listener. smoltcp waits for ever, and the socket is the
+/// listener: one SYN and silence would keep everyone else out (#965).
+pub const HALF_OPEN_MS: u64 = 5_000;
+
 /// A connect to a host name: resolve, then try the addresses in turn.
 #[derive(Clone, Copy)]
 pub(crate) struct HostJob {
@@ -37,6 +41,7 @@ pub(crate) struct TcpSlot {
     pub family: Family,
     pub phase: TcpPhase,
     pub err: Option<Error>,
+    /// When the connect, or a listener's half-open connection, has taken too long. 0: no half-open connection seen.
     pub deadline: u64,
     pub lport: u16,
     pub closing: bool,
@@ -200,12 +205,8 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub(crate) fn free_tcp(&mut self, i: usize) {
         let Some(slot) = self.tcp.get(i).copied() else { return };
         let Some(owner) = slot.owner else { return };
-        if let Some(j) = slot.job
-            && let Some(d) = self.dnsq.get(usize::from(j.dns.idx))
-            && d.owner == Some(owner)
-            && d.gen_no == j.dns.gen_no
-        {
-            self.free_dns(usize::from(j.dns.idx));
+        if let Some(j) = slot.job {
+            self.free_job_dns(slot.owner, &j);
         }
         self.tcp_sock(i).abort();
         self.refund(owner, self.tcp_cost());
@@ -284,6 +285,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.tcp_sock(i).listen(port).map_err(|_| Error::State)?;
         self.tcp[i].phase = TcpPhase::Listening;
         self.tcp[i].lport = port;
+        self.tcp[i].deadline = 0;
         Ok(())
     }
 
@@ -341,7 +343,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let i = self.tcp_idx(owner, s)?;
         let slot = self.tcp[i];
         if let Some(j) = slot.job {
-            self.free_dns(usize::from(j.dns.idx));
+            self.free_job_dns(slot.owner, &j);
         }
         self.tcp_sock(i).abort();
         self.tcp[i] = TcpSlot { phase: TcpPhase::Idle, ..TcpSlot { job: None, err: None, closing: false, ..slot } };
@@ -471,7 +473,7 @@ impl<'a, L: Link> NetStack<'a, L> {
             let slot = self.tcp[i];
             if slot.owner.is_some() && slot.phase != TcpPhase::Idle {
                 if let Some(j) = slot.job {
-                    self.free_dns(usize::from(j.dns.idx));
+                    self.free_job_dns(slot.owner, &j);
                 }
                 self.tcp_sock(i).abort();
                 let t = &mut self.tcp[i];
@@ -631,17 +633,23 @@ impl<'a, L: Link> NetStack<'a, L> {
     }
 
     fn step_listener(&mut self, i: usize, state: tcp::State) {
-        if matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
-            return;
-        }
         let slot = self.tcp[i];
+        let half_open = state == tcp::State::SynReceived;
+        match state {
+            tcp::State::Listen => return self.tcp[i].deadline = 0,
+            tcp::State::SynReceived if slot.deadline == 0 => {
+                return self.tcp[i].deadline = self.now_ms.saturating_add(HALF_OPEN_MS);
+            }
+            tcp::State::SynReceived if self.now_ms < slot.deadline => return,
+            _ => self.tcp[i].deadline = 0,
+        }
         let sock = self.tcp_sock(i);
         let peer = sock.remote_endpoint().map(|e| IpAddr::from(e.addr));
-        if state != tcp::State::Closed && peer.is_some_and(|p| slot.family.allows(&p)) {
+        if !half_open && state != tcp::State::Closed && peer.is_some_and(|p| slot.family.allows(&p)) {
             self.tcp[i].peer = peer;
             self.tcp[i].phase = TcpPhase::Established;
         } else {
-            // Wrong family for this socket, or the half-open connection died: listen again.
+            // Wrong family for this socket, or the half-open connection died or took too long: listen again.
             sock.abort();
             let _ = sock.listen(slot.lport);
         }

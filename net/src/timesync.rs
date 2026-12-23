@@ -267,7 +267,7 @@ impl TimeSync {
         match sntp::parse(&buf[..len], n, t1_us, now_us) {
             Reply::Sample(s) => {
                 let _ = net.udp_release(SERVICE_OWNER, sock);
-                self.sample(now_us, s, wall)
+                self.sample(net, now_ms, nonce, wall, (s, server))
             }
             // not an answer to this request: keep waiting for the real one until the deadline
             Reply::Refused(sntp::Refusal::Originate | sntp::Refusal::Short | sntp::Refusal::NotServerMode) => None,
@@ -285,10 +285,18 @@ impl TimeSync {
         }
     }
 
-    fn sample(&mut self, now_us: u64, s: sntp::Sample, wall: &mut dyn FnMut() -> Option<Wall>) -> Option<Event> {
+    fn sample<L: Link>(
+        &mut self,
+        net: &mut NetStack<'_, L>,
+        now_ms: u64,
+        nonce: &mut dyn FnMut() -> Option<u64>,
+        wall: &mut dyn FnMut() -> Option<Wall>,
+        (s, server): (sntp::Sample, IpAddr),
+    ) -> Option<Event> {
+        let now_us = now_ms * 1000;
         // no reading of the clock: nothing can be decided, ask again later
         let Some(w) = wall() else { return Some(self.finish(now_us, Outcome::Failed, false)) };
-        match self.policy.decide(&w, &s, now_us) {
+        match self.policy.decide(&w, &s, now_us, server) {
             Decision::Set => {
                 self.sched.done(now_us, Outcome::Set, true);
                 self.phase = Phase::Idle;
@@ -299,6 +307,11 @@ impl TimeSync {
                 self.sched.again_soon(now_us);
                 self.phase = Phase::Idle;
                 Some(Event::Done(Outcome::Kept))
+            }
+            // the network may offer this one server only: then the public name is the second opinion
+            Decision::Another => {
+                self.idx += 1;
+                self.next_source(net, now_ms, nonce)
             }
         }
     }

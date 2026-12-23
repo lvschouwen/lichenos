@@ -115,6 +115,49 @@ fn a_far_sample_needs_a_second_server_that_agrees() {
     assert_eq!(l.peer.ntp_seen, 2);
 }
 
+/// #965: one offered server, a clock three days behind it, and what else can be asked.
+fn one_server_far_off(fallback: Option<Ipv4Addr>) -> (std::vec::Vec<SyncEvent>, u32) {
+    let pc = PeerCfg {
+        v6: false,
+        dns: std::vec![("2.pool.ntp.org", fallback, None)],
+        ntp: REMOTE4.octets().to_vec(),
+        ntp_server: script(NtpMode::Good),
+        ..PeerCfg::default()
+    };
+    let mut l = lab(pc, V4Mode::Dhcp, false);
+    TimeSync::register(&mut l.net).unwrap();
+    l.online();
+    let mut ts = TimeSync::new();
+    first_try(&mut l);
+    let mut all = std::vec::Vec::new();
+    for _ in 0..120 {
+        let w = Wall { known: true, utc_us: UTC0 + l.now * 1000 - 3 * 86_400_000_000, uncertainty_us: 100_000 };
+        all.extend(drive(&mut l, &mut ts, 1_000, NONCE, w));
+        if matches!(all.last(), Some(SyncEvent::Set { .. })) {
+            break;
+        }
+    }
+    (all, l.peer.ntp_seen)
+}
+
+#[test]
+fn one_server_cannot_give_the_second_opinion_on_its_own_far_sample() {
+    for fallback in [None, Some(REMOTE4)] {
+        let (ev, seen) = one_server_far_off(fallback);
+        assert!(!ev.iter().any(|e| matches!(e, SyncEvent::Set { .. })), "{fallback:?}: {ev:?}");
+        assert!(ev.contains(&SyncEvent::Done(Outcome::Failed)), "{ev:?}");
+        assert!((2..=12).contains(&seen), "it backs off: {seen}");
+    }
+}
+
+#[test]
+fn with_one_server_offered_the_public_name_gives_the_second_opinion() {
+    let (ev, seen) = one_server_far_off(Some(ROUTER4));
+    assert_eq!(ev.first(), Some(&SyncEvent::Done(Outcome::Kept)));
+    assert!(matches!(ev.last(), Some(SyncEvent::Set { .. })), "{ev:?}");
+    assert_eq!(seen, 3, "the offered one twice, then the other");
+}
+
 #[test]
 fn with_nothing_offered_the_fallback_name_is_resolved_and_asked() {
     let pc = PeerCfg {

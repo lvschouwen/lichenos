@@ -7,6 +7,7 @@ use std::vec::Vec;
 
 use super::ra_unit::ra_frame;
 use super::*;
+use crate::socks::HALF_OPEN_MS;
 
 /// A prefix information option (RFC 4861 section 4.6.2) with the on-link and autonomous flags set.
 fn prefix_opt(prefix: &str, len: u8, valid: u32) -> Vec<u8> {
@@ -175,6 +176,46 @@ fn a_dhcp_answer_from_no_address_is_not_heard() {
     assert_eq!(l.net.status().ipv4, None);
     l.wire.borrow_mut().mangle_to_host = None;
     assert!(l.until(30_000, |l| l.net.status().ipv4.is_some()), "the real server is heard");
+}
+
+/// The first segment of a connection to `port`, from an address where nobody answers.
+fn syn_from_nowhere(port: u16) -> Vec<u8> {
+    let (src, dst) = (Ipv4Addr::new(10, 0, 0, 66), LEASE4);
+    let mut f = std::vec![0u8; 54];
+    f[..6].copy_from_slice(&HOST_MAC);
+    f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0x66]);
+    f[12..14].copy_from_slice(&[8, 0]);
+    f[14..24].copy_from_slice(&[0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6]);
+    f[26..30].copy_from_slice(&src.octets());
+    f[30..34].copy_from_slice(&dst.octets());
+    f[34..36].copy_from_slice(&4000u16.to_be_bytes());
+    f[36..38].copy_from_slice(&port.to_be_bytes());
+    f[41] = 1;
+    f[46..50].copy_from_slice(&[0x50, 2, 4, 0]);
+    fix_sums(&mut f);
+    f
+}
+
+#[test]
+fn a_half_open_connection_does_not_keep_the_listener() {
+    let mut l = quiet_lab();
+    let s = l.net.tcp_open(APP, Family::Any).unwrap();
+    l.net.tcp_listen(APP, s, 8080).unwrap();
+    for local in [5555, 5556] {
+        hear(&mut l, syn_from_nowhere(8080));
+        assert!(l.net.tcp_status(APP, s).unwrap().peer.is_some(), "control: the handshake was started");
+        l.run(HALF_OPEN_MS + 100);
+        assert_eq!(l.net.tcp_status(APP, s).unwrap().phase, TcpPhase::Listening);
+        assert!(l.net.tcp_status(APP, s).unwrap().peer.is_none(), "round {local}: given up");
+    }
+    let c = l.peer.connect_to_host(IpAddr::V4(LEASE4).into(), 8080, 5557);
+    assert!(l.until(5000, |l| l.net.tcp_status(APP, s).unwrap().phase == TcpPhase::Established));
+    // the time is for the handshake only
+    l.run(3 * HALF_OPEN_MS);
+    assert_eq!(l.net.tcp_status(APP, s).unwrap().phase, TcpPhase::Established);
+    l.peer.client(c).send_slice(b"incoming").unwrap();
+    let mut buf = [0u8; 16];
+    assert!(l.until(2000, |l| l.net.tcp_recv(APP, s, &mut buf) == Ok(8)));
 }
 
 /// Makes every checksum of a frame right again, so that a changed frame gets past them.

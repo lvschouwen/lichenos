@@ -12,6 +12,9 @@
 //! **Policy** (`Policy::decide`): an unknown clock takes any plausible sample; a known one keeps itself when the sample is within
 //! its own uncertainty (no jitter), steps for a difference up to a day, and for more than that needs a second sample from
 //! another server within a minute that agrees within a second (`Confirm`), so one bad or hostile server cannot drag a set clock far.
+//! What the server that caused it says again is no second opinion (`Another`, #965). Servers are told apart by address.
+
+use core::net::IpAddr;
 
 /// The clock as the system service reads it (TIME_GET), reduced to what the policy needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,12 +174,15 @@ pub enum Decision {
     Keep,
     /// Too far to take on one server's word: remember it and ask another.
     Confirm,
+    /// The server whose far sample is waiting said it again: the next one must be asked now.
+    Another,
 }
 
 /// The step policy, with the one pending far sample.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Policy {
-    pending: Option<(u64, u64)>,
+    /// When it came, what it said and who sent it.
+    pending: Option<(u64, u64, IpAddr)>,
 }
 
 /// How long a far sample waits for its second opinion (microseconds of the monotonic clock), and how well they must agree.
@@ -189,8 +195,8 @@ impl Policy {
     }
 
     /// `wall`: the clock as `System::time` reads it right now (taken as close to `now_us` as the caller can); `now_us` the
-    /// local monotonic time of the sample.
-    pub fn decide(&mut self, wall: &Wall, s: &Sample, now_us: u64) -> Decision {
+    /// local monotonic time of the sample, `from` the server that sent it.
+    pub fn decide(&mut self, wall: &Wall, s: &Sample, now_us: u64, from: IpAddr) -> Decision {
         if !wall.known {
             self.pending = None;
             return Decision::Set;
@@ -204,17 +210,16 @@ impl Policy {
             self.pending = None;
             return Decision::Set;
         }
-        match self.pending.take() {
-            Some((at, utc))
+        match self.pending.replace((now_us, s.utc_us, from)) {
+            Some((.., who)) if who == from => Decision::Another,
+            Some((at, utc, _))
                 if now_us.saturating_sub(at) <= CONFIRM_WINDOW_US
                     && utc.abs_diff(s.utc_us) <= CONFIRM_AGREE_US + now_us.saturating_sub(at) =>
             {
+                self.pending = None;
                 Decision::Set
             }
-            _ => {
-                self.pending = Some((now_us, s.utc_us));
-                Decision::Confirm
-            }
+            _ => Decision::Confirm,
         }
     }
 }

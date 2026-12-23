@@ -84,3 +84,25 @@ fn cancel_while_resolving_returns_the_lookup_and_the_socket() {
     l.net.tcp_connect_host(APP, s, "dual.test", 7).unwrap();
     l.established(s);
 }
+
+/// #965: the lookup's slot is free once the name is resolved, and the next lookup is anyone's.
+#[test]
+fn ending_a_connect_leaves_another_apps_lookup_alone() {
+    let ends: [fn(&mut Lab, Sock); 2] =
+        [|l, s| l.net.tcp_cancel(APP, s).unwrap(), |l, s| l.net.tcp_release(APP, s).unwrap()];
+    for (n, end) in ends.into_iter().enumerate() {
+        let mut l = lab(PeerCfg { dns: names(), ..PeerCfg::default() }, V4Mode::Dhcp, true);
+        l.online();
+        let s = l.net.tcp_open(APP, Family::Any).unwrap();
+        l.net.tcp_connect_host(APP, s, "dual.test", 7).unwrap();
+        assert!(l.until(5000, |l| l.net.owner_usage(APP).unwrap().2 == 0), "resolved");
+        let id = l.net.dns_query(OTHER, "v4.test", Family::V4).unwrap();
+        end(&mut l, s);
+        let mut got = Ok(DnsState::Pending);
+        l.until(5000, |l| {
+            got = l.net.dns_poll(OTHER, id);
+            got != Ok(DnsState::Pending)
+        });
+        assert!(matches!(got, Ok(DnsState::Done(a)) if a.get(0) == Some(IpAddr::V4(REMOTE4))), "{n}: {got:?}");
+    }
+}

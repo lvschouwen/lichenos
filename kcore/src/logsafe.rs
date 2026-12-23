@@ -59,8 +59,13 @@ impl<const N: usize> Write for Line<N> {
 /// `text` with every byte outside 0x20..=0x7E as `\xNN` (UTF-8 included: console lines are ASCII) and the backslash
 /// as `\\`, so an escape in the output is never ambiguous.
 pub fn escape(text: &str) -> Line<ESCAPED_MAX> {
+    escape_bytes(text.as_bytes())
+}
+
+/// `escape` for bytes that need not be text, such as a network's name: whoever put it up chose every byte (#965).
+pub fn escape_bytes(bytes: &[u8]) -> Line<ESCAPED_MAX> {
     let mut out = Line::new();
-    for &b in text.as_bytes() {
+    for &b in bytes {
         let mut one = Line::<4>::new();
         let _ = match b {
             b'\\' => one.write_str("\\\\"),
@@ -161,6 +166,14 @@ mod tests {
         let esc = escape(&std::format!("abc{}", "\n".repeat(197)));
         assert_eq!(esc.as_str().len(), 255); // 3 + 63 escapes, the 64th would not fit and is left out whole
         assert!(esc.as_str().ends_with("\\x0A"));
+    }
+
+    #[test]
+    fn a_networks_name_cannot_drive_the_terminal_or_forge_a_line() {
+        assert_eq!(escape_bytes(b"\x1b[2Jx\r\nok").as_str(), "\\x1B[2Jx\\x0D\\x0Aok");
+        assert_eq!(escape_bytes(&[0xff, b'a', 0]).as_str(), "\\xFFa\\x00");
+        assert_eq!(escape_bytes(b"lab 5G").as_str(), "lab 5G");
+        assert!(escape_bytes(&[0; 32]).as_str().len() == 128, "the longest name fits");
     }
 
     #[test]

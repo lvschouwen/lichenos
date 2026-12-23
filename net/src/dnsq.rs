@@ -120,6 +120,14 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
+    /// Frees the lookup of a connect by name, if it is still that connect's: once answered its slot is anyone's.
+    pub(crate) fn free_job_dns(&mut self, owner: Option<OwnerId>, job: &HostJob) {
+        let i = usize::from(job.dns.idx);
+        if owner.is_some() && self.dnsq.get(i).is_some_and(|d| d.owner == owner && d.gen_no == job.dns.gen_no) {
+            self.free_dns(i);
+        }
+    }
+
     pub(crate) fn free_dns(&mut self, i: usize) {
         let Some(j) = self.dnsq.get(i).copied() else { return };
         let Some(owner) = j.owner else { return };
@@ -260,10 +268,9 @@ impl<'a, L: Link> NetStack<'a, L> {
     }
 
     fn attempt_failed_final(&mut self, i: usize, err: Error) {
-        if let Some(j) = self.tcp[i].job.take()
-            && !j.resolved
-        {
-            self.free_dns(usize::from(j.dns.idx));
+        let owner = self.tcp[i].owner;
+        if let Some(j) = self.tcp[i].job.take() {
+            self.free_job_dns(owner, &j);
         }
         self.attempt_failed(i, err);
     }

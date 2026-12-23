@@ -1,4 +1,5 @@
 use super::*;
+use core::net::Ipv4Addr;
 
 const NONCE: u64 = 0xA1B2_C3D4_E5F6_0718;
 /// 2026-12-11 12:00:00 UTC.
@@ -112,6 +113,9 @@ fn wall(known: bool, utc_us: u64, uncertainty_us: u64) -> Wall {
     Wall { known, utc_us, uncertainty_us }
 }
 
+const A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
 fn smp(utc_us: u64) -> Sample {
     Sample { utc_us, uncertainty_us: 20_000, delay_us: 40_000, stratum: 2 }
 }
@@ -119,11 +123,11 @@ fn smp(utc_us: u64) -> Sample {
 #[test]
 fn an_unknown_clock_takes_a_plausible_sample_and_a_close_one_is_kept() {
     let mut p = Policy::new();
-    assert_eq!(p.decide(&wall(false, 0, u64::MAX), &smp(NOW), 0), Decision::Set);
+    assert_eq!(p.decide(&wall(false, 0, u64::MAX), &smp(NOW), 0, A), Decision::Set);
     let w = wall(true, NOW, 100_000);
-    assert_eq!(p.decide(&w, &smp(NOW + 90_000), 0), Decision::Keep, "inside the clock's own uncertainty");
-    assert_eq!(p.decide(&w, &smp(NOW + 400_000), 0), Decision::Set, "a step beyond it");
-    assert_eq!(p.decide(&wall(true, NOW, 1), &smp(NOW + 40_000), 0), Decision::Keep, "dead band");
+    assert_eq!(p.decide(&w, &smp(NOW + 90_000), 0, A), Decision::Keep, "inside the clock's own uncertainty");
+    assert_eq!(p.decide(&w, &smp(NOW + 400_000), 0, A), Decision::Set, "a step beyond it");
+    assert_eq!(p.decide(&wall(true, NOW, 1), &smp(NOW + 40_000), 0, A), Decision::Keep, "dead band");
 }
 
 #[test]
@@ -131,19 +135,37 @@ fn a_far_sample_needs_a_second_server_that_agrees_soon() {
     let w = wall(true, NOW, 1_000_000);
     let far = NOW + 3 * 86_400_000_000;
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 300_000), 12_000_000), Decision::Set, "two servers agree");
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 300_000), 12_000_000, B), Decision::Set, "two servers agree");
     // a second sample that disagrees starts over; one that comes late does too
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 11_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 12_000_000), Decision::Set);
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 11_000_000, B), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 12_000_000, A), Decision::Set);
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far), 80_000_000), Decision::Confirm, "after the window");
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far), 80_000_000, B), Decision::Confirm, "after the window");
     // a near sample in between forgets the far one
     let mut p = Policy::new();
-    p.decide(&w, &smp(far), 10_000_000);
-    assert_eq!(p.decide(&w, &smp(NOW), 11_000_000), Decision::Keep);
-    assert_eq!(p.decide(&w, &smp(far), 12_000_000), Decision::Confirm);
+    p.decide(&w, &smp(far), 10_000_000, A);
+    assert_eq!(p.decide(&w, &smp(NOW), 11_000_000, B), Decision::Keep);
+    assert_eq!(p.decide(&w, &smp(far), 12_000_000, A), Decision::Confirm);
+}
+
+#[test]
+fn the_server_that_caused_it_is_no_second_opinion_on_a_far_sample() {
+    let w = wall(true, NOW, 1_000_000);
+    let far = NOW + 3 * 86_400_000_000;
+    let mut p = Policy::new();
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    for n in 1..20 {
+        assert_eq!(p.decide(&w, &smp(far + n * 10_000_000), (n + 1) * 10_000_000, A), Decision::Another, "{n}");
+    }
+    // it said the same all along, so another server's word settles it
+    assert_eq!(p.decide(&w, &smp(far + 191_000_000), 201_000_000, B), Decision::Set);
+    // and one that knows better ends it
+    let mut p = Policy::new();
+    p.decide(&w, &smp(far), 10_000_000, A);
+    p.decide(&w, &smp(far + 10_000_000), 20_000_000, A);
+    assert_eq!(p.decide(&w, &smp(NOW), 21_000_000, B), Decision::Keep);
 }

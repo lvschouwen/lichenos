@@ -336,7 +336,7 @@ pub fn word(line: &str) {
                     let b = e.bssid;
                     kreplyln!(
                         "wifi ap i={i} ssid={} bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={} auth={:?}",
-                        core::str::from_utf8(e.ssid()).unwrap_or("<binary>"),
+                        lichen_kcore::logsafe::escape_bytes(e.ssid()).as_str(),
                         b[0],
                         b[1],
                         b[2],
