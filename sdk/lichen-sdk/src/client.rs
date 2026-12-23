@@ -8,6 +8,12 @@
 //! call (SVC_CONNECT answers at once: `ENOENT` while the service is down or restarting). The failed call itself is not
 //! retried: a WRITE or RENAME that may have happened must not happen twice, so the caller decides. What the old
 //! connection held (open files, surfaces) is gone with it: the new one starts empty, and an old id answers EBADF.
+//!
+//! **A call that failed on the way leaves no wait hanging** (#876). A service signals once until the client's next call,
+//! so a call that never got through (`EAGAIN`, or a lost connection) lets no further signal out, and a new connection is
+//! not signalled before its first call. The client therefore raises its own bit after such a failure: the next wait ends
+//! at once, the app pulls again, and that call connects and lets signals through. A service that cannot be connected to
+//! (`ENOENT`) raises nothing, or the app would spin.
 use crate::abi::calls;
 use crate::abi::msg::{self, Payload, MSG_MAX};
 use crate::abi::{svc, sys, version};
@@ -161,16 +167,19 @@ impl<O: Os> Client<O> {
 
     /// The transport half of a call, not generic: one copy for every service client of an app (a core app's text is 64 KiB).
     fn exchange(&mut self, req: &[u8], buf: &mut [u8; MSG_MAX], timeout: u32) -> Result<Received> {
-        match self.live()?.call(req, &mut buf[..], timeout) {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                if lost(e) {
-                    // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)
-                    self.ep = None;
-                }
-                Err(e)
+        let r = self.live().and_then(|ep| ep.call(req, &mut buf[..], timeout));
+        if let Err(e) = r {
+            if lost(e) {
+                // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)
+                self.ep = None;
+            }
+            let (notify, bit) = self.events;
+            if notify != 0 && (lost(e) || e == Error::AGAIN) {
+                // the app's next wait ends at once and it calls again; without its notification there is nobody to wake
+                let _ = self.os.int(sys::NOTIFY_SIGNAL, [notify as usize, 1 << bit, 0, 0]);
             }
         }
+        r
     }
 
     fn decode_reply<'b, Rp: Payload<'b>>(buf: &'b [u8; MSG_MAX], r: &Received, txn: u32, op: u16) -> Result<Rp> {

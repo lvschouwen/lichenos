@@ -346,6 +346,16 @@ mod tests {
         assert_eq!(other.bind(&w, 5).unwrap_err(), Error::PERM);
     }
 
+    /// EP_SIGNAL is for the process behind a service (#876); an app is refused on its own endpoint, as on the badge.
+    #[test]
+    fn an_app_signals_no_client() {
+        let os = MockOs::new();
+        let ep = Endpoint::new(&os).unwrap();
+        assert_ne!((&os).features() & crate::abi::version::feat::EP_SIGNAL, 0);
+        assert_eq!((&os).int(sys::EP_SIGNAL, [ep.0.raw() as usize, 1, 0, 0]).unwrap_err(), Error::PERM);
+        assert_eq!((&os).int(sys::EP_SIGNAL, [99, 1, 0, 0]).unwrap_err(), Error::BADF);
+    }
+
     #[test]
     fn drop_closes_and_into_raw_does_not() {
         let os = MockOs::new();

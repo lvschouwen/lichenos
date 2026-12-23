@@ -6,8 +6,11 @@ use crate::abi::msg::MSG_MAX;
 use crate::abi::rights::{self, Kind};
 use crate::abi::svc::gfx::{Reply, Request};
 use crate::abi::svc::id;
+use crate::abi::version::feat;
 use crate::client::Client;
+use crate::events::{fired, Hub};
 use crate::handle::{Handle, Mapping, Shm};
+use crate::input::DRAIN_MAX;
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::gfx::surface_bytes;
@@ -55,11 +58,44 @@ pub struct Gfx<O: Os = Sys> {
     os: O,
     /// Also for the notices' one call on this connection (`crate::notices`).
     pub(crate) c: Client<O>,
+    /// The hub bit bound to the connection (`connect_with`).
+    bit: Option<u32>,
 }
 
 impl<O: Os> Gfx<O> {
+    /// Without events: the app asks with `poll_event`, on a timer.
     pub fn connect(os: O) -> Result<Self> {
-        Ok(Gfx { os, c: Client::connect(os, id::GFX, None)? })
+        Ok(Gfx { os, c: Client::connect(os, id::GFX, None)?, bit: None })
+    }
+    /// Connects and binds a fresh bit of the hub's notification to the connection (#876): the service raises it when it
+    /// queues an event, so one `Hub::wait` serves graphics, input and timers. Then `ready`, and `drain`.
+    ///
+    /// When a call answers EPIPE or ETIMEDOUT the connection is gone, and with it every surface and its subscription.
+    /// The next call connects again on the same bit; the app creates its surface and subscribes again before it waits
+    /// for a frame.
+    pub fn connect_with(os: O, hub: &mut Hub<O>) -> Result<Self> {
+        let bit = hub.alloc_bit()?;
+        match Client::connect(os, id::GFX, Some((hub.notify(), bit))) {
+            Ok(c) => Ok(Gfx { os, c, bit: Some(bit) }),
+            Err(e) => {
+                hub.free_bit(bit);
+                Err(e)
+            }
+        }
+    }
+    /// The hub bit that means "graphics has events"; None after a plain `connect`.
+    pub fn bit(&self) -> Option<u32> {
+        self.bit
+    }
+    /// Whether `bits` from `Hub::wait` say there are events to pull. It is also raised when the service ended or a call
+    /// did not get through: `drain` then tells.
+    pub fn ready(&self, bits: u32) -> bool {
+        self.bit.is_some_and(|b| fired(bits, b))
+    }
+    /// Whether the service raises the bit for its events. False after a plain `connect`, and on a kernel without
+    /// EP_SIGNAL, where the bit only tells that the service ended: such an app looks with `drain` on a timer.
+    pub fn signals(&self) -> bool {
+        self.bit.is_some() && self.os.features() & feat::EP_SIGNAL != 0
     }
     pub fn display_info(&mut self) -> Result<DisplayInfo> {
         let mut b = [0; MSG_MAX];
@@ -108,8 +144,8 @@ impl<O: Os> Gfx<O> {
         }
     }
     /// Asks for (or stops) `Event::PresentDone` for each present of `s` (#876): the frame is composed and queued to the
-    /// panel, so the app may draw its next one. Off by default. Poll with `poll_event`; a late poll sees the newest
-    /// frame only. A service older than this op answers an error and the app keeps pacing on a timer.
+    /// panel, so the app may draw its next one. Off by default. After `connect_with` it ends the hub's wait; a late
+    /// `drain` sees the newest frame only. A service older than this op answers an error and the app keeps pacing on a timer.
     pub fn subscribe_present_done(&mut self, s: &Surface<O>, on: bool) -> Result<()> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::Subscribe { surface: s.id(), done: on }, &mut b)? {
@@ -117,14 +153,26 @@ impl<O: Os> Gfx<O> {
             _ => Err(Error::PROTO),
         }
     }
-    /// The next event the service queued for this client (a surface to resize or close), None when there is none. The
-    /// service signals the connection's notify bit when it queues one (`Client::connect`'s notify).
+    /// The next event the service queued for this client (a surface to resize or close, a frame that is done), None when
+    /// there is none. One signal stands for any number of events: pull until None (`drain`).
     pub fn poll_event(&mut self) -> Result<Option<Event>> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::EventPoll, &mut b)? {
             Reply::Event(e) => Ok(e),
             _ => Err(Error::PROTO),
         }
+    }
+    /// Pulls until none is left (at most `DRAIN_MAX`), calling `f` on each; returns how many.
+    pub fn drain(&mut self, mut f: impl FnMut(Event)) -> Result<usize> {
+        let mut n = 0;
+        while n < DRAIN_MAX {
+            match self.poll_event()? {
+                Some(e) => f(e),
+                None => break,
+            }
+            n += 1;
+        }
+        Ok(n)
     }
     /// The shell's call (the app must hold `cap::SHELL`; anyone else gets EPERM): raise the topmost surface of process
     /// `pid` and give it input focus, as soon as it has a shown one. 0 cancels a waiting request.
@@ -342,6 +390,9 @@ mod tests {
     use crate::abi::msg;
     use crate::client::testutil::reply;
     use crate::mock::MockOs;
+    use core::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
     use std::vec::Vec;
 
     fn server(os: &MockOs) {
@@ -670,5 +721,159 @@ mod tests {
         });
         let mut gfx = Gfx::connect(&os).unwrap();
         assert_eq!(gfx.poll_event().unwrap(), Some(Event::PresentDone { surface: 7, frame: 42 }));
+    }
+
+    type Queue = Rc<RefCell<VecDeque<Event>>>;
+
+    /// A graphics service that answers EVENT_POLL from the queue it returns, and the rest as `server` does.
+    fn event_server(os: &MockOs) -> Queue {
+        let q = Queue::default();
+        let events = q.clone();
+        os.serve(id::GFX, move |os, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::EventPoll => reply(&h, &Reply::Event(events.borrow_mut().pop_front()), None),
+                Request::SurfaceCreate { width, height, format } => {
+                    let (stride, bytes) = surface_bytes(width, height, format).unwrap();
+                    let shm = os.new_shm(bytes as usize);
+                    reply(&h, &Reply::Surface(SurfaceInfo { surface: 8, stride, bytes }), Some(shm))
+                }
+                Request::Subscribe { .. } => reply(&h, &Reply::Subscribed, None),
+                _ => crate::client::testutil::error(&h, crate::abi::err::ENOSYS),
+            }
+        });
+        q
+    }
+    fn queue(os: &MockOs, q: &Queue, e: Event) {
+        q.borrow_mut().push_back(e);
+        os.signal_service(id::GFX);
+    }
+
+    /// #876: graphics, keys and a timer end the same wait, each on its own bit, and an idle app is not woken.
+    #[test]
+    fn one_wait_serves_graphics_input_and_a_timer() {
+        use crate::abi::svc::input;
+        let os = MockOs::new();
+        let q = event_server(&os);
+        os.serve(id::INPUT, |_, bytes| {
+            reply(&msg::decode::<input::Request>(bytes).unwrap().0, &input::Reply::Next(None), None)
+        });
+        let mut hub = Hub::new(&os).unwrap();
+        let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        let mut keys = crate::input::Input::connect(&os, &mut hub).unwrap();
+        let (timer, tick) = hub.timer().unwrap();
+        assert!(gfx.signals());
+        assert_eq!(hub.wait(0), Ok(0), "nothing yet");
+
+        let done = |frame| Event::PresentDone { surface: 8, frame };
+        queue(&os, &q, done(1));
+        let bits = hub.wait_forever().unwrap();
+        assert!(gfx.ready(bits) && !keys.ready(bits) && !fired(bits, tick), "graphics alone");
+        let mut got = Vec::new();
+        assert_eq!(gfx.drain(|e| got.push(e)), Ok(1));
+        assert_eq!(got, [done(1)]);
+        assert_eq!(hub.wait(0), Ok(0), "pulled, and quiet again");
+
+        timer.set(100, 0).unwrap();
+        os.advance(100);
+        queue(&os, &q, done(2));
+        os.signal_service(id::INPUT);
+        let bits = hub.wait_forever().unwrap();
+        assert!(gfx.ready(bits) && keys.ready(bits) && fired(bits, tick), "all three end one wait");
+        assert_eq!((gfx.drain(|_| {}), keys.drain(|_| {})), (Ok(1), Ok(0)));
+        assert_eq!(hub.wait(0), Ok(0));
+    }
+
+    /// One signal until the client's next call: the drain finds what came meanwhile, whose signal then costs one wake
+    /// with nothing to pull.
+    #[test]
+    fn events_before_the_pull_are_one_signal_and_none_is_lost() {
+        let os = MockOs::new();
+        let q = event_server(&os);
+        let mut hub = Hub::new(&os).unwrap();
+        let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        // a second connection without a bit, as `Notices` makes one: its calls are not this one's pull
+        let mut other = Gfx::connect(&os).unwrap();
+        assert!(!other.signals() && !other.ready(!0) && other.bit().is_none());
+        queue(&os, &q, Event::Close { surface: 1 });
+        queue(&os, &q, Event::Close { surface: 2 });
+        assert!(gfx.ready(hub.wait(0).unwrap()));
+        let _ = other.focus(0);
+        assert_eq!(hub.wait(0), Ok(0), "no second signal before this connection's call");
+        assert_eq!(gfx.drain(|_| {}), Ok(2));
+        assert!(gfx.ready(hub.wait(0).unwrap()), "the second went out with the call");
+        assert_eq!(gfx.drain(|_| {}), Ok(0));
+        assert_eq!(hub.wait(0), Ok(0));
+        queue(&os, &q, Event::Close { surface: 3 });
+        assert!(gfx.ready(hub.wait(0).unwrap()), "and the next event signals again");
+    }
+
+    /// A pull that never reached the service lets no further signal out, so the wait must not block on it.
+    #[test]
+    fn a_pull_that_did_not_get_through_ends_the_next_wait() {
+        let os = MockOs::new();
+        let q = event_server(&os);
+        let mut hub = Hub::new(&os).unwrap();
+        let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        queue(&os, &q, Event::Close { surface: 1 });
+        assert!(gfx.ready(hub.wait_forever().unwrap()));
+        os.fail_next_ipc(Error::AGAIN);
+        assert_eq!(gfx.drain(|_| {}), Err(Error::AGAIN));
+        queue(&os, &q, Event::Close { surface: 2 }); // not signalled: the last one was not acted on
+        assert!(gfx.ready(hub.wait_forever().unwrap()));
+        assert_eq!(gfx.drain(|_| {}), Ok(2));
+    }
+
+    /// A lost connection takes the surface and its subscription along. The wait ends, the app is told, and after it
+    /// created and subscribed again the new connection signals on the same bit.
+    #[test]
+    fn after_a_lost_connection_the_app_subscribes_again_and_is_signalled() {
+        for lost in [Error::TIMEDOUT, Error(crate::abi::err::EPIPE)] {
+            let os = MockOs::new();
+            let q = event_server(&os);
+            let mut hub = Hub::new(&os).unwrap();
+            let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+            let bit = gfx.bit();
+            let s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+            gfx.subscribe_present_done(&s, true).unwrap();
+            os.fail_next_ipc(lost);
+            assert_eq!(gfx.drain(|_| {}), Err(lost));
+            drop(s);
+            os.signal_service(id::GFX); // no connection, so nobody
+            assert!(gfx.ready(hub.wait_forever().unwrap()), "the app's own call failed: it does not wait on");
+            assert_eq!(hub.wait(0), Ok(0));
+
+            let s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+            gfx.subscribe_present_done(&s, true).unwrap();
+            assert_eq!(gfx.bit(), bit);
+            queue(&os, &q, Event::PresentDone { surface: s.id(), frame: 1 });
+            assert!(gfx.ready(hub.wait_forever().unwrap()));
+            assert_eq!(gfx.drain(|_| {}), Ok(1));
+        }
+    }
+
+    #[test]
+    fn a_kernel_without_ep_signal_leaves_the_app_to_its_timer() {
+        let os = MockOs::base_only();
+        event_server(&os);
+        let mut hub = Hub::new(&os).unwrap();
+        let gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        assert!(gfx.bit().is_some() && !gfx.signals());
+    }
+
+    #[test]
+    fn a_refused_connection_gives_its_bit_back_and_an_ended_service_does_not_spin_the_app() {
+        let os = MockOs::new();
+        let mut hub = Hub::new(&os).unwrap();
+        assert!(Gfx::connect_with(&os, &mut hub).is_err(), "no graphics service");
+        event_server(&os);
+        let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        assert_eq!(gfx.bit(), Some(0), "the first bit was free again");
+        os.unserve(id::GFX);
+        assert!(gfx.ready(hub.wait_forever().unwrap()), "its end is told");
+        assert!(gfx.drain(|_| {}).is_err());
+        assert!(gfx.ready(hub.wait(0).unwrap()), "the lost connection: call again");
+        assert_eq!(gfx.drain(|_| {}), Err(Error::NOENT), "and there is no service");
+        assert_eq!(hub.wait(0), Ok(0), "then the app is left in peace");
     }
 }

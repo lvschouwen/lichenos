@@ -95,9 +95,13 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 
 ## Waiting on sockets, keys and timers (#766)
 
-One `Hub` wait serves keys (the input connection's bit), other service connections, timers and an app endpoint (`EP_BIND`). A
-**socket is not a source yet**: the net service has no way to raise a connection's bit (a U-mode service cannot signal a client; only
-the in-kernel services can), so sockets are asked, not told. The pattern, with no busy polling:
+One `Hub` wait serves keys (`Input::connect`), graphics (`Gfx::connect_with`, #876), other service connections, timers and an app
+endpoint (`EP_BIND`). One signal stands for any number of events, so `drain` after it. A call that did not get through (EAGAIN, EPIPE,
+ETIMEDOUT) raises the connection's bit by itself, so the next wait ends and the app calls again; after EPIPE or ETIMEDOUT the surfaces and
+their subscriptions are gone, so create and subscribe again before waiting for a frame. An app written without the SDK does both itself.
+
+A **socket is not a source yet**: the net service does not raise a connection's bit (it runs in its own process and could, with
+`EP_SIGNAL`), so sockets are asked, not told. The pattern, with no busy polling:
 
 ```rust
 let mut pace = Pace::new(&mut hub, 20_000)?;          // a timer on its own bit, 20 ms
@@ -145,7 +149,8 @@ scale, with an optional transparent index, clipped on every side (a 320x200 game
 `blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
 is the frame-done event: the number PRESENT answered with is composed and queued to the panel (it shows one refresh later). A client asks
 per surface with `Gfx::subscribe_present_done(&surface, true)` (gfx op 8 SUBSCRIBE, no capability: an app only gets events of its own
-surfaces) and polls `poll_event`; the compositor keeps at most one pending PresentDone per surface (a late poll sees the newest frame, and
+surfaces); with `Gfx::connect_with(os, &mut hub)` the event ends the hub's wait (`ready`, then `drain`), and where `Gfx::signals()` is false
+the app polls on a timer. The compositor keeps at most one pending PresentDone per surface (a late poll sees the newest frame, and
 never pushes another client's event out of the queue), and reports a present that needed no compose too. Off by default, so older clients never
 meet it. The bench fps row is open.
 

@@ -30,10 +30,35 @@ type Server = Box<dyn FnMut(&MockOs, &[u8]) -> Answer>;
 /// Object state; a duplicated handle clones it, and the shared parts are `Rc`s so both handles see one object.
 #[derive(Clone)]
 enum Data {
-    Notify { bits: Rc<Cell<u32>> },
-    Timer { notify: u32, bits: u32, deadline: u64, period: u32, armed: bool },
-    Shm { buf: Rc<[Cell<u64>]>, len: usize, mapped: Rc<Cell<u32>>, revoked: Rc<Cell<bool>> },
-    Endpoint { service: u16 },
+    Notify {
+        bits: Rc<Cell<u32>>,
+    },
+    Timer {
+        notify: u32,
+        bits: u32,
+        deadline: u64,
+        period: u32,
+        armed: bool,
+    },
+    Shm {
+        buf: Rc<[Cell<u64>]>,
+        len: usize,
+        mapped: Rc<Cell<u32>>,
+        revoked: Rc<Cell<bool>>,
+    },
+    /// `conn` names the connection (its first handle), so a duplicated handle is the same one; 0: not made by SVC_CONNECT.
+    Endpoint {
+        service: u16,
+        conn: u32,
+    },
+}
+/// The notification bit a client bound to a connection, and where its signal is (the router's `want` and `sent`): one
+/// signal at most goes out until the client's next call, and one that came meanwhile goes out with that call.
+struct Bound {
+    service: u16,
+    to: (u32, u32),
+    want: bool,
+    sent: bool,
 }
 struct Obj {
     kind: Kind,
@@ -49,8 +74,8 @@ struct State {
     now_us: u64,
     features: u32,
     servers: BTreeMap<u16, Server>,
-    /// service -> (notify handle number, bit) bound by SVC_CONNECT
-    bound: BTreeMap<u16, (u32, u32)>,
+    /// connection -> the notification (handle number) and bit bound by SVC_CONNECT
+    bound: BTreeMap<u32, Bound>,
     console: Vec<u8>,
     heap: Vec<u64>,
     brk: usize,
@@ -68,6 +93,23 @@ struct State {
     /// EP_BIND: endpoint handle -> (notify handle, bit); `ep_sent`: signalled since the last receive.
     ep_bound: BTreeMap<u32, (u32, u32)>,
     ep_sent: std::collections::BTreeSet<u32>,
+}
+
+impl State {
+    fn raise(&self, (notify, bit): (u32, u32)) {
+        if let Some(Obj { data: Data::Notify { bits }, .. }) = self.objs.get(&notify) {
+            bits.set(bits.get() | 1 << bit);
+        }
+    }
+    /// Sends the signals that may go out now.
+    fn flush_signals(&mut self) {
+        let mut out = Vec::new();
+        for b in self.bound.values_mut().filter(|b| b.want && !b.sent) {
+            (b.want, b.sent) = (false, true);
+            out.push(b.to);
+        }
+        out.into_iter().for_each(|to| self.raise(to));
+    }
 }
 
 pub struct MockOs {
@@ -110,13 +152,19 @@ impl MockOs {
     pub fn serve(&self, service: u16, f: impl FnMut(&MockOs, &[u8]) -> Answer + 'static) {
         self.st.borrow_mut().servers.insert(service, Box::new(f));
     }
-    /// The server of `service` is gone (it ended): SVC_CONNECT to it answers ENOENT again, as the kernel's router does.
     /// The deadline (microseconds) each IPC_CALL carried, in order.
     pub fn call_timeouts(&self) -> Vec<u32> {
         self.st.borrow().call_timeouts.clone()
     }
+    /// The server of `service` is gone (it ended): SVC_CONNECT to it answers ENOENT again and its clients' bits are
+    /// raised, as the kernel's router does.
     pub fn unserve(&self, service: u16) {
-        self.st.borrow_mut().servers.remove(&service);
+        let mut s = self.st.borrow_mut();
+        s.servers.remove(&service);
+        for b in s.bound.values_mut().filter(|b| b.service == service) {
+            (b.want, b.sent) = (true, false);
+        }
+        s.flush_signals();
     }
     /// The timeout the last IPC call carried (microseconds).
     pub fn last_timeout(&self) -> Option<u32> {
@@ -196,12 +244,13 @@ impl MockOs {
             _ => panic!("not shm"),
         }
     }
-    /// The service signals its bound notification bit (it has events to pull).
+    /// The service signals its clients that it has events to pull (EP_SIGNAL, or a service in the kernel). As on the
+    /// badge, a client gets one signal at most until its next call on that connection; a further one goes out with that
+    /// call. A client that bound no bit hears nothing.
     pub fn signal_service(&self, service: u16) {
-        let (n, bit) = self.st.borrow().bound[&service];
-        if let Some(Obj { data: Data::Notify { bits }, .. }) = self.st.borrow().objs.get(&n) {
-            bits.set(bits.get() | 1 << bit);
-        }
+        let mut s = self.st.borrow_mut();
+        s.bound.values_mut().filter(|b| b.service == service).for_each(|b| b.want = true);
+        s.flush_signals();
     }
     /// A message arrives on the app's own endpoint `ep` (what a peer's send does): it queues, and a bound endpoint
     /// raises its bit, once until the next receive (the kernel's EP_BIND rule).
@@ -210,14 +259,13 @@ impl MockOs {
         s.queued.entry(ep).or_default().push_back(msg.to_vec());
         if let Some(&(n, bit)) = s.ep_bound.get(&ep)
             && s.ep_sent.insert(ep)
-            && let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&n)
         {
-            bits.set(bits.get() | 1 << bit);
+            s.raise((n, bit));
         }
     }
     /// An endpoint to `service` without going through SVC_CONNECT, for handle-move tests.
     pub fn endpoint_to(&self, service: u16) -> crate::handle::Endpoint<&MockOs> {
-        let h = self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service });
+        let h = self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service, conn: 0 });
         crate::handle::Endpoint(crate::handle::Handle::adopt(self, h, rights::CONNECT))
     }
 
@@ -284,11 +332,11 @@ impl MockOs {
                 let mut s = self.st.borrow_mut();
                 let gone = s.objs.remove(&h).ok_or(Error::BADF)?;
                 s.closed.push(h);
-                // like the kernel: the last connection to a service frees its notification bit
-                if let Data::Endpoint { service } = gone.data {
-                    let same = |o: &Obj| matches!(o.data, Data::Endpoint { service: other } if other == service);
+                // like the kernel: the last handle to a connection ends it, which frees its notification bit
+                if let Data::Endpoint { conn, .. } = gone.data {
+                    let same = |o: &Obj| matches!(o.data, Data::Endpoint { conn: other, .. } if other == conn);
                     if !s.objs.values().any(same) {
-                        s.bound.remove(&service);
+                        s.bound.remove(&conn);
                     }
                 }
                 ok(0)
@@ -362,10 +410,12 @@ impl MockOs {
                 ok(0)
             }),
             sys::EP_CREATE => {
-                ok(self.add(Kind::Endpoint, Kind::Endpoint.create(), Data::Endpoint { service: 0 }) as usize)
+                ok(self.add(Kind::Endpoint, Kind::Endpoint.create(), Data::Endpoint { service: 0, conn: 0 }) as usize)
             }
             sys::SVC_CONNECT => self.connect(a[0] as u16, a[1] as u32, a[2] as u32),
             sys::EP_BIND => self.ep_bind(h, a[1] as u32, a[2] as u32),
+            // an app is never the process behind a service
+            sys::EP_SIGNAL => self.with(h, Some(Kind::Endpoint), need(nr), |_| Err(Error::PERM)),
             _ => Err(Error::NOSYS),
         }
     }
@@ -378,16 +428,14 @@ impl MockOs {
         }
         self.with(notify, Some(Kind::Notify), rights::SIGNAL, |_| Ok(()))?;
         let mut s = self.st.borrow_mut();
-        let taken = s.bound.values().chain(s.ep_bound.iter().filter(|(e, _)| **e != ep).map(|(_, b)| b));
-        if taken.into_iter().any(|&b| b == (notify, bit)) {
+        let others = s.ep_bound.iter().filter(|(e, _)| **e != ep).map(|(_, b)| *b);
+        if s.bound.values().map(|b| b.to).chain(others).any(|b| b == (notify, bit)) {
             return Err(Error(err::EBUSY));
         }
         s.ep_bound.insert(ep, (notify, bit));
         // raised at the bind: a message may be queued already
         s.ep_sent.insert(ep);
-        if let Some(Obj { data: Data::Notify { bits }, .. }) = s.objs.get(&notify) {
-            bits.set(bits.get() | 1 << bit);
-        }
+        s.raise((notify, bit));
         Ok((0, 0))
     }
     fn connect(&self, service: u16, notify: u32, bit: u32) -> Result<(usize, usize)> {
@@ -399,14 +447,15 @@ impl MockOs {
         if !s.servers.contains_key(&service) {
             return Err(Error(err::ENOENT));
         }
-        if notify != 0 && s.bound.values().any(|&b| b == (notify, bit)) {
+        if notify != 0 && s.bound.values().any(|b| b.to == (notify, bit)) {
             return Err(Error(err::EBUSY));
         }
+        let conn = s.next; // the handle `add` makes below
         if notify != 0 {
-            s.bound.insert(service, (notify, bit));
+            s.bound.insert(conn, Bound { service, to: (notify, bit), want: false, sent: false });
         }
         drop(s);
-        Ok((self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service }) as usize, 0))
+        Ok((self.add(Kind::Endpoint, rights::CONNECT, Data::Endpoint { service, conn }) as usize, 0))
     }
 }
 
@@ -483,8 +532,8 @@ impl MockOs {
         if !rights::allows(ep_rights, rights::SEND) {
             return Err(Error::PERM);
         }
-        let service = match self.st.borrow().objs[&ep].data {
-            Data::Endpoint { service } => service,
+        let (service, conn) = match self.st.borrow().objs[&ep].data {
+            Data::Endpoint { service, conn } => (service, conn),
             _ => unreachable!(),
         };
         if let Some((h, want)) = moved {
@@ -506,6 +555,14 @@ impl MockOs {
         }
         if nr == sys::IPC_RECV || nr == sys::IPC_REPLY {
             return Err(Error::AGAIN);
+        }
+        {
+            // a call is the pull: the next signal may go out
+            let mut s = self.st.borrow_mut();
+            if let Some(b) = s.bound.get_mut(&conn) {
+                b.sent = false;
+            }
+            s.flush_signals();
         }
         let mut server = self.st.borrow_mut().servers.remove(&service).ok_or(Error::BADF)?;
         let answer = if nr == sys::IPC_CALL { Some(server(self, send)) } else { None };

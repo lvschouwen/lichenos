@@ -95,7 +95,7 @@ impl<O: Os> Hub<O> {
     }
 }
 
-/// Pacing for a source that cannot signal (#766): sockets are asked, not told (the net service has no way to raise a
+/// Pacing for a source that does not signal (#766): sockets are asked, not told (the net service does not raise a
 /// connection's bit yet). A `Pace` is a periodic timer on its own hub bit that runs only while the app watches something: the
 /// app waits on the hub for keys, its other connections and this bit together, polls its sockets when `fired`, and `stop`s it
 /// when no socket is open, so an idle app does not wake. The cost is the period (the longest a ready socket waits) and one
@@ -241,14 +241,16 @@ mod tests {
         assert_eq!(hub.wait(0), Ok(0), "taken once");
 
         // the service ends: the kernel signals the bound bit, the app's pull answers EPIPE and drops the connection
-        os.signal_service(id::INPUT);
+        os.unserve(id::INPUT);
         assert!(fired(hub.wait_forever().unwrap(), a));
+        os.serve(id::INPUT, |_, _| Answer { bytes: Vec::new(), handle: None });
         os.fail_next_ipc(Error(err::EPIPE));
         let mut buf = [0; MSG_MAX];
         let pull = input::Request::NextEvent;
         assert_eq!(input.call_plain::<_, input::Reply>(&pull, &mut buf).err(), Some(Error(err::EPIPE)));
         assert!(!input.is_connected());
         assert_eq!(os.open_count(), open - 1);
+        assert!(fired(hub.wait_forever().unwrap(), a), "no wait hangs on the lost connection: the app calls again");
         // the next call connects again with the same bit
         let _ = input.call_plain::<_, input::Reply>(&pull, &mut buf);
         assert!(input.is_connected());
@@ -271,7 +273,7 @@ mod pace_tests {
         os.serve(id::INPUT, |_, _| std::vec::Vec::new().into());
         let mut hub = Hub::new(&os).unwrap();
         let key_bit = hub.alloc_bit().unwrap();
-        let _input = crate::client::Client::connect(&os, id::INPUT, Some((hub.notify(), key_bit))).unwrap();
+        let mut input = crate::client::Client::connect(&os, id::INPUT, Some((hub.notify(), key_bit))).unwrap();
         let mut pace = Pace::new(&mut hub, 20_000).unwrap();
         assert!(!pace.running() && !pace.fired(!0), "a stopped pace is never fired");
         pace.start(0).unwrap();
@@ -284,6 +286,9 @@ mod pace_tests {
         os.signal_service(id::INPUT);
         let bits = hub.wait_forever().unwrap();
         assert!(pace.fired(bits) && fired(bits, key_bit));
+        // the app pulls the key, which lets the next signal out
+        let pull = crate::abi::svc::input::Request::NextEvent;
+        let _ = input.call_plain::<_, crate::abi::svc::input::Reply>(&pull, &mut [0; crate::abi::msg::MSG_MAX]);
         // nothing watched: stopped, and the key still wakes without the pace
         pace.stop().unwrap();
         os.advance(100_000);
