@@ -438,6 +438,12 @@ impl LoraPath {
         self.sweep.st == SweepSt::Running
     }
 
+    /// Bench build `sweep-trace`: the echoed plan's step says which receiver set-up the levels are of.
+    #[cfg(feature = "sweep-trace")]
+    pub(crate) fn sweep_traced(&mut self, set_up: u16) {
+        self.sweep.plan.step_khz = set_up;
+    }
+
     /// The level of step `i`, as the chip gives it (`-v / 2` dBm).
     pub fn sweep_level(&mut self, i: u8, v: u8) {
         if let Some(l) = self.sweep.levels.get_mut(usize::from(i)) {

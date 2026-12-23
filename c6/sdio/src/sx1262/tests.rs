@@ -34,6 +34,12 @@ struct Chip {
     receiving: bool,
     /// The level at a carrier word (`-v / 2` dBm); anything else reads 220.
     levels: std::collections::BTreeMap<u32, u8>,
+    /// The time the driver has waited, and in the bench trace when SetRx was last issued and each level read after it.
+    us: u64,
+    #[cfg(feature = "sweep-trace")]
+    rx_at: u64,
+    #[cfg(feature = "sweep-trace")]
+    read_at: Vec<u64>,
 }
 
 impl Chip {
@@ -72,6 +78,10 @@ impl Bus for Chip {
             SET_RF_FREQUENCY => self.word = u32::from_be_bytes([head[1], head[2], head[3], head[4]]),
             _ => {}
         }
+        #[cfg(feature = "sweep-trace")]
+        if head[0] == SET_RX {
+            self.rx_at = self.us;
+        }
         let mut all = head.to_vec();
         all.extend_from_slice(data);
         let addr = || u16::from_be_bytes([head[1], head[2]]);
@@ -96,6 +106,8 @@ impl Bus for Chip {
             GET_PACKET_STATUS => out.copy_from_slice(&[194, (-12i8) as u8, 0]),
             GET_RSSI_INST => {
                 assert!(self.receiving, "a level read while the chip does not receive");
+                #[cfg(feature = "sweep-trace")]
+                self.read_at.push(self.us - self.rx_at);
                 out.fill(self.levels.get(&self.word).copied().unwrap_or(220));
             }
             GET_STATUS => out.fill(self.status),
@@ -113,7 +125,12 @@ impl Bus for Chip {
     fn dio1(&mut self) -> bool {
         self.flags != 0 && !self.dio1_open
     }
+    #[cfg(feature = "sweep-trace")]
+    fn now_us(&mut self) -> u64 {
+        self.us
+    }
     fn delay_us(&mut self, us: u64) {
+        self.us += us;
         if us >= 1 {
             self.busy_unseen = false;
         }
@@ -301,6 +318,10 @@ fn a_chip_that_reads_back_wrong_is_a_fault() {
             rx.fill(0xFF);
         }
         fn txen(&mut self, _: bool) {}
+        #[cfg(feature = "sweep-trace")]
+        fn now_us(&mut self) -> u64 {
+            0
+        }
         fn dio1(&mut self) -> bool {
             false
         }
@@ -702,4 +723,68 @@ fn a_preset_and_a_frame_that_come_during_a_sweep_follow_it_in_that_order() {
     assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "the sweep was finished first");
     assert_eq!((c.word, c.txen), (frf(sf11.freq_khz), true), "sent at the parameters it was charged for");
     assert!(c.log.contains(&vec![SET_MODULATION, 11, 0x05, 1, 0]));
+}
+
+// ---- the bench trace (#954, feature `sweep-trace`) ----
+
+/// The one sweep of a `sweep-trace` build, asked `k` sweep intervals in: its set-up number, time and levels.
+#[cfg(feature = "sweep-trace")]
+fn traced(c: &mut Chip, p: &mut Direct, s: &mut Service, k: u64) -> (u16, u16, Vec<u8>) {
+    p.0.tick(3_600_000 + k * u64::from(SWEEP_EVERY_MS));
+    let _ = sweep_status(p);
+    ask_sweep(p);
+    s.step(c, p, c.us);
+    assert_eq!(s.st, St::Rx, "the whole trace in one pass");
+    let mut out = [0u8; lichen_link::lora::BODY_MAX];
+    while let Some((pick, n)) = p.0.peek(&mut out) {
+        p.0.sent(pick);
+        if let Ok(Event::Sweep { end, took_ms, plan, levels, .. }) = Event::decode(&out[..n]) {
+            assert_eq!((end, plan.start_khz, plan.count), (SweepEnd::Done, BAND.start_khz, BAND.count));
+            return (plan.step_khz, took_ms, levels.to_vec());
+        }
+    }
+    panic!("no sweep status");
+}
+
+#[cfg(feature = "sweep-trace")]
+#[test]
+fn sweep_trace_reads_the_level_at_each_time_after_set_rx_and_returns_to_the_mesh() {
+    let (mut c, mut p, mut s) = listening();
+    c.status = 0x50; // in receive
+    c.levels.insert(frf(BAND.start_khz), 251);
+    let (set_up, took_ms, levels) = traced(&mut c, &mut p, &mut s, 1);
+    assert_eq!((set_up, levels), (1, vec![251; 24]));
+    assert!((32..i32::from(SWEEP_LIMIT_MS)).contains(&i32::from(took_ms)), "{took_ms} ms");
+    assert_eq!(c.read_at.len(), trace::TIMES_US.len());
+    for (read, want) in c.read_at.iter().zip(trace::TIMES_US) {
+        // the few us the commands before the level take
+        assert!((u64::from(want)..u64::from(want) + 10).contains(read), "read at {read} us, not {want}");
+    }
+    back_at(&c, &RadioParams::DEFAULT);
+}
+
+#[cfg(feature = "sweep-trace")]
+#[test]
+fn sweep_trace_takes_the_next_set_up_each_time_and_counts_a_chip_not_receiving_as_0() {
+    let (mut c, mut p, mut s) = listening();
+    c.status = 0x20; // standby
+    let want: [&[u8]; 7] = [
+        &[SET_MODULATION, 7, 0x01, 1, 0],
+        &[SET_MODULATION, 5, 0x01, 1, 0],
+        &[SET_MODULATION, 7, 0x03, 1, 0],
+        &[SET_MODULATION, 5, 0x03, 1, 0],
+        &[SET_MODULATION, 5, 0x04, 1, 0],
+        &[SET_MODULATION, 0x03, 0x41, 0x55, 0x09, 0x0E, 0x00, 0x13, 0xA9],
+        &[SET_MODULATION, 7, 0x01, 1, 0],
+    ];
+    for (k, modulation) in (1u64..).zip(want) {
+        let n = c.log.len();
+        let (set_up, _, levels) = traced(&mut c, &mut p, &mut s, k);
+        assert_eq!((u64::from(set_up), levels), ((k - 1) % 6 + 1, vec![0; 24]));
+        let new = &c.log[n..];
+        assert_eq!(new.iter().find(|l| l[0] == SET_MODULATION).unwrap(), modulation);
+        let kind = new.iter().rev().find(|l| l[0] == SET_PACKET_TYPE).unwrap();
+        assert_eq!(kind[1], 1, "back to LoRa");
+        back_at(&c, &RadioParams::DEFAULT);
+    }
 }

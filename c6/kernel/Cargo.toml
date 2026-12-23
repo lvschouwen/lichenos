@@ -43,6 +43,8 @@ starve = []
 overflow = []
 # Bench build (rev-735x M1): a thread reads an SPI1 register; the locked PMP entry must fault it.
 spi1 = []
+# Bench build (#954): a LoRa sweep measures when the level becomes valid, receive only. Never in the production image.
+sweep-trace = ["radio", "lichen-c6-sdio/sweep-trace"]
 # Bench build (#735): the radio thread brings Wi-Fi up and scans passively every 30 s. Off in the production image, whose
 # radio thread is the station (#770): Wi-Fi starts only when the P4 sends JOIN on the link (main, 2026-12-11: no
 # unrequested radio, power or heap use). The radio code stays built, linked and licence-checked in every image.

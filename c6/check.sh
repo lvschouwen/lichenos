@@ -19,6 +19,9 @@ cargo fmt --all -- --check
 step "host tests (lichen-c6-sched: priorities, round robin, preemption, sleep, wait queues, the MWDT0 feed policy; lichen-c6-diag: the diag line; lichen-c6-sdio: the SDIO slave's pools, queues and link device end)"
 cargo test --locked -q -p lichen-c6-sched -p lichen-c6-diag -p lichen-c6-sdio --target $HOST
 
+# the `sweep-trace` bench build (#954): only its own tests, the sweep tests expect the shipped sweep
+cargo test --locked -q -p lichen-c6-sdio --features sweep-trace --target $HOST sweep_trace
+
 step "clippy -D warnings (kernel and sched for riscv32imac, sched on the host)"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-sched --all-targets --target $HOST -- -D warnings
@@ -29,6 +32,8 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-sdio --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-sdio --features sweep-trace --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --features sweep-trace --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features overflow --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features spi1 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features radio-scan --target $TARGET -- -D warnings
@@ -71,6 +76,11 @@ cargo build --locked -q --release -p lichen-c6-kernel --features tx-fixed-20 --t
 ../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-tx-fixed-20.bin
 grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' target/kernel-c6-tx-fixed-20.bin || { echo "the tx-fixed-20 bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-TX-FIXED-20-BUILD' "$OUT" || { echo "the production C6 image is a tx-fixed-20 build" >&2; exit 1; }
+# the sweep-trace bench build (#954: a sweep traces the LoRa level over time, receive only)
+cargo build --locked -q --release -p lichen-c6-kernel --features sweep-trace --target $TARGET --target-dir "$VARIANTS"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-sweep-trace.bin
+grep -aq 'LICHEN-C6-SWEEP-TRACE-BUILD' target/kernel-c6-sweep-trace.bin || { echo "the sweep-trace bench image lacks its marker" >&2; exit 1; }
+! grep -aq 'LICHEN-C6-SWEEP-TRACE-BUILD' "$OUT" || { echo "the production C6 image is a sweep-trace build" >&2; exit 1; }
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir "$VARIANTS"
 ../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-rec.bin
@@ -101,7 +111,7 @@ kt_next=$(printf '%08x' $((0x${kt_next:-0})))
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 # every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
 # elf2image's padding; the bench bundles carry the overflow, starve and spi1 builds too
-for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin target/kernel-c6-rec.bin; do
+for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin target/kernel-c6-sweep-trace.bin target/kernel-c6-rec.bin; do
   v=$(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$img" c6-kernel)
   echo "$v"
   grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }

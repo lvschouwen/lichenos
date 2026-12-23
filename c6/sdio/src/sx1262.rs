@@ -119,6 +119,9 @@ pub trait Bus {
     fn dio1(&mut self) -> bool;
     /// Wait at least `us - 1` whole microseconds.
     fn delay_us(&mut self, us: u64);
+    /// The clock [`Service::step`] is given, for the bench trace's timing.
+    #[cfg(feature = "sweep-trace")]
+    fn now_us(&mut self) -> u64;
 }
 
 /// One transfer, then long enough for BUSY to show it: the only way this driver talks to the chip.
@@ -365,6 +368,8 @@ pub struct Service {
     pub bad_rx: u32,
     pub faults: u32,
     buf: [u8; FRAME_MAX],
+    #[cfg(feature = "sweep-trace")]
+    next_set_up: usize,
 }
 
 impl Default for Service {
@@ -375,7 +380,16 @@ impl Default for Service {
 
 impl Service {
     pub const fn new() -> Service {
-        Service { st: St::Down, cur: RadioParams::DEFAULT, retry_at_us: 0, bad_rx: 0, faults: 0, buf: [0; FRAME_MAX] }
+        Service {
+            st: St::Down,
+            cur: RadioParams::DEFAULT,
+            retry_at_us: 0,
+            bad_rx: 0,
+            faults: 0,
+            buf: [0; FRAME_MAX],
+            #[cfg(feature = "sweep-trace")]
+            next_set_up: 0,
+        }
     }
 
     /// Put the chip to sleep and leave it there: at boot (a chip a reset C6 left receiving) and whenever the mode is off.
@@ -472,6 +486,10 @@ impl Service {
                     self.cur = p;
                     port.path(|path| path.params_applied(p));
                 }
+                #[cfg(feature = "sweep-trace")]
+                if let Some(plan) = port.path(LoraPath::sweep_start) {
+                    return self.trace(b, port, plan, now_us);
+                }
                 if let Some(plan) = port.path(LoraPath::sweep_start) {
                     self.st = St::Sweep { plan, at: 0, since_us: now_us, tuned_us: now_us };
                     sweep_filter(b)?;
@@ -555,6 +573,9 @@ impl Service {
         Ok(())
     }
 }
+
+#[cfg(feature = "sweep-trace")]
+mod trace;
 
 #[cfg(test)]
 mod tests;

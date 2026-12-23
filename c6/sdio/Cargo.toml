@@ -8,3 +8,7 @@ description = "Lichen v3 ESP32-C6 SDIO slave logic (#736): frame and descriptor 
 [dependencies]
 # The same crate the P4 uses: Link (Role::Device), Scheduler, the control messages.
 lichen-link = { path = "../../link" }
+
+[features]
+# Bench build (#954): a sweep traces the level over time on one carrier instead (`sx1262/trace.rs`). Never shipped.
+sweep-trace = []

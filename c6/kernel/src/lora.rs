@@ -155,6 +155,10 @@ mod driver {
         fn delay_us(&mut self, us: u64) {
             delay_us(us);
         }
+        #[cfg(feature = "sweep-trace")]
+        fn now_us(&mut self) -> u64 {
+            now_us()
+        }
     }
 
     /// The link engine's LoRa path, borrowed for one short call at a time.
