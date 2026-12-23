@@ -39,7 +39,7 @@ pub fn mask_mac(data: &[u8]) -> Vec<u8> {
 /// What of a command's output is masked: the badge's own text (esptool, the UART capture), never a file download.
 pub fn shown(cmd: &Remote, data: &[u8]) -> Vec<u8> {
     match cmd {
-        Remote::Esptool(_) | Remote::Capture(_) | Remote::Console { .. } => mask_mac(data),
+        Remote::Esptool(_) | Remote::Capture(_) | Remote::Console { .. } | Remote::LogSince { .. } => mask_mac(data),
         _ => data.to_vec(),
     }
 }
@@ -717,7 +717,7 @@ pub mod fake {
                     Output { code: 0, stdout: format!("{hex}  {}\n", f.name()).into_bytes() }
                 }
                 Remote::Esptool(inv) => self.esptool(inv),
-                Remote::LogLine(_) | Remote::JobHold { .. } => Output::default(),
+                Remote::LogLine(_) | Remote::JobHold { .. } | Remote::LogSince { .. } => Output::default(),
                 Remote::Console { .. } | Remote::Screen { .. } => {
                     let reply = if self.console.is_empty() {
                         "err reason=no_reply".to_string()

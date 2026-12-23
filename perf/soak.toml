@@ -1,0 +1,68 @@
+# The limits of `lichen-bench soak` (#663, run 3). One table per check:
+#   max        the run fails (or is incomplete) above this
+#   expected   what a healthy badge should show
+#   measured   what one did show, with where from; "todo" until a run has measured it
+# Two more are fixed in the tool: one boot only, and three missed samples in a row stop the run.
+
+[crash_lines]
+# KERNEL FAULT, NESTED FAULT, KERNEL PANIC, Rust panics in the serial log between the samples
+max = 0
+expected = 0
+measured = "todo"
+
+[watchdog_lines]
+# `heartbeat silent`, `RWDT reset` and any other line that names the watchdog
+max = 0
+expected = 0
+measured = "todo"
+
+[new_faults]
+max = 0
+expected = 0
+measured = 0
+measured_from = "run 3, 704c66df, 30 h 37 m (2026-12-06)"
+
+[process_changes]
+# samples whose processes (pid and name) are not those of the first sample
+max = 0
+expected = 0
+measured = 0
+measured_from = "run 3, 704c66df (2026-12-06)"
+
+[used_growth_bytes]
+# PSRAM in use above its level `baseline_after_s` into the run, in three samples in a row or in the last one
+max = 0
+expected = 0
+measured = 0
+measured_from = "run 3, 704c66df (2026-12-06)"
+
+[since_feed_ms]
+# The age of the watchdog's last feed: core 0 feeds from its serve loop four times a second, so this is how the
+# loop time shows on the console
+max = 500
+expected = 250
+measured = 157
+measured_from = "run 3, 704c66df (2026-12-06), two reads: 97 and 157"
+
+[missed_percent]
+# sample slots with no sample, a break in the run included
+max = 2
+expected = 0
+measured = "todo"
+
+[smoke_failures]
+# app start and stop cycles that did not end clean
+max = 0
+expected = 0
+measured = "todo"
+
+[baseline_after_s]
+# the memory level later samples are held to; a run under four times this uses a quarter of its own length
+max = 3600
+expected = 3600
+measured = "todo"
+
+[smoke_every_s]
+max = 3600
+expected = 3600
+measured = "todo"

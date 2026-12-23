@@ -20,6 +20,37 @@ impl Json {
     pub fn obj(pairs: Vec<(&str, Json)>) -> Json {
         Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
+    /// The value under `k` of an object.
+    pub fn get(&self, k: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn items(&self) -> &[Json] {
+        match self {
+            Json::Arr(v) => v,
+            _ => &[],
+        }
+    }
+    /// Read one value back (what this writer makes: a `soak` run's samples), None when `text` is not one.
+    pub fn parse(text: &str) -> Option<Json> {
+        let mut p = Parser(text.trim());
+        let v = p.value(0)?;
+        p.0.is_empty().then_some(v)
+    }
     /// Pretty-printed with two-space indents and a final newline.
     pub fn render(&self) -> String {
         let mut s = String::new();
@@ -66,6 +97,82 @@ impl Json {
     }
 }
 
+/// The rest of the text being read.
+struct Parser<'a>(&'a str);
+
+impl Parser<'_> {
+    fn eat(&mut self, token: &str) -> bool {
+        let Some(rest) = self.0.strip_prefix(token) else { return false };
+        self.0 = rest.trim_start();
+        true
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > 16 {
+            return None;
+        }
+        if self.0.starts_with('"') {
+            return self.string().map(Json::Str);
+        }
+        if self.eat("[") {
+            let mut items = Vec::new();
+            while !self.eat("]") {
+                if !items.is_empty() && !self.eat(",") {
+                    return None;
+                }
+                items.push(self.value(depth + 1)?);
+            }
+            return Some(Json::Arr(items));
+        }
+        if self.eat("{") {
+            let mut pairs = Vec::new();
+            while !self.eat("}") {
+                if !pairs.is_empty() && !self.eat(",") {
+                    return None;
+                }
+                let k = self.string()?;
+                if !self.eat(":") {
+                    return None;
+                }
+                pairs.push((k, self.value(depth + 1)?));
+            }
+            return Some(Json::Obj(pairs));
+        }
+        for (word, v) in [("null", Json::Null), ("true", Json::Bool(true)), ("false", Json::Bool(false))] {
+            if self.eat(word) {
+                return Some(v);
+            }
+        }
+        let end = self.0.find(|c: char| !"+-.eE0123456789".contains(c)).unwrap_or(self.0.len());
+        let n = self.0[..end].parse().ok()?;
+        self.0 = self.0[end..].trim_start();
+        Some(Json::Num(n))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let mut out = String::new();
+        let mut it = self.0.strip_prefix('"')?.chars();
+        loop {
+            match it.next()? {
+                '"' => break,
+                '\\' => match it.next()? {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = it.by_ref().take(4).collect();
+                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                    }
+                    c => out.push(c),
+                },
+                c => out.push(c),
+            }
+        }
+        self.0 = it.as_str().trim_start();
+        Some(out)
+    }
+}
+
 fn num(s: &mut String, n: f64) {
     if !n.is_finite() {
         s.push_str("null"); // JSON has no NaN or infinity
@@ -97,6 +204,20 @@ fn quote(s: &mut String, v: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_written_reads_back_and_a_torn_line_does_not() {
+        let j = Json::obj(vec![
+            ("a", Json::Num(-2.5)),
+            ("c", Json::str("q\"\\\n\u{1}é")),
+            ("d", Json::Arr(vec![Json::Bool(false), Json::Null, Json::Obj(vec![])])),
+        ]);
+        let line = j.render_line();
+        assert_eq!(Json::parse(&line), Some(j));
+        for n in 1..line.len() - 1 {
+            assert_eq!(line.get(..n).and_then(Json::parse), None, "{n}");
+        }
+    }
 
     #[test]
     fn renders_nested_values_and_escapes() {

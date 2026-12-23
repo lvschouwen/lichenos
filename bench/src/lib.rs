@@ -45,5 +45,7 @@ pub mod report;
 pub mod scenario;
 pub mod scenario_run;
 pub mod screenshot;
+pub mod soak;
+pub mod soak_judge;
 pub mod transport;
 pub mod trial;

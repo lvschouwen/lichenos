@@ -452,6 +452,27 @@ pub enum Remote {
     /// The `screen` word of a sys-dev image with the capture (#916) through the same socket, but waiting for the whole capture: it
     /// ends at the `screen end` line, or after 20 s of quiet, at most 280 s (a noisy 720x720 frame is about 170 s at 115200).
     Screen { port: String, line: String },
+    /// What the serial logger has written since byte `from` of its log file `ino` (`soak`, #663): the line
+    /// `log ino=<n> from=<n> lost=<0|1> logger=<0|1>`, then at most [`LOG_CHUNK`] bytes. `ino` 0 asks only where
+    /// the log ends now. A rotated log is read to its end first; `lost=1` means bytes are gone unread.
+    LogSince { ino: u64, from: u64 },
+}
+
+/// The most log bytes one [`Remote::LogSince`] returns.
+pub const LOG_CHUNK: usize = 1 << 20;
+
+fn log_since(ino: u64, from: u64) -> String {
+    format!(
+        "{LOGGER_RE_SET}F={SERIAL_LOG}; I={ino}; O={from}; L=0; \
+C=$(stat -c %i \"$F\") || exit 1; S=$F; M=0; \
+if [ \"$I\" = 0 ]; then I=$C; O=$(stat -c %s \"$F\"); \
+elif [ \"$I\" = \"$C\" ]; then if [ \"$O\" -gt \"$(stat -c %s \"$F\")\" ]; then L=1; O=0; fi; \
+elif [ \"$(stat -c %i \"$F\".1 2>/dev/null)\" = \"$I\" ]; then \
+if [ \"$O\" -lt \"$(stat -c %s \"$F\".1)\" ]; then S=$F.1; M=1; else I=$C; O=0; fi; \
+else L=1; I=$C; O=0; fi; \
+A=0; if pgrep -f \"$LOGGER_RE\" >/dev/null && [ ! -e \"$F\".pause ]; then A=1; fi; \
+echo \"log ino=$I from=$O lost=$L logger=$A more=$M\"; tail -c +$((O+1)) \"$S\" | timeout {FILE_CMD_SECS} head -c {LOG_CHUNK}"
+    )
 }
 
 impl Remote {
@@ -588,6 +609,7 @@ timeout -k 10 {} {VENV}/esptool {} </dev/null >\"$O\" 2>&1; rc=$?; cat \"$O\" 2>
             s
         }
         Remote::JobHold { pause } => job_hold(*pause),
+        Remote::LogSince { ino, from } => log_since(*ino, *from),
         Remote::LogLine(text) => {
             if !log_text_ok(text) {
                 return Err("a serial-log line must be 1..240 printable ASCII bytes".into());

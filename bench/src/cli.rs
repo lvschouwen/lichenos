@@ -94,6 +94,7 @@ pub fn command() -> Command {
         def_set_trial(),
         def_scenario(),
         def_c6img(),
+        crate::soak::command(),
     ])
 }
 
@@ -654,6 +655,7 @@ pub fn dispatch(m: &ArgMatches, env: &Env) -> Result<i32> {
         Some(("set-trial", s)) => badgecmd::cmd_set_trial(s, env),
         Some(("scenario", s)) => badgecmd::cmd_scenario(s, env),
         Some(("c6img", s)) => cmd_c6img(s),
+        Some(("soak", s)) => crate::soak::cmd_soak(s, env),
         _ => usage("unknown command"),
     }
 }
@@ -728,6 +730,7 @@ mod tests {
             vec!["loop", P, "--cycles", "2", "--recover", &k, "--slot", "ota_0"],
             vec!["loop", P, "--cycles", "2", "--lifecycle", "heartbeat"],
             vec!["diag", P, "mem"],
+            vec!["soak", P, "--hours", "1", "--no-app", "--out", "/nonexistent/soak-run"],
             vec!["set-trial", P, "--slot", "kernel_b", "--sha", &sha8, "--image", &k],
         ];
         v.into_iter().map(|a| a.into_iter().map(String::from).collect()).collect()
