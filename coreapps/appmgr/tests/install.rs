@@ -2,14 +2,14 @@
 //! followed to its end, the trust question shown and never answered by the page, refusals in words, Revoke asked twice
 //! and its effect said, and that the pages offer no way to add a publisher.
 use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
-use lichen_appmgr::{text, App, Frame, InstallScreen, PublishersScreen, Root};
+use lichen_appmgr::{rights, text, App, Frame, InstallScreen, PublishersScreen, Root};
 use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::pkginstall::{Phase, PkgStatus, Question};
 use lichen_sdk::system::Label;
 use lichen_sdk::Error;
-use lichen_ui::Key;
+use lichen_ui::{Key, Surface, TextSize};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -243,7 +243,7 @@ fn a_refusal_is_in_words() {
         ("pkg_elf_manifest", "The package is damaged. Copy it to the card again."),
         ("pkg_elf", "The package is damaged. Copy it to the card again."),
     ] {
-        assert_eq!(text::install_failure(reason), word);
+        assert_eq!(text::install_failure(reason, None), word);
     }
     let w = world(|w| {
         w.packages = vec!["tetris"];
@@ -378,4 +378,69 @@ fn the_top_page_opens_the_three_pages_and_back_returns() {
     assert_eq!(r.page(), 3);
     step(&mut r, Some(Key::Back));
     assert!(step(&mut r, Some(Key::Back)), "Back on the top page leaves the app");
+}
+
+/// The question a trusted publisher's app puts (#968).
+fn rights_status(question: Question, caps: u32, heap: u32, shm: u32) -> PkgStatus {
+    PkgStatus { question, caps, heap, shm, ..status(Phase::Asking, "") }
+}
+
+fn row_words(st: &PkgStatus) -> Vec<String> {
+    let (rows, n) = rights::rows(st);
+    let what = |w: &str, bytes: u32| if bytes == 0 { w.to_string() } else { format!("{} KiB", bytes / 1024) };
+    rows[..n].iter().map(|&(name, w, bytes)| format!("{name}: {}", what(w, bytes))).collect()
+}
+
+#[test]
+fn the_rights_question_has_a_row_for_each_right() {
+    let new = rights_status(Question::NewApp, cap::NET | cap::BACKGROUND, 2 << 20, 4096);
+    let all = ["network: internet and Wi-Fi", "background: run while closed", "memory: 2048 KiB", "graphics: 4 KiB"];
+    assert_eq!(row_words(&new), all);
+    assert_eq!(row_words(&rights_status(Question::NewApp, 0, 0, 0)), ["nothing extra: its screen and own files"]);
+    // an update shows only what is new, and never says "nothing extra"
+    assert_eq!(row_words(&rights_status(Question::MoreRights, 0, 1 << 20, 0)), ["memory: 1024 KiB"]);
+    let most = rights_status(Question::MoreRights, cap::SD_CEILING, 8 << 20, 256 << 10);
+    assert_eq!(rights::rows(&most).1, rights::ROWS_MAX, "every right and both memories fit");
+}
+
+#[test]
+fn every_word_of_the_rights_page_fits_the_screen() {
+    let most = rights_status(Question::MoreRights, cap::SD_CEILING, u32::MAX, u32::MAX);
+    let (rows, n) = rights::rows(&most);
+    for &(name, what, _) in &rows[..n] {
+        assert!(68 + Surface::text_width(name, TextSize::Heading) < 372, "{name} runs into its meaning");
+        assert!(372 + Surface::text_width(what, TextSize::Body) <= 720 - 36, "{what}");
+    }
+    let none = rights_status(Question::NewApp, 0, 0, 0);
+    let (name, what, _) = rights::rows(&none).0[0];
+    assert!(68 + Surface::text_width(name, TextSize::Heading) < 372);
+    assert!(372 + Surface::text_width(what, TextSize::Body) <= 720 - 36);
+}
+
+#[test]
+fn a_no_to_the_rights_question_says_what_stays() {
+    for (question, word) in [
+        (Question::NewApp, "Not installed: you did not allow it."),
+        (Question::MoreRights, "Not updated: the installed version stays."),
+    ] {
+        let w = world(|w| {
+            w.packages = vec!["tetris"];
+            w.script = vec![rights_status(question, cap::NET, 0, 0)];
+        });
+        let mut px = buf();
+        let mut s = InstallScreen::new(w.clone());
+        inst(&mut s, &mut px, None);
+        inst(&mut s, &mut px, Some(Key::Enter));
+        assert_eq!(s.question().expect("the kernel is asking").question, question);
+        let asked = px.clone();
+        // the page is drawn once and no key of its own answers it
+        inst(&mut s, &mut px, Some(Key::Down));
+        s.refresh();
+        inst(&mut s, &mut px, None);
+        assert!(s.question().is_some() && px == asked);
+        assert_eq!(w.0.borrow().started.len(), 1);
+        w.0.borrow_mut().script = vec![status(Phase::Failed, "not_confirmed")];
+        s.refresh();
+        assert_eq!(s.notice(), word);
+    }
 }

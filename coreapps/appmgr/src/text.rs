@@ -6,7 +6,7 @@ use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::manifest::cap;
-use lichen_sdk::pkginstall::PkgStatus;
+use lichen_sdk::pkginstall::{PkgStatus, Question};
 use lichen_sdk::Error;
 use lichen_ui::{Surface, TextSize};
 
@@ -37,21 +37,24 @@ fn state(h: Health) -> &'static str {
     }
 }
 
+/// Every right a card app can hold: its bit, its name, and what it lets the app do.
+pub const RIGHTS: [(u32, &str, &str); 7] = [
+    (cap::NET, "network", "internet and Wi-Fi"),
+    (cap::LORA, "LoRa radio", "send over LoRa"),
+    (cap::LORA_CONFIG, "radio settings", "change the frequency"),
+    (cap::LORA_SWEEP, "radio scan", "measure the band"),
+    (cap::APP_SECRETS, "stored secrets", "keep passwords"),
+    (cap::BACKGROUND, "background", "run while closed"),
+    (cap::SPAWN, "other apps", "start other apps"),
+];
+
 /// What the app may use, in words, on as many lines as the screen's width needs (two; the second is empty when one does):
 /// the user must be able to read everything they approve.
 pub fn may_use(caps: u32) -> [Line; 2] {
     let mut o = [Line::new(); 2];
     let _ = o[0].write_str("May use:");
     let (mut row, mut sep) = (0, " ");
-    for (bit, word) in [
-        (cap::NET, "network"),
-        (cap::LORA, "LoRa radio"),
-        (cap::LORA_CONFIG, "radio settings"),
-        (cap::LORA_SWEEP, "radio scan"),
-        (cap::APP_SECRETS, "stored secrets"),
-        (cap::BACKGROUND, "background"),
-        (cap::SPAWN, "other apps"),
-    ] {
+    for (bit, word, _) in RIGHTS {
         if caps & bit == 0 {
             continue;
         }
@@ -138,9 +141,14 @@ pub fn question(st: &PkgStatus) -> [Line; DETAIL_LINES] {
     o
 }
 
+const CHANGED: &str = "The card changed while you were asked. Install it again.";
+
 /// Why an install ended, in words (R5): what happened and what to do. A table, not a match: one scan, no string
 /// compare per arm.
-const FAILURES: [(&str, &str); 13] = [
+const FAILURES: [(&str, &str); 16] = [
+    ("publisher_revoked", "Not installed: the publisher is no longer trusted."),
+    ("package_changed", CHANGED),
+    ("record_changed", CHANGED),
     ("not_confirmed", "Not installed: the publisher was not trusted."),
     ("asker_ended", "Not installed: the page was closed."),
     ("pkg_format", "The package is damaged. Copy it to the card again."),
@@ -156,7 +164,15 @@ const FAILURES: [(&str, &str); 13] = [
     ("write_failed", "Writing to the SD card failed. Install it again."),
 ];
 
-pub fn install_failure(reason: &str) -> &'static str {
+/// `asked` is the question the install put, if it put one: a "no" means something else for each.
+pub fn install_failure(reason: &str, asked: Option<Question>) -> &'static str {
+    if reason == "not_confirmed" {
+        match asked {
+            Some(Question::NewApp) => return "Not installed: you did not allow it.",
+            Some(Question::MoreRights) => return "Not updated: the installed version stays.",
+            _ => {}
+        }
+    }
     // the other ways a package is damaged, and a read that failed, share two sentences
     let reason = match reason {
         "pkg_elf" | "pkg_elf_manifest" | "pkg_name" | "pkg_hash" => "pkg_format",

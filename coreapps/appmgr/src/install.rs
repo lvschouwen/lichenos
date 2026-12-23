@@ -3,13 +3,14 @@
 //! badge trusts, any other key or 30 s of silence declines), so this page can only show it (option A, fail closed).
 use crate::browse::{say, Browse, Detail, Items, Meta, DETAIL_LINES};
 use crate::platform::Installer;
+use crate::rights;
 use crate::screen::Frame;
 use crate::text;
 use crate::view::{self, DetailSpec};
 use alloc::vec::Vec;
 use core::fmt::Write;
 use lichen_home::home::Line;
-use lichen_sdk::pkginstall::{Phase, PkgStatus};
+use lichen_sdk::pkginstall::{Phase, PkgStatus, Question};
 use lichen_sdk::Error;
 use lichen_ui::{Key, Rect, State, Surface};
 
@@ -23,6 +24,17 @@ struct Running {
     update: bool,
     /// The last status read; None until the first read.
     status: Option<PkgStatus>,
+    /// The question it has put, kept past its answer: it says what a "no" left behind.
+    asked: Option<Question>,
+}
+
+impl Running {
+    fn read(&mut self, st: PkgStatus) {
+        if st.phase == Phase::Asking {
+            self.asked = Some(st.question);
+        }
+        self.status = Some(st);
+    }
 }
 
 /// The packages on the card, as list rows that act at once (Enter starts that install).
@@ -85,12 +97,14 @@ pub struct InstallScreen<I: Installer> {
     items: Packages<I>,
     run_ui: State,
     run: Option<Running>,
+    /// The rights question is on the glass: it does not change, so it is drawn once.
+    painted: bool,
 }
 
 impl<I: Installer> InstallScreen<I> {
     pub fn new(inst: I) -> Self {
         let items = Packages { inst, pkgs: Vec::new(), started: None, busy: false };
-        let mut s = InstallScreen { page: Browse::new(), items, run_ui: State::new(), run: None };
+        let mut s = InstallScreen { page: Browse::new(), items, run_ui: State::new(), run: None, painted: false };
         s.page.reload(&mut s.items);
         s.adopt();
         s
@@ -102,13 +116,16 @@ impl<I: Installer> InstallScreen<I> {
         if let Ok(st) = self.items.inst.status()
             && matches!(st.phase, Phase::Reading | Phase::Asking | Phase::Writing)
         {
-            self.run = Some(Running { id: Line::new(), update: false, status: Some(st) });
+            let mut run = Running { id: Line::new(), update: false, status: None, asked: None };
+            run.read(st);
+            self.run = Some(run);
         }
     }
 
     pub fn invalidate(&mut self) {
         self.page.invalidate();
         self.run_ui.invalidate();
+        self.painted = false;
     }
 
     pub fn packages(&self) -> &[Line] {
@@ -143,10 +160,10 @@ impl<I: Installer> InstallScreen<I> {
                 self.finish(l.as_str());
                 self.page.reload(&mut self.items);
             }
-            Phase::Failed => self.finish(text::install_failure(st.reason.as_str())),
+            Phase::Failed => self.finish(text::install_failure(st.reason.as_str(), run.asked)),
             Phase::Idle => self.finish("The install did not start. Try again."),
             _ => {
-                run.status = Some(st);
+                run.read(st);
                 self.run = Some(run);
                 self.run_ui.invalidate();
             }
@@ -154,7 +171,7 @@ impl<I: Installer> InstallScreen<I> {
     }
 
     fn finish(&mut self, what: &str) {
-        self.run = None;
+        (self.run, self.painted) = (None, false);
         say(&mut self.page.notice, what);
         self.page.invalidate();
     }
@@ -182,7 +199,7 @@ impl<I: Installer> InstallScreen<I> {
         }
         let f = self.page.frame(&mut self.items, s, key);
         if let Some((id, update)) = self.items.started.take() {
-            self.run = Some(Running { id, update, status: None });
+            self.run = Some(Running { id, update, status: None, asked: None });
             self.refresh();
             return Frame { damage: self.draw_run(s), exit: false };
         }
@@ -196,6 +213,10 @@ impl<I: Installer> InstallScreen<I> {
     fn draw_run(&mut self, s: &mut Surface) -> Option<Rect> {
         let run = self.run?;
         let asking = self.question();
+        if let Some(st) = asking.filter(|st| st.question != Question::Publisher) {
+            return (!core::mem::replace(&mut self.painted, true)).then(|| rights::draw(s, &st));
+        }
+        self.painted = false;
         let q = asking.map(|q| text::question(&q));
         let phase = run.status.map_or(Phase::Reading, |st| st.phase);
         let wait = if phase == Phase::Writing { "Installing..." } else { "Reading the package..." };

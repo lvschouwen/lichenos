@@ -8,6 +8,7 @@ pub mod browse;
 pub mod install;
 pub mod platform;
 pub mod publishers;
+pub mod rights;
 pub mod root;
 pub mod screen;
 pub mod text;
