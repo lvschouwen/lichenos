@@ -17,7 +17,8 @@
 //! app spin: a client with a retry timer (`retry_with`; `gfx::Gfx::connect_with` gives it one) gets the bit after
 //! `RETRY_US`. An app on a client without one sets a timer itself and never waits on the bit alone.
 use crate::abi::calls;
-use crate::abi::msg::{self, Payload, MSG_MAX};
+use crate::abi::msg::{self, Kind, Payload, HEADER_LEN, MSG_MAX};
+use crate::abi::wire::{Reader, WireError, WireResult, Writer};
 use crate::abi::{svc, sys, version};
 use crate::handle::{Endpoint, Handle, Notify, Timer};
 use crate::os::{Error, Os, Received, Result, Sys};
@@ -25,6 +26,9 @@ use crate::os::{Error, Os, Received, Result, Sys};
 /// How long after a refused connect the retry timer raises the bit: the kernel starts an ended service again after 1 s
 /// the first time.
 pub const RETRY_US: u64 = 1_000_000;
+
+/// Where the header has the protocol version (`msg`).
+const VERSION_AT: usize = 2;
 
 /// A connection to one service.
 #[derive(Debug)]
@@ -154,6 +158,7 @@ impl<O: Os> Client<O> {
     /// Sends `req`, waits for the reply (at most the connection's deadline) and decodes it into `buf`'s borrow. An
     /// error reply is `Err`; a deadline that passes first is `Error::TIMEDOUT`; a reply that is not for this request
     /// (wrong transaction or op) or does not decode is EPROTO.
+    #[inline(always)]
     pub fn call<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
         req: &Rq,
@@ -164,29 +169,102 @@ impl<O: Os> Client<O> {
 
     /// `call` with its own deadline in microseconds. The kernel withdraws a timed-out call and answers it ETIMEDOUT,
     /// dropping the server's later reply (its token dies), and the connection is dropped like after any lost call, so
-    /// the next call never reads a stale answer; the transaction check in `decode_reply` is the backstop.
+    /// the next call never reads a stale answer; the transaction check in `check_reply` is the backstop.
+    ///
+    /// The generic part is only the two bodies, and it is inlined with `put`, `op` and `get` into the typed method that
+    /// names the request (#973). There the op is known, so of a service's whole codec an app holds the layouts of the
+    /// calls it makes. Everything else is `transact`, one copy in an app.
+    #[inline(always)]
     pub fn call_timeout<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
         req: &Rq,
         buf: &'b mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<(Rp, Received)> {
-        let txn = self.next_txn();
         let mut out = [0u8; MSG_MAX];
-        let n = msg::encode_at(req, self.version, txn, &mut out)?;
-        let r = self.exchange(&out[..n], buf, timeout)?;
-        let buf: &'b [u8; MSG_MAX] = buf;
-        match Self::decode_reply::<Rp>(buf, &r, txn, req.op()) {
+        let n = self.put_request::<Rq, Rp>(req, &mut out)?;
+        let r = self.transact(&mut out, n, req.op(), buf, timeout)?;
+        match get_reply(buf, r.len, req.op()) {
             Ok(p) => Ok((p, r)),
             Err(e) => {
                 // a reply we refuse must not strand the handle that came with it (32 per app)
                 self.close_received(&r);
-                Err(e)
+                Err(e.into())
             }
         }
     }
 
-    /// The transport half of a call, not generic: one copy for every service client of an app (a core app's text is 64 KiB).
+    /// The body of `req` behind the room for its header; returns its length.
+    #[inline(always)]
+    fn put_request<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
+        &self,
+        req: &Rq,
+        out: &mut [u8; MSG_MAX],
+    ) -> Result<usize> {
+        const {
+            assert!(matches!((Rq::KIND, Rp::KIND), (Kind::Request, Kind::Reply)));
+            assert!(Rq::SERVICE == Rp::SERVICE && Rq::VERSION_MIN == Rp::VERSION_MIN && Rq::VERSION == Rp::VERSION);
+        }
+        debug_assert_eq!(Rq::SERVICE, self.service, "a request of another service");
+        let mut w = Writer::new(&mut out[HEADER_LEN..]);
+        req.put(self.version, &mut w)?;
+        Ok(w.len())
+    }
+
+    /// The whole call but the bodies: the header before the `n` body bytes in `out`, the exchange, and the checks of the
+    /// reply. After an Ok the reply is this request's, without an error, and only its body is still to be decoded.
+    #[inline(never)]
+    fn transact(
+        &mut self,
+        out: &mut [u8; MSG_MAX],
+        n: usize,
+        op: u16,
+        buf: &mut [u8; MSG_MAX],
+        timeout: u32,
+    ) -> Result<Received> {
+        let txn = self.next_txn();
+        let (service, version) = (self.service, self.version);
+        let h = msg::Header { service, version, kind: Kind::Request, op, len: n as u16, txn, status: 0 };
+        h.put(&mut Writer::new(out))?;
+        let r = self.exchange(&out[..HEADER_LEN + n], buf, timeout)?;
+        self.check_reply(buf, &r, txn, op).inspect_err(|_| self.close_received(&r))?;
+        Ok(r)
+    }
+
+    /// `transact` for a reply that brings no handle: one that comes anyway is closed. Returns the reply's length.
+    #[inline(never)]
+    fn transact_plain(
+        &mut self,
+        out: &mut [u8; MSG_MAX],
+        n: usize,
+        op: u16,
+        buf: &mut [u8; MSG_MAX],
+        timeout: u32,
+    ) -> Result<usize> {
+        let r = self.transact(out, n, op, buf, timeout)?;
+        self.close_received(&r);
+        Ok(r.len)
+    }
+
+    /// What `msg::decode` checks before the body, and that the reply answers this request.
+    fn check_reply(&self, buf: &[u8; MSG_MAX], r: &Received, txn: u32, op: u16) -> Result<()> {
+        let h = msg::Header::peek(buf.get(..r.len).ok_or(Error::PROTO)?)?;
+        if h.service != self.service || h.kind != Kind::Reply {
+            return Err(Error::PROTO);
+        }
+        if !svc::versions(self.service).is_some_and(|(min, cur)| (min..=cur).contains(&h.version)) {
+            return Err(WireError::Version.into());
+        }
+        if h.txn != txn || h.op != op {
+            return Err(Error::PROTO);
+        }
+        if h.status != 0 {
+            return Err(Error(h.status as isize));
+        }
+        Ok(())
+    }
+
+    /// Sends the bytes and waits; what a lost service or a full endpoint does to the connection.
     fn exchange(&mut self, req: &[u8], buf: &mut [u8; MSG_MAX], timeout: u32) -> Result<Received> {
         let r = match self.live() {
             Ok(ep) => ep.call(req, &mut buf[..], timeout),
@@ -209,15 +287,6 @@ impl<O: Os> Client<O> {
         r
     }
 
-    fn decode_reply<'b, Rp: Payload<'b>>(buf: &'b [u8; MSG_MAX], r: &Received, txn: u32, op: u16) -> Result<Rp> {
-        let body = buf.get(..r.len).ok_or(Error::PROTO)?;
-        let (h, rep) = msg::decode::<Rp>(body)?;
-        if h.txn != txn || h.op != op {
-            return Err(Error::PROTO);
-        }
-        rep.map_err(|code| Error(code as isize))
-    }
-
     fn close_received(&self, r: &Received) {
         if r.handle != 0 {
             drop(Handle::adopt(self.os, r.handle, 0));
@@ -226,6 +295,7 @@ impl<O: Os> Client<O> {
 
     /// `call` for a service whose replies carry no handle (every one but gfx's SURFACE_CREATE): a handle that comes
     /// anyway is closed, so a misbehaving server cannot fill the app's table.
+    #[inline(always)]
     pub fn call_plain<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
         req: &Rq,
@@ -235,16 +305,27 @@ impl<O: Os> Client<O> {
     }
 
     /// `call_plain` with its own deadline.
+    #[inline(always)]
     pub fn call_plain_timeout<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
         req: &Rq,
         buf: &'b mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<Rp> {
-        let (p, r) = self.call_timeout(req, buf, timeout)?;
-        self.close_received(&r);
-        Ok(p)
+        let mut out = [0u8; MSG_MAX];
+        let n = self.put_request::<Rq, Rp>(req, &mut out)?;
+        let len = self.transact_plain(&mut out, n, req.op(), buf, timeout)?;
+        Ok(get_reply(buf, len, req.op())?)
     }
+}
+
+/// The body of a reply that `transact` checked: `len` bytes with the header, for a request `op`.
+#[inline(always)]
+fn get_reply<'b, Rp: Payload<'b>>(buf: &'b [u8; MSG_MAX], len: usize, op: u16) -> WireResult<Rp> {
+    let mut r = Reader::new(buf.get(HEADER_LEN..len).ok_or(WireError::Header)?);
+    let p = Rp::get(op, buf[VERSION_AT], &mut r)?;
+    r.finish()?;
+    Ok(p)
 }
 
 /// Scripted replies for host tests of a service client: with the SDK's `mock` feature, an app's own tests build the
@@ -271,7 +352,7 @@ pub mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::svc::{id, input};
+    use crate::abi::svc::{id, input, proc};
     use crate::client::testutil::{error, reply};
     use crate::mock::MockOs;
 
@@ -398,5 +479,32 @@ mod tests {
         // and call 3 is a clean round trip
         let (rep, _) = c.call::<_, input::Reply>(&input::Request::Focus, &mut buf).unwrap();
         assert_eq!(rep, input::Reply::Focus { granted: true });
+    }
+
+    #[test]
+    fn a_call_sends_the_bytes_of_encode_and_takes_only_its_own_kind_of_reply() {
+        let os = MockOs::new();
+        os.serve(id::PROC, |_, bytes| {
+            let (h, req) = msg::decode::<proc::Request>(bytes).unwrap();
+            let mut want = [0u8; MSG_MAX];
+            let n = msg::encode_at(&req.unwrap(), h.version, h.txn, &mut want).unwrap();
+            assert_eq!(bytes, &want[..n]);
+            let mut rep = reply(&h, &proc::Reply::Spawned { pid: 7 }, None);
+            match h.txn {
+                1 => {}
+                2 => rep = reply(&h, &proc::Reply::KillSent, None),
+                3 => rep.bytes[0] ^= 1,         // service
+                4 => rep.bytes[VERSION_AT] = 9, // a version nobody speaks
+                _ => drop(rep.bytes.pop()),     // shorter than its header says
+            }
+            rep
+        });
+        let mut c = Client::connect(&os, id::PROC, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let req = proc::Request::Spawn { name: "clock", arg: 5 };
+        assert_eq!(c.call_plain::<_, proc::Reply>(&req, &mut buf), Ok(proc::Reply::Spawned { pid: 7 }));
+        for e in [Error::PROTO, Error::PROTO, Error::from(WireError::Version), Error::PROTO] {
+            assert_eq!(c.call_plain::<_, proc::Reply>(&req, &mut buf), Err(e));
+        }
     }
 }

@@ -103,6 +103,7 @@ pub enum PkgRequest<'a> {
 }
 
 impl PkgRequest<'_> {
+    #[inline(always)]
     fn op_of(&self) -> u16 {
         use super::system::op;
         match self {
@@ -112,6 +113,7 @@ impl PkgRequest<'_> {
             PkgRequest::Revoke { .. } => op::PUBLISHER_REVOKE,
         }
     }
+    #[inline(always)]
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             PkgRequest::Install { id } => w.str(id, super::proc::NAME_MAX),
@@ -154,6 +156,7 @@ impl<'a> PkgReply<'a> {
     fn put_body(&self, _: &mut Writer) -> WireResult<()> {
         Err(WireError::UnknownOp)
     }
+    #[inline(always)]
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         use super::system::op as o;
         Ok(match op {

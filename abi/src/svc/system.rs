@@ -530,6 +530,7 @@ pub enum Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    #[inline(always)]
     fn op_of(&self) -> u16 {
         match self {
             Request::UpdaterStatus => op::UPDATER_STATUS,
@@ -569,6 +570,7 @@ impl<'a> Request<'a> {
             Request::WifiJoinSaved { .. } => op::WIFI_JOIN_SAVED,
         }
     }
+    #[inline(always)]
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Request::UpdaterStatus | Request::UpdaterAbort | Request::PkgStatus => Ok(()),
@@ -877,6 +879,7 @@ impl<'a> Reply<'a> {
             }
         }
     }
+    #[inline(always)]
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
             op::UPDATER_STATUS => Reply::UpdaterStatus(updater::Status::get(r)?),

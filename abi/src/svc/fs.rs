@@ -258,6 +258,7 @@ pub enum Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    #[inline(always)]
     fn op_of(&self) -> u16 {
         match self {
             Request::Open { .. } => op::OPEN,
@@ -279,6 +280,7 @@ impl<'a> Request<'a> {
             Request::Inspect { .. } => op::INSPECT,
         }
     }
+    #[inline(always)]
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Request::Open { path, flags } => {
@@ -462,6 +464,7 @@ impl<'a> Reply<'a> {
             }
         }
     }
+    #[inline(always)]
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
             op::OPEN => Reply::Opened { file: r.u32()? },

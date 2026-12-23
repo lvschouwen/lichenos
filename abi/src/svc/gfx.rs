@@ -192,6 +192,7 @@ pub enum Request {
 }
 
 impl Request {
+    #[inline(always)]
     fn op_of(&self) -> u16 {
         match self {
             Request::DisplayInfo => op::DISPLAY_INFO,
@@ -204,6 +205,7 @@ impl Request {
             Request::Subscribe { .. } => op::SUBSCRIBE,
         }
     }
+    #[inline(always)]
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Request::DisplayInfo | Request::EventPoll => Ok(()),
@@ -312,6 +314,7 @@ impl Reply {
             }
         }
     }
+    #[inline(always)]
     fn get_body(op: u16, r: &mut Reader) -> WireResult<Self> {
         Ok(match op {
             op::DISPLAY_INFO => Reply::Display(DisplayInfo {

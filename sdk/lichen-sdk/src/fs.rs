@@ -88,6 +88,7 @@ impl<O: Os> Fs<O> {
     pub fn connect(os: O) -> Result<Self> {
         Ok(Fs { c: Client::connect(os, id::FS, None)? })
     }
+    #[inline(always)] // as `Client::call_timeout`
     fn call<'b>(&mut self, req: &Request<'_>, buf: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
         self.c.call_plain::<_, Reply>(req, buf)
     }

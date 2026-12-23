@@ -104,12 +104,18 @@ macro_rules! payload {
             const VERSION_MIN: u8 = $min;
             const VERSION: u8 = $ver;
             const KIND: $crate::msg::Kind = $kind;
+            // The SDK inlines a call into the method that names its request; the op is known there, and what is left of
+            // the bodies below is that op's (#973). The client's half of system, fs, gfx and pkginstall (`op_of` and
+            // `put_body` of a request, `get_body` of a reply) has the hint too; in the other services it saves nothing.
+            #[inline(always)]
             fn op(&self) -> u16 {
                 self.op_of()
             }
+            #[inline(always)]
             fn put(&self, _version: u8, w: &mut $crate::wire::Writer) -> $crate::wire::WireResult<()> {
                 self.put_body(w)
             }
+            #[inline(always)]
             fn get(op: u16, _version: u8, r: &mut $crate::wire::Reader<'a>) -> $crate::wire::WireResult<Self> {
                 Self::get_body(op, r)
             }
