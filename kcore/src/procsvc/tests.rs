@@ -574,6 +574,28 @@ fn two_card_apps_run_side_by_side_and_end_in_either_order() {
     }
 }
 
+/// What a service trusts about a message's sender (#953) with two card apps up (#880): each by its own pid, in either
+/// record, and one that is starting holds up nobody but itself.
+#[test]
+fn each_of_two_card_apps_is_named_by_its_own_pid() {
+    let mut s = svc();
+    run_card(&mut s, "meshcore", 12, 4, 0x100c);
+    assert_eq!(spawn_card(&mut s, "hello", 2), SvcOut::Hold);
+    assert_eq!(s.launcher.next_load(T0), Some("hello"));
+    assert!(s.launcher.loaded(HELLO_PLACE, 1));
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1018), Err(err::EAGAIN), "starting");
+    assert_eq!(s.launcher.identity_of(12, 0x100c), Ok(Some("meshcore")), "not held up by the other's start");
+    s.launcher.started(HELLO_PLACE, 0x1018);
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1018), Ok(Some("hello")));
+    assert_eq!(s.launcher.identity_of(12, 0x100c), Ok(Some("meshcore")));
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x100c), Ok(None), "the other's pid");
+    assert_eq!(s.launcher.identity_of(12, 0x1018), Ok(None), "the other's pid");
+    // the first one ends: the second keeps its name
+    s.launcher.ended(12, End::Killed);
+    assert_eq!(s.launcher.identity_of(12, 0x100c), Ok(None));
+    assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1018), Ok(Some("hello")));
+}
+
 #[test]
 fn a_third_card_app_and_the_same_id_twice_are_refused() {
     let mut s = svc();

@@ -225,7 +225,8 @@ impl<'a> Launcher<'a> {
     /// its pid is not booked yet, so the message may be its own or a late one of the tenant before it.
     pub fn identity_of(&self, index: usize, pid: u32) -> Result<Option<&str>, isize> {
         let Some(name) = self.identity(index) else { return Ok(None) };
-        match self.recs[SD].map(|r| r.st) {
+        // the record `identity` named: with two card apps the state must be of the same one (#880)
+        match self.slot(index).and_then(|s| self.recs[s]).map(|r| r.st) {
             Some(St::Sent) => Err(err::EAGAIN),
             Some(St::Running(p)) if p == pid => Ok(Some(name)),
             _ => Ok(None),
