@@ -221,7 +221,7 @@ fn the_question_is_shown_and_the_page_never_answers_it() {
     assert_eq!(rights::words(q.question)[0], "Trust this publisher?");
     // the memory the record will hold is named here too (#968)
     let big = rights_status(Question::Publisher, 0, 4 << 20, 1);
-    assert_eq!(row_words(&big), ["memory: 4096 KiB", "graphics: 1 KiB"]);
+    assert_eq!(row_words(&big), ["memory: 4 MB", "graphics: 1 KB"]);
     // keys while it asks start nothing and leave the page where it is (the kernel decides from its own scan)
     for k in [Key::Enter, Key::Enter, Key::Down] {
         assert!(!inst(&mut s, &mut px, Some(k)));
@@ -391,18 +391,18 @@ fn rights_status(question: Question, caps: u32, heap: u32, shm: u32) -> PkgStatu
 
 fn row_words(st: &PkgStatus) -> Vec<String> {
     let (rows, n) = rights::rows(st);
-    let what = |w: &str, bytes: u32| if bytes == 0 { w.to_string() } else { format!("{} KiB", bytes.div_ceil(1024)) };
+    let what = |w: &str, bytes: u32| if bytes == 0 { w.to_string() } else { text::size(bytes).as_str().to_string() };
     rows[..n].iter().map(|&(name, w, bytes)| format!("{name}: {}", what(w, bytes))).collect()
 }
 
 #[test]
 fn the_rights_question_has_a_row_for_each_right() {
     let new = rights_status(Question::NewApp, cap::NET | cap::BACKGROUND, 2 << 20, 4096);
-    let all = ["network: internet and Wi-Fi", "background: run while closed", "memory: 2048 KiB", "graphics: 4 KiB"];
+    let all = ["network: internet and Wi-Fi", "background: run while closed", "memory: 2 MB", "graphics: 4 KB"];
     assert_eq!(row_words(&new), all);
     assert_eq!(row_words(&rights_status(Question::NewApp, 0, 0, 0)), ["nothing extra: its screen and own files"]);
     // an update shows only what is new, and never says "nothing extra"
-    assert_eq!(row_words(&rights_status(Question::MoreRights, 0, 1 << 20, 0)), ["memory: 1024 KiB"]);
+    assert_eq!(row_words(&rights_status(Question::MoreRights, 0, 1 << 20, 0)), ["memory: 1 MB"]);
     let hears = PkgStatus { services: 1 << id::LORA | 1 << id::SENSOR, ..rights_status(Question::NewApp, 0, 0, 0) };
     assert_eq!(row_words(&hears), ["hear LoRa: receive what is sent", "sensors: read the sensors"]);
     assert_eq!(rights::rows(&everything(8 << 20)).1, rights::ROWS_MAX, "every row fits");
@@ -480,6 +480,18 @@ fn a_status_that_cannot_be_read_does_not_drop_the_question() {
     // Back was the kernel's "no" already, so it may leave
     inst(&mut s, &mut px, Some(Key::Back));
     assert!(!s.busy());
+    assert_eq!(s.notice(), "The install could not be followed.");
+}
+
+#[test]
+fn the_longest_names_fit_and_memory_reads_as_people_say_it() {
+    let st = PkgStatus { version: Label::new("123456.123456.1234567890"), ..status(Phase::Asking, "") };
+    let line = rights::byline(&st);
+    assert!(36 + Surface::text_width(line.as_str(), TextSize::Body) <= 720 - 36, "{}", line.as_str());
+    assert!(36 + Surface::text_width(&"w".repeat(32), TextSize::Body) <= 720 - 36);
+    for (bytes, said) in [(2 << 20, "2 MB"), (256 << 10, "256 KB"), (1536 << 10, "1536 KB"), (1, "1 KB"), (0, "0 KB")] {
+        assert_eq!(text::size(bytes).as_str(), said);
+    }
 }
 
 #[test]

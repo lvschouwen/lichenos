@@ -96,6 +96,17 @@ pub fn may_use(caps: u32, services: u32) -> [Line; 2] {
     o
 }
 
+/// A memory grant in words: whole megabytes as such, anything else in kilobytes, rounded up.
+pub fn size(bytes: u32) -> Line {
+    let mut l = Line::new();
+    let _ = if bytes != 0 && bytes % (1 << 20) == 0 {
+        write!(l, "{} MB", bytes >> 20)
+    } else {
+        write!(l, "{} KB", bytes.div_ceil(1024))
+    };
+    l
+}
+
 /// The lines of the details view; the last is empty unless the rights took two.
 pub fn details(a: &App) -> [Line; DETAIL_LINES] {
     let mut o = [Line::new(); DETAIL_LINES];
@@ -115,7 +126,7 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
         if more == 1 {
             o[4] = second;
         }
-        let _ = write!(o[4 + more], "Memory: {} KiB, graphics {} KiB", a.heap.div_ceil(1024), a.shm.div_ceil(1024));
+        let _ = write!(o[4 + more], "Memory: {}, graphics {}", size(a.heap).as_str(), size(a.shm).as_str());
     }
     let _ = write!(o[5 + more], "Saved data is kept when it is removed.");
     o

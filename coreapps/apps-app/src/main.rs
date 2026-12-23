@@ -39,13 +39,7 @@ manifest!(SPEC);
 const BUSY_US: u64 = 300_000;
 const IDLE_US: u64 = 5_000_000;
 
-/// A failed call ends the app with its error number as the exit code, which the kernel logs. No text: formatting an
-/// error costs this image 900 bytes of its 64 KiB (#968).
-fn main(_: Args) -> isize {
-    run().map_or_else(|e| e.0, |()| 0)
-}
-
-fn run() -> Result<()> {
+fn main(_: Args) -> Result<()> {
     lichen_home::present::load_theme(Sys);
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect(Sys)?;

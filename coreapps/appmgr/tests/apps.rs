@@ -91,7 +91,7 @@ fn rows_and_details_are_in_words() {
     assert_eq!(d[0].as_str(), "Installed from a signed package.");
     assert_eq!(d[2].as_str(), "Publisher ab000102030405ff");
     assert_eq!(d[3].as_str(), "May use: network, LoRa radio");
-    assert_eq!(d[4].as_str(), "Memory: 1024 KiB, graphics 256 KiB");
+    assert_eq!(d[4].as_str(), "Memory: 1 MB, graphics 256 KB");
     assert_eq!(text::may_use(0, 0)[0].as_str(), "May use: nothing extra");
     // what a service gives without a capability is named too (#968)
     assert_eq!(text::may_use(0, 1 << id::LORA)[0].as_str(), "May use: hear LoRa");
@@ -422,7 +422,7 @@ mod card {
         let d = text::details(hand);
         assert_eq!(d[1].as_str(), "You are not asked about it: it gets all of this.");
         assert_eq!(d[3].as_str(), "May use: network, hear LoRa");
-        assert_eq!(d[4].as_str(), "Memory: 4096 KiB, graphics 1024 KiB");
+        assert_eq!(d[4].as_str(), "Memory: 4 MB, graphics 1 MB");
         assert!(Surface::text_width(d[1].as_str(), TextSize::Body) <= 720 - 2 * 36);
         // a file that says nothing is told nothing about
         assert!(!junk.by_hand && text::details(junk)[3].as_str().is_empty());

@@ -25,6 +25,9 @@ pub mod system;
 pub mod updater;
 
 /// Service ids (the header's `service`, SVC_CONNECT's a0). 0 is never a service.
+///
+/// A new service through which an app gets something without a capability belongs in `manifest::UNGATED_SERVICES`, or
+/// an install grants it without saying so (#968).
 pub mod id {
     pub const SYSTEM: u16 = 1;
     pub const PROC: u16 = 2;

@@ -90,8 +90,8 @@ package's own claim, not from the card. No publisher key is built into any image
   refused anyway. The question names the publisher id, the title (the publisher's own claim, not verified), the version
   and the capabilities the app is granted.
 - **Rights (#968, owner decision 2026-12-23)**: trusting a publisher is not allowing whatever their packages ask for.
-  A package from a trusted publisher asks before the first write when the app is not installed (all its rights, "nothing
-  extra" when it has none, and its memory) and when an update gets a right, a service, or more heap or graphics memory
+  A package from a trusted publisher asks before the first write when the app is not installed (all its rights and
+  memory, "nothing extra" when it has neither) and when an update gets a right, a service, or more heap or graphics memory
   than the installed record has (only what is new). The services told are those that give something without a
   capability: LoRa frames, the sensors, the network's addresses (that one not beside the network right). The same or
   less installs without a question. What is compared is what would be granted (after the SD ceiling; the heap as the
@@ -99,8 +99,9 @@ package's own claim, not from the card. No publisher key is built into any image
   one, and a damaged record refuses the install as before (`pkg_rec_bad`). The question is answered as the trust
   question is and changes nothing in the store; a publisher revoked while it is open, or before the card has been read
   again, installs nothing (`publisher_revoked`). An unknown publisher gets one question, which shows all rights and
-  memory. The title is shown as one line without control or invisible characters. An app copied to the card by hand has no install and is never
-  asked about.
+  memory. The title is shown as one line without control or invisible characters, and for an unknown publisher as
+  what the app calls itself. The number of handles and the CPU share are not shown and ask nothing: fixed limits hold
+  for them. An app copied to the card by hand has no install and is never asked about.
 - **The answer** is a fresh Enter press (down and up, both after the question was posted) from the keyboard matrix,
   while the process that started the install holds the input focus, within 30 s. Any other key or silence cancels
   (`not_confirmed`). Only the kernel's own key scan (`prod::pkginstall::on_key`) can answer; no system op, console word,

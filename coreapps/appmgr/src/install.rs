@@ -199,7 +199,13 @@ impl<I: Installer> InstallScreen<I> {
             // with the status lost too: the kernel has had this Back, and it says no to an open question
             if key == Some(Key::Back) && (writing || run.lost) {
                 self.run = None;
-                say(&mut self.page.notice, "The install goes on in the background.");
+                // of a lost one nothing is known: that Back may have been the "no" to its question
+                let said = if run.lost {
+                    "The install could not be followed."
+                } else {
+                    "The install goes on in the background."
+                };
+                say(&mut self.page.notice, said);
                 self.page.invalidate();
                 key = None;
             } else {

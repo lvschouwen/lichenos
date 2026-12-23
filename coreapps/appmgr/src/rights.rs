@@ -68,20 +68,35 @@ fn cap(s: &mut Surface, y: i32, (fill, on): (Rgb565, Rgb565), key: &str, does: &
     s.text(r.right() + 16, y + 8, does, TextSize::Body, lichen_ui::ink());
 }
 
+/// The line under the app's name: the longest version and an id fit the width together, the longest name does not fit
+/// beside them.
+pub fn byline(st: &PkgStatus) -> Line {
+    let mut l = Line::new();
+    let id = text::publisher_id(&st.publisher);
+    let _ = write!(l, "version {}, publisher {}", st.version.as_str(), id.as_str());
+    l
+}
+
 /// Who asks: the publisher's own title, then the app's name (empty when the page did not start the install), the
 /// version and the publisher's id.
 fn who(s: &mut Surface, st: &PkgStatus, id: &str) {
     let w = s.bounds().w - 2 * MARGIN;
     s.fill_rect(Rect::new(MARGIN, 108, w, 3), lichen_ui::ink());
+    // a stranger's app may call itself after a system app: the title of an unknown publisher is marked as its own word
+    let top = if st.question == Question::Publisher {
+        s.text(MARGIN, 115, "calls itself", TextSize::Body, lichen_ui::dim());
+        132
+    } else {
+        122
+    };
+    let title = match st.title.as_str() {
+        "" => "(no title)",
+        t => t,
+    };
     // a title is at most 32 characters, which fit the width at this size
-    s.text(MARGIN, 122, st.title.as_str(), TextSize::Heading, lichen_ui::ink());
-    let mut l = Line::new();
-    let sep = if id.is_empty() { "" } else { ", " };
-    let _ = write!(l, "{id}{sep}version {}", st.version.as_str());
-    s.text(MARGIN, 166, l.as_str(), TextSize::Body, lichen_ui::dim());
-    let mut by = Line::new();
-    let _ = write!(by, "publisher {}", text::publisher_id(&st.publisher).as_str());
-    s.text(MARGIN, 188, by.as_str(), TextSize::Body, lichen_ui::dim());
+    s.text(MARGIN, top, title, TextSize::Heading, lichen_ui::ink());
+    s.text(MARGIN, 170, id, TextSize::Body, lichen_ui::dim());
+    s.text(MARGIN, 190, byline(st).as_str(), TextSize::Body, lichen_ui::dim());
     s.fill_rect(Rect::new(MARGIN, 216, w, 3), lichen_ui::ink());
 }
 
@@ -102,10 +117,7 @@ pub fn draw(s: &mut Surface, st: &PkgStatus, id: &str) -> Rect {
         let y = TOP + i as i32 * row_h;
         s.fill_rect(Rect::new(MARGIN, y + mark_y, 16, 16), Hue::Sun.colour());
         s.text(MARGIN + 32, y + name_y, name, size_of_name, lichen_ui::ink());
-        let mut size = Line::new();
-        if bytes != 0 {
-            let _ = write!(size, "{} KiB", bytes.div_ceil(1024));
-        }
+        let size = text::size(bytes);
         let what = if bytes != 0 { size.as_str() } else { what };
         s.text(WHAT_X, y + 10, what, TextSize::Body, lichen_ui::dim());
     }
