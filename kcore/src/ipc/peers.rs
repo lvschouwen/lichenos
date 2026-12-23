@@ -1,10 +1,13 @@
-//! PEER_CLOSED for U-mode servers (#625, owner decision (A), #724): per app endpoint, the peers whose messages it
-//! delivered, up to `PEER_RING`; when one of them ends its entry becomes a pending notice that the endpoint's next
-//! receive gets before any message (`recv::PEER_CLOSED`, out_badge and out_pid naming it). A peer the full ring could
-//! not track is dropped (the newest): if it ends, the endpoint's notices are known to be incomplete, and the next
-//! notice carries the sticky `recv::PEER_LOST` (a notice with PEER_LOST alone when none is pending), cleared once read.
-//! The server then resyncs its client state. In-kernel services hear of a closed connection through
-//! `Services::closed` instead.
+//! PEER_CLOSED for a process that serves its own endpoint (#625, owner decision (A), #724): per app endpoint, the peers
+//! whose messages it delivered, up to `PEER_RING`; when one of them ends its entry becomes a pending notice that the
+//! endpoint's next receive gets before any message (`recv::PEER_CLOSED`, out_badge and out_pid naming it). A peer the
+//! full ring could not track is dropped (the newest): if it ends, the endpoint's notices are known to be incomplete, and
+//! the next notice carries the sticky `recv::PEER_LOST` (a notice with PEER_LOST alone when none is pending), cleared
+//! once read. The server then resyncs its client state.
+//!
+//! The clients of a service never come here (#967): each has a connection, and the router keeps its end there until the
+//! service read it, so a service never sees PEER_LOST. In-kernel services hear of a closed connection through
+//! `Services::closed`.
 
 /// Peers an endpoint tracks.
 pub const PEER_RING: usize = 8;
@@ -78,19 +81,6 @@ impl Peers {
         if self.untracked & 1 << place != 0 {
             self.untracked &= !(1 << place);
             self.lost = true;
-        }
-    }
-
-    /// A live peer closed its connection to endpoint `id` without ending: the entry for (`place`, `badge`) becomes a
-    /// pending notice; a sender the full ring never tracked means a lost one. Nothing for a peer never heard from.
-    pub fn closed_by(&mut self, id: u32, place: usize, badge: u32) {
-        if self.id != id {
-            return;
-        }
-        let mine = |p: &Peer| p.state == State::Active && p.place as usize == place && p.badge == badge;
-        match self.peers.iter_mut().find(|p| mine(p)) {
-            Some(p) => p.state = State::Closed,
-            None => self.lost |= self.untracked & 1 << place != 0,
         }
     }
 

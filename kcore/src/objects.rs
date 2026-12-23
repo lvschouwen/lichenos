@@ -23,8 +23,47 @@ use lichen_abi::rights::{self, Kind};
 /// Pool sizes per hart. A pool that is full answers ENOSPC.
 pub const NOTIFY_MAX: usize = 32;
 pub const TIMER_MAX: usize = 16;
-/// Endpoints and service connections together.
-pub const EP_MAX: usize = 32;
+/// App endpoints: the first entries of the endpoint table, the ones the router keeps notices and signals for.
+pub const ENDPOINT_MAX: usize = 16;
+/// Service connections: the rest of the table. An entry never changes from one to the other, so every generation an
+/// endpoint entry goes through is an endpoint the router saw close, and its closed mark is always the previous one,
+/// however often the generation wraps (#967).
+///
+/// The system's own need at most 26 (counted 2026-12-23: the services 7, Home 5, one core app at each of the places
+/// 1-3 with 4, 6 and 4) and get 32.
+pub const CONN_MAX: usize = 48;
+/// The endpoint table: endpoints, then connections.
+pub const EP_MAX: usize = ENDPOINT_MAX + CONN_MAX;
+
+/// What one process may hold of a pool, and what all apps from the card may hold of it together (#967): the rest is the
+/// system's, so an app can always be started and a service always restarted. Past either: ENOSPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    pub proc: usize,
+    pub apps: usize,
+}
+/// An app has one notification (its hub); a core app too.
+pub const NOTIFY_QUOTA: Quota = Quota { proc: 8, apps: 16 };
+/// An app has one timer, or one per page.
+pub const TIMER_QUOTA: Quota = Quota { proc: 6, apps: 10 };
+/// Only the services have one each today, made by the kernel.
+pub const ENDPOINT_QUOTA: Quota = Quota { proc: 4, apps: 8 };
+/// The SDK reaches ten services; a graphical app with the radio needs six (#639), which are left whatever the other of
+/// the two apps that can live at once took.
+pub const CONN_QUOTA: Quota = Quota { proc: 10, apps: 16 };
+const _: () = {
+    assert!(NOTIFY_QUOTA.apps < NOTIFY_MAX && TIMER_QUOTA.apps < TIMER_MAX);
+    assert!(ENDPOINT_QUOTA.apps < ENDPOINT_MAX && CONN_QUOTA.apps < CONN_MAX);
+    assert!(CONN_QUOTA.apps - CONN_QUOTA.proc >= 6, "a graphical radio app beside a greedy one");
+};
+impl Quota {
+    /// May a process that holds `mine` have one more, with `apps` held by apps from the card? The system's own processes
+    /// have only the limit per process.
+    pub const fn admits(&self, mine: usize, system: bool, apps: usize) -> bool {
+        mine < self.proc && (system || apps < self.apps)
+    }
+}
+
 /// "No creator": the object's creator ended, so nobody is charged for it any more.
 const NOBODY: u8 = u8::MAX;
 /// SEND and CALL on an endpoint nobody can receive on any more (Linux EPIPE).
@@ -85,12 +124,15 @@ const IDLE: Waiter = Waiter { wait: Wait::None, deadline: None };
 struct Notify {
     refs: u16,
     creator: u8,
+    /// Made by an app from the card: it counts against what those may hold together, also after its creator ended.
+    app: bool,
     bits: u32,
 }
 #[derive(Clone, Copy, Debug)]
 struct Timer {
     refs: u16,
     creator: u8,
+    app: bool,
     notify: u16,
     bits: u32,
     armed: bool,
@@ -101,6 +143,7 @@ struct Timer {
 struct Ep {
     refs: u16,
     creator: u8,
+    app: bool,
     /// Handles holding RECV: with none, nobody can ever take a message.
     recv_refs: u16,
     /// Moves on at every free, never 0: the router's id is gen << 8 | index.
@@ -122,19 +165,36 @@ const OWE_DISC: u8 = 2;
 const OWE_BIND: u8 = 8;
 /// Held for an SVC_CONNECT in flight.
 const HELD: u8 = 4;
-const NOTIFY0: Notify = Notify { refs: 0, creator: NOBODY, bits: 0 };
-const TIMER0: Timer = Timer { refs: 0, creator: NOBODY, notify: 0, bits: 0, armed: false, deadline: 0, period: 0 };
-const EP0: Ep =
-    Ep { refs: 0, creator: NOBODY, recv_refs: 0, gen_no: 1, conn: 0, notify: 0, bit: 0, rsv: (0, 0), owe: 0 };
+const NOTIFY0: Notify = Notify { refs: 0, creator: NOBODY, app: false, bits: 0 };
+const TIMER0: Timer =
+    Timer { refs: 0, creator: NOBODY, app: false, notify: 0, bits: 0, armed: false, deadline: 0, period: 0 };
+const EP0: Ep = Ep {
+    refs: 0,
+    creator: NOBODY,
+    app: false,
+    recv_refs: 0,
+    gen_no: 1,
+    conn: 0,
+    notify: 0,
+    bit: 0,
+    rsv: (0, 0),
+    owe: 0,
+};
+impl Ep {
+    fn free(&self) -> bool {
+        self.refs == 0 && self.owe == 0
+    }
+}
 
-/// Objects a process created and that still exist: the counter hook #626's quotas read. No quota here.
+/// Objects a process created and that still exist: what the quotas (`Quota::proc`) are held against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub notify: u8,
     pub timer: u8,
     pub endpoint: u8,
+    pub conn: u8,
 }
-const USAGE0: Usage = Usage { notify: 0, timer: 0, endpoint: 0 };
+const USAGE0: Usage = Usage { notify: 0, timer: 0, endpoint: 0, conn: 0 };
 
 /// One hart's objects and the waits of its `P` processes.
 pub struct Objects<const P: usize> {
@@ -143,6 +203,8 @@ pub struct Objects<const P: usize> {
     ep: [Ep; EP_MAX],
     waits: [Waiter; P],
     usage: [Usage; P],
+    /// The processes that are the system's own (`set_system`); any other is held to what apps may have together.
+    system: [bool; P],
     /// Shared-memory objects and windows (#626).
     pub shm: Shm<P>,
     /// Orders queued senders, receivers and notification waiters (oldest first).
@@ -174,6 +236,7 @@ impl<const P: usize> Objects<P> {
             ep: [EP0; EP_MAX],
             waits: [IDLE; P],
             usage: [USAGE0; P],
+            system: [false; P],
             shm: Shm::new(),
             seq: 0,
             badge: 0,
@@ -201,6 +264,7 @@ impl<const P: usize> Objects<P> {
             (0..P).for_each(|i| w.add(i).write(IDLE));
             let u = at!((*p).usage).cast::<Usage>();
             (0..P).for_each(|i| u.add(i).write(USAGE0));
+            at!((*p).system).write([false; P]);
             Shm::init_at(at!((*p).shm));
             at!((*p).seq).write(0);
             at!((*p).badge).write(0);
@@ -222,6 +286,13 @@ impl<const P: usize> Objects<P> {
     pub fn usage(&self, p: usize) -> Usage {
         self.usage.get(p).copied().unwrap_or_default()
     }
+    /// Whether process `p` is the system's own (its grant's origin). Set at load, before the process runs, like its handle
+    /// quota; a place nobody set is an app's.
+    pub fn set_system(&mut self, p: usize, system: bool) {
+        if let Some(s) = self.system.get_mut(p) {
+            *s = system;
+        }
+    }
     /// The references on object `object` of `kind` (tests: every one is a handle or a message in flight).
     pub fn refs(&self, kind: Kind, object: u16) -> u16 {
         let i = object as usize;
@@ -234,7 +305,7 @@ impl<const P: usize> Objects<P> {
         }
     }
 
-    /// Objects alive per kind (notify, timer, endpoint), for the tests and the leak rows.
+    /// Objects alive per kind (notify, timer, endpoints and connections together), for the tests and the leak rows.
     pub fn live(&self) -> (usize, usize, usize) {
         (
             self.notify.iter().filter(|n| n.refs != 0).count(),
@@ -322,13 +393,13 @@ impl<const P: usize> Objects<P> {
         if e.refs != 0 {
             return;
         }
-        let (c, n) = (e.creator, e.notify);
-        if e.conn != 0 {
+        let (c, n, conn) = (e.creator, e.notify, e.conn != 0);
+        if conn {
             e.owe |= OWE_DISC;
         }
         e.creator = NOBODY;
         e.notify = 0;
-        self.uncharge(c, |u| &mut u.endpoint);
+        self.uncharge(c, |u| if conn { &mut u.conn } else { &mut u.endpoint });
         if n != 0 {
             self.unref_notify(n as usize - 1);
         }
@@ -364,13 +435,35 @@ impl<const P: usize> Objects<P> {
         }
     }
 
-    /// A new object of `kind` at pool index `i` for `owner`, with the creator's handle; ENOSPC when the pool is full,
-    /// EMFILE (and nothing made) when the owner is at its handle quota.
+    /// May `owner` have one more object of `kind` (`conn`: a connection)? Bounded: one pass over the pool.
+    fn admits(&self, owner: usize, kind: Kind, conn: bool) -> bool {
+        let (Some(u), Some(&system)) = (self.usage.get(owner), self.system.get(owner)) else { return false };
+        let (quota, mine, apps) = match kind {
+            Kind::Notify => (NOTIFY_QUOTA, u.notify, self.notify.iter().filter(|n| n.refs != 0 && n.app).count()),
+            Kind::Timer => (TIMER_QUOTA, u.timer, self.timer.iter().filter(|t| t.refs != 0 && t.app).count()),
+            _ => {
+                let (quota, mine, range) = if conn {
+                    (CONN_QUOTA, u.conn, ENDPOINT_MAX..EP_MAX)
+                } else {
+                    (ENDPOINT_QUOTA, u.endpoint, 0..ENDPOINT_MAX)
+                };
+                // an entry whose end the router has not heard yet is still taken
+                (quota, mine, self.ep[range].iter().filter(|e| !e.free() && e.app).count())
+            }
+        };
+        quota.admits(mine as usize, system, apps)
+    }
+
+    /// A new object of `kind` at pool index `i` for `owner`, with the creator's handle; ENOSPC when the pool or the
+    /// owner's share of it is full, EMFILE (and nothing made) when the owner is at its handle quota.
     fn make(&mut self, owner: usize, kind: Kind, h: &mut Handles<P>) -> isize {
+        if !self.admits(owner, kind, false) {
+            return err::ENOSPC;
+        }
         let i = match kind {
             Kind::Notify => self.notify.iter().position(|n| n.refs == 0),
             Kind::Timer => self.timer.iter().position(|t| t.refs == 0),
-            Kind::Endpoint => self.ep.iter().position(|e| e.refs == 0 && e.owe == 0),
+            Kind::Endpoint => self.ep[..ENDPOINT_MAX].iter().position(Ep::free),
             Kind::Legacy | Kind::Shm => None,
         };
         let Some(i) = i else { return err::ENOSPC };
@@ -379,12 +472,14 @@ impl<const P: usize> Objects<P> {
         if v < 0 {
             return v;
         }
-        let c = owner as u8;
+        let (c, app) = (owner as u8, !self.system[owner]);
         let u = &mut self.usage[owner];
         match kind {
-            Kind::Notify => (self.notify[i], u.notify) = (Notify { refs: 1, creator: c, bits: 0 }, u.notify + 1),
-            Kind::Timer => (self.timer[i], u.timer) = (Timer { refs: 1, creator: c, ..TIMER0 }, u.timer + 1),
-            _ => (self.ep[i], u.endpoint) = (Ep { refs: 1, creator: c, recv_refs: 1, ..self.ep[i] }, u.endpoint + 1),
+            Kind::Notify => (self.notify[i], u.notify) = (Notify { refs: 1, creator: c, app, bits: 0 }, u.notify + 1),
+            Kind::Timer => (self.timer[i], u.timer) = (Timer { refs: 1, creator: c, app, ..TIMER0 }, u.timer + 1),
+            _ => {
+                (self.ep[i], u.endpoint) = (Ep { refs: 1, creator: c, app, recv_refs: 1, ..self.ep[i] }, u.endpoint + 1)
+            }
         }
         v
     }
@@ -557,12 +652,15 @@ impl<const P: usize> Objects<P> {
         (e.conn, e.recv_refs != 0)
     }
 
-    /// Hold an endpoint entry for an SVC_CONNECT of `owner` in flight; ENOSPC when none is free.
+    /// Hold a connection entry for an SVC_CONNECT of `owner` in flight; ENOSPC when none is free or `owner` has its share.
     /// `notify`: the (notification, bit) the connection will use, reserved from now (`bit_free`), no reference yet.
     pub fn conn_hold(&mut self, owner: usize, notify: Option<(u16, u8)>) -> Result<u16, isize> {
-        let i = self.ep.iter().position(|e| e.refs == 0 && e.owe == 0).ok_or(err::ENOSPC)?;
-        self.ep[i].owe = HELD;
-        self.ep[i].creator = owner as u8;
+        // one connect in flight per process, so nothing else is on its way to `usage`
+        if !self.admits(owner, Kind::Endpoint, true) {
+            return Err(err::ENOSPC);
+        }
+        let i = ENDPOINT_MAX + self.ep[ENDPOINT_MAX..].iter().position(Ep::free).ok_or(err::ENOSPC)?;
+        (self.ep[i].owe, self.ep[i].creator, self.ep[i].app) = (HELD, owner as u8, !self.system[owner]);
         if let Some((n, bit)) = notify {
             self.ep[i].rsv = (n + 1, bit);
         }
@@ -591,7 +689,7 @@ impl<const P: usize> Objects<P> {
             self.notify[n as usize].refs += 1;
         }
         if let Some(u) = self.usage.get_mut(owner) {
-            u.endpoint += 1;
+            u.conn += 1;
         }
     }
     /// EP_BIND (#766): app endpoint `ep` (RECV, checked by the gate) signals bit `bit` of `notify` when a message or
@@ -718,6 +816,7 @@ impl<const P: usize> Objects<P> {
         self.unblock(p);
         h.release_owner_with(p, |o| self.release(o));
         self.usage[p] = USAGE0;
+        self.system[p] = false;
         self.shm.release_proc(p);
         let me = p as u8;
         self.notify.iter_mut().filter(|n| n.creator == me).for_each(|n| n.creator = NOBODY);

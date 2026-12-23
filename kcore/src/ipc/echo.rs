@@ -29,7 +29,7 @@ pub struct Echo {
     /// RELEASE asked for the held calls to be answered at the next poll.
     release: bool,
     /// Connections that asked for a signal.
-    signals: u32,
+    signals: u64,
     pub closed: u32,
     pub cancelled: u32,
 }
@@ -119,7 +119,7 @@ impl Services for Echo {
             }
         }
         let s = core::mem::take(&mut self.signals);
-        for conn in 0..32u8 {
+        for conn in 0..super::CONN_MAX as u8 {
             if s & 1 << conn != 0 {
                 each(id::ECHO, SvcEvent::Signal { conn });
             }

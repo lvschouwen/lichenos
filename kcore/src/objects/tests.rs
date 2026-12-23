@@ -349,20 +349,92 @@ proptest! {
     }
 }
 
+/// What the objects of `kind` a process can make, one call after the other.
+fn make_all(w: &mut World, p: usize, mut one: impl FnMut(&mut World) -> isize) -> usize {
+    w.h.set_limit(p, PER_APP);
+    (0..PER_APP).filter(|_| one(w) > 0).count()
+}
+
+/// Every pool has a share per process and one for all apps together, so with two greedy apps alive the system still
+/// makes its own (#967): endpoints for its services above all, which could not start again without one.
 #[test]
-fn pools_run_out_with_enospc() {
+fn apps_leave_the_system_its_part_of_every_pool() {
     let mut w = World::new();
+    w.o.set_system(2, true);
+    w.o.set_system(3, true);
+    let ep = |w: &mut World, p: usize| make_all(w, p, |w| w.o.ep_create(p, &mut w.h));
+    assert_eq!((ep(&mut w, 0), ep(&mut w, 1)), (ENDPOINT_QUOTA.proc, ENDPOINT_QUOTA.apps - ENDPOINT_QUOTA.proc));
+    assert_eq!(w.o.ep_create(0, &mut w.h), err::ENOSPC);
+    assert_eq!((ep(&mut w, 2), ep(&mut w, 3)), (ENDPOINT_QUOTA.proc, ENDPOINT_QUOTA.proc));
+    assert_eq!(ENDPOINT_MAX - ENDPOINT_QUOTA.apps, 8, "twice the four services");
+
+    let mut w = World::new();
+    w.o.set_system(2, true);
+    let note = |w: &mut World, p: usize| make_all(w, p, |w| w.o.notify_create(p, &mut w.h));
+    assert_eq!((note(&mut w, 0), note(&mut w, 1)), (NOTIFY_QUOTA.proc, NOTIFY_QUOTA.apps - NOTIFY_QUOTA.proc));
+    assert_eq!(note(&mut w, 2), NOTIFY_QUOTA.proc);
+
+    let mut w = World::new();
+    w.o.set_system(2, true);
+    let timer = |w: &mut World, p: usize| {
+        let n = w.o.notify_create(p, &mut w.h);
+        let no = w.obj(p, n);
+        make_all(w, p, |w| w.o.timer_create(p, no, 1, &mut w.h))
+    };
+    assert_eq!((timer(&mut w, 0), timer(&mut w, 1)), (TIMER_QUOTA.proc, TIMER_QUOTA.apps - TIMER_QUOTA.proc));
+    assert_eq!(timer(&mut w, 2), TIMER_QUOTA.proc, "a core app");
+
+    let mut w = World::new();
+    w.o.set_system(2, true);
+    w.o.set_system(3, true);
+    let mut n = 0;
+    let mut conn = |w: &mut World, p: usize| {
+        make_all(w, p, |w| {
+            n += 1;
+            let Ok(c) = w.o.conn_hold(p, None) else { return err::ENOSPC };
+            w.o.conn_bind(c, p, 0x4000_0000 | n, None);
+            1
+        })
+    };
+    assert_eq!((conn(&mut w, 0), conn(&mut w, 1)), (CONN_QUOTA.proc, CONN_QUOTA.apps - CONN_QUOTA.proc));
+    assert_eq!((conn(&mut w, 2), conn(&mut w, 3)), (CONN_QUOTA.proc, CONN_QUOTA.proc));
+}
+
+/// What an app made and somebody else still holds after its end counts as an app's: a chain of short-lived apps gets no
+/// further than two living ones.
+#[test]
+fn an_ended_apps_objects_still_count_as_an_apps() {
+    let mut w = World::new();
+    let mut kept = 0;
+    for _ in 0..ENDPOINT_MAX {
+        let e = w.o.ep_create(0, &mut w.h);
+        if e <= 0 {
+            break;
+        }
+        // place 1 holds it now, and place 0's process ends
+        let (o, slot) = w.h.lend(0, e as usize).unwrap();
+        w.h.unreserve(0, slot);
+        let r = w.h.reserve(1).unwrap();
+        w.h.fill(1, r, o.kind, o.rights, o.object, o.badge);
+        w.o.release_proc(0, &mut w.h);
+        w.h.set_limit(0, PER_APP);
+        kept += 1;
+    }
+    assert_eq!(kept, ENDPOINT_QUOTA.apps);
+    w.o.set_system(2, true);
+    assert!(w.o.ep_create(2, &mut w.h) > 0, "the system's part is untouched");
+}
+
+/// A place belongs to an app until the loader says otherwise, also after a system process ran there.
+#[test]
+fn a_place_is_an_apps_unless_told() {
+    let mut w = World::new();
+    w.o.set_system(0, true);
+    w.o.release_proc(0, &mut w.h);
     w.h.set_limit(0, PER_APP);
     w.h.set_limit(1, PER_APP);
-    let mut made = 0;
-    for p in [0, 1] {
-        while w.o.ep_create(p, &mut w.h) > 0 {
-            made += 1;
-        }
-    }
-    assert_eq!(made, EP_MAX);
-    assert_eq!(w.o.ep_create(2, &mut w.h), err::ENOSPC);
-    assert_eq!(w.o.usage(0).endpoint as usize + w.o.usage(1).endpoint as usize, EP_MAX);
+    let made: usize = [0, 1].iter().map(|&p| make_all(&mut w, p, |w| w.o.ep_create(p, &mut w.h))).sum();
+    assert_eq!(made, ENDPOINT_QUOTA.apps);
 }
 
 #[test]

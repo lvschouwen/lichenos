@@ -73,6 +73,7 @@ fn start(k: &mut Kernel, i: usize, grant: Grant) {
     // Nothing of the place's last process survives into this one, whatever path ended it (rev-624d L2).
     crate::objects::release(k, i);
     k.handles.set_limit(i, grant.limits.handles as usize);
+    k.objects.set_system(i, grant.origin == lichen_abi::manifest::Origin::System);
     // its CPU share (#626): over it, it runs behind the processes still within theirs
     k.procs[i].share = lichen_kcore::account::Share::new(grant.limits.cpu_permille);
     // and a spinner that never waits is ended (#708)

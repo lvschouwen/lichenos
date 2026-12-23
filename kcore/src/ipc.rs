@@ -26,15 +26,14 @@ pub mod peers;
 
 /// The largest message: the bounce buffer of a place (`msg::MSG_MAX`).
 pub const MSG_MAX: usize = lichen_abi::msg::MSG_MAX;
-/// Connections the router holds at once, for every process together: a graphical app with the radio needs six
-/// (#639), so sixteen ran out with only Home beside it. Mirrored by `fs::server::CONN_MAX` (it is this constant) and by
-/// bitmasks over the slots (`lorasvc` holders, the echo service's signals: one `u32` bit per slot), and the id carries the
-/// slot in one byte. The asserts tie them.
-pub const CONN_MAX: usize = 32;
-const _: () = assert!(CONN_MAX <= u32::BITS as usize, "a u32 mask per connection slot (lorasvc, echo)");
+/// Connections the router holds at once, for every process together (`objects::CONN_MAX`, with the count behind it), those
+/// included whose end their service has not read yet. Bitmasks over the slots hold one `u64` bit per slot (`ended` here,
+/// `lorasvc` holders, the echo service's signals), and the id carries the slot in one byte. The asserts tie them.
+pub const CONN_MAX: usize = crate::objects::CONN_MAX;
+const _: () = assert!(CONN_MAX <= u64::BITS as usize, "a u64 mask per connection slot (ended, lorasvc, echo)");
 const _: () = assert!(CONN_MAX <= 256, "the connection id and `ConnInfo::conn` carry the slot in one byte");
-/// App endpoints the router tracks (core 1's endpoint pool, `objects::EP_MAX`).
-pub const EP_MAX: usize = crate::objects::EP_MAX;
+/// App endpoints the router tracks (core 1's endpoints, `objects::ENDPOINT_MAX`).
+pub const EP_MAX: usize = crate::objects::ENDPOINT_MAX;
 /// Connection ids have this bit set, endpoint ids never: one id space, never confused.
 pub const CONN_BIT: u32 = 1 << 30;
 
@@ -319,6 +318,8 @@ enum W {
         moved: Moved,
         call: Option<Rx>,
         who: Caller,
+        /// The connection it came over, for an endpoint a service is bound to.
+        via: Option<u8>,
     },
     Recv {
         id: u32,
@@ -359,6 +360,10 @@ struct Conn {
     pid: u32,
     badge: u32,
     caps: u32,
+    /// The client is the system's own process (`Caller::system`).
+    system: bool,
+    /// The bound endpoint's process got a message over it: it hears of its end (`Router::ended`).
+    heard: bool,
     /// A signal is wanted (`want`) or was sent and not yet pulled (`sent`): one OP_SIGNAL per pull at most.
     want: bool,
     sent: bool,
@@ -375,6 +380,8 @@ const CONN0: Conn = Conn {
     pid: 0,
     badge: 0,
     caps: 0,
+    system: false,
+    heard: false,
     want: false,
     sent: false,
     dead: false,
@@ -408,9 +415,13 @@ struct EpSig {
 pub struct Router<const P: usize> {
     waits: [Waiter; P],
     conns: [Conn; CONN_MAX],
+    /// Bit i: connection i's client closed it or ended, and the process behind its endpoint has not read that yet. The
+    /// slot (its badge and pid) stays taken until it has, so no number of connections can lose a service a notice
+    /// (#967); each client pays for the ones it left behind (`room`).
+    ended: u64,
     /// Endpoint ids whose last receiver is gone: SEND and CALL answer EPIPE.
     closed: [u32; EP_MAX],
-    /// Each endpoint's peers, for PEER_CLOSED (`peers`).
+    /// Each endpoint's peers that came without a connection, for PEER_CLOSED (`peers`): an app's endpoint.
     peers: [peers::Peers; EP_MAX],
     seq: u32,
     sig: [EpSig; EP_MAX],
@@ -443,6 +454,7 @@ impl<const P: usize> Router<P> {
             // token_gen 0 reads as 1 (`token`): an all-zero router sits in .bss, not in the loaded image
             waits: [Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0, gone: Moved::NONE }; P],
             conns: [CONN0; CONN_MAX],
+            ended: 0,
             closed: [0; EP_MAX],
             peers: [peers::Peers::EMPTY; EP_MAX],
             seq: 0,
@@ -466,6 +478,7 @@ impl<const P: usize> Router<P> {
             (0..P).for_each(|i| w.add(i).write(Waiter { w: W::Idle, seq: 0, token_gen: 0, tag: 0, gone: Moved::NONE }));
             let c = at!((*p).conns).cast::<Conn>();
             (0..CONN_MAX).for_each(|i| c.add(i).write(CONN0));
+            at!((*p).ended).write(0);
             at!((*p).closed).write([0; EP_MAX]);
             let pe = at!((*p).peers).cast::<peers::Peers>();
             (0..EP_MAX).for_each(|i| pe.add(i).write(peers::Peers::EMPTY));
@@ -518,7 +531,7 @@ impl<const P: usize> Router<P> {
             Req::Send { id, len, moved, call } if id & CONN_BIT != 0 => {
                 self.svc_call(p, who, id, len, moved, call, svc, port)
             }
-            Req::Send { id, len, moved, call } => self.send(p, who, id, len, moved, call, port),
+            Req::Send { id, len, moved, call } => self.send(p, who, id, None, len, moved, call, port),
             Req::Recv { id, rx } => self.recv(p, id, rx, port),
             Req::Reply { token, len, moved } => self.reply(p, who, token, len, moved, port),
             Req::Connect { service, badge } => self.connect(p, Caller { badge, ..who }, service, svc, port),
@@ -528,11 +541,21 @@ impl<const P: usize> Router<P> {
     // ---- app endpoints ----
 
     #[allow(clippy::too_many_arguments)]
-    fn send(&mut self, p: usize, who: Caller, id: u32, len: u32, moved: Moved, call: Option<Rx>, port: &mut impl Port) {
+    fn send(
+        &mut self,
+        p: usize,
+        who: Caller,
+        id: u32,
+        via: Option<u8>,
+        len: u32,
+        moved: Moved,
+        call: Option<Rx>,
+        port: &mut impl Port,
+    ) {
         if self.is_closed(id) {
             return port.answer(p, Answer::back(err::EPIPE, moved));
         }
-        self.park(p, W::Send { id, len, moved, call, who });
+        self.park(p, W::Send { id, len, moved, call, who, via });
         self.match_ep(id, port);
         if call.is_some_and(|r| r.poll) && matches!(self.waits[p].w, W::Send { .. }) {
             self.done(p, Answer::back(err::ETIMEDOUT, moved), port);
@@ -554,8 +577,7 @@ impl<const P: usize> Router<P> {
     /// Pair what waits on endpoint `id`, then signal its bound notification bit if something is left with no receiver.
     fn match_ep(&mut self, id: u32, port: &mut impl Port) {
         self.pair(id, port);
-        let left = self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id))
-            || self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)).is_some();
+        let left = self.noticed(id) || self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)).is_some();
         let waiting = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)).is_some();
         if let (true, false, Some(g)) = (left, waiting, self.sig.get_mut(ep_index(id)))
             && g.id == id
@@ -581,13 +603,38 @@ impl<const P: usize> Router<P> {
         }
     }
 
+    /// Whether endpoint `id` has a notice for its next receive: a connection to it ended, or one of its other peers.
+    fn noticed(&self, id: u32) -> bool {
+        self.ended_conn(id).is_some() || self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id))
+    }
+
+    /// The first ended connection the process behind endpoint `ep` has not heard of. Costs nothing while none waits.
+    fn ended_conn(&self, ep: u32) -> Option<usize> {
+        let mut left = self.ended;
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            if self.conns[i].ep == ep {
+                return Some(i);
+            }
+            left &= left - 1;
+        }
+        None
+    }
+
+    /// The next notice of endpoint `id`, taken. A connection's slot is free again with it once its last handle is gone.
+    fn take_notice(&mut self, id: u32) -> Option<peers::Notice> {
+        let Some(i) = self.ended_conn(id) else { return self.peers.get_mut(ep_index(id))?.take(id) };
+        self.ended &= !(1 << i);
+        Some((self.conns[i].badge, self.conns[i].pid, true, false))
+    }
+
     /// Pair the oldest sender of endpoint `id` with its oldest receiver, as long as both exist and the message fits.
     fn pair(&mut self, id: u32, port: &mut impl Port) {
         loop {
             // PEER_CLOSED notices go before any message
-            if self.peers.get(ep_index(id)).is_some_and(|t| t.pending(id)) {
+            if self.noticed(id) {
                 let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
-                if let Some((badge, pid, closed, lost)) = self.peers[ep_index(id)].take(id) {
+                if let Some((badge, pid, closed, lost)) = self.take_notice(id) {
                     let flags = (closed as u32 * recv::PEER_CLOSED) | (lost as u32 * recv::PEER_LOST);
                     let out = Out { badge, pid, flags, ..Out::default() };
                     self.done(r, Answer { a0: 0, out: Some(out), ..Answer::default() }, port);
@@ -596,7 +643,8 @@ impl<const P: usize> Router<P> {
             }
             let Some(s) = self.oldest(|w| matches!(w, W::Send { id: i, .. } if *i == id)) else { return };
             let Some(r) = self.oldest(|w| matches!(w, W::Recv { id: i, .. } if *i == id)) else { return };
-            let (W::Send { len, moved, call, who, .. }, W::Recv { rx, .. }) = (self.waits[s].w, self.waits[r].w) else {
+            let (W::Send { len, moved, call, who, via, .. }, W::Recv { rx, .. }) = (self.waits[s].w, self.waits[r].w)
+            else {
                 return;
             };
             // #752 A: the receiver's error, the message stays queued (and keeps its handle)
@@ -609,7 +657,9 @@ impl<const P: usize> Router<P> {
                 self.done(r, Answer::err(err::EMFILE), port);
                 continue;
             }
-            if let Some(t) = self.peers.get_mut(ep_index(id)) {
+            if let Some(c) = via.and_then(|i| self.conns.get_mut(i as usize)) {
+                c.heard = true;
+            } else if let Some(t) = self.peers.get_mut(ep_index(id)) {
                 t.delivered(id, s, who.pid, who.badge);
             }
             self.deliver(s, r, len, moved, call, who, port);
@@ -687,7 +737,7 @@ impl<const P: usize> Router<P> {
 
     /// SVC_CONNECT. The grant's services mask first (EPERM), so a process does not even learn which services exist
     /// beyond the ones it may use; then the service (ENOENT: the kernel-bound endpoint if the kernel bound one and
-    /// it still lives, else an in-kernel service), then a free connection (ENOSPC).
+    /// it still lives, else an in-kernel service), then a free connection (ENOSPC, also past the client's share).
     fn connect(&mut self, p: usize, who: Caller, service: u16, svc: &mut impl Services, port: &mut impl Port) {
         if service >= 32 || who.services & 1 << service == 0 {
             return port.answer(p, Answer::err(err::EPERM));
@@ -699,9 +749,7 @@ impl<const P: usize> Router<P> {
         if !live {
             return port.answer(p, Answer::err(err::ENOENT));
         }
-        let Some(i) = self.conns.iter().position(|c| !c.used) else {
-            return port.answer(p, Answer::err(err::ENOSPC));
-        };
+        let Some(i) = self.room(&who) else { return port.answer(p, Answer::err(err::ENOSPC)) };
         let gen_no = self.conns[i].gen_no.wrapping_add(1).max(1);
         self.conns[i] = Conn {
             used: true,
@@ -711,12 +759,34 @@ impl<const P: usize> Router<P> {
             pid: who.pid,
             badge: who.badge,
             caps: who.caps,
+            system: who.system,
+            heard: false,
             want: false,
             sent: false,
             dead: false,
             ep,
         };
         port.answer(p, Answer::err((CONN_BIT | (gen_no as u32) << 8 | i as u32) as isize));
+    }
+
+    /// Whether connection slot `i` is taken: open, or closed and its service has not heard of it.
+    fn taken(&self, i: usize) -> bool {
+        self.conns[i].used || self.ended & 1 << i != 0
+    }
+
+    /// A free connection slot for `who`, within its share (`objects::CONN_QUOTA`): the client hart counts the handles, this
+    /// counts what they left behind as well.
+    fn room(&self, who: &Caller) -> Option<usize> {
+        let (mut mine, mut apps, mut free) = (0, 0, None);
+        for (i, c) in self.conns.iter().enumerate() {
+            if self.taken(i) {
+                mine += (c.pid == who.pid) as usize;
+                apps += !c.system as usize;
+            } else if free.is_none() {
+                free = Some(i);
+            }
+        }
+        free.filter(|_| crate::objects::CONN_QUOTA.admits(mine, who.system, apps))
     }
 
     fn is_closed(&self, ep: u32) -> bool {
@@ -813,7 +883,7 @@ impl<const P: usize> Router<P> {
         if self.conns[i].ep != 0 {
             // the kernel-bound endpoint: queued and delivered like any app endpoint's message (badge, PEER_CLOSED)
             let who = Caller { badge: self.conns[i].badge, ..who };
-            return self.send(p, who, self.conns[i].ep, len, moved, call, port);
+            return self.send(p, who, self.conns[i].ep, Some(i as u8), len, moved, call, port);
         }
         let info = self.info(i, who);
         let out = svc.call(self.conns[i].service, &info, port.buf(p), len as usize, moved, call.is_none());
@@ -966,7 +1036,20 @@ impl<const P: usize> Router<P> {
                 self.service_ended(service, svc, port);
             }
         }
-        // PEER_CLOSED for every endpoint it sent on; a receiver already waiting gets its notice now
+        // PEER_CLOSED for every service that heard from it and every endpoint it sent on; a receiver already waiting gets
+        // its notice now
+        for i in 0..CONN_MAX {
+            let c = &mut self.conns[i];
+            if c.used && c.client as usize == p && core::mem::take(&mut c.heard) {
+                self.ended |= 1 << i;
+            }
+        }
+        for service in 0..SERVICES {
+            let ep = self.bound[service].ep;
+            if ep != 0 && self.ended_conn(ep).is_some() {
+                self.match_ep(ep, port);
+            }
+        }
         self.peers.iter_mut().for_each(|t| t.ended(p));
         // (an endpoint nobody waits on signals its bound bit, EP_BIND)
         for i in 0..EP_MAX {
@@ -998,6 +1081,11 @@ impl<const P: usize> Router<P> {
                 }
             }
         }
+        // nobody reads its notices any more
+        while let Some(i) = self.ended_conn(id) {
+            self.ended &= !(1 << i);
+        }
+        self.conns.iter_mut().filter(|c| c.ep == id).for_each(|c| c.heard = false);
         if let Some(t) = self.peers.get_mut(ep_index(id)) {
             t.clear(id);
         }
@@ -1046,14 +1134,17 @@ impl<const P: usize> Router<P> {
             if !c.dead && c.ep == 0 {
                 svc.closed(c.service, &info);
             }
-            self.conns[i] = Conn { gen_no: c.gen_no, ..CONN0 };
-            if !c.dead && c.ep != 0 {
-                let again = |o: &Conn| o.used && !o.dead && o.ep == c.ep && o.client == c.client && o.badge == c.badge;
-                if !self.conns.iter().any(again) {
-                    if let Some(t) = self.peers.get_mut(ep_index(c.ep)) {
-                        t.closed_by(c.ep, c.client as usize, c.badge);
+            // the slot keeps who it was: a notice that waits, now or since the client ended, names it
+            self.conns[i] = Conn { used: false, heard: false, want: false, sent: false, ..c };
+            if c.heard {
+                let again =
+                    |o: &&mut Conn| o.used && !o.dead && o.ep == c.ep && o.client == c.client && o.badge == c.badge;
+                match self.conns.iter_mut().find(again) {
+                    Some(o) => o.heard = true,
+                    None => {
+                        self.ended |= 1 << i;
+                        self.match_ep(c.ep, port);
                     }
-                    self.match_ep(c.ep, port);
                 }
             }
         }
@@ -1070,6 +1161,7 @@ impl<const P: usize> Router<P> {
                 self.disconnect(CONN_BIT | (self.conns[i].gen_no as u32) << 8 | i as u32, svc, port);
             }
         }
+        self.ended = 0;
         self.closed = [0; EP_MAX];
         self.sig = [EpSig::default(); EP_MAX];
         self.bound = [Bind::default(); SERVICES];

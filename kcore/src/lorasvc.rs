@@ -125,9 +125,9 @@ pub struct LoraSvc {
     /// The parameters an app asked for, valid while `params_want`.
     wanted: Params,
     link_up: bool,
-    /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them, at most 32: see its assert): the radio receives only
+    /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them, at most 64: see its assert): the radio receives only
     /// while there is one.
-    holders: u32,
+    holders: u64,
     /// The owner switched the radio off (#952: airplane mode or the LoRa switch). False, the fresh service's zero, is on:
     /// the kernel sets it at every access, before anything else.
     off: bool,
@@ -301,11 +301,11 @@ impl LoraSvc {
 
     /// A connection made a request: it holds the service until it closes.
     fn hold(&mut self, conn: u8) {
-        self.change_holding(|s| s.holders |= 1u32.checked_shl(u32::from(conn)).unwrap_or(0));
+        self.change_holding(|s| s.holders |= 1u64.checked_shl(u32::from(conn)).unwrap_or(0));
     }
 
     fn drop_hold(&mut self, conn: u8) {
-        self.change_holding(|s| s.holders &= !1u32.checked_shl(u32::from(conn)).unwrap_or(0));
+        self.change_holding(|s| s.holders &= !1u64.checked_shl(u32::from(conn)).unwrap_or(0));
     }
 
     fn change_holding(&mut self, f: impl FnOnce(&mut Self)) {

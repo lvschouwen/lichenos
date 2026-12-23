@@ -47,8 +47,8 @@ use lichen_abi::svc::fs::{
 use lichen_abi::svc::id;
 pub use maint::{crc32, CardLayout, FileSum, Source, CARD_LAYOUT};
 
-/// Connections served at once: the router's `CONN_MAX` (`ipc::CONN_MAX`; a test-time assert ties them, since this crate
-/// does not depend on the kernel's).
+/// Connections served at once: all that the apps may have (the kernel's `objects::CONN_QUOTA`; a test-time assert ties
+/// them, since this crate does not depend on the kernel's), and as many again for the system.
 pub const CONN_MAX: usize = 32;
 
 /// The kernel-attested sender of a request (the IPC descriptor's out-words).

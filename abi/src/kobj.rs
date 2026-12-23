@@ -57,7 +57,8 @@ pub mod recv {
     pub const PEER_CLOSED: u32 = 1 << 0;
     /// #625 (owner decision (A)): some PEER_CLOSED notices of this endpoint were lost (more peers than it tracks,
     /// `PEER_RING` = 8): resync the client state (HANDLE_INFO, a fresh round of requests). Sticky until read; it rides
-    /// on the next notice, or comes alone (out_badge and out_pid 0) when none is pending.
+    /// on the next notice, or comes alone (out_badge and out_pid 0) when none is pending. Only for an endpoint that a
+    /// process serves itself: a service hears of every connection to it (#967).
     pub const PEER_LOST: u32 = 1 << 1;
     /// #634 (ADR-001 5.1): the sender's grant has `Origin::System`, kernel-attested like `out_caps` and never taken from
     /// the sender. A server (fs) gives whole-card access only to such a connection; an SD app never has it, whatever

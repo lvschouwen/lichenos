@@ -1013,5 +1013,6 @@ fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
     assert_eq!(call(&mut s, &sd, Request::Stat { path: "/sd/apps" }), Err(err::EACCES), "not system: no role");
 }
 
-/// The fs service serves as many connections as the router hands out (#639): a graphical app asks for six.
-const _: () = assert!(CONN_MAX == lichen_kcore::ipc::CONN_MAX, "fs::server::CONN_MAX mirrors ipc::CONN_MAX");
+/// The fs service has a slot for every connection the apps may have together, and as many again for the system's own
+/// processes, which have two at most.
+const _: () = assert!(CONN_MAX >= 2 * lichen_kcore::objects::CONN_QUOTA.apps, "fs slots for apps and the system");

@@ -1197,6 +1197,7 @@ fn unused_imports_stay_honest() {
     let _ = (RECV, SIGNAL, Moved::NONE, Rx::default());
 }
 
+mod ends;
 mod peers;
 
 /// #766 EP_BIND: a bound endpoint raises its notification bit when a message waits and nobody receives, once until
@@ -1582,29 +1583,6 @@ fn a_failed_start_unbinds_its_service() {
     assert!(r.unbind_service(id::FS, 0x0202, &mut NoServices, &mut w));
 }
 
-/// rev-634i2 L5, the lost branch: a client the full peer ring never tracked closes: the server's next notice is
-/// PEER_LOST alone, and a client it never heard from stays silent.
-#[test]
-fn closing_an_untracked_peer_reports_lost_notices() {
-    use super::peers::{Peers, PEER_RING};
-    let mut t = Peers::EMPTY;
-    let id = 0x0102;
-    for place in 0..PEER_RING {
-        t.delivered(id, place, 0x100 + place as u32, 1);
-    }
-    t.delivered(id, 20, 0x300, 9); // the ring is full: untracked
-    t.closed_by(id, 21, 9); // never sent: nothing
-    assert!(!t.pending(id));
-    t.closed_by(id, 20, 9);
-    assert!(t.pending(id), "PEER_LOST");
-    assert_eq!(t.take(id), Some((0, 0, false, true)));
-    assert!(!t.pending(id), "read once");
-    t.closed_by(id + 0x100, 3, 1); // another generation of the endpoint: ignored
-    assert!(!t.pending(id));
-    t.closed_by(id, 3, 1);
-    assert_eq!(t.take(id), Some((1, 0x103, true, false)), "a tracked peer: its own notice");
-}
-
 /// An end that overtook its start reply, then the restart: the stale endpoint is replaced by the live one, and an
 /// unbind naming the old endpoint leaves the new binding alone.
 #[test]
@@ -1650,16 +1628,16 @@ fn bind_replacing_swaps_a_stale_binding_and_ends_its_clients() {
     assert_eq!(r.bound_ep(id::ECHO), Some(0x0303));
 }
 
-const _: () = assert!(CONN_MAX >= 32, "a graphical radio app (six) beside the core apps and services must fit, #639");
-
 /// The router's connection slots (#639): `CONN_MAX` are admitted, the next is ENOSPC, and a closed one comes back.
 #[test]
 fn the_last_connection_slot_is_admitted_and_the_next_is_refused() {
     let mut r: Router<P> = Router::new();
     let mut svc = Holder::default();
     let mut w = Wire::new();
-    let who = Caller { pid: 0x101, services: 1 << id::ECHO, ..Caller::default() };
+    // system processes of five connections each: no share is reached before the table is full
     let conn = |r: &mut Router<P>, svc: &mut Holder, w: &mut Wire, badge: u32| {
+        let who =
+            Caller { pid: 0x101 + ((badge / 5) << 8), services: 1 << id::ECHO, system: true, ..Caller::default() };
         r.request(1, who, Req::Connect { service: id::ECHO, badge }, svc, w);
         let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
         a.a0
