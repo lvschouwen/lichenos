@@ -32,7 +32,7 @@ impl Medium<'static> for Card {
     }
 }
 
-type Srv = Server<'static, Card, SystemOnly, 4>;
+type Srv = Server<'static, Card, SystemOnly, 5>;
 
 fn server() -> Srv {
     let disk = Disk::blank(SECTORS);
@@ -299,7 +299,7 @@ fn readdir_during_churn() -> Result<(), String> {
     Ok(())
 }
 
-/// The open-file table is shared by all clients (4 slots): the fifth open is refused, not hung, and a close frees a slot
+/// The open-file table is shared by all clients (4 slots, and one of the kernel's own): the fifth open is refused, not hung, and a close frees a slot
 /// for any client.
 fn slots_are_shared_without_deadlock() -> Result<(), String> {
     let mut s = server();

@@ -102,7 +102,8 @@ impl Policy for Table {
     }
 }
 
-type Svc<P> = Server<'static, Ram, P, 4>;
+/// Five files, as fs-svc.
+type Svc<P> = Server<'static, Ram, P, 5>;
 
 type Sys = SystemOnly;
 const SYSTEM: Sys = SystemOnly;
@@ -243,6 +244,7 @@ fn a_closed_connection_gives_its_files_and_directories_back() {
     let mut s = svc();
     let (a, b) = (conn(1, 0), conn(2, 1));
     write_file(&mut s, &a, "/sd/f", b"1");
+    // all but the kernel's own
     for _ in 0..4 {
         opened(call(&mut s, &a, Request::Open { path: "/sd/f", flags: open::READ }));
     }

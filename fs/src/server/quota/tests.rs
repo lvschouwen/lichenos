@@ -13,7 +13,7 @@ use std::boxed::Box;
 use std::vec::Vec;
 
 /// As fs-svc has it.
-const FILES: usize = 4;
+const FILES: usize = 5;
 const SECTORS: usize = 80 * 1024;
 const NEW: u32 = open::WRITE | open::CREATE | open::TRUNC;
 const FOLDER: u32 = open::READ | open::DIR;
@@ -139,7 +139,14 @@ fn greedy_apps_leave_the_next_app_the_system_and_the_kernel_their_share() {
     assert_eq!(grab(&mut s, &[10]).len(), 2 * APP_OPEN);
     assert_eq!(grab(&mut s, &[20]).len(), 2, "one of each for the next app");
     assert_eq!(grab(&mut s, &[30]).len(), 0, "the last is not for apps");
-    // the kernel's job: an app launch reads its image
+    // the Files app shows a file, Home lists the apps
+    let files = system(2, cap::FILES);
+    open_as(&mut s, &files, "/sd/u1", open::READ).unwrap();
+    let home = system(3, cap::SPAWN);
+    let dir = open_as(&mut s, &home, "/sd/apps", FOLDER).unwrap();
+    ask(&mut s, &home, Request::ReadDir { dir }).unwrap();
+    // the last file is the kernel's: an app launch reads its image while all of them hold theirs
+    assert_eq!(open_as(&mut s, &files, "/sd/u1", open::READ), Err(err::EMFILE));
     let mut image = Vec::new();
     s.load("/apps/one/app.elf", &mut |_, b| {
         image.extend_from_slice(b);
@@ -147,11 +154,6 @@ fn greedy_apps_leave_the_next_app_the_system_and_the_kernel_their_share() {
     })
     .unwrap();
     assert_eq!(image, b"abc");
-    // the Files app shows a file, Home lists the apps
-    open_as(&mut s, &system(2, cap::FILES), "/sd/u1", open::READ).unwrap();
-    let home = system(3, cap::SPAWN);
-    let dir = open_as(&mut s, &home, "/sd/apps", FOLDER).unwrap();
-    ask(&mut s, &home, Request::ReadDir { dir }).unwrap();
 }
 
 #[test]

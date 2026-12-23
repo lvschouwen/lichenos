@@ -1,6 +1,7 @@
 //! Who may take the open-file and open-folder slots (#968). They are few and shared by everybody, so an installed app gets
-//! `APP_OPEN` of each however many connections it opens, and all installed apps together leave `SYSTEM_KEEPS` of each to
-//! the kernel's jobs (an app launch reads its image through one) and the system apps, which open one at a time.
+//! `APP_OPEN` of each however many connections it opens, all installed apps together leave `SYSTEM_KEEPS` of each to the
+//! system apps, which open one at a time, and one file is the kernel's alone: an app launch reads its image through a job
+//! (`Server::serve_job`), which must not fail because somebody reads a file.
 use super::{open, Fail, Medium, Policy, Server, DIRS};
 use crate::{Backend, Capability};
 use lichen_abi::err;
@@ -9,6 +10,9 @@ use lichen_abi::err;
 pub const APP_OPEN: usize = 2;
 /// Files, and folders, that the installed apps together never take.
 pub const SYSTEM_KEEPS: usize = 1;
+
+/// Files that only the kernel's jobs open (they read no folder through a slot).
+pub const JOBS_KEEP: usize = 1;
 
 /// The two tables an OPEN takes a slot of.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,21 +45,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         files(&self.conns[i].cap) + files(&self.conns[i].assets)
     }
 
-    /// Whether connection `i` may take one more slot of `t`: EMFILE for an installed app that has its share, or when the
-    /// apps have all of theirs. The system's own connections are bounded by the table alone.
+    /// Whether connection `i` may take one more slot of `t`: EMFILE when all but the kernel's are taken, and for an
+    /// installed app that has its share, or when the apps have all of theirs.
     pub(super) fn room(&self, i: usize, t: Table) -> Result<(), Fail> {
         let app = self.conns[i].app;
-        if !app.is_some() {
-            return Ok(());
-        }
-        let (mut own, mut apps) = (0, 0);
-        for (n, c) in self.conns.iter().enumerate().filter(|(_, c)| c.used && c.app.is_some()) {
+        let (mut own, mut apps, mut all) = (0, 0, 0);
+        for (n, c) in self.conns.iter().enumerate().filter(|(_, c)| c.used) {
             let held = self.holds(n, t);
-            apps += held;
+            all += held;
+            apps += if c.app.is_some() { held } else { 0 };
             own += if c.app == app { held } else { 0 };
         }
-        let slots = if t == Table::Folders { DIRS } else { FILES };
-        if own >= APP_OPEN || apps + SYSTEM_KEEPS >= slots {
+        let slots = if t == Table::Folders { DIRS } else { FILES - JOBS_KEEP };
+        if all >= slots || app.is_some() && (own >= APP_OPEN || apps + SYSTEM_KEEPS >= slots) {
             return Err(Fail::Errno(err::EMFILE));
         }
         Ok(())

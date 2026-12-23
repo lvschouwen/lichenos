@@ -131,7 +131,11 @@ fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines
 `Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
 the free bytes of the volume the path is on; too little is `NOSPC` before anything is written; EAGAIN, the volume not counted yet, lets the save go on), writes `<path>.tmp`, syncs, then renames it over
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
-finishes a cut in that gap). A failed write removes its temp. Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
+finishes a cut in that gap). A failed write removes its temp. This is the way to keep a file: the owner can have the card checked in Files at any moment (#960). Every request is `BUSY` for as long as that takes, an estimated half a minute on a large card, and every open file is closed when it starts, so one that was being written stays as far as it got and its id is `BADF` afterwards. Open the file again then.
+
+**At most two files and two folders open per app** (#968), over all its connections, `/sd/data` and `/sd/assets` together; one more is `EMFILE`. Close what you have read, and open a file for as long as you use it. A file does not grow by a seek: a write that starts more than 64 KiB past the end is `TOO_BIG` and writes nothing.
+
+Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
 
 **Read-only assets.** An installed app sees `/sd/assets` as the volume's `/apps/<id>/assets` (put there by the installer or the dev console's `fs put`), read-only, beside its read-write `/sd/data`. The id is the kernel's attestation of the caller (`Medium::app_of`), never a path component; nothing else under `/apps` (another app's assets, its own `app.elf` or record) is reachable, `..` is refused, and every write, create, mkdir, remove and rename on it is EACCES. A handle opened there is the assets capability's, so it never works against the data directory. System peers keep their whole-card view.
 
