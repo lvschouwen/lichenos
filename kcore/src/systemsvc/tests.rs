@@ -1133,7 +1133,7 @@ fn notice_gone_after(end: impl FnOnce(&mut Router<4>, u32, &mut hub::Shell<Direc
     r.request(1, who, Req::Connect { service: id::SYSTEM, badge: 0 }, &mut hub, &mut w);
     let conn = w.answers.pop().expect("answered").1.a0 as u32;
     let len = encode(&Request::NotifySet { count: 4 }, 9, &mut w.bounce[1]).unwrap() as u32;
-    let call = Some(Rx { cap: 64, take: false, poll: false });
+    let call = Some(Rx { cap: 64, ..Rx::default() });
     r.request(1, who, Req::Send { id: conn, len, moved: Moved::NONE, call }, &mut hub, &mut w);
     assert!(hub.0 .0.host().unread, "the count is held");
     end(&mut r, conn, &mut hub, &mut w);

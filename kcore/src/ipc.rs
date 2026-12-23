@@ -18,6 +18,7 @@
 use crate::grant::Received;
 use lichen_abi::err;
 use lichen_abi::kobj::recv;
+use lichen_abi::rights::Kind;
 
 pub mod client;
 pub mod echo;
@@ -67,14 +68,35 @@ pub struct Caller {
     pub system: bool,
 }
 
-/// A receive's room: its buffer's capacity and whether it reserved a handle slot; `poll`: a timeout of 0, so a call
+/// Which handle a receive can take with its message; any other gets the receiver EMFILE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Take {
+    /// No free slot in its handle table.
+    #[default]
+    Nothing,
+    /// A slot, and no badge left (`Objects::badges_left`): all but an endpoint handle, the one kind that needs one.
+    NoEndpoint,
+    Any,
+}
+
+/// A receive's room: its buffer's capacity and the handle it can take; `poll`: a timeout of 0, so a call
 /// that finds no peer at once is answered ETIMEDOUT instead of waiting (a CALL that was taken then waits for its
 /// reply without a deadline).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rx {
     pub cap: u32,
-    pub take: bool,
+    pub take: Take,
     pub poll: bool,
+}
+impl Rx {
+    /// Whether the receiver has room for the handle `m` (always when there is none).
+    fn takes(&self, m: &Moved) -> bool {
+        match self.take {
+            Take::Any => true,
+            Take::NoEndpoint => m.kind != Kind::Endpoint as u8,
+            Take::Nothing => !m.is_some(),
+        }
+    }
 }
 
 /// One request. `len` bytes of message are in the caller's bounce buffer.
@@ -124,7 +146,7 @@ pub const REQ_WORDS: usize = 7;
 impl Req {
     pub fn to_words(&self) -> [u32; REQ_WORDS] {
         let rx = |r: &Rx| r.cap;
-        let fl = |r: &Rx| r.take as u32 | (r.poll as u32) << 1;
+        let fl = |r: &Rx| r.take as u32 | (r.poll as u32) << 2;
         match *self {
             Req::Send { id, len, moved, call } => {
                 let [m0, m1] = moved.pack();
@@ -143,7 +165,12 @@ impl Req {
     /// None for words no client wrote (tag 0, a stale or garbled slot).
     pub fn from_words(w: [u32; REQ_WORDS]) -> Option<Req> {
         let moved = Moved::unpack([w[3], w[4]]);
-        let rx = Rx { cap: w[5], take: w[6] & 1 != 0, poll: w[6] & 2 != 0 };
+        let take = match w[6] & 3 {
+            1 => Take::NoEndpoint,
+            2 => Take::Any,
+            _ => Take::Nothing,
+        };
+        let rx = Rx { cap: w[5], take, poll: w[6] & 4 != 0 };
         Some(match w[0] {
             1 => Req::Send { id: w[1], len: w[2], moved, call: None },
             2 => Req::Send { id: w[1], len: w[2], moved, call: Some(rx) },
@@ -661,7 +688,7 @@ impl<const P: usize> Router<P> {
                 self.done(r, Answer { a0: err::E2BIG, out: Some(out), ..Answer::default() }, port);
                 continue;
             }
-            if moved.is_some() && !rx.take {
+            if !rx.takes(&moved) {
                 self.done(r, Answer::err(err::EMFILE), port);
                 continue;
             }
@@ -721,7 +748,7 @@ impl<const P: usize> Router<P> {
             let out = Out { len, ..Out::default() };
             self.done(c, Answer { a0: err::E2BIG, out: Some(out), ..Answer::default() }, port);
             moved
-        } else if moved.is_some() && !rx.take {
+        } else if !rx.takes(&moved) {
             self.done(c, Answer::err(err::EMFILE), port);
             moved
         } else {
@@ -924,7 +951,7 @@ impl<const P: usize> Router<P> {
         let a0 = match call {
             None => 0,
             Some(rx) if len > rx.cap => err::E2BIG,
-            Some(rx) if give.is_some() && !rx.take => err::EMFILE,
+            Some(rx) if !rx.takes(&give) => err::EMFILE,
             Some(_) => {
                 let a = Answer { a0: 0, out: Some(Out { len, ..Out::default() }), give, returned: false, copy: true };
                 self.done(p, a, port);

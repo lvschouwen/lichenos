@@ -9,7 +9,7 @@ use crate::abi::svc::id;
 use crate::abi::version::feat;
 use crate::client::Client;
 use crate::events::{fired, Hub};
-use crate::handle::{Handle, Mapping, Shm};
+use crate::handle::{Handle, Mapping, Shm, Timer};
 use crate::input::DRAIN_MAX;
 use crate::os::{Error, Os, Result, Sys};
 
@@ -70,12 +70,17 @@ impl<O: Os> Gfx<O> {
     /// Connects and binds a fresh bit of the hub's notification to the connection (#876): the service raises it when it
     /// queues an event, so one `Hub::wait` serves graphics, input and timers. Then `ready`, and `drain`.
     ///
-    /// When a call answers EPIPE or ETIMEDOUT the connection is gone, and with it every surface and its subscription.
-    /// The next call connects again on the same bit; the app creates its surface and subscribes again before it waits
-    /// for a frame.
+    /// When a call answers EPIPE or ETIMEDOUT the connection is gone, and with it every surface and its subscription
+    /// (`is_connected`). The next call connects again on the same bit; the app creates its surface and subscribes again
+    /// before it waits for a frame. While the service restarts that call is refused (ENOENT, or ENOSPC when there are too
+    /// many connections), and a new service signals nobody it does not know. So the connection has a timer that raises
+    /// the bit a second after each refusal (`RETRY_US`): the app tries again whenever the wait ends, until it has a
+    /// surface. An app that makes its own `Client` sets such a timer itself and never waits on the bit alone.
     pub fn connect_with(os: O, hub: &mut Hub<O>) -> Result<Self> {
         let bit = hub.alloc_bit()?;
-        match Client::connect(os, id::GFX, Some((hub.notify(), bit))) {
+        let made = Client::connect(os, id::GFX, Some((hub.notify(), bit)))
+            .and_then(|c| Ok(c.retry_with(Timer::new(hub.notify(), 1 << bit)?)));
+        match made {
             Ok(c) => Ok(Gfx { os, c, bit: Some(bit) }),
             Err(e) => {
                 hub.free_bit(bit);
@@ -83,12 +88,17 @@ impl<O: Os> Gfx<O> {
             }
         }
     }
+    /// False after a call that lost the connection or could not make it again. The surfaces are gone then; what the app
+    /// waits on ends by itself (`connect_with`), and it creates them again.
+    pub fn is_connected(&self) -> bool {
+        self.c.is_connected()
+    }
     /// The hub bit that means "graphics has events"; None after a plain `connect`.
     pub fn bit(&self) -> Option<u32> {
         self.bit
     }
-    /// Whether `bits` from `Hub::wait` say there are events to pull. It is also raised when the service ended or a call
-    /// did not get through: `drain` then tells.
+    /// Whether `bits` from `Hub::wait` say there are events to pull. It is also raised when the service ended, when a call
+    /// did not get through and a second after a refused connect: `drain` then tells.
     pub fn ready(&self, bits: u32) -> bool {
         self.bit.is_some_and(|b| fired(bits, b))
     }
@@ -875,5 +885,44 @@ mod tests {
         assert!(gfx.ready(hub.wait(0).unwrap()), "the lost connection: call again");
         assert_eq!(gfx.drain(|_| {}), Err(Error::NOENT), "and there is no service");
         assert_eq!(hub.wait(0), Ok(0), "then the app is left in peace");
+    }
+
+    /// The whole restart, for an app that waits on the graphics bit alone: the service ends, connecting is refused as
+    /// long as it is away, and each refusal ends the wait a second later. Then the app has its surface and its
+    /// subscription again, and the new service's first frame ends the wait.
+    #[test]
+    fn an_app_that_waits_on_graphics_alone_finds_a_restarted_service() {
+        let os = MockOs::new();
+        event_server(&os);
+        let mut hub = Hub::new(&os).unwrap();
+        let mut gfx = Gfx::connect_with(&os, &mut hub).unwrap();
+        let s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+        gfx.subscribe_present_done(&s, true).unwrap();
+
+        os.unserve(id::GFX);
+        assert!(gfx.ready(hub.wait_forever().unwrap()), "its end is told");
+        assert!(gfx.drain(|_| {}).is_err() && !gfx.is_connected());
+        drop(s);
+        assert!(gfx.ready(hub.wait_forever().unwrap()), "the lost connection: call again");
+        for _ in 0..3 {
+            let e = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap_err();
+            assert_eq!((e, gfx.is_connected()), (Error::NOENT, false));
+            os.advance(crate::client::RETRY_US - 1);
+            assert_eq!(hub.wait(0), Ok(0), "no spinning");
+            os.advance(1);
+            assert!(gfx.ready(hub.wait_forever().unwrap()), "time to try again");
+        }
+
+        let q = event_server(&os);
+        os.signal_service(id::GFX);
+        assert_eq!(hub.wait(0), Ok(0), "the new service knows nobody yet");
+        let s = gfx.create_surface(8, 4, PixelFormat::Rgb565).unwrap();
+        gfx.subscribe_present_done(&s, true).unwrap();
+        assert!(gfx.is_connected());
+        queue(&os, &q, Event::PresentDone { surface: s.id(), frame: 1 });
+        assert!(gfx.ready(hub.wait_forever().unwrap()));
+        assert_eq!(gfx.drain(|_| {}), Ok(1));
+        os.advance(10 * crate::client::RETRY_US);
+        assert_eq!(hub.wait(0), Ok(0), "and the timer is quiet");
     }
 }

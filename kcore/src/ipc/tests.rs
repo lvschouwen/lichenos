@@ -850,11 +850,13 @@ fn init_at_is_new() {
 #[test]
 fn words_round_trip() {
     let mv = Moved { kind: 2, object: 0x1234, rights: rights::WAIT | rights::TRANSFER };
-    let rx = Rx { cap: 200, take: true, poll: true };
+    let rx = Rx { cap: 200, take: Take::Any, poll: true };
     for r in [
         Req::Send { id: 0x0305, len: 9, moved: mv, call: None },
         Req::Send { id: CONN_BIT | 0x105, len: 256, moved: Moved::NONE, call: Some(rx) },
         Req::Recv { id: 0x0102, rx: Rx { poll: false, ..rx } },
+        Req::Recv { id: 0x0102, rx: Rx { take: Take::NoEndpoint, ..rx } },
+        Req::Recv { id: 0x0102, rx: Rx { take: Take::Nothing, ..rx } },
         Req::Reply { token: 0x0702, len: 0, moved: mv },
         Req::Connect { service: id::ECHO, badge: 77 },
         Req::Signal { id: 0x0102, badge: u32::MAX },
@@ -1041,9 +1043,9 @@ fn a_service_handle_the_caller_cannot_take_is_rejected() {
     let conn = a.a0 as u32;
     let mine = Moved { kind: Kind::Notify as u8, object: 3, rights: WAIT };
     let cases = [
-        (None, 0),                                                     // a SEND
-        (Some(Rx { cap: 2, take: true, poll: false }), err::E2BIG),    // too long
-        (Some(Rx { cap: 64, take: false, poll: false }), err::EMFILE), // no slot
+        (None, 0),                                                             // a SEND
+        (Some(Rx { cap: 2, take: Take::Any, poll: false }), err::E2BIG),       // too long
+        (Some(Rx { cap: 64, take: Take::Nothing, poll: false }), err::EMFILE), // no slot
     ];
     for (call, want) in cases {
         r.request(1, who, Req::Send { id: conn, len: 8, moved: mine, call }, &mut svc, &mut w);
@@ -1056,7 +1058,7 @@ fn a_service_handle_the_caller_cannot_take_is_rejected() {
     r.request(
         1,
         who,
-        Req::Send { id: conn, len: 8, moved: Moved::NONE, call: Some(Rx { cap: 64, take: true, poll: false }) },
+        Req::Send { id: conn, len: 8, moved: Moved::NONE, call: Some(Rx { cap: 64, take: Take::Any, poll: false }) },
         &mut svc,
         &mut w,
     );
@@ -1110,7 +1112,7 @@ fn a_reply_to_a_cancelled_call_returns_the_service_handle() {
     r.request(1, who, Req::Connect { service: id::ECHO, badge: 1 }, &mut svc, &mut w);
     let Some(ToClient::Answer(_, a)) = w.back.pop_front() else { panic!("no answer") };
     let conn = a.a0 as u32;
-    let call = Some(Rx { cap: 64, take: true, poll: false });
+    let call = Some(Rx { cap: 64, take: Take::Any, poll: false });
     r.request(1, who, Req::Send { id: conn, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
     let tag = r.waits[1].tag;
     r.cancel(1, tag, err::ETIMEDOUT, &mut svc, &mut w);
@@ -1139,7 +1141,7 @@ fn only_the_holding_service_answers_a_call() {
     };
     let echo = connect(id::ECHO, &mut r, &mut svc, &mut w);
     let _fs = connect(id::FS, &mut r, &mut svc, &mut w);
-    let call = Some(Rx { cap: 64, take: true, poll: false });
+    let call = Some(Rx { cap: 64, take: Take::Any, poll: false });
     r.request(1, who, Req::Send { id: echo, len: 1, moved: Moved::NONE, call }, &mut svc, &mut w);
     svc.replies.push((id::FS, 1));
     r.poll(&mut svc, &mut w);
@@ -1289,7 +1291,7 @@ fn a_service_that_ends_signals_its_clients_and_answers_epipe() {
         a.a0 as u32
     };
     let (echo, fs) = (conn(id::ECHO, &mut r, &mut svc, &mut w), conn(id::FS, &mut r, &mut svc, &mut w));
-    let call = Some(Rx { cap: 64, take: true, poll: false });
+    let call = Some(Rx { cap: 64, take: Take::Any, poll: false });
     let mine = Moved { kind: Kind::Notify as u8, object: 3, rights: WAIT };
     r.request(1, who, Req::Send { id: echo, len: 1, moved: mine, call }, &mut svc, &mut w);
     assert!(r.parked(1));
@@ -1342,7 +1344,7 @@ fn a_peer_that_ends_signals_a_bound_endpoint() {
     let mut w = Wire::new();
     let who = Caller { pid: 0x101, badge: 7, ..Caller::default() };
     let id = 0x105;
-    let rx = Rx { cap: 64, take: true, poll: false };
+    let rx = Rx { cap: 64, take: Take::Any, poll: false };
     r.ep_bound(id, true, &mut w);
     r.request(0, Caller::default(), Req::Recv { id, rx }, &mut svc, &mut w);
     r.request(1, who, Req::Send { id, len: 0, moved: Moved::NONE, call: None }, &mut svc, &mut w);
@@ -1386,8 +1388,8 @@ fn connect_fs(r: &mut Router<P>, w: &mut Wire, who: Caller) -> u32 {
     assert!(a.a0 as u32 & CONN_BIT != 0, "connected: {}", a.a0);
     a.a0 as u32
 }
-const CALL: Option<Rx> = Some(Rx { cap: 64, take: false, poll: false });
-const RX: Rx = Rx { cap: 64, take: false, poll: false };
+const CALL: Option<Rx> = Some(Rx { cap: 64, take: Take::Nothing, poll: false });
+const RX: Rx = Rx { cap: 64, take: Take::Nothing, poll: false };
 
 /// ADR-001 5.1: SVC_CONNECT on a bound id reaches the kernel-made endpoint, with the existing queueing.
 #[test]

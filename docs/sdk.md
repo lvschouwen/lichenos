@@ -98,7 +98,14 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 One `Hub` wait serves keys (`Input::connect`), graphics (`Gfx::connect_with`, #876), other service connections, timers and an app
 endpoint (`EP_BIND`). One signal stands for any number of events, so `drain` after it. A call that did not get through (EAGAIN, EPIPE,
 ETIMEDOUT) raises the connection's bit by itself, so the next wait ends and the app calls again; after EPIPE or ETIMEDOUT the surfaces and
-their subscriptions are gone, so create and subscribe again before waiting for a frame. An app written without the SDK does both itself.
+their subscriptions are gone, so create and subscribe again before waiting for a frame.
+
+**When connecting again fails, set a timer (1 s) and try again; never wait on the bit alone.** An ended service is started again after
+1 s at the earliest, so the call after EPIPE is usually refused (ENOENT; ENOSPC when there are too many connections), and the new service
+does not know the app, so nothing else would end the wait. `Gfx::connect_with` brings that timer along: it raises the graphics bit
+`client::RETRY_US` after each refusal, at the cost of one timer handle. What is left for the app is one rule: a graphics call failed and
+`Gfx::is_connected()` is false, then drop the surface, wait, and create and subscribe again whenever the wait ends (`framerate` does
+this). A `Client` made directly has no such timer until `retry_with` gives it one, and an app written without the SDK does all of it itself.
 
 A **socket is not a source yet**: the net service does not raise a connection's bit (it runs in its own process and could, with
 `EP_SIGNAL`), so sockets are asked, not told. The pattern, with no busy polling:

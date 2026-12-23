@@ -12,7 +12,7 @@
 //! - An answer for a place whose process ended meanwhile (`orphan`): nothing is committed; a received handle was never
 //!   referenced here, the lent original is dropped. The place is not reused before that answer (`busy`), so a late
 //!   handle never reaches another process.
-use super::{Answer, Caller, Moved, Req, Rx};
+use super::{Answer, Caller, Moved, Req, Rx, Take};
 use crate::grant::Grant;
 use crate::handles::{Handles, Obj};
 use crate::objects::Objects;
@@ -232,10 +232,15 @@ impl<const P: usize> Client<P> {
             }
             None => Moved::NONE,
         };
-        if matches!(kind, CallKind::Call | CallKind::Recv) && o.badges_left(p) {
+        if matches!(kind, CallKind::Call | CallKind::Recv) {
             x.take = h.reserve(p);
         }
-        let rx = Rx { cap: c.recv_cap, take: x.take.is_some(), poll: c.poll };
+        let take = match x.take {
+            Some(_) if o.badges_left(p) => Take::Any,
+            Some(_) => Take::NoEndpoint,
+            None => Take::Nothing,
+        };
+        let rx = Rx { cap: c.recv_cap, take, poll: c.poll };
         (x.kind, x.recv_ptr, x.desc) = (Some(kind), c.recv_ptr, c.desc);
         self.pend[p] = x;
         self.tag[p] = self.tag[p].wrapping_add(1);

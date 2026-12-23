@@ -12,13 +12,19 @@
 //! **A call that failed on the way leaves no wait hanging** (#876). A service signals once until the client's next call,
 //! so a call that never got through (`EAGAIN`, or a lost connection) lets no further signal out, and a new connection is
 //! not signalled before its first call. The client therefore raises its own bit after such a failure: the next wait ends
-//! at once, the app pulls again, and that call connects and lets signals through. A service that cannot be connected to
-//! (`ENOENT`) raises nothing, or the app would spin.
+//! at once, the app pulls again, and that call connects and lets signals through. When connecting again is refused
+//! (`ENOENT` while the service restarts, `ENOSPC`) nothing would ever raise the bit, and raising it at once would make the
+//! app spin: a client with a retry timer (`retry_with`; `gfx::Gfx::connect_with` gives it one) gets the bit after
+//! `RETRY_US`. An app on a client without one sets a timer itself and never waits on the bit alone.
 use crate::abi::calls;
 use crate::abi::msg::{self, Payload, MSG_MAX};
 use crate::abi::{svc, sys, version};
-use crate::handle::{Endpoint, Handle, Notify};
+use crate::handle::{Endpoint, Handle, Notify, Timer};
 use crate::os::{Error, Os, Received, Result, Sys};
+
+/// How long after a refused connect the retry timer raises the bit: the kernel starts an ended service again after 1 s
+/// the first time.
+pub const RETRY_US: u64 = 1_000_000;
 
 /// A connection to one service.
 #[derive(Debug)]
@@ -32,6 +38,7 @@ pub struct Client<O: Os = Sys> {
     timeout_us: u32,
     /// The notification and bit given to `connect`, bound again by a new connection.
     events: (u32, u32),
+    retry: Option<Timer<O>>,
 }
 
 /// Whether a failed call means the connection is no use any more.
@@ -90,7 +97,21 @@ impl<O: Os> Client<O> {
             txn: 0,
             timeout_us: default_timeout_us(service),
             events: (notify, bit),
+            retry: None,
         })
+    }
+    /// Gives the client a timer on its own bit: after a refused connect the bit is raised `RETRY_US` later, so an app
+    /// that waits on nothing else calls again.
+    pub fn retry_with(mut self, timer: Timer<O>) -> Self {
+        self.retry = Some(timer);
+        self
+    }
+    /// The connect was refused: the retry timer ends the app's wait later.
+    fn retry_later(&self) {
+        if let (Some(t), Ok(now)) = (&self.retry, self.os.time_mono()) {
+            // arming a timer the client owns does not fail, and the caller gets the connect's own error
+            let _ = t.set(now.saturating_add(RETRY_US), 0);
+        }
     }
     fn dial(os: O, service: u16, notify: u32, bit: u32) -> Result<Endpoint<O>> {
         let h = os.int(sys::SVC_CONNECT, [service as usize, notify as usize, bit as usize, 0])?;
@@ -167,7 +188,13 @@ impl<O: Os> Client<O> {
 
     /// The transport half of a call, not generic: one copy for every service client of an app (a core app's text is 64 KiB).
     fn exchange(&mut self, req: &[u8], buf: &mut [u8; MSG_MAX], timeout: u32) -> Result<Received> {
-        let r = self.live().and_then(|ep| ep.call(req, &mut buf[..], timeout));
+        let r = match self.live() {
+            Ok(ep) => ep.call(req, &mut buf[..], timeout),
+            Err(e) => {
+                self.retry_later();
+                return Err(e);
+            }
+        };
         if let Err(e) = r {
             if lost(e) {
                 // dropping the endpoint closes the handle: the service hears the client go (PEER_CLOSED)

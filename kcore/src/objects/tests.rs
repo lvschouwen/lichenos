@@ -498,7 +498,7 @@ fn an_app_has_its_part_of_the_badges_and_no_more() {
     assert_eq!(round(&mut w, 0), err::ENOSPC);
     assert_eq!(w.o.ep_create(0, &mut w.h), err::ENOSPC);
     assert_eq!(w.o.connect_badge(0), Err(err::ENOSPC));
-    assert!(!w.o.badges_left(0), "nor is a receive promised a handle");
+    assert!(!w.o.badges_left(0), "nor is a receive promised an endpoint handle");
     assert_eq!((w.o.badges(), w.o.live()), (last, live), "nothing taken, nothing made");
     assert!(w.o.notify_create(0, &mut w.h) > 0, "what carries no badge goes on");
     assert_eq!(round(&mut w, 1), 0, "another app");

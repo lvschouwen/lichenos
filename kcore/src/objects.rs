@@ -54,8 +54,9 @@ pub const ENDPOINT_QUOTA: Quota = Quota { proc: 4, apps: 8 };
 pub const CONN_QUOTA: Quota = Quota { proc: 9, apps: 16 };
 /// The badges an app from the card may take in one life; past them its own calls answer ENOSPC. The system's own
 /// processes have no such limit. Badges are never given again within a boot and all processes take them from one range
-/// of 2^32. This part is far more than an app needs (one badge a minute lasts two years), and the range holds 4096 of
-/// them. A new life starts at zero, and only Home starts an app, when a person asks.
+/// of 2^32. This part is far more than an app needs (one badge a minute lasts two years), and the range holds at least
+/// 2048 of them: 4096, or half when a service takes a badge for every endpoint handle that the app sends it. A new life
+/// starts at zero, and only Home starts an app, when a person asks.
 pub const APP_BADGES: u32 = 1 << 20;
 const _: () = {
     assert!(NOTIFY_QUOTA.apps < NOTIFY_MAX && TIMER_QUOTA.apps < TIMER_MAX);
@@ -218,7 +219,7 @@ pub struct Objects<const P: usize> {
     /// The last badge taken (`free_badge`); a badge a handle had is never given again within a boot.
     badge: u32,
     /// How many of them each place's process took in this life (`APP_BADGES`).
-    drawn: [u32; P],
+    pub(crate) drawn: [u32; P],
 }
 
 impl<const P: usize> Default for Objects<P> {
@@ -840,8 +841,8 @@ impl<const P: usize> Objects<P> {
             self.drawn[owner] = self.drawn[owner].saturating_sub(1);
         }
     }
-    /// Whether `owner` may take another badge. Its receive is promised a handle only then: without one it is as with a
-    /// full handle table.
+    /// Whether `owner` may take another badge. Its receive is promised an endpoint handle only then; other kinds
+    /// need no badge.
     pub fn badges_left(&self, owner: usize) -> bool {
         let app = !self.system.get(owner).copied().unwrap_or(false);
         let part = self.drawn.get(owner).is_some_and(|&n| !app || n < APP_BADGES);

@@ -3,7 +3,8 @@
 //! key quits. The picture moves by its palette, so the figures hold the way to the panel and no game logic.
 //!
 //! One wait serves the frames, the keys and the report: nothing here asks on a timer. A frame that never comes back
-//! shows as `fps=0.00`.
+//! shows as `fps=0.00`. When the graphics service ends, the app goes on without a surface and makes a new one as soon as
+//! the service is back.
 #![no_std]
 #![no_main]
 
@@ -75,6 +76,24 @@ fn draw(surface: &mut Surface, picture: &[u8], n: u8) -> Result<()> {
     Ok(())
 }
 
+/// A surface whose finished frames are told, with the keys going to it.
+fn open(gfx: &mut Gfx, input: &mut Input) -> Result<Surface> {
+    let surface = gfx.create_surface((WIDTH * SCALE) as u16, (HEIGHT * SCALE) as u16, PixelFormat::Rgb565Panel)?;
+    gfx.subscribe_present_done(&surface, true)?;
+    input.focus()?;
+    Ok(surface)
+}
+
+/// None when the graphics connection is gone, and the surface with it: the hub's wait then ends by itself when it is time
+/// to try again (`Gfx::connect_with`). Any other error ends the app.
+fn unless_lost<T>(gfx: &Gfx, r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(_) if !gfx.is_connected() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn main(_: Args) -> Result<()> {
     let mut hub = Hub::new(Sys)?;
     let mut gfx = Gfx::connect_with(Sys, &mut hub)?;
@@ -84,32 +103,39 @@ fn main(_: Args) -> Result<()> {
     }
     let mut input = Input::connect(Sys, &mut hub)?;
     let (timer, tick) = hub.timer()?;
-    let mut surface = gfx.create_surface((WIDTH * SCALE) as u16, (HEIGHT * SCALE) as u16, PixelFormat::Rgb565Panel)?;
-    gfx.subscribe_present_done(&surface, true)?;
-    input.focus()?;
-
     let clock = Clock(Sys);
     let picture = picture();
     let mut since = clock.now()?.as_micros();
     timer.set(since + u64::from(REPORT_US), REPORT_US)?;
     let (mut stats, mut n) = (Stats::default(), 0u8);
-    let (mut next, mut quit) = (true, false);
+    let (mut next, mut quit) = (false, false);
+    let mut surface = None;
     while !quit {
-        if next {
+        if surface.is_none() {
+            let opened = open(&mut gfx, &mut input);
+            surface = unless_lost(&gfx, opened)?;
+            next = surface.is_some();
+        }
+        if let Some(s) = surface.as_mut().filter(|_| next) {
             let start = clock.now()?.as_micros();
-            draw(&mut surface, &picture, n)?;
+            draw(s, &picture, n)?;
             stats.draw_us += clock.now()?.as_micros() - start;
-            gfx.damage(&surface, surface.rect())?;
-            gfx.present(&surface)?;
+            let shown = gfx.damage(s, s.rect()).and_then(|()| gfx.present(s));
             (n, next) = (n.wrapping_add(1), false);
+            if unless_lost(&gfx, shown)?.is_none() {
+                surface = None;
+            }
         }
         let bits = hub.wait_forever()?;
         if gfx.ready(bits) {
-            gfx.drain(|e| match e {
+            let pulled = gfx.drain(|e| match e {
                 Event::PresentDone { .. } => (next, stats.frames) = (true, stats.frames + 1),
                 Event::Close { .. } => quit = true,
                 Event::Configure { .. } => {}
-            })?;
+            });
+            if unless_lost(&gfx, pulled)?.is_none() {
+                surface = None;
+            }
         }
         if input.ready(bits) {
             input.drain(|e| quit |= matches!(e, input::Event::Key(k) if k.action == KeyAction::Down))?;
@@ -120,7 +146,10 @@ fn main(_: Args) -> Result<()> {
             (stats, since) = (Stats::default(), now);
         }
     }
-    gfx.release(surface)?;
+    if let Some(s) = surface {
+        let released = gfx.release(s);
+        unless_lost(&gfx, released)?;
+    }
     println!("framerate: done");
     Ok(())
 }

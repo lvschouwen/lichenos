@@ -93,8 +93,68 @@ fn the_connect_after_the_last_badge_is_refused() {
     assert_eq!(connect(&mut s, 1, id::ECHO), err::ENOSPC, "a closed connection gives its badge to nobody");
 }
 
-/// A receive that waits when the range ends still gets the handle it was promised, with a badge of its own. A later
-/// receive is promised none: the sender keeps the handle.
+/// An endpoint handle that arrives takes a badge of its receiver's part, not of the sender's.
+#[test]
+fn an_endpoint_handle_that_arrives_counts_for_its_receiver() {
+    let mut s = world();
+    let (server, client) = (1, 2);
+    let (e, to) = s.pair(server, client);
+    let sent = s.o.ep_create(client, &mut s.h);
+    let note = s.o.notify_create(client, &mut s.h);
+    let before = s.o.drawn;
+    for (handle, right) in [(sent, SEND), (note, SIGNAL)] {
+        s.recv_on(server, e, 8).unwrap();
+        s.settle();
+        s.send_on(client, to, b"a", (handle as u32, right)).unwrap();
+        s.settle();
+        assert_eq!(s.a0(server), Some(0));
+        assert_ne!(s.out(server)[1], 0, "the handle came with it");
+        assert_eq!(s.o.drawn[server], before[server] + 1, "and only the endpoint takes a badge");
+        assert_eq!(s.o.drawn[client], before[client]);
+    }
+}
+
+/// An app that had its part still gets handles that carry no badge, in a message and in a reply. An endpoint handle is
+/// EMFILE for it and stays with its sender.
+#[test]
+fn an_app_past_its_part_receives_every_handle_but_an_endpoint() {
+    let mut s = world();
+    let (server, client) = (1, 2);
+    let (e, to) = s.pair(server, client);
+    let ends = [s.o.ep_create(client, &mut s.h), s.o.ep_create(server, &mut s.h)];
+    let notes = [s.o.notify_create(client, &mut s.h), s.o.notify_create(server, &mut s.h)];
+    (s.o.drawn[server], s.o.drawn[client]) = (crate::objects::APP_BADGES, crate::objects::APP_BADGES);
+    let last = s.o.badges();
+    // the client's call brings a handle to the server, the server's reply one to the client
+    for (theirs, ours, right, want) in
+        [(notes[0], notes[1], SIGNAL, Some(0)), (ends[0], ends[1], SEND, Some(err::EMFILE))]
+    {
+        s.recv_on(server, e, 8).unwrap();
+        s.settle();
+        s.call_on(client, to, b"a", 8, (theirs as u32, right)).unwrap();
+        s.settle();
+        assert_eq!(s.a0(server), want, "the message");
+        if want != Some(0) {
+            assert!(s.c.lent(client).is_some(), "the handle stays with the message");
+            s.timeout(client);
+            s.settle();
+            assert!(s.obj(client, theirs).kind == Kind::Endpoint, "and goes back when the call ends");
+            s.call_on(client, to, b"a", 8, (0, 0)).unwrap();
+            s.recv_on(server, e, 8).unwrap();
+            s.settle();
+        }
+        let token = s.out(server)[4];
+        s.reply(server, token, b"b", (ours as u32, right)).unwrap();
+        s.settle();
+        assert_eq!(s.a0(client), want, "the reply");
+        s.refs_add_up().unwrap();
+    }
+    assert_eq!(s.obj(server, ends[1]).kind, Kind::Endpoint, "the refused reply's handle is its sender's again");
+    assert_eq!(s.o.badges(), last);
+}
+
+/// A receive that waits when the range ends still gets the endpoint handle it was promised, with a badge of its own. A
+/// later receive is promised none: the sender keeps the handle.
 #[test]
 fn a_waiting_receive_gets_its_handle_and_a_later_one_none() {
     let mut s = world();
