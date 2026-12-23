@@ -743,8 +743,33 @@ mod tests {
         }
     }
 
+    /// Waits for the event `file` marks. `alive` is false once the process that should create it has ended; the
+    /// limit only keeps a broken script from hanging the run, no step depends on how long anything takes.
+    fn await_file(file: &Path, what: &str, mut alive: impl FnMut() -> bool) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(50);
+        while !file.exists() {
+            // the process may have created it just before it ended
+            assert!(alive() || file.exists(), "{what}: the process ended first");
+            assert!(std::time::Instant::now() < limit, "{what}: not seen");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// An esptool that says it runs, prints only once the test lets it `go`, then records whether the pause held.
+    fn fake_esptool(home: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let venv = home.join("badge-venv/bin");
+        std::fs::create_dir_all(&venv).unwrap();
+        let fake = "#!/bin/sh\n: > \"$HOME\"/started\nwhile [ ! -e \"$HOME\"/go ]; do sleep 0.05; done\n\
+                    for i in 1 2 3 4 5 6 7 8; do echo progress $i; echo err $i >&2; done\n\
+                    if [ -e \"$HOME\"/badge-logs/badge-serial.log.pause ]; then echo paused; else echo unpaused; fi \
+                    > \"$HOME\"/written\n";
+        std::fs::write(venv.join("esptool"), fake).unwrap();
+        std::fs::set_permissions(venv.join("esptool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// M1 on a real shell: the caller's pipes close (a lost ssh link) while esptool runs and prints. esptool still
-    /// finishes, and the job's end removes the pause only after it did.
+    /// finishes, and the job's end removes the pause only after it did. Ordered by events, not by time (#933).
     #[test]
     fn a_lost_link_neither_kills_esptool_nor_ends_the_pause_before_it() {
         if !shell_tests_run() || !has("timeout") {
@@ -752,14 +777,8 @@ mod tests {
         }
         for shell in shells() {
             let d = crate::lock::tests::tmpdir(&format!("lostlink-{shell}"));
-            let venv = d.join("badge-venv/bin");
-            std::fs::create_dir_all(&venv).unwrap();
-            // prints (to a channel that is gone by then), then records when it finished
-            let fake = "#!/bin/sh\nsleep 1\nfor i in 1 2 3 4 5 6 7 8; do echo progress $i; echo err $i >&2; done\n\
-                        date +%s%N > \"$HOME\"/written\n";
-            std::fs::write(venv.join("esptool"), fake).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(venv.join("esptool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            fake_esptool(&d);
+            let pause = d.join("badge-logs/badge-serial.log.pause");
             let mut job = hold(shell, &d, "aaaa1111", true).expect("held");
             let inv = Invocation::new(P, Op::ChipId, After::NoReset);
             let mut cmd = std::process::Command::new(shell)
@@ -771,18 +790,19 @@ mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(300)); // the guard passed, esptool runs
+            await_file(&d.join("started"), "esptool runs", || cmd.try_wait().unwrap().is_none());
             drop((cmd.stdin.take(), cmd.stdout.take(), cmd.stderr.take())); // the link is gone
             drop(job.stdin.take());
+            // the job's EXIT trap opens its log first, then waits for the port lock esptool still has
+            await_file(&d.join("badge-logs/v3-job.log"), "the job ends", || job.try_wait().unwrap().is_none());
+            assert!(job.try_wait().unwrap().is_none(), "{shell}: the job ended before esptool finished");
+            assert!(pause.exists(), "{shell}: the pause holds while esptool runs");
+            std::fs::write(d.join("go"), b"").unwrap();
             assert!(job.wait().unwrap().success(), "{shell}");
-            let ended = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let written: u128 = std::fs::read_to_string(d.join("written"))
-                .unwrap_or_else(|_| panic!("{shell}: esptool was killed by the lost link"))
-                .trim()
-                .parse()
-                .unwrap();
-            assert!(written <= ended, "{shell}: the job ended before esptool finished");
-            assert!(!d.join("badge-logs/badge-serial.log.pause").exists(), "{shell}: the pause ends after it");
+            let written = std::fs::read_to_string(d.join("written"))
+                .unwrap_or_else(|_| panic!("{shell}: esptool was killed by the lost link, or outlived the job"));
+            assert_eq!(written, "paused\n", "{shell}: the pause ended before esptool did");
+            assert!(!pause.exists(), "{shell}: the pause ends after it");
             let out = std::fs::read_to_string(d.join("badge-logs/v3-esptool.out")).unwrap();
             assert!(out.contains("progress 8") && out.contains("err 8"), "{shell}: {out}");
             let _ = cmd.wait();
