@@ -140,8 +140,10 @@ mod tests {
         buf[(N - 1 - x) * N + y]
     }
 
-    /// `name.ppm` in the target's tmp dir: the banner over a striped app, for a look.
+    /// `name.ppm` in the directory `LICHEN_GFX_DUMP` names, if it is set: the banner over a striped app, for a look.
     fn save(name: &str, buf: &[u16]) {
+        let Ok(dir) = std::env::var("LICHEN_GFX_DUMP") else { return };
+        let dir = std::path::Path::new(&dir);
         let mut out = b"P6\n720 720\n255\n".to_vec();
         for y in 0..N {
             for x in 0..N {
@@ -150,8 +152,7 @@ mod tests {
                 out.extend([(r << 3 | r >> 2) as u8, (g << 2 | g >> 4) as u8, (b << 3 | b >> 2) as u8]);
             }
         }
-        let dir = std::env::temp_dir().join("lichen-banner");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(name), out).unwrap();
     }
 
