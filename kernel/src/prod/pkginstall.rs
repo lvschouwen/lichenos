@@ -196,6 +196,10 @@ pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
     if !super::jobs::stage_ready() {
         return Err(err::EAGAIN);
     }
+    // an install reads the card (#951): refused before anything is asked or saved, not when the writes start
+    if queue().card_held() {
+        return Err(err::EBUSY);
+    }
     job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })?;
     if super::jobs::read_record(id, Why::PkgRecord).is_err() {
         // another job holds the slot: nothing was started, try again

@@ -350,7 +350,9 @@ fn end(u: &mut Up, r: Result<(), &'static str>) {
 pub(crate) fn start_sd(manifest: &str, image: &str, c6: &str) -> Result<(), lichen_abi::Errno> {
     use lichen_abi::err;
     let u = alloc().map_err(|_| err::EAGAIN)?;
-    if !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || queue().window_open() || c6::install_running() {
+    // an app's install whose C6 step still waits for the card is under way too (#951)
+    let under_way = !matches!(u.s.phase, Phase::Idle | Phase::Written { .. }) || u.s.auto.is_some();
+    if under_way || queue().window_open() || c6::install_running() {
         return Err(err::EBUSY);
     }
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
@@ -417,9 +419,13 @@ fn auto_pair(u: &mut Up) {
     let Some(path) = core::str::from_utf8(&auto.c6[..usize::from(auto.c6_len)]).ok() else {
         return end(u, Err("bad_path"));
     };
-    if let Err(e) = pair(u, InstallSource::Sd(path)) {
-        u.s.phase = Phase::Idle;
-        end(u, Err(e));
+    match pair(u, InstallSource::Sd(path)) {
+        // the card is being written (#951): the slot stays written and the next pass tries again
+        Ok(()) | Err("fs_busy") => {}
+        Err(e) => {
+            u.s.phase = Phase::Idle;
+            end(u, Err(e));
+        }
     }
 }
 

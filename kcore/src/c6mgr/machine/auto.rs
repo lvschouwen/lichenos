@@ -50,12 +50,17 @@ impl Manager {
         }
     }
 
+    /// Whether `auto_repair` has something to say now (asking spends nothing).
+    pub fn auto_due(&self) -> bool {
+        self.auto == Auto::Armed && self.phase == Phase::Running && self.diag.rescue && self.target.is_some()
+    }
+
     /// At rest on c6rec with a pair of its own and the repair allowed (`may_install`): the pair's fw_id, whose bundle
     /// the kernel fetches from the card (`card_path`) and repairs the working slot with (`install`), once per boot. None while not at rest on c6rec;
     /// Some(Err) once when it will not come this boot (`card_failed`: the card's tries of this fw_id are used up; or
     /// `may_install`'s refusal).
     pub fn auto_repair(&mut self) -> Option<Result<u32, &'static str>> {
-        if self.auto != Auto::Armed || self.phase != Phase::Running || !self.diag.rescue {
+        if !self.auto_due() {
             return None;
         }
         let t = self.target?;

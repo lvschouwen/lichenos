@@ -103,6 +103,8 @@ pub(in crate::c6) struct Inst {
     pub(super) sig: Option<SigCheck>,
     /// The manager's own repair from the card (#938, `auto`): its lines are the manager's log, not a word's replies.
     auto: bool,
+    /// The repair has said that it waits for the card (#951).
+    waiting: bool,
     /// A repair's pre-read (`Step::Check`) while it runs, and the MD5 of what it read.
     check: Option<(PreRead, Md5)>,
     /// What the pre-read matched: `ops` streams a repair header last with it (M1). None: one stream (an install into
@@ -134,6 +136,7 @@ impl Inst {
             failed: None,
             sig: None,
             auto: false,
+            waiting: false,
             check: None,
             read: None,
         }
@@ -317,6 +320,9 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     }
     // not into an upload: the boot's one try waits until the slot has been quiet (#951)
     if !queue().settled(now) {
+        if w.s.mgr.auto_due() && !core::mem::replace(&mut w.s.inst.waiting, true) {
+            say(true, format_args!("wait reason=card_busy"));
+        }
         return;
     }
     let Some(r) = w.s.mgr.auto_repair() else { return };

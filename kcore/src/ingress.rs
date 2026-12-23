@@ -18,7 +18,7 @@
 //! The held card (#951): an install that reads a file from the card window by window leaves the slot idle between two
 //! windows. While it holds the card (`hold_card`), no job that changes the card opens, so the file stays the one it
 //! checked. It takes the card only after the slot has been quiet (`settled`): a file uploaded in pieces leaves the slot
-//! idle between them too. Apps cannot change what the kernel installs from (`/sys`, `server::CoreRoles`).
+//! idle between them too. Only writes restart that wait. Apps cannot change what the kernel installs from (`/sys`, `server::CoreRoles`).
 use lichen_abi::err;
 use lichen_abi::svc::blk::{Job, JOB_DATA_MAX, JOB_PATH_MAX, JOB_WINDOW};
 
@@ -65,7 +65,7 @@ enum Phase {
     Held,
 }
 
-/// How long the slot must have been unused before an install of the kernel's own may hold the card (`settled`): a
+/// How long the card must have been left unwritten before an install of the kernel's own may hold the card (`settled`): a
 /// source sends the next piece of its upload within milliseconds of the reply to the last.
 pub const SETTLE_US: u64 = 5_000_000;
 
@@ -88,7 +88,9 @@ pub struct Ingress {
     step: bool,
     /// An install reads from the card: no job that changes it may open (`hold_card`).
     card_held: bool,
-    /// When `settled` last saw the slot in use.
+    /// A job that changes the card opened since `settled` was last asked: it may be over again by then.
+    wrote: bool,
+    /// When `settled` last saw the card being written.
     used_us: Option<u64>,
 }
 
@@ -111,6 +113,7 @@ impl Ingress {
             check: false,
             step: false,
             card_held: false,
+            wrote: false,
             used_us: None,
         }
     }
@@ -125,6 +128,7 @@ impl Ingress {
         self.path_len = path.len() as u8;
         (self.job, self.arg, self.got, self.got_max, self.phase) = (job, arg, 0, arg, phase);
         (self.record, self.check, self.step) = (false, false, false);
+        self.wrote |= writes(job);
         Ok(())
     }
 
@@ -146,14 +150,15 @@ impl Ingress {
         self.card_held
     }
 
-    /// Whether the slot has been unused for `SETTLE_US` (asked on every pass by an install that waits to start; a slot
-    /// never seen in use counts). A window is an install's own and does not count.
+    /// Whether the slot is free and no job has written the card for `SETTLE_US` (asked on every pass by an install
+    /// that waits to start; a card never written counts). A window is an install's own and does not count.
     pub fn settled(&mut self, now_us: u64) -> bool {
-        if self.phase != Phase::Idle && self.job != Job::Window {
+        let taken = self.phase != Phase::Idle && self.job != Job::Window;
+        if core::mem::take(&mut self.wrote) || (taken && writes(self.job)) {
             self.used_us = Some(now_us);
             return false;
         }
-        self.used_us.is_none_or(|at| now_us.saturating_sub(at) >= SETTLE_US)
+        !taken && self.used_us.is_none_or(|at| now_us.saturating_sub(at) >= SETTLE_US)
     }
 
     /// A job of the kernel's own multi-step work (a removal): like `request`, but `abort` leaves it.
@@ -589,6 +594,31 @@ mod tests {
         assert!(q.drop_window());
         q.release_card();
         q.begin_put(4, st.len(), path).unwrap();
+    }
+
+    /// #951: an upload that came and went before the first ask still starts the wait; a load or a sum does not restart
+    /// it, but the card is not settled while one is in the slot.
+    #[test]
+    fn only_a_write_restarts_the_wait() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 16];
+        q.begin_put(4, st.len(), "/sys/c6/00000001.c6img").unwrap();
+        q.push(&mut st, &[1; 4]).unwrap();
+        q.commit(&st, &hash(&[1; 4]), hash).unwrap();
+        q.take();
+        q.done(true);
+        assert!(!q.settled(10), "the gap after a piece nobody asked about");
+        assert!(q.settled(10 + SETTLE_US));
+        let later = 10 + 2 * SETTLE_US;
+        q.request_load("/apps/a/app.elf").unwrap();
+        assert!(!q.settled(later), "the slot is taken");
+        q.take();
+        q.done(true);
+        q.release();
+        assert!(q.settled(later + 1), "a load restarts nothing");
+        q.request(Job::Sum, 0, "/x").unwrap();
+        assert!(q.abort());
+        assert!(q.settled(later + 2));
     }
 
     /// #734: a window upload (a C6 image over USB) is digest-checked as a Put and then held for the kernel, never
