@@ -297,8 +297,8 @@ impl Host for Board {
     }
     /// The installed app behind `pid`, a process of core 1 (#634): the launch book's word, never the process's.
     fn whois(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::blk::APP_MAX]) -> usize {
-        let place = usize::from(lichen_abi::kobj::pid_place(pid));
-        place.checked_sub(crate::sched::MAX_PROCS).map_or(0, |i| super::plaunch::identity(i, out))
+        // an app still starting is nobody yet: fs refuses it then
+        super::plaunch::identity_of(pid, out).unwrap_or(0)
     }
 }
 

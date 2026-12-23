@@ -195,6 +195,16 @@ pub(super) fn load_refused(e: lichen_abi::Errno) {
 pub(super) fn identity(i: usize, out: &mut Id) -> usize {
     op(IDENTITY, i, 0, out as *mut _ as *mut ())
 }
+/// The card app that is process `pid`, in `out`: its length, 0 for none, EAGAIN while one starts at its place. What to
+/// ask about the sender of a message: the place alone may hold another process by now (#968).
+pub(super) fn identity_of(pid: u32, out: &mut Id) -> Result<usize, isize> {
+    let place = usize::from(lichen_abi::kobj::pid_place(pid));
+    let Some(i) = place.checked_sub(crate::sched::MAX_PROCS) else { return Ok(0) };
+    match op(IDENTITY_OF, i, pid as usize, out as *mut _ as *mut ()) {
+        STARTING => Err(lichen_abi::err::EAGAIN),
+        n => Ok(n),
+    }
+}
 /// The kernel's name of the app that is process `pid`, in `out`: its length, 0 for none (a service, a child of a card app,
 /// a process gone), EAGAIN while a card app starts at its place. Two core apps can share a place (#864), so the book is asked, never the place alone.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
@@ -203,10 +213,7 @@ pub(super) fn app_name(pid: u32, out: &mut Id) -> Result<usize, isize> {
     let Some(i) = place.checked_sub(crate::sched::MAX_PROCS) else { return Ok(0) };
     match lichen_kcore::procman::core_app_at(i, name_of(i, pid)) {
         Some(name) => Ok(copy_id(Some(name), out)),
-        None => match op(IDENTITY_OF, i, pid as usize, out as *mut _ as *mut ()) {
-            STARTING => Err(lichen_abi::err::EAGAIN),
-            n => Ok(n),
-        },
+        None => identity_of(pid, out),
     }
 }
 /// The next booked launch at `now` (ms, wrapping).

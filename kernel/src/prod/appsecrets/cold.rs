@@ -102,21 +102,23 @@ fn revoke(app: &str) {
     });
 }
 
-/// The kernel's word on the caller: its identity and whether it may persist. None: not an app.
-fn caller(c: &ConnInfo) -> Option<(Caller, bool)> {
+/// The kernel's word on the caller: its identity and whether it may persist. EPERM: not an app; EAGAIN: it is still
+/// starting.
+fn caller(c: &ConnInfo) -> Result<(Caller, bool), isize> {
     let place = usize::from(lichen_abi::kobj::pid_place(c.pid));
-    let i = place.checked_sub(crate::sched::MAX_PROCS)?;
+    let i = place.checked_sub(crate::sched::MAX_PROCS).ok_or(err::EPERM)?;
     // two core apps share place 3 (#864): the launcher's book says which runs there, the place never does
     if let Some(name) = lichen_kcore::procman::core_app_at(i, crate::prod::plaunch::name_of(i, c.pid)) {
-        let id = AppId::new(name, SYSTEM_PUBLISHER)?;
-        return Some((Caller { id, caps: c.caps, system: true }, true));
+        let id = AppId::new(name, SYSTEM_PUBLISHER).ok_or(err::EPERM)?;
+        return Ok((Caller { id, caps: c.caps, system: true }, true));
     }
     let mut name = [0; lichen_abi::svc::blk::APP_MAX];
-    let n = crate::prod::plaunch::identity(i, &mut name);
+    let n = crate::prod::plaunch::identity_of(c.pid, &mut name)?;
     // SAFETY: as in `run`.
-    let who = unsafe { WHO.get() }.get(i)?;
-    let id = AppId::new(core::str::from_utf8(&name[..n]).ok()?, who.publisher)?;
-    Some((Caller { id, caps: c.caps, system: false }, who.attested))
+    let who = unsafe { WHO.get() }.get(i).ok_or(err::EPERM)?;
+    let name = core::str::from_utf8(&name[..n]).map_err(|_| err::EPERM)?;
+    let id = AppId::new(name, who.publisher).ok_or(err::EPERM)?;
+    Ok((Caller { id, caps: c.caps, system: false }, who.attested))
 }
 
 fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
@@ -139,7 +141,10 @@ fn answer(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize, val: &mut [u8; VALU
             Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
             _ => return SvcOut::Fail(err::EINVAL),
         };
-        let Some((who, persists)) = caller(c) else { return SvcOut::Fail(err::EPERM) };
+        let (who, persists) = match caller(c) {
+            Ok(w) => w,
+            Err(e) => return SvcOut::Fail(e),
+        };
         let Some(store) = session() else { return SvcOut::Fail(err::EAGAIN) };
         // a purge reaches the persisted store whoever asks; `handle` refuses all but a system app
         let done = with_vault(|v| handle(store, persists.then_some(v), &who, req, val));
