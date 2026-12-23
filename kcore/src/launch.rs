@@ -5,10 +5,11 @@
 //! instance in a clean place. The supervisor never sees them (`Supervisor::new` skips them), so they are no part of the
 //! health window.
 //!
-//! **Apps from the card (#634)** use the same record: one more slot, for the app installed as `/apps/<id>`, launched
-//! by the same calls. Its image comes from the card instead of the table (`next_load`), and its process index is the
-//! place its ELF was linked for (`loaded`), one of the SD places. One at a time: the shell runs one child. A name the
-//! table or a built-in app has is never looked for on the card.
+//! **Apps from the card (#634)** use the same record: `CARDS` more slots, for apps installed as `/apps/<id>`,
+//! launched by the same calls. Such an image comes from the card instead of the table (`next_load`, one load at a
+//! time), and its process index is the place its ELF was linked for (`loaded`), one of the SD places. Two can live at
+//! once (#880: one parked behind the other); never one id twice, and never a group of places (#749) that overlaps the
+//! other's. A name the table or a built-in app has is never looked for on the card.
 //!
 //! - **Who may launch:** SPAWN, which every proc op needs (`manifest::permits`), and SHELL, which only a system app
 //!   from flash can hold (outside `SD_CEILING`), both from the caller's kernel-attested caps. Only the table decides what
@@ -31,9 +32,12 @@ use lichen_abi::svc::proc::{EndReason, State};
 use lichen_abi::{err, Errno};
 
 pub use crate::procman::RESIDENT;
-/// The table's launch-only apps, then the one app from the card.
-const SLOTS: usize = CORE_APPS.len() - RESIDENT + 1;
-const SD: usize = SLOTS - 1;
+/// How many apps from the card may be alive at once.
+const CARDS: usize = 2;
+/// The table's launch-only apps, then the apps from the card.
+const SLOTS: usize = CORE_APPS.len() - RESIDENT + CARDS;
+/// The first card slot.
+const SD: usize = SLOTS - CARDS;
 /// The card app's place before its image said which.
 const NO_PLACE: u8 = u8::MAX;
 const NAME_MAX: usize = lichen_abi::svc::proc::NAME_MAX;
@@ -72,6 +76,8 @@ pub(crate) struct Rec<'a> {
     pub(crate) name: &'a str,
     pub(crate) entry: u8,
     pub(crate) place: u8,
+    /// How many places a card app's group takes from `place`.
+    pub(crate) places: u8,
     pub(crate) st: St,
     /// The pid of the process that launched it (`ConnInfo.pid`).
     pub(crate) parent: u32,
@@ -109,16 +115,16 @@ pub(crate) fn fin(end: End) -> State {
 
 pub struct Launcher<'a> {
     pub(crate) recs: [Option<Rec<'a>>; SLOTS],
-    /// The card app's id (its record's `name` is empty).
-    sd_name: [u8; NAME_MAX],
-    sd_len: u8,
+    /// The card apps' ids, by card slot (their records' `name` is empty).
+    sd_names: [[u8; NAME_MAX]; CARDS],
+    sd_lens: [u8; CARDS],
     /// The table slot started last: which of the apps that share a place the place's records mean when none is active.
     last: u8,
 }
 
 impl<'a> Launcher<'a> {
     pub const fn empty() -> Self {
-        Launcher { recs: [None; SLOTS], sd_name: [0; NAME_MAX], sd_len: 0, last: 0 }
+        Launcher { recs: [None; SLOTS], sd_names: [[0; NAME_MAX]; CARDS], sd_lens: [0; CARDS], last: 0 }
     }
 
     /// The launch-only core apps of `table`: its n-th core app is process n (`svcsup`), the first `RESIDENT` are not here.
@@ -131,6 +137,7 @@ impl<'a> Launcher<'a> {
                     name: e.name,
                     entry: entry as u8,
                     place: e.place,
+                    places: 1,
                     st: St::Idle,
                     parent: 0,
                     spawn: None,
@@ -148,17 +155,18 @@ impl<'a> Launcher<'a> {
         l
     }
 
-    /// The slot of process `index`: a card app has the index of its place. Table apps that share a place (the Updater and
-    /// Apps, `procman::core_place`) are told apart by who is active there, else by who ran last: a process is never
-    /// named by its place alone.
+    /// The slot of process `index`: a card app has the index of its place (a record without a place yet is nobody's).
+    /// Table apps that share a place (the Updater and Apps, `procman::core_place`) are told apart by who is active
+    /// there, else by who ran last: a process is never named by its place alone.
     fn slot(&self, index: usize) -> Option<usize> {
-        if self.recs[SD].is_some_and(|r| r.place as usize == index) {
-            return Some(SD);
+        let at = |s: &usize| self.recs[*s].is_some_and(|r| r.place != NO_PLACE && r.place as usize == index);
+        let active = |s: &usize| self.recs[*s].is_some_and(|r| matches!(r.st, St::Want | St::Sent | St::Running(_)));
+        // an ended card app keeps its place until another is up there: the live one is meant
+        if let Some(card) = (SD..SLOTS).filter(at).max_by_key(active) {
+            return Some(card);
         }
-        let at = |s: &usize| self.recs[*s].is_some_and(|r| r.place as usize == index);
         let mut here = (0..SD).filter(at);
         let first = here.next()?;
-        let active = |s: &usize| self.recs[*s].is_some_and(|r| matches!(r.st, St::Want | St::Sent | St::Running(_)));
         let last = usize::from(self.last);
         Some(core::iter::once(first).chain(here).find(active).unwrap_or(if at(&last) { last } else { first }))
     }
@@ -173,27 +181,29 @@ impl<'a> Launcher<'a> {
         r.place as usize
     }
 
-    fn sd_name(&self) -> &str {
-        core::str::from_utf8(&self.sd_name[..self.sd_len as usize]).unwrap_or("")
+    /// The id of card slot `s`.
+    fn sd_name(&self, s: usize) -> &str {
+        let c = s - SD;
+        core::str::from_utf8(&self.sd_names[c][..self.sd_lens[c] as usize]).unwrap_or("")
     }
 
     /// The name of the table app at `index`, which lives as long as the table.
     pub fn table_name(&self, index: usize) -> Option<&'a str> {
-        self.slot(index).filter(|&s| s != SD).and_then(|s| self.recs[s]).map(|r| r.name)
+        self.slot(index).filter(|&s| s < SD).and_then(|s| self.recs[s]).map(|r| r.name)
     }
 
     /// The table app that is process `pid` at `index`: only the one this book started there as that very process (a pid
     /// carries its generation), so a stale pid, or one of an app that has since ended and been replaced at a shared place
     /// (the Updater and Apps share place 3), is nobody's. What a service trusts about a core app's identity.
     pub fn table_name_of(&self, index: usize, pid: u32) -> Option<&'a str> {
-        let s = self.slot(index).filter(|&s| s != SD)?;
+        let s = self.slot(index).filter(|&s| s < SD)?;
         self.recs[s].filter(|r| r.st == St::Running(pid)).map(|r| r.name)
     }
 
     /// The name of launched app `index`.
     pub fn name(&self, index: usize) -> Option<&str> {
         match self.slot(index)? {
-            SD => Some(self.sd_name()),
+            s if s >= SD => Some(self.sd_name(s)),
             s => self.recs[s].map(|r| r.name),
         }
     }
@@ -206,8 +216,8 @@ impl<'a> Launcher<'a> {
     /// The installed id of the card app running (or starting) at process index `index`: what a service may trust about
     /// the app behind a pid there, since no other process can be at that place while the record says so.
     pub fn identity(&self, index: usize) -> Option<&str> {
-        let r = self.recs[SD].filter(|r| r.place as usize == index && matches!(r.st, St::Sent | St::Running(_)))?;
-        (r.place != NO_PLACE).then(|| self.sd_name())
+        let s = self.slot(index).filter(|&s| s >= SD)?;
+        self.recs[s].filter(|r| matches!(r.st, St::Sent | St::Running(_))).map(|_| self.sd_name(s))
     }
 
     /// `identity` for a message of process `pid`, which may be answered after its sender ended and another card app took
@@ -228,6 +238,7 @@ impl<'a> Launcher<'a> {
             name: text,
             entry,
             place,
+            places: 1,
             st: St::Want,
             parent,
             spawn: Some(held),
@@ -261,48 +272,77 @@ impl<'a> Launcher<'a> {
         if !sd_name_ok(name) || CORE_APPS.iter().any(|(b, _)| b.eq_ignore_ascii_case(name)) {
             return Err(err::ENOENT);
         }
-        if self.recs[SD].is_some_and(|r| !idle(&r)) {
+        let same = |s: usize| self.sd_name(s) == name;
+        if (SD..SLOTS).any(|s| same(s) && self.recs[s].is_some_and(|r| !idle(&r))) {
             return Err(err::EBUSY);
         }
-        self.sd_name[..name.len()].copy_from_slice(name.as_bytes());
-        self.sd_len = name.len() as u8;
-        self.recs[SD] = Some(fresh(u8::MAX, NO_PLACE, ""));
+        // the app's own last record, else an unused one, else the other app's last end makes way
+        let rank = |s: &usize| match self.recs[*s] {
+            Some(r) if !idle(&r) => 3,
+            _ if same(*s) => 0,
+            Some(Rec { st: St::Gone(..), .. }) => 2,
+            _ => 1,
+        };
+        let s = (SD..SLOTS).min_by_key(rank).filter(|s| rank(s) < 3).ok_or(err::EBUSY)?;
+        self.sd_names[s - SD][..name.len()].copy_from_slice(name.as_bytes());
+        self.sd_lens[s - SD] = name.len() as u8;
+        self.recs[s] = Some(fresh(u8::MAX, NO_PLACE, ""));
         Ok(())
     }
 
-    /// The card app whose image the kernel should get now, if one is asked for.
-    pub fn next_load(&mut self, now: u32) -> Option<&str> {
-        let r = self.recs[SD].as_mut().filter(|r| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t)))?;
-        r.st = St::Sent;
-        r.place = NO_PLACE;
-        Some(self.sd_name())
+    /// The card slot whose image is on its way: asked for, and no place yet.
+    fn loading(&self) -> Option<usize> {
+        (SD..SLOTS).find(|&s| self.recs[s].is_some_and(|r| r.st == St::Sent && r.place == NO_PLACE))
     }
 
-    /// The card app's image is for `place`. False when it must not be started: nobody waits for it any more, or `place`
-    /// is not one an app from the card may have (the Spawn then answers EINVAL).
-    pub fn loaded(&mut self, place: usize) -> bool {
-        let Some(r) = self.recs[SD].as_mut().filter(|r| r.st == St::Sent) else { return false };
+    /// The card app whose image the kernel should get now, if one is asked for and none is on its way.
+    pub fn next_load(&mut self, now: u32) -> Option<&str> {
+        if self.loading().is_some() {
+            return None;
+        }
+        let want = |r: Rec| r.st == St::Want && r.not_before.is_none_or(|t| due(now, t));
+        let s = (SD..SLOTS).find(|&s| self.recs[s].is_some_and(want))?;
+        let r = self.recs[s].as_mut()?;
+        r.st = St::Sent;
+        r.place = NO_PLACE;
+        Some(self.sd_name(s))
+    }
+
+    /// The image on its way is for `places` places from `place`. False when it must not be started: nobody waits for it
+    /// any more, or the Spawn answers why (EINVAL: no place for an app from the card; EBUSY: the other card app holds
+    /// one of them).
+    pub fn loaded(&mut self, place: usize, places: usize) -> bool {
+        let Some(s) = self.loading() else { return false };
+        let overlaps = |r: &Rec| {
+            let at = r.place as usize;
+            matches!(r.st, St::Sent | St::Running(_)) && at < place + places && place < at + usize::from(r.places)
+        };
+        // the loading record has no place: NO_PLACE overlaps nothing
+        let taken = self.recs[SD..].iter().flatten().any(overlaps);
+        let Some(r) = self.recs[s].as_mut() else { return false };
         if r.spawn.is_none() || r.orphan {
             r.st = St::Idle;
             return false;
         }
-        if !sd_place(place) {
-            Self::fail(r, err::EINVAL);
+        if !sd_place(place) || taken {
+            Self::fail(r, if taken { err::EBUSY } else { err::EINVAL });
             return false;
         }
-        r.place = place as u8;
+        if let Some(r) = self.recs[s].as_mut() {
+            (r.place, r.places) = (place as u8, places as u8);
+        }
         true
     }
 
     /// `deferred` and `refused` for the card app before it has a place.
     pub fn load_deferred(&mut self, now: u32) {
-        if let Some(r) = self.recs[SD].as_mut() {
+        if let Some(r) = self.loading().and_then(|s| self.recs[s].as_mut()) {
             Self::put_off(r, now);
         }
     }
 
     pub fn load_refused(&mut self, e: Errno) {
-        if let Some(r) = self.recs[SD].as_mut().filter(|r| r.st == St::Sent) {
+        if let Some(r) = self.loading().and_then(|s| self.recs[s].as_mut()) {
             Self::fail(r, e);
         }
     }
@@ -324,8 +364,12 @@ impl<'a> Launcher<'a> {
     /// after `RETRY_MS`, without a refusal, until `WAIT_MS` after the first "not yet" (time, not rounds: a round is a
     /// millisecond or less). A launch nobody waits for any more is dropped instead.
     pub fn deferred(&mut self, index: usize, now: u32) {
-        if let Some(r) = self.at(index) {
-            Self::put_off(r, now);
+        let Some(s) = self.slot(index) else { return };
+        let Some(r) = self.recs[s].as_mut() else { return };
+        Self::put_off(r, now);
+        // a card app that starts over holds no place meanwhile: its image says it again
+        if s >= SD && matches!(r.st, St::Want | St::Idle) {
+            r.place = NO_PLACE;
         }
     }
 
@@ -367,6 +411,12 @@ impl<'a> Launcher<'a> {
         } else {
             // its Spawn was cancelled: nobody asked for this process any more
             r.kill = true;
+        }
+        // the place is its now: an ended card app's record lets go of it
+        for old in self.recs[SD..].iter_mut().flatten().filter(|r| matches!(r.st, St::Idle | St::Gone(..))) {
+            if old.place as usize == index {
+                old.place = NO_PLACE;
+            }
         }
     }
 

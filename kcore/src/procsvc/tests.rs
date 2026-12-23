@@ -30,6 +30,7 @@ fn rec<'a>(name: &'a str, entry: u8, place: u8) -> Option<Rec<'a>> {
         name,
         entry,
         place,
+        places: 1,
         st: St::Idle,
         parent: 0,
         spawn: None,
@@ -472,7 +473,7 @@ fn a_card_app_is_loaded_placed_started_and_named_to_services() {
     assert_eq!(s.launcher.next_load(T0), Some("hello"));
     assert_eq!(s.launcher.next_load(T0), None, "asked for once");
     assert_eq!(s.launcher.identity(HELLO_PLACE), None, "no place yet");
-    assert!(s.launcher.loaded(HELLO_PLACE));
+    assert!(s.launcher.loaded(HELLO_PLACE, 1));
     assert!(s.launcher.owns(HELLO_PLACE) && !s.launcher.owns(HELLO_PLACE + 1));
     assert_eq!(s.launcher.name(HELLO_PLACE), Some("hello"));
     assert_eq!(s.launcher.identity(HELLO_PLACE), Some("hello"), "from before its first instruction");
@@ -484,7 +485,7 @@ fn a_card_app_is_loaded_placed_started_and_named_to_services() {
     assert_eq!(s.launcher.identity_of(HELLO_PLACE, 0x1008), Ok(None));
     assert_eq!(s.launcher.identity_of(HELLO_PLACE + 1, 0x1018), Ok(None));
     assert_eq!(polled(&mut s), [(0, Ok(Reply::Spawned { pid: 0x1018 }))]);
-    assert_eq!(spawn_card(&mut s, "other", 2), SvcOut::Fail(err::EBUSY), "one card app at a time");
+    assert_eq!(spawn_card(&mut s, "hello", 2), SvcOut::Fail(err::EBUSY), "one instance of an app");
     let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::Kill { pid: 0x1018 }, 3);
     assert!(matches!(out, SvcOut::Reply { .. }));
     assert_eq!(s.launcher.take_kill(), Some(HELLO_PLACE));
@@ -504,7 +505,7 @@ fn a_card_app_cannot_take_a_built_ins_name_or_a_system_place() {
     assert_eq!(s.launcher.next_load(T0), None);
     assert_eq!(spawn_card(&mut s, "hello", 2), SvcOut::Hold);
     s.launcher.next_load(T0);
-    assert!(!s.launcher.loaded(1), "an image linked for a core app's place");
+    assert!(!s.launcher.loaded(1, 1), "an image linked for a core app's place");
     assert_eq!(polled(&mut s), [(0, Err(err::EINVAL as i32))]);
 }
 
@@ -527,7 +528,146 @@ fn a_card_load_fails_waits_and_is_dropped_like_any_launch() {
     assert_eq!(spawn_card(&mut s, "hello", 3), SvcOut::Hold);
     s.launcher.next_load(T0);
     s.launcher.cancel(0);
-    assert!(!s.launcher.loaded(HELLO_PLACE));
+    assert!(!s.launcher.loaded(HELLO_PLACE, 1));
     assert!(polled(&mut s).is_empty());
     assert_eq!(spawn_card(&mut s, "hello", 4), SvcOut::Hold, "the slot is free again");
+}
+
+// ---- a second card app beside the first (#880) ----
+
+/// Spawns `name`, hands over an image for `place` (a group of `places`) and starts it as `pid`.
+fn run_card(s: &mut ProcSvc<'static, Bufs>, name: &str, place: usize, places: usize, pid: u32) {
+    assert_eq!(spawn_card(s, name, pid), SvcOut::Hold, "{name}");
+    assert_eq!(s.launcher.next_load(T0), Some(name));
+    assert!(s.launcher.loaded(place, places), "{name}");
+    s.launcher.started(place, pid);
+    assert_eq!(polled(s), [(0, Ok(Reply::Spawned { pid }))]);
+}
+
+fn state_of(s: &mut ProcSvc<'static, Bufs>, pid: u32) -> Result<Reply, i32> {
+    let (out, b) = ask(s, &conn(HOME, FULL, 0), Request::State { pid }, 77);
+    replied(out, &b)
+}
+
+#[test]
+fn two_card_apps_run_side_by_side_and_end_in_either_order() {
+    let running = Ok(Reply::State(State::Running));
+    for first in [0, 1] {
+        let mut s = svc();
+        let apps = [("mesh", 8, 0x108), ("notes", 9, 0x109)];
+        for (name, place, pid) in apps {
+            run_card(&mut s, name, place, 1, pid);
+        }
+        for (name, place, pid) in apps {
+            assert!(s.launcher.owns(place));
+            assert_eq!((s.launcher.name(place), s.launcher.identity(place)), (Some(name), Some(name)));
+            assert_eq!(state_of(&mut s, pid), running);
+        }
+        let (gone, left) = (apps[first], apps[1 - first]);
+        s.launcher.ended(gone.1, End::Exit(0));
+        assert_eq!(s.launcher.identity(gone.1), None, "an ended app has no identity");
+        assert_eq!(state_of(&mut s, left.2), running);
+        assert_eq!(s.launcher.identity(left.1), Some(left.0));
+        assert_eq!(state_of(&mut s, gone.2), Ok(Reply::State(State::Exited { code: 0 })));
+        s.launcher.ended(left.1, End::Exit(0));
+        assert_eq!(s.launcher.identity(left.1), None);
+    }
+}
+
+#[test]
+fn a_third_card_app_and_the_same_id_twice_are_refused() {
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    assert_eq!(spawn_card(&mut s, "mesh", 1), SvcOut::Fail(err::EBUSY));
+    run_card(&mut s, "notes", 9, 1, 0x109);
+    for name in ["mesh", "notes", "third"] {
+        assert_eq!(spawn_card(&mut s, name, 2), SvcOut::Fail(err::EBUSY), "{name}");
+    }
+    let (out, _) = ask(&mut s, &conn(HOME, FULL, 0), Request::State { pid: 0x999 }, 3);
+    assert_eq!(out, SvcOut::Fail(err::ENOENT), "a stale pid");
+}
+
+#[test]
+fn the_second_load_waits_for_the_first_and_a_record_without_a_place_is_no_process() {
+    let mut s = svc();
+    assert_eq!(spawn_card(&mut s, "mesh", 1), SvcOut::Hold);
+    assert_eq!(s.launcher.next_load(T0), Some("mesh"));
+    assert_eq!(spawn_card(&mut s, "notes", 2), SvcOut::Hold);
+    assert_eq!(s.launcher.next_load(T0), None, "one image on the stage at a time");
+    assert!(!s.launcher.owns(u8::MAX as usize));
+    assert_eq!(s.launcher.name(u8::MAX as usize), None);
+    assert!(s.launcher.loaded(8, 1));
+    assert_eq!(s.launcher.next_load(T0), Some("notes"));
+    s.launcher.load_refused(err::ENOENT);
+    assert_eq!(polled(&mut s), [(0, Err(err::ENOENT as i32))]);
+    assert_eq!(s.launcher.identity(8), Some("mesh"), "the refusal was the other one's");
+}
+
+#[test]
+fn a_group_that_overlaps_the_other_apps_places_is_refused() {
+    for (mine, theirs) in [((8, 2), (9, 1)), ((9, 1), (8, 2)), ((8, 1), (8, 1)), ((12, 4), (14, 2))] {
+        let mut s = svc();
+        run_card(&mut s, "mesh", mine.0, mine.1, 0x108);
+        assert_eq!(spawn_card(&mut s, "notes", 1), SvcOut::Hold);
+        s.launcher.next_load(T0);
+        assert!(!s.launcher.loaded(theirs.0, theirs.1), "{mine:?} {theirs:?}");
+        assert_eq!(polled(&mut s), [(0, Err(err::EBUSY as i32))]);
+        assert_eq!(s.launcher.identity(mine.0), Some("mesh"));
+    }
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 2, 0x108);
+    run_card(&mut s, "notes", 10, 2, 0x10a);
+}
+
+#[test]
+fn a_place_passes_on_with_its_name_and_a_put_off_start_holds_none() {
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    s.launcher.ended(8, End::Exit(3));
+    run_card(&mut s, "notes", 8, 1, 0x208);
+    assert_eq!((s.launcher.name(8), s.launcher.identity(8)), (Some("notes"), Some("notes")));
+    assert_eq!(state_of(&mut s, 0x108), Ok(Reply::State(State::Exited { code: 3 })), "the last end is kept");
+
+    // a start the reaper is not ready for holds no place: the other app may take it, this one then may not
+    let mut s = svc();
+    assert_eq!(spawn_card(&mut s, "mesh", 1), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    assert!(s.launcher.loaded(8, 1));
+    s.launcher.deferred(8, T0);
+    assert!(!s.launcher.owns(8));
+    run_card(&mut s, "notes", 8, 1, 0x208);
+    assert_eq!(s.launcher.next_load(T0 + RETRY_MS), Some("mesh"));
+    assert!(!s.launcher.loaded(8, 1));
+    assert_eq!(polled(&mut s), [(0, Err(err::EBUSY as i32))]);
+    assert_eq!(s.launcher.identity(8), Some("notes"));
+}
+
+/// The reaper's line names the app whose place it frees, also when the next app's image was for it already.
+#[test]
+fn an_ended_app_keeps_its_place_until_the_next_one_is_up_there() {
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    s.launcher.ended(8, End::Exit(0));
+    assert_eq!(spawn_card(&mut s, "notes", 1), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    assert!(s.launcher.loaded(8, 1));
+    assert_eq!(s.launcher.identity(8), Some("notes"), "the one on its way, not the ended one");
+    s.launcher.deferred(8, T0);
+    assert_eq!(s.launcher.name(8), Some("mesh"), "not reaped yet: still its place");
+}
+
+#[test]
+fn an_orphaned_card_app_does_not_touch_the_other() {
+    let mut s = svc();
+    run_card(&mut s, "mesh", 8, 1, 0x108);
+    assert_eq!(spawn_card(&mut s, "notes", 1), SvcOut::Hold);
+    s.launcher.next_load(T0);
+    assert!(s.launcher.loaded(9, 1));
+    s.launcher.cancel(0);
+    s.launcher.started(9, 0x109);
+    assert_eq!(s.launcher.take_kill(), Some(9));
+    assert_eq!(s.launcher.take_kill(), None);
+    s.launcher.ended(9, End::Killed);
+    assert_eq!(s.launcher.identity(8), Some("mesh"));
+    assert_eq!(state_of(&mut s, 0x108), Ok(Reply::State(State::Running)));
 }
