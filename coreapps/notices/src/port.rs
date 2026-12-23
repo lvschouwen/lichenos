@@ -30,4 +30,11 @@ impl<O: Os> NoticePort for Service<O> {
             Err(e) => Err(why(e)),
         }
     }
+    fn open(&mut self, id: u32) -> Result<bool, NoticeError> {
+        match self.0.as_mut().ok_or(NoticeError::Unavailable)?.open(id) {
+            Ok(()) => Ok(true),
+            Err(Error::NOENT) => Ok(false),
+            Err(e) => Err(why(e)),
+        }
+    }
 }

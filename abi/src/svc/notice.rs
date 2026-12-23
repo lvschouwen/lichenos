@@ -11,6 +11,11 @@
 //! - NOTICE_TAKE_BACK (#957) needs `cap::BACKGROUND`: a process takes away what it posted itself, all of it or what carries
 //!   one tag. Whose they are is the kernel's word on the caller (its pid), so a later start of the app does not reach the
 //!   notices of the one before. Done also when there was nothing to take back.
+//! - NOTICE_OPEN (#956) needs `cap::NOTICES`: the person chose notice `id`, so its sender is to come to the front. The service
+//!   keeps that name (the kernel's, from when it was posted) for a few seconds and marks the notice read. ENOENT: the
+//!   notice is gone, or nobody knows who sent it. No request carries an app's name.
+//! - NOTICE_TAKE_OPEN needs `cap::SHELL`: the launcher takes that name, once (ENOENT: there is none), and opens the app. Its
+//!   payload types are its own, so the launcher does not link the rest.
 use super::{gfx, id, payload, proc};
 use crate::msg::Kind;
 use crate::wire::{Reader, WireError, WireResult, Writer};
@@ -21,10 +26,12 @@ pub mod op {
     pub const READ: u16 = 10;
     pub const REMOVE: u16 = 11;
     pub const TAKE_BACK: u16 = 12;
+    pub const OPEN: u16 = 13;
+    pub const TAKE_OPEN: u16 = 14;
 
     /// Whether gfx op `op` is one of the notices'.
     pub const fn is_notice(op: u16) -> bool {
-        matches!(op, POST..=TAKE_BACK)
+        matches!(op, POST..=TAKE_OPEN)
     }
 }
 
@@ -53,6 +60,8 @@ pub enum Request<'a> {
     Remove { id: u32 },
     /// Take away the caller's own notices with `tag`, or every one of its own with 0.
     TakeBack { tag: u32 },
+    /// Have the sender of notice `id` opened once the caller has ended.
+    Open { id: u32 },
 }
 
 /// One kept notice.
@@ -75,6 +84,7 @@ pub enum Reply<'a> {
     Item(Item<'a>),
     Removed,
     TakenBack,
+    Opening,
 }
 
 impl<'a> Request<'a> {
@@ -84,6 +94,7 @@ impl<'a> Request<'a> {
             Request::Read { .. } => op::READ,
             Request::Remove { .. } => op::REMOVE,
             Request::TakeBack { .. } => op::TAKE_BACK,
+            Request::Open { .. } => op::OPEN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -100,7 +111,7 @@ impl<'a> Request<'a> {
                 w.u32(before)?;
                 w.bool(seen)
             }
-            Request::Remove { id } => w.u32(id),
+            Request::Remove { id } | Request::Open { id } => w.u32(id),
             Request::TakeBack { tag } => w.u32(tag),
         }
     }
@@ -110,6 +121,7 @@ impl<'a> Request<'a> {
             op::READ => Request::Read { before: r.u32()?, seen: r.bool()? },
             op::REMOVE => Request::Remove { id: r.u32()? },
             op::TAKE_BACK => Request::TakeBack { tag: r.u32()? },
+            op::OPEN => Request::Open { id: r.u32()? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -135,11 +147,12 @@ impl<'a> Reply<'a> {
             Reply::Item(_) => op::READ,
             Reply::Removed => op::REMOVE,
             Reply::TakenBack => op::TAKE_BACK,
+            Reply::Opening => op::OPEN,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Reply::Posted | Reply::Removed | Reply::TakenBack => Ok(()),
+            Reply::Posted | Reply::Removed | Reply::TakenBack | Reply::Opening => Ok(()),
             Reply::Item(i) => {
                 w.u32(i.id)?;
                 w.u32(i.age_s)?;
@@ -163,11 +176,56 @@ impl<'a> Reply<'a> {
             }),
             op::REMOVE => Reply::Removed,
             op::TAKE_BACK => Reply::TakenBack,
+            op::OPEN => Reply::Opening,
             _ => return Err(WireError::UnknownOp),
         })
     }
 }
 payload!(Reply<'a>, id::GFX, gfx::VERSION_MIN, gfx::VERSION, Kind::Reply);
+
+/// NOTICE_TAKE_OPEN: which app the person wants opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakeOpen;
+
+/// Its answer: the app, as the kernel named it when it posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToOpen<'a> {
+    pub app: &'a str,
+}
+
+impl TakeOpen {
+    fn op_of(&self) -> u16 {
+        op::TAKE_OPEN
+    }
+    fn put_body(&self, _: &mut Writer) -> WireResult<()> {
+        Ok(())
+    }
+    fn get_body(op: u16, _: &mut Reader) -> WireResult<Self> {
+        if op == op::TAKE_OPEN {
+            Ok(TakeOpen)
+        } else {
+            Err(WireError::UnknownOp)
+        }
+    }
+}
+payload!(TakeOpen, id::GFX, gfx::VERSION_MIN, gfx::VERSION, Kind::Request);
+
+impl<'a> ToOpen<'a> {
+    fn op_of(&self) -> u16 {
+        op::TAKE_OPEN
+    }
+    fn put_body(&self, w: &mut Writer) -> WireResult<()> {
+        w.str(self.app, proc::NAME_MAX)
+    }
+    fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
+        if op == op::TAKE_OPEN {
+            Ok(ToOpen { app: r.str(proc::NAME_MAX)? })
+        } else {
+            Err(WireError::UnknownOp)
+        }
+    }
+}
+payload!(ToOpen<'a>, id::GFX, gfx::VERSION_MIN, gfx::VERSION, Kind::Reply);
 
 #[cfg(test)]
 mod tests {
@@ -185,12 +243,31 @@ mod tests {
                 Request::Read { before: 0, seen: true },
                 Request::Remove { id: 7 },
                 Request::TakeBack { tag: 3 },
+                Request::Open { id: 7 },
             ]
         );
-        assert!((op::POST..=op::TAKE_BACK).all(|o| ops[o as usize]));
+        assert!((op::POST..=op::OPEN).all(|o| ops[o as usize]));
         let item = Item { id: 9, age_s: 61, new: true, app: "lichen-meshcore", title: "Town square", text: "Ada: tea" };
-        let ops = check_payload!(Reply, &[Reply::Posted, Reply::Item(item), Reply::Removed, Reply::TakenBack]);
-        assert!((op::POST..=op::TAKE_BACK).all(|o| ops[o as usize]));
+        let ops = check_payload!(
+            Reply,
+            &[Reply::Posted, Reply::Item(item), Reply::Removed, Reply::TakenBack, Reply::Opening]
+        );
+        assert!((op::POST..=op::OPEN).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn what_to_open_round_trips_in_types_of_its_own() {
+        assert!(check_payload!(TakeOpen, &[TakeOpen])[op::TAKE_OPEN as usize]);
+        let long = "w".repeat(proc::NAME_MAX);
+        assert!(
+            check_payload!(ToOpen, &[ToOpen { app: "lichen-meshcore" }, ToOpen { app: &long }])[op::TAKE_OPEN as usize]
+        );
+        // neither set reads the other's op
+        let mut buf = [0u8; crate::msg::MSG_MAX];
+        let n = crate::msg::encode(&TakeOpen, 1, &mut buf).unwrap();
+        assert!(crate::msg::decode::<Request>(&buf[..n]).is_err());
+        let n = crate::msg::encode(&Request::Open { id: 7 }, 1, &mut buf).unwrap();
+        assert!(crate::msg::decode::<TakeOpen>(&buf[..n]).is_err());
     }
 
     #[test]
@@ -230,14 +307,23 @@ mod tests {
     fn the_numbers_follow_the_gfx_ops_and_each_needs_its_capability() {
         assert_eq!((op::POST, op::READ, op::REMOVE, op::TAKE_BACK), (gfx::op::SUBSCRIBE + 1, 10, 11, 12));
         assert!(!op::is_notice(gfx::op::SUBSCRIBE) && op::is_notice(op::POST));
-        assert!(op::is_notice(op::TAKE_BACK) && !op::is_notice(op::TAKE_BACK + 1));
+        assert_eq!((op::OPEN, op::TAKE_OPEN), (13, 14));
+        assert!(op::is_notice(op::TAKE_OPEN) && !op::is_notice(op::TAKE_OPEN + 1));
         for o in [op::POST, op::TAKE_BACK] {
             assert_eq!(op_needs(id::GFX, o), cap::BACKGROUND);
         }
         assert_eq!(op_needs(id::GFX, gfx::op::SUBSCRIBE), 0);
-        for o in [op::READ, op::REMOVE] {
-            assert_eq!(op_needs(id::GFX, o), cap::NOTICES);
-            assert!(permits(cap::SD_CEILING, id::GFX, o, None).is_err(), "no SD app reads what others posted");
+        for (o, needs) in [
+            (op::READ, cap::NOTICES),
+            (op::REMOVE, cap::NOTICES),
+            (op::OPEN, cap::NOTICES),
+            (op::TAKE_OPEN, cap::SHELL),
+        ] {
+            assert_eq!(op_needs(id::GFX, o), needs);
+            assert!(
+                permits(cap::SD_CEILING, id::GFX, o, None).is_err(),
+                "no SD app reads others' notices or opens an app"
+            );
         }
     }
 }

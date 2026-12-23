@@ -209,7 +209,7 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
   the parked one and one in front, and only at different places (`launch::Launcher::book_spawn`, `loaded`): a third, the same app
   twice, or an image linked for a place the other one has answers EBUSY, said on Home; core apps start beside them. The app is not told it moved (`FocusLost` from the
   input service is the only signal); the lifecycle event stays slice 3.
-- **Notices** (#953, `svc::notice`): ops 9..=12 of the gfx service, which keeps them in its own memory (PSRAM) and draws the
+- **Notices** (#953, `svc::notice`): ops 9..=14 of the gfx service, which keeps them in its own memory (PSRAM) and draws the
   banner. **NOTICE_POST** (op 9, `cap::BACKGROUND`): a title (32 bytes kept) and one line of text (80). The sender's name is the
   kernel's for the calling pid, never a field; a process the kernel cannot name (a card app's child) gets EPERM. Control,
   bidirectional and other invisible characters are taken out, long text is cut with `...`, an empty title is EINVAL. Five
@@ -218,7 +218,11 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
   outside the ceiling: the Notices core app). A post may end in a **tag** (u32, the app's own number, absent for none; a
   written 0 is EINVAL), and **NOTICE_TAKE_BACK** (op 12, `cap::BACKGROUND`, `tag`, 0 for all; #957) takes away the caller's own
   notices with that tag, their banner and their share of the LED in the same step. Whose they are goes by the kernel's pid, so an app
-  started again does not reach what it left before. It counts for no post and succeeds with nothing to take. A notice outlives its app and is lost when the badge restarts or the
+  started again does not reach what it left before. It counts for no post and succeeds with nothing to take.
+  **NOTICE_OPEN** (op 13, `cap::NOTICES`, `id`; #956) says the person chose that notice: it is read, and the sender's name kept with it
+  waits 5 s for the shell, which takes it once with **NOTICE_TAKE_OPEN** (op 14, `cap::SHELL`) and raises or starts that app. ENOENT:
+  the notice is gone, its sender is not known, or nothing was chosen. No request names an app and no app from the card can hold
+  either capability, so a notice alone never brings one to the front; Home drops the choice while the lock or the clock is up. A notice outlives its app and is lost when the badge restarts or the
   gfx service crashes (accepted: it is never stored). The gfx service checks the capabilities itself, as every user-mode service
   does, on the caps the kernel attests with each message. The newest shows for 5 s as a banner over the front app, which keeps its focus and keys: it is no
   surface, and what it covered is composed again when it goes. **ALERT_STATE** (system op 35, `cap::NOTICES`: the gfx service)

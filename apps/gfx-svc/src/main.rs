@@ -239,20 +239,27 @@ fn reply(r: &mut IpcDesc) -> bool {
 #[inline(never)]
 fn serve_notice(kept: &mut Notices<Sys>, d: &IpcDesc, buf: &[u8]) {
     let mut out = [0u8; MSG_MAX];
-    let n = match msg::decode::<notice::Request>(buf) {
-        Ok((h, Ok(req))) => match kept.call(d.out_pid, d.out_caps, req) {
-            Ok(rep) => {
-                if rep == notice::Reply::Posted {
-                    abi::write("gfx-svc: notice kept\n");
+    let n = if Header::peek(buf).is_ok_and(|h| h.op == notice::op::TAKE_OPEN) {
+        let app = msg::decode::<notice::TakeOpen>(buf).map(|(h, req)| (h, req.map(|_| kept.take_open(d.out_caps))));
+        match &app {
+            Ok((h, Ok(Ok(app)))) => msg::encode_at(&notice::ToOpen { app: app.as_str() }, h.version, h.txn, &mut out),
+            Ok((h, Ok(Err(code)))) => msg::encode_error(h, *code, &mut out),
+            Ok((h, Err(_))) => msg::encode_error(h, abi::err::EINVAL, &mut out),
+            Err(_) => refuse(buf, &mut out),
+        }
+    } else {
+        match msg::decode::<notice::Request>(buf) {
+            Ok((h, Ok(req))) => match kept.call(d.out_pid, d.out_caps, req) {
+                Ok(rep) => {
+                    if rep == notice::Reply::Posted {
+                        abi::write("gfx-svc: notice kept\n");
+                    }
+                    msg::encode_at(&rep, h.version, h.txn, &mut out)
                 }
-                msg::encode_at(&rep, h.version, h.txn, &mut out)
-            }
-            Err(code) => msg::encode_error(&h, code, &mut out),
-        },
-        Ok((h, Err(_))) => msg::encode_error(&h, abi::err::EINVAL, &mut out),
-        Err(_) => {
-            let h = Header::peek(buf).unwrap_or_else(|_| fallback_header());
-            msg::encode_error(&h, abi::err::EINVAL, &mut out)
+                Err(code) => msg::encode_error(&h, code, &mut out),
+            },
+            Ok((h, Err(_))) => msg::encode_error(&h, abi::err::EINVAL, &mut out),
+            Err(_) => refuse(buf, &mut out),
         }
     };
     let mut r = IpcDesc { reply: d.out_reply, ..IpcDesc::default() };
@@ -261,6 +268,12 @@ fn serve_notice(kept: &mut Notices<Sys>, d: &IpcDesc, buf: &[u8]) {
     }
     // nothing to take back when the caller is gone: a kept notice stays
     reply(&mut r);
+}
+
+/// The answer to a message that could not be read.
+fn refuse(buf: &[u8], out: &mut [u8; MSG_MAX]) -> abi::wire::WireResult<usize> {
+    let h = Header::peek(buf).unwrap_or_else(|_| fallback_header());
+    msg::encode_error(&h, abi::err::EINVAL, out)
 }
 
 /// Whether a message is about the notices, in the protocol version this service speaks.

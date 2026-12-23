@@ -90,7 +90,7 @@ pub mod cap {
     /// every app, so it is asked for on its own; the C6 bounds how long and how often. Inside `SD_CEILING`: the user approves
     /// it at install. Reading the last measurement needs nothing. Bit 17 is #953's.
     pub const LORA_SWEEP: u32 = 1 << 18;
-    /// Every app's notices, texts included (#953): gfx NOTICE_READ and NOTICE_REMOVE (the Notices core app) and system
+    /// Every app's notices, texts included (#953): gfx NOTICE_READ, NOTICE_REMOVE and NOTICE_OPEN (the Notices core app) and system
     /// ALERT_STATE (the gfx service, which keeps them). Outside `SD_CEILING`: an app never reads or removes another's.
     pub const NOTICES: u32 = 1 << 17;
     pub const ALL: u32 = (1 << 19) - 1;
@@ -144,10 +144,12 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::NOTIFY_SET) => cap::BACKGROUND,
         (id::SYSTEM, svc::system::op::NOTIFY_GET) => cap::SHELL,
         (id::SYSTEM, svc::system::op::LOG_READ) => cap::LOGS,
-        // the notices (#953): posted and taken back by a background app, read and removed by the Notices app alone
+        // the notices (#953): posted and taken back by a background app, read, removed and opened by the Notices app
+        // alone; which app to open (#956) is for the shell
         (id::SYSTEM, svc::system::op::ALERT_STATE) => cap::NOTICES,
         (id::GFX, svc::notice::op::POST | svc::notice::op::TAKE_BACK) => cap::BACKGROUND,
-        (id::GFX, svc::notice::op::READ | svc::notice::op::REMOVE) => cap::NOTICES,
+        (id::GFX, svc::notice::op::READ | svc::notice::op::REMOVE | svc::notice::op::OPEN) => cap::NOTICES,
+        (id::GFX, svc::notice::op::TAKE_OPEN) => cap::SHELL,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (
             id::SYSTEM,

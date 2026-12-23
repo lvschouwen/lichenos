@@ -10,6 +10,8 @@
 //! - **Bounds:** `KEEP` notices of fixed size and `BUDGET` posts per process in `WINDOW_US`. A full book gives up the oldest
 //!   notice of the app that has the most (the poster's own when it is level), so a flood ends up pushing out itself: an
 //!   app with half of the book or less never loses one to another.
+//! - **Opening the sender** (#956): the list names a notice, never an app; the name kept with it waits `OPEN_US` for the
+//!   shell, which takes it once. An app from the card can hold neither capability, so posting brings nobody to the front.
 //! - **The banner** is the newest notice for `BANNER_US`, while the kernel says the screen is free. It is only a picture
 //!   (`banner`): no surface, no focus, no keys.
 use crate::words::Words;
@@ -23,6 +25,8 @@ pub const BANNER_US: u64 = 5_000_000;
 /// Posts one process may make in a window.
 pub const BUDGET: u8 = 5;
 pub const WINDOW_US: u64 = 10_000_000;
+/// How long the app to open waits for the shell: the list has to end and the shell to get the screen back first.
+pub const OPEN_US: u64 = 5_000_000;
 /// Posting processes the rate limit tells apart: more than can hold a name and `cap::BACKGROUND` at once (one card app).
 const SENDERS: usize = 4;
 /// The sender of a notice posted while the kernel did not answer.
@@ -93,6 +97,8 @@ pub struct Notices<D: Desk> {
     last_id: u32,
     senders: [Sender; SENDERS],
     up: Option<Up>,
+    /// The app the person wants opened, and until when.
+    open: Option<(Name, u64)>,
     /// The kernel's last word on whether a banner may show.
     clear: bool,
     /// What the kernel was last told about unread notices; None: nothing yet in this life of the service.
@@ -102,7 +108,16 @@ const _: () = assert!(core::mem::size_of::<[Kept; KEEP]>() + core::mem::size_of:
 
 impl<D: Desk> Notices<D> {
     pub const fn new(desk: D) -> Self {
-        Notices { desk, kept: [FREE; KEEP], last_id: 0, senders: [NOBODY; SENDERS], up: None, clear: false, told: None }
+        Notices {
+            desk,
+            kept: [FREE; KEEP],
+            last_id: 0,
+            senders: [NOBODY; SENDERS],
+            up: None,
+            open: None,
+            clear: false,
+            told: None,
+        }
     }
 
     /// Answer one request of process `pid`, whose capabilities are `caps` (both the kernel's).
@@ -112,12 +127,14 @@ impl<D: Desk> Notices<D> {
             Request::Read { .. } => notice::op::READ,
             Request::Remove { .. } => notice::op::REMOVE,
             Request::TakeBack { .. } => notice::op::TAKE_BACK,
+            Request::Open { .. } => notice::op::OPEN,
         };
         manifest::permits(caps, id::GFX, op, None)?;
         match req {
             Request::Post { title, text, tag } => self.post(pid, title, text, tag).map(|()| Reply::Posted),
             Request::Read { before, seen } => self.read(before, seen).map(Reply::Item),
             Request::Remove { id } => self.remove(id).map(|()| Reply::Removed),
+            Request::Open { id } => self.open(id).map(|()| Reply::Opening),
             Request::TakeBack { tag } => {
                 self.take_back(pid, tag);
                 Ok(Reply::TakenBack)
@@ -202,17 +219,44 @@ impl<D: Desk> Notices<D> {
 
     fn read(&mut self, before: u32, seen: bool) -> Result<Item<'_>, isize> {
         let older = |k: &Kept| k.id != 0 && (before == 0 || k.id < before);
-        let k = self.kept.iter_mut().filter(|k| older(k)).max_by_key(|k| k.id).ok_or(err::ENOENT)?;
+        let k = self.kept.iter().filter(|k| older(k)).max_by_key(|k| k.id).ok_or(err::ENOENT)?;
         let (id, new) = (k.id, !k.read);
         if seen {
-            k.read = true;
-            // it is on the screen in the list now
-            self.up = self.up.filter(|u| u.id != id);
-            self.tell();
+            self.mark_read(id);
         }
         let k = self.kept.iter().find(|k| k.id == id).ok_or(err::ENOENT)?;
         let age_s = (self.desk.now_us().saturating_sub(k.at_us) / 1_000_000).min(u64::from(u32::MAX)) as u32;
         Ok(Item { id: k.id, age_s, new, app: k.app.as_str(), title: k.title.as_str(), text: k.text.as_str() })
+    }
+
+    /// The person has seen notice `id`: it is no news any more, and its banner goes.
+    fn mark_read(&mut self, id: u32) {
+        for k in self.kept.iter_mut().filter(|k| k.id == id) {
+            k.read = true;
+        }
+        self.up = self.up.filter(|u| u.id != id);
+        self.tell();
+    }
+
+    /// Keep the sender of notice `id` for the shell; the last one asked for counts.
+    fn open(&mut self, id: u32) -> Result<(), isize> {
+        // no app has UNKNOWN's name: the kernel starts none with a space in it
+        let known = |k: &&Kept| k.id != 0 && k.id == id && k.app.as_str() != UNKNOWN;
+        let app = self.kept.iter().find(known).ok_or(err::ENOENT)?.app;
+        self.open = Some((app, self.desk.now_us().saturating_add(OPEN_US)));
+        self.mark_read(id);
+        Ok(())
+    }
+
+    /// NOTICE_TAKE_OPEN of a process with capabilities `caps`: the app to open, forgotten with this answer.
+    pub fn take_open(&mut self, caps: u32) -> Result<Name, isize> {
+        manifest::permits(caps, id::GFX, notice::op::TAKE_OPEN, None)?;
+        let (app, until) = self.open.take().ok_or(err::ENOENT)?;
+        if self.desk.now_us() < until {
+            Ok(app)
+        } else {
+            Err(err::ENOENT)
+        }
     }
 
     fn remove(&mut self, id: u32) -> Result<(), isize> {

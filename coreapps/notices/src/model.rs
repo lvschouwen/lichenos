@@ -15,6 +15,8 @@ pub trait NoticePort {
     fn read(&mut self, before: u32, seen: bool) -> Result<Option<Notice>, NoticeError>;
     /// Take one away, or all with 0.
     fn remove(&mut self, id: u32) -> Result<(), NoticeError>;
+    /// Have the app that posted it opened once this one has ended. False: the notice is gone, or its sender is not known.
+    fn open(&mut self, id: u32) -> Result<bool, NoticeError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

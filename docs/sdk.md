@@ -174,6 +174,7 @@ the app that posted it ended. It needs `cap::BACKGROUND` and `id::GFX` in the ma
 characters and cuts what is too long (32 bytes of title, 80 of text). `Error::AGAIN` means too many in a short time (five in 10 s), or that the app has only just
 started and the system has not booked it yet: drop it, or try again a little later.
 `Error::INVAL` means an empty title, or a Lichen from before notices: carry on without. The count on Home's strip is `System::notify`, on its own.
+Enter on a notice in the Notices app opens the app that posted it (#956): it is raised when it runs behind Home, else started as from Home, with no word of which notice it was.
 Post only while the app is not in front (`Event::FocusLost`): what is on the screen needs no banner.
 
 When the person sees the thing in the app itself, take its notice back (#957): post with `post_tagged(title, text, tag)`, one number per

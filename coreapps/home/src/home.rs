@@ -2,7 +2,7 @@
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
 use crate::clock;
-use crate::platform::{Child, LaunchError, LoraBar, Platform, Radio, Sd, Status, WifiBar};
+use crate::platform::{Child, LaunchError, LoraBar, Platform, Radio, Sd, Status, WifiBar, NOTICES};
 use core::fmt::Write;
 use lichen_ui::{Grid, Hue, Key, Mask, Output, Rect, Sprite, State, Surface, TextSize, Ui, NONE};
 
@@ -191,6 +191,10 @@ pub trait Focus {
     fn raise(&mut self, _pid: u32) -> Result<(), lichen_sdk::Error> {
         Ok(())
     }
+    /// The app the person chose in Notices (#956). Asking takes it away.
+    fn take_open(&mut self) -> Option<AppName> {
+        None
+    }
 }
 
 /// What Home draws over everything else.
@@ -219,6 +223,10 @@ pub struct Home<P: Platform> {
     unseen: Option<u32>,
     /// Since when Home has waited for `unseen` (`poll_unseen`'s clock).
     unseen_since: Option<u64>,
+    /// The focus as the input service's events tell it.
+    focused: bool,
+    /// Notices ended: ask which app to open once Home has the focus (`sync_focus`).
+    ask_open: bool,
     /// The child ended: ask for the focus back (kept until a request got through).
     regain: bool,
     poll_noted: bool,
@@ -240,7 +248,7 @@ pub struct Home<P: Platform> {
     /// A card app was chosen: its start reads and checks the package from the card, which takes seconds, during which Home
     /// reads no key and draws nothing. The frame that chose it only says "Starting" (`starting`); the loop presents that frame
     /// and then calls `finish_launch`, so the person sees that the press worked.
-    starting: Option<usize>,
+    starting: Option<AppName>,
 }
 
 /// Ticks between full re-reads of the app list while nothing else asks for one: reading 24 installed apps takes about a
@@ -266,6 +274,8 @@ impl<P: Platform> Home<P> {
             raise: None,
             unseen: None,
             unseen_since: None,
+            focused: false,
+            ask_open: false,
             regain: false,
             poll_noted: false,
             cover: None,
@@ -314,6 +324,7 @@ impl<P: Platform> Home<P> {
     /// The input service's focus events: Home draws only while it has the focus. Regaining it repaints everything
     /// (the child drew over the screen) and says what still runs; a child that ended meanwhile is not "running".
     pub fn on_focus(&mut self, gained: bool) {
+        self.focused = gained;
         // first, while `visible` still tells who was in front: the focus may be the raise for a cover
         if gained {
             let covered = self.cover.is_some();
@@ -420,6 +431,11 @@ impl<P: Platform> Home<P> {
             Child::Exited => " ended.",
             Child::Failed => " stopped with an error.",
         };
+        if name.as_str() == NOTICES {
+            self.ask_open = true;
+            // it never got the keys as far as Home read: that it did, and that they are back, is still in the queue
+            self.focused &= self.unseen != Some(pid);
+        }
         self.child = None;
         self.raise = None;
         self.resume = None;
@@ -435,6 +451,11 @@ impl<P: Platform> Home<P> {
     /// compositor moving the screen's focus to the child is what takes the keys from Home (FOCUS_LOST), and moving it
     /// back (the child ended, or hold-Esc) is FOCUS_GAINED. A `focus` that fails is tried again on the next call.
     pub fn sync_focus(&mut self, f: &mut impl Focus) {
+        // Not before Home has read that the focus is back: that event, read after the raise, would look like a held Esc.
+        // `focus()` below answers "granted" with the event still in the queue, so its word is not enough.
+        if self.focused && core::mem::take(&mut self.ask_open) {
+            self.open_chosen(f);
+        }
         // the cover may have come on during a launch, which blocks for seconds
         if self.raise.is_some() {
             self.poll_cover();
@@ -591,8 +612,8 @@ impl<P: Platform> Home<P> {
             ui.label(line(1), notice.as_str(), TextSize::Body, false);
             parts(ui, line(3), hint_line.as_str(), 8);
         });
-        if let Some(slot) = out.activated {
-            self.choose(self.page * PER_PAGE + slot as usize);
+        if let Some(name) = out.activated.and_then(|slot| self.apps.get(self.page * PER_PAGE + slot as usize)) {
+            self.choose(AppName::new(name));
         }
         if out.back {
             self.stop_child();
@@ -602,15 +623,15 @@ impl<P: Platform> Home<P> {
 
     /// An app was chosen. A slow start (a card app that is not running yet) is announced first and done by `finish_launch`
     /// after the announcement was presented; everything else (a core app, an app that only needs raising) goes at once.
-    fn choose(&mut self, index: usize) {
-        let Some(name) = self.apps.get(index) else { return };
+    fn choose(&mut self, app: AppName) {
+        let name = app.as_str();
         let running = self.child().is_some_and(|n| n == name) || self.parked().is_some_and(|(n, _)| n == name);
         if running || crate::platform::CORE_APPS.contains(&name) {
-            return self.launch(index);
+            return self.launch(app);
         }
         self.notice = Line::new();
         let _ = write!(self.notice, "Starting {name}: a card app takes a few seconds.");
-        self.starting = Some(index);
+        self.starting = Some(app);
         self.ui.invalidate();
     }
 
@@ -621,8 +642,8 @@ impl<P: Platform> Home<P> {
 
     /// Does the announced start (blocks until the app is up or refused).
     pub fn finish_launch(&mut self) {
-        if let Some(index) = self.starting.take() {
-            self.launch(index);
+        if let Some(name) = self.starting.take() {
+            self.launch(name);
         }
     }
 
@@ -661,9 +682,7 @@ impl<P: Platform> Home<P> {
     /// An app that is already running is raised, not started again. One that holds `cap::BACKGROUND` (a mesh app listening
     /// for messages) is parked, not refused, when another app is opened: it keeps running behind at the background share
     /// and its count shows on the strip (#880). One app is parked at a time; any other running app is stopped with Back first.
-    fn launch(&mut self, index: usize) {
-        let Some(name) = self.apps.get(index) else { return };
-        let name = AppName::new(name);
+    fn launch(&mut self, name: AppName) {
         if self.reopen(name) || !self.make_room() {
             self.ui.invalidate();
             return;
@@ -748,6 +767,17 @@ impl<P: Platform> Home<P> {
         self.raise = Some(pid);
         self.unseen = Some(pid);
         self.unseen_since = None;
+        self.ask_open = false;
+    }
+
+    /// Opens the app the person chose in Notices (#956) as if it was picked in the grid; it may be one the grid does not
+    /// hold any more, and then the refused start says so. Under a cover the choice is dropped: nothing goes over a lock.
+    fn open_chosen(&mut self, f: &mut impl Focus) {
+        let Some(name) = f.take_open() else { return };
+        self.poll_cover();
+        if self.cover.is_none() {
+            self.choose(name);
+        }
     }
 
     /// The raised app took the focus. When Home had parked it meanwhile, it is the child in front again.

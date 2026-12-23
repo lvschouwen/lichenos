@@ -1262,3 +1262,151 @@ fn a_cover_during_the_start_waits_with_the_raise_and_the_time() {
     h.poll_unseen(LATE * 2 + UNSEEN_US);
     assert_eq!(h.notice(), "app0 has no screen. Press Back to stop it.");
 }
+
+/// The shell's side of #956: what Notices left to open, and what was raised.
+#[derive(Default)]
+struct Chosen {
+    open: Option<&'static str>,
+    asked: usize,
+    raised: Vec<u32>,
+}
+impl Focus for Chosen {
+    // the input service says "granted" while its FocusGained may still wait in the queue
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
+        Ok(true)
+    }
+    fn raise(&mut self, pid: u32) -> Result<(), lichen_sdk::Error> {
+        self.raised.push(pid);
+        Ok(())
+    }
+    fn take_open(&mut self) -> Option<lichen_home::apps::AppName> {
+        self.asked += 1;
+        self.open.take().map(lichen_home::apps::AppName::new)
+    }
+}
+
+/// `app0` parked (pid 41) and Notices (pid 42) in front of Home, with the keys.
+fn in_notices() -> Home<Fake> {
+    let mut f = Fake::new(1);
+    f.apps.push("Notices".into());
+    f.background = vec!["app0".into()];
+    let mut h = Home::new(f);
+    h.started(true);
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    h.sync_focus(&mut Chosen::default());
+    h.on_focus(false);
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Right, Key::Enter]);
+    h.sync_focus(&mut Chosen::default());
+    h.on_focus(false);
+    assert_eq!((h.child(), h.parked()), (Some("Notices"), Some(("app0", 0))));
+    h
+}
+
+fn end_notices(h: &mut Home<Fake>) {
+    h.platform().ended.insert(42, Child::Exited);
+}
+
+#[test]
+fn a_parked_app_chosen_in_notices_is_raised_only_when_the_focus_is_back() {
+    let mut h = in_notices();
+    let mut f = Chosen { open: Some("app0"), ..Default::default() };
+    end_notices(&mut h);
+    h.poll_child();
+    h.sync_focus(&mut f);
+    h.sync_focus(&mut f);
+    assert_eq!((f.asked, f.raised.len()), (0, 0), "granted, but FocusGained was not read yet");
+    h.on_focus(true);
+    h.sync_focus(&mut f);
+    assert_eq!((f.asked, f.raised.as_slice()), (1, &[41][..]));
+    assert_eq!((h.child(), h.parked(), h.visible()), (Some("app0"), None, false), "in front, not parked again");
+    assert_eq!(h.platform().launched.len(), 2, "raised, not started again");
+    h.on_focus(false);
+    h.sync_focus(&mut f);
+    assert_eq!((f.asked, h.child()), (1, Some("app0")));
+}
+
+#[test]
+fn the_focus_may_come_back_before_the_end_is_seen() {
+    let mut h = in_notices();
+    let mut f = Chosen { open: Some("app0"), ..Default::default() };
+    h.on_focus(true); // still "running" for the process manager
+    h.sync_focus(&mut f);
+    assert_eq!(f.asked, 0, "only after Notices ended");
+    end_notices(&mut h);
+    h.poll_child();
+    h.sync_focus(&mut f);
+    assert_eq!((f.raised.as_slice(), h.child()), (&[41][..], Some("app0")));
+}
+
+/// Home was busy: Notices came, was used and ended before Home read one focus event of it.
+#[test]
+fn a_whole_visit_to_notices_that_home_slept_through_still_waits_for_the_events() {
+    let mut f = Fake::new(1);
+    f.apps.push("Notices".into());
+    let mut h = Home::new(f);
+    h.started(true);
+    run(&mut h, &mut buf(), &[Key::Right, Key::Enter]);
+    let mut f = Chosen { open: Some("app0"), ..Default::default() };
+    h.platform().child = Child::Exited;
+    h.poll_child();
+    h.sync_focus(&mut f);
+    assert_eq!(f.asked, 0);
+    h.on_focus(false);
+    h.on_focus(true);
+    h.sync_focus(&mut f);
+    assert!(h.launch_waits());
+}
+
+#[test]
+fn an_app_that_does_not_run_is_announced_and_then_started_by_name() {
+    let mut h = in_notices();
+    let mut f = Chosen { open: Some("gone"), ..Default::default() };
+    end_notices(&mut h);
+    h.on_focus(true);
+    h.sync_focus(&mut f);
+    // not in the grid, and no key was pressed: the app loop sees that a start waits
+    assert!(h.launch_waits() && h.visible());
+    assert_eq!(h.notice(), "Starting gone: a card app takes a few seconds.");
+    h.platform().fail = Some(LaunchError::NotFound);
+    h.finish_launch();
+    assert_eq!(h.platform().launched.last().unwrap(), "gone");
+    assert_eq!(h.notice(), "gone did not start: it is gone. Check the SD card.");
+    assert_eq!((h.visible(), h.parked()), (true, Some(("app0", 0))));
+}
+
+#[test]
+fn nothing_is_opened_over_a_cover_and_the_choice_is_dropped() {
+    for cover in [SAVER, lichen_home::platform::Cover { locked: true, ..Default::default() }] {
+        let mut h = in_notices();
+        let mut f = Chosen { open: Some("app0"), ..Default::default() };
+        end_notices(&mut h);
+        h.on_focus(true);
+        h.platform().lock = cover;
+        h.sync_focus(&mut f);
+        assert!(h.covered() && f.raised.is_empty() && f.open.is_none());
+        h.platform().lock = Default::default();
+        h.poll_cover();
+        h.sync_focus(&mut f);
+        assert!(h.visible() && f.raised.is_empty());
+    }
+}
+
+#[test]
+fn home_asks_only_after_notices_and_stays_when_nothing_was_chosen() {
+    let mut h = in_notices();
+    let mut f = Chosen::default();
+    end_notices(&mut h);
+    h.on_focus(true);
+    h.sync_focus(&mut f);
+    assert_eq!((f.asked, h.visible(), h.notice()), (1, true, "Notices ended."));
+    // another app that ends
+    let mut h = with_child_in_front(false);
+    h.on_focus(false);
+    h.platform().child = Child::Exited;
+    h.on_focus(true);
+    let mut f = Chosen { open: Some("app1"), ..Default::default() };
+    h.sync_focus(&mut f);
+    assert_eq!(f.asked, 0);
+}

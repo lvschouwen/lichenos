@@ -5,10 +5,12 @@
 
 extern crate alloc;
 
+use lichen_home::apps::AppName;
 use lichen_home::home::Focus;
 use lichen_home::keys::Presses;
 use lichen_home::present::render_into;
 use lichen_home::{Home, SdkPlatform};
+use lichen_sdk::abi::msg::MSG_MAX;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
@@ -59,6 +61,11 @@ fn main(_: Args) -> Result<()> {
     let mut next_refresh = clock.now()?.as_micros() + REFRESH_US;
     loop {
         draw(&mut home, &mut gfx, &mut surface, None)?;
+        // an app chosen in Notices starts without a key (#956): "Starting" was just shown
+        if home.launch_waits() {
+            home.finish_launch();
+            home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx });
+        }
         let wait = if home.needs_retry() { RETRY_US } else { LOCK_US };
         timer.set(clock.now()?.as_micros() + wait, 0)?;
         let bits = hub.wait_forever()?;
@@ -104,6 +111,9 @@ impl Focus for ShellFocus<'_> {
     }
     fn raise(&mut self, pid: u32) -> Result<()> {
         self.gfx.focus(pid)
+    }
+    fn take_open(&mut self) -> Option<AppName> {
+        self.gfx.take_open(&mut [0; MSG_MAX]).ok().map(AppName::new)
     }
 }
 

@@ -53,7 +53,8 @@ impl<O: Os> Surface<O> {
 #[derive(Debug)]
 pub struct Gfx<O: Os = Sys> {
     os: O,
-    c: Client<O>,
+    /// Also for the notices' one call on this connection (`crate::notices`).
+    pub(crate) c: Client<O>,
 }
 
 impl<O: Os> Gfx<O> {

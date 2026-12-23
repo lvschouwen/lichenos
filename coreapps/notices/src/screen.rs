@@ -7,10 +7,14 @@ use lichen_ui::{Hue, Key, Rect, Scroll, State, Surface, TextSize, Ui, NOTE_H};
 
 const MARGIN: i32 = 36;
 const LIST_Y: i32 = 112;
-pub const HINT: &str = "Up, Down: choose. Backspace: remove. Right: clear all.";
-pub const HINT2: &str = "Back: close.";
+pub const HINT: &str = "Enter: open the app. Backspace: remove. Right: clear all.";
+pub const HINT2: &str = "Up, Down: choose. Back: close.";
+/// With nothing to choose.
+pub const HINT_EMPTY: &str = "Back: close.";
 pub const CONFIRM: &str = "Clear all notices? Right again: clear. Other key: keep.";
 pub const FAILED: &str = "Not removed: the system did not answer. Try again.";
+pub const NO_APP: &str = "Not opened: this notice is gone or its app is not known.";
+pub const NOT_OPENED: &str = "Not opened: the system did not answer. Try again.";
 
 /// How long ago, in one unit.
 pub fn ago(s: u32) -> Line {
@@ -33,7 +37,7 @@ pub struct NoticesScreen<P: NoticePort> {
     list: Notices<P>,
     ui: State,
     scroll: Scroll,
-    /// The notice that was chosen on the screen as last drawn: what Backspace means, whatever came in since.
+    /// The notice that was chosen on the screen as last drawn: what Backspace and Enter mean, whatever came in since.
     shown: Option<u32>,
     /// Clear all is asked, for the list with this newest notice.
     confirm: Option<u32>,
@@ -91,6 +95,17 @@ impl<P: NoticePort> NoticesScreen<P> {
         }
     }
 
+    /// Enter: the app that posted the chosen notice is opened by Home when this one ends. True when it is to end now.
+    fn open(&mut self) -> bool {
+        let Some(id) = self.shown else { return false };
+        self.say = match self.list.port().open(id) {
+            Ok(true) => return true,
+            Ok(false) => Some(NO_APP),
+            Err(_) => Some(NOT_OPENED),
+        };
+        false
+    }
+
     /// What a press does besides moving the choice; the key left for the list, and whether the app ends.
     fn press(&mut self, p: Press) -> (Option<Key>, bool) {
         self.say = None;
@@ -115,6 +130,7 @@ impl<P: NoticePort> NoticesScreen<P> {
                 }
             }
             Press::Key(Key::Right) => self.confirm = self.newest(),
+            Press::Key(Key::Enter) => return (None, self.open()),
             Press::Key(Key::Back) => return (None, true),
             Press::Key(k @ (Key::Up | Key::Down)) => return (Some(k), false),
             Press::Key(_) => {}
@@ -154,7 +170,8 @@ impl<P: NoticePort> NoticesScreen<P> {
             if kept > 0 || asks {
                 ui.label(Rect::new(MARGIN, b.h - 60, w, 20), hint, TextSize::Body, !asks);
             }
-            ui.label(Rect::new(MARGIN, b.h - 34, w, 20), HINT2, TextSize::Body, true);
+            let hint2 = if kept > 0 { HINT2 } else { HINT_EMPTY };
+            ui.label(Rect::new(MARGIN, b.h - 34, w, 20), hint2, TextSize::Body, true);
         });
         self.shown = self.chosen().and_then(|i| self.list.get(i)).map(|n| n.id);
         (out.damage, exit)

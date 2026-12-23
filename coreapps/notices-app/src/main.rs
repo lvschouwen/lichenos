@@ -1,5 +1,5 @@
 //! Notices as an app image: the logic is in `lichen_notices` (host-tested); this is only the event loop over the SDK's gfx and
-//! input services. Back ends the app, which hands the screen back to Home.
+//! input services. Back ends the app, which hands the screen back to Home; so does Enter, and Home then opens the app that posted (#956).
 #![no_std]
 #![no_main]
 
@@ -21,7 +21,7 @@ use lichen_sdk::{entry, manifest, Result, Sys};
 const SPEC: Spec = Spec {
     name: "Notices",
     version: "0.1.0",
-    // NOTICES: the gfx service's NOTICE_READ and NOTICE_REMOVE (no other app may read what the others left)
+    // NOTICES: the gfx service's NOTICE_READ, NOTICE_REMOVE and NOTICE_OPEN (no other app may read what the others left)
     caps: cap::NOTICES,
     services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
     heap_max: 128 * 1024,
@@ -87,7 +87,7 @@ fn main(_: Args) -> Result<()> {
     }
 }
 
-/// One frame; true when Back left the app.
+/// One frame; true when Back or Enter left the app.
 fn show(
     screen: &mut NoticesScreen<Service<Sys>>,
     gfx: &mut Gfx,

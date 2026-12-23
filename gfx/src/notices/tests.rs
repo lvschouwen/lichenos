@@ -430,3 +430,80 @@ fn posts_that_came_too_early_do_not_use_up_the_window() {
     assert_eq!(post(&mut n, 98, "flood", ""), Err(err::EAGAIN), "the limit itself holds");
     assert_eq!(all(&mut n).len(), BUDGET as usize);
 }
+
+const HOME: u32 = effective_caps(cap::SHELL, Origin::System);
+
+/// What the shell is told to open.
+fn to_open(n: &mut Notices<Kernel>) -> Result<String, isize> {
+    n.take_open(HOME).map(|a| a.as_str().to_string())
+}
+
+#[test]
+fn the_sender_of_a_chosen_notice_is_told_to_the_shell_once() {
+    let mut n = keeper();
+    post(&mut n, 11, "meshcore", "open me").unwrap();
+    post(&mut n, 10, "newer", "").unwrap();
+    assert_eq!(to_open(&mut n), Err(err::ENOENT), "nothing was chosen");
+    // the name is the kernel's from the post, also when that app is long gone, never the title
+    assert_eq!(n.call(2, LIST, Request::Open { id: 1 }), Ok(Reply::Opening));
+    assert_eq!(to_open(&mut n).as_deref(), Ok("poster"));
+    assert_eq!(to_open(&mut n), Err(err::ENOENT), "one reading");
+    // the last choice counts
+    n.call(2, LIST, Request::Open { id: 1 }).unwrap();
+    n.call(2, LIST, Request::Open { id: 2 }).unwrap();
+    assert_eq!(to_open(&mut n).as_deref(), Ok("meshcore"));
+}
+
+#[test]
+fn opening_marks_that_one_read_and_takes_its_banner() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    post(&mut n, 10, "b", "").unwrap();
+    assert!(n.banner().is_some());
+    n.call(2, LIST, Request::Open { id: 2 }).unwrap();
+    assert!(n.banner().is_none());
+    assert_eq!(n.desk.unread.last(), Some(&true), "the other one is still news");
+    n.call(2, LIST, Request::Open { id: 1 }).unwrap();
+    assert_eq!(n.desk.unread.last(), Some(&false));
+}
+
+#[test]
+fn what_to_open_is_forgotten_after_a_few_seconds() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    n.call(2, LIST, Request::Open { id: 1 }).unwrap();
+    n.desk.now += OPEN_US - 1;
+    assert_eq!(to_open(&mut n).as_deref(), Ok("meshcore"));
+    n.call(2, LIST, Request::Open { id: 1 }).unwrap();
+    n.desk.now += OPEN_US;
+    assert_eq!(to_open(&mut n), Err(err::ENOENT));
+}
+
+#[test]
+fn a_notice_that_is_gone_or_from_nobody_known_opens_nothing() {
+    let mut n = keeper();
+    // 0 is what a free place holds
+    for id in [0, 1] {
+        assert_eq!(n.call(2, LIST, Request::Open { id }), Err(err::ENOENT));
+    }
+    n.desk.down = true;
+    post(&mut n, 10, "a", "").unwrap();
+    n.desk.down = false;
+    assert_eq!(n.call(2, LIST, Request::Open { id: 1 }), Err(err::ENOENT), "Unknown app is no app");
+    assert_eq!(to_open(&mut n), Err(err::ENOENT));
+}
+
+#[test]
+fn only_the_list_chooses_and_only_the_shell_hears_it() {
+    let mut n = keeper();
+    post(&mut n, 10, "a", "").unwrap();
+    let sd_all = effective_caps(u32::MAX, Origin::Sd);
+    for caps in [0, BG, sd_all, HOME] {
+        assert_eq!(n.call(10, caps, Request::Open { id: 1 }), Err(err::EPERM), "{caps:#x}");
+    }
+    n.call(2, LIST, Request::Open { id: 1 }).unwrap();
+    for caps in [0, BG, sd_all, LIST] {
+        assert_eq!(n.take_open(caps), Err(err::EPERM), "{caps:#x}");
+    }
+    assert_eq!(to_open(&mut n).as_deref(), Ok("meshcore"), "a refused look takes nothing away");
+}

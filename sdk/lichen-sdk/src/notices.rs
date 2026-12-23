@@ -10,7 +10,7 @@
 //! `take_back(tag)` or `take_back_all` removes it, with its banner and its share of the status LED. Only what this process posted.
 use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::id;
-use crate::abi::svc::notice::{Item, Reply, Request, TEXT_MAX, TEXT_WIRE, TITLE_MAX, TITLE_WIRE};
+use crate::abi::svc::notice::{Item, Reply, Request, TakeOpen, ToOpen, TEXT_MAX, TEXT_WIRE, TITLE_MAX, TITLE_WIRE};
 use crate::abi::svc::proc::NAME_MAX;
 use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
@@ -145,6 +145,24 @@ impl<O: Os> Notices<O> {
             _ => Err(Error::PROTO),
         }
     }
+
+    /// The person chose notice `id`: Home opens the app that posted it, once the caller has ended (within 5 s). NOENT: the
+    /// notice is gone, or its sender is not known. The Notices app only.
+    pub fn open(&mut self, id: u32) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Open { id }, &mut b)? {
+            Reply::Opening => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+}
+
+impl<O: Os> crate::gfx::Gfx<O> {
+    /// The app the person chose in the Notices app, told once; NOENT for none. The launcher only (`cap::SHELL`), and on its
+    /// own gfx connection, so it needs no second one.
+    pub fn take_open<'b>(&mut self, buf: &'b mut [u8; MSG_MAX]) -> Result<&'b str> {
+        self.c.call_plain::<_, ToOpen>(&TakeOpen, buf).map(|t| t.app)
+    }
 }
 
 #[cfg(test)]
@@ -183,7 +201,7 @@ mod tests {
                     *k = None;
                     reply(&h, &Reply::Removed, None)
                 }
-                Request::TakeBack { .. } => unreachable!(),
+                Request::TakeBack { .. } | Request::Open { .. } => unreachable!(),
             }
         });
         let mut n = Notices::connect(&os).unwrap();
@@ -201,6 +219,37 @@ mod tests {
         assert_eq!(kept.borrow().as_ref().map(|k| (k.0.len(), k.1.len())), Some((TITLE_WIRE, TEXT_WIRE)));
         n.post("a\0b", "").unwrap();
         assert_eq!(kept.borrow().as_ref().unwrap().0, "a");
+    }
+
+    #[test]
+    fn a_notice_is_chosen_and_the_launcher_is_told_which_app() {
+        let os = MockOs::new();
+        let chosen = Rc::new(RefCell::new(false));
+        let c = chosen.clone();
+        os.serve(id::GFX, move |_, bytes| {
+            if let Ok((h, Ok(TakeOpen))) = msg::decode::<TakeOpen>(bytes) {
+                return match c.replace(false) {
+                    true => reply(&h, &ToOpen { app: "meshcore" }, None),
+                    false => error(&h, crate::abi::err::ENOENT),
+                };
+            }
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Open { id: 4 } => {
+                    *c.borrow_mut() = true;
+                    reply(&h, &Reply::Opening, None)
+                }
+                _ => error(&h, crate::abi::err::ENOENT),
+            }
+        });
+        let mut n = Notices::connect(&os).unwrap();
+        let mut home = crate::gfx::Gfx::connect(&os).unwrap();
+        let mut b = [0; MSG_MAX];
+        assert_eq!(n.open(5), Err(Error::NOENT));
+        assert_eq!(home.take_open(&mut b), Err(Error::NOENT));
+        n.open(4).unwrap();
+        assert_eq!(home.take_open(&mut b), Ok("meshcore"));
+        assert_eq!(home.take_open(&mut b), Err(Error::NOENT));
     }
 
     #[test]

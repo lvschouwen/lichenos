@@ -12,6 +12,7 @@ struct Fake {
     kept: Vec<(u32, u32, &'static str, String, String, bool)>,
     next: u32,
     fail: Option<NoticeError>,
+    opened: Vec<u32>,
 }
 
 impl Fake {
@@ -33,6 +34,12 @@ impl NoticePort for Fake {
         self.fail.map_or(Ok(()), Err)?;
         self.kept.retain(|n| id != 0 && n.0 != id);
         Ok(())
+    }
+    fn open(&mut self, id: u32) -> Result<bool, NoticeError> {
+        self.fail.map_or(Ok(()), Err)?;
+        let known = self.kept.iter().any(|n| n.0 == id && n.2 != "Unknown app");
+        self.opened.extend(known.then_some(id));
+        Ok(known)
     }
 }
 
@@ -134,6 +141,43 @@ fn backspace_removes_nothing_when_the_chosen_one_was_pushed_out() {
         b.frame(Some(Press::Delete));
         assert_eq!(b.titles().last().unwrap(), "n2", "the one on the screen now goes");
     }
+}
+
+#[test]
+fn enter_asks_for_the_app_of_the_chosen_notice_and_ends() {
+    let mut b = Bench::new(some());
+    b.key(Key::Down);
+    // the one on the screen, also when another came in above it
+    b.app.list().port().add(0, "x", "Late", "");
+    assert!(b.key(Key::Enter), "Home opens the app, so this one ends");
+    assert_eq!(b.app.list().port().opened, [4]);
+}
+
+#[test]
+fn enter_that_cannot_open_says_so_and_stays() {
+    // nobody knows who sent it
+    let mut f = Fake::default();
+    f.add(1, "Unknown app", "Who?", "");
+    let mut b = Bench::new(f);
+    let was = b.buf.clone();
+    assert!(!b.key(Key::Enter));
+    assert!(was != b.buf, "it is said");
+    // it was pushed out or taken back meanwhile
+    let mut b = Bench::new(some());
+    b.app.list().port().kept.pop();
+    assert!(!b.key(Key::Enter));
+    // no answer
+    let mut b = Bench::new(some());
+    b.app.list().port().fail = Some(NoticeError::Unavailable);
+    assert!(!b.key(Key::Enter));
+    assert!(b.app.list().port().opened.is_empty());
+    // nothing there, and as the answer to "clear all?" it only keeps them
+    let mut b = Bench::new(Fake::default());
+    assert!(!b.key(Key::Enter));
+    let mut b = Bench::new(some());
+    b.key(Key::Right);
+    assert!(!b.key(Key::Enter));
+    assert!(b.app.list().port().opened.is_empty() && b.titles().len() == 5);
 }
 
 #[test]
