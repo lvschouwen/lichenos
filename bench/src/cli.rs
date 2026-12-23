@@ -253,7 +253,7 @@ fn shot_args(c: Command) -> Command {
 fn def_screenshot() -> Command {
     shot_args(
         Command::new("screenshot")
-            .about("(#916) the frame on the glass of a sys-dev-prod badge as a PNG: sends the `screen` word through the running serial logger, reassembles the console lines (CRC per line, a bad row stays magenta); exit 1 when rows are missing or the screen changed")
+            .about("(#916) the frame on the glass of a sys-dev-prod badge as a PNG: sends the `screen` word through the running serial logger, reassembles the console lines (CRC per line), asks again for lost rows (#963); exit 1 when rows are still missing (magenta) or the screen changed")
             .arg(port_arg()),
     )
     .arg(hold_arg())
