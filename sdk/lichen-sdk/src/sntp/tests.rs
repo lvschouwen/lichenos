@@ -131,6 +131,9 @@ fn wall(state: ClockState, utc_us: u64, uncertainty_us: u64) -> WallTime {
     t
 }
 
+const A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
 fn smp(utc_us: u64) -> Sample {
     Sample { utc_us, uncertainty_us: 20_000, delay_us: 40_000, stratum: 2 }
 }
@@ -138,11 +141,11 @@ fn smp(utc_us: u64) -> Sample {
 #[test]
 fn an_unknown_clock_takes_a_plausible_sample_and_a_close_one_is_kept() {
     let mut p = Policy::new();
-    assert_eq!(p.decide(&wall(ClockState::Unknown, 0, u64::MAX), &smp(NOW), 0), Decision::Set);
+    assert_eq!(p.decide(&wall(ClockState::Unknown, 0, u64::MAX), &smp(NOW), 0, A), Decision::Set);
     let w = wall(ClockState::Estimated, NOW, 100_000);
-    assert_eq!(p.decide(&w, &smp(NOW + 90_000), 0), Decision::Keep, "inside the clock's own uncertainty");
-    assert_eq!(p.decide(&w, &smp(NOW + 400_000), 0), Decision::Set, "a step beyond it");
-    assert_eq!(p.decide(&wall(ClockState::Estimated, NOW, 1), &smp(NOW + 40_000), 0), Decision::Keep, "dead band");
+    assert_eq!(p.decide(&w, &smp(NOW + 90_000), 0, A), Decision::Keep, "inside the clock's own uncertainty");
+    assert_eq!(p.decide(&w, &smp(NOW + 400_000), 0, A), Decision::Set, "a step beyond it");
+    assert_eq!(p.decide(&wall(ClockState::Estimated, NOW, 1), &smp(NOW + 40_000), 0, A), Decision::Keep, "dead band");
 }
 
 #[test]
@@ -150,21 +153,45 @@ fn a_far_sample_needs_a_second_server_that_agrees_soon() {
     let w = wall(ClockState::Estimated, NOW, 1_000_000);
     let far = NOW + 3 * 86_400_000_000;
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 300_000), 12_000_000), Decision::Set, "two servers agree");
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 300_000), 12_000_000, B), Decision::Set, "two servers agree");
     // a second sample that disagrees starts over; one that comes late does too
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 11_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 12_000_000), Decision::Set);
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 11_000_000, B), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far + 7_000_000), 12_000_000, A), Decision::Set);
     let mut p = Policy::new();
-    assert_eq!(p.decide(&w, &smp(far), 10_000_000), Decision::Confirm);
-    assert_eq!(p.decide(&w, &smp(far), 80_000_000), Decision::Confirm, "after the window");
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(far), 80_000_000, B), Decision::Confirm, "after the window");
     // a near sample in between forgets the far one
     let mut p = Policy::new();
-    p.decide(&w, &smp(far), 10_000_000);
-    assert_eq!(p.decide(&w, &smp(NOW), 11_000_000), Decision::Keep);
-    assert_eq!(p.decide(&w, &smp(far), 12_000_000), Decision::Confirm);
+    p.decide(&w, &smp(far), 10_000_000, A);
+    assert_eq!(p.decide(&w, &smp(NOW), 11_000_000, B), Decision::Keep);
+    assert_eq!(p.decide(&w, &smp(far), 12_000_000, A), Decision::Confirm);
+}
+
+#[test]
+fn the_server_that_caused_it_is_no_second_opinion_on_a_far_sample() {
+    let w = wall(ClockState::Estimated, NOW, 1_000_000);
+    let far = NOW + 3 * 86_400_000_000;
+    let mut p = Policy::new();
+    assert_eq!(p.waiting_on(), None);
+    assert_eq!(p.decide(&w, &smp(far), 10_000_000, A), Decision::Confirm);
+    assert_eq!(p.waiting_on(), Some(A));
+    assert_eq!(p.decide(&w, &smp(far), 11_000_000, A), Decision::Another);
+    assert_eq!(p.decide(&w, &smp(far + 1_000_000), 12_000_000, B), Decision::Set);
+    assert_eq!(p.waiting_on(), None);
+}
+
+#[test]
+fn one_server_moves_a_set_clock_no_more_than_a_day_in_all() {
+    let step = 23 * 3_600_000_000;
+    let mut p = Policy::new();
+    let first = wall(ClockState::Estimated, NOW, 100_000);
+    assert_eq!(p.decide(&first, &smp(NOW + step), 0, A), Decision::Set);
+    let next = wall(ClockState::Estimated, NOW + step, 100_000);
+    assert_eq!(p.decide(&next, &smp(NOW + 2 * step), 3_600_000_000, A), Decision::Confirm);
+    assert_eq!(p.decide(&next, &smp(NOW), 3_601_000_000, A), Decision::Set, "the way back is free");
 }
 
 /// A scripted net service: opens one UDP socket, records the request packet, answers from `answers` once per RECVFROM.
@@ -309,7 +336,8 @@ fn query_resolves_the_name_and_uses_the_family_of_the_first_address() {
     let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 123));
     let fake = net_server(&os, vec![(v6, PORT, Box::new(|n| answer(n, NOW)))]);
     let mut net = Net::connect(&os).unwrap();
-    let r = query(&mut net, "ntp.example", NONCE, || 0, || {}, 4).unwrap();
+    let (from, r) = query(&mut net, "ntp.example", None, NONCE, || 0, || {}, 4).unwrap();
+    assert_eq!(from, v6);
     assert!(matches!(r, Reply::Sample(_)));
     assert_eq!(fake.sent.borrow()[0].0, v6, "the lookup's IPv6 address was the server");
 }
@@ -342,9 +370,9 @@ fn apply_sets_the_network_clock_only_when_the_policy_says_so() {
     let mut sys = System::connect(&os).unwrap();
     let mut pol = Policy::new();
     let s = smp(NOW);
-    assert!(apply(&mut sys, &mut pol, &s, 0).unwrap().is_some());
+    assert!(apply(&mut sys, &mut pol, &s, 0, A).unwrap().is_some());
     assert_eq!(set.borrow().as_slice(), &[(NOW, TimeSource::Network, 20_000)], "never NetworkAuth");
-    assert!(apply(&mut sys, &mut pol, &smp(NOW + 1_000), 1).unwrap().is_none(), "already agrees");
+    assert!(apply(&mut sys, &mut pol, &smp(NOW + 1_000), 1, A).unwrap().is_none(), "already agrees");
     assert_eq!(set.borrow().len(), 1);
 }
 
@@ -354,7 +382,8 @@ fn the_networks_own_server_is_asked_first_and_the_name_only_when_it_fails() {
     let os = MockOs::new();
     let fake = net_server_ntp(&os, vec![(SERVER, PORT, Box::new(|n| answer(n, NOW)))], vec![SERVER]);
     let mut net = Net::connect(&os).unwrap();
-    let r = query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 4).unwrap();
+    let (from, r) = query_sources(&mut net, "ntp.example", None, NONCE, || 0, || {}, 4).unwrap();
+    assert_eq!(from, SERVER);
     assert!(matches!(r, Reply::Sample(_)));
     assert_eq!(fake.sent.borrow().len(), 1);
     assert_eq!(fake.sent.borrow()[0].0, SERVER);
@@ -369,10 +398,28 @@ fn the_networks_own_server_is_asked_first_and_the_name_only_when_it_fails() {
     );
     let mut net = Net::connect(&os).unwrap();
     // one try each: the offered server is only heard from a stranger (a timeout), then the name's server answers
-    let r = query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 1).unwrap();
+    let (from, r) = query_sources(&mut net, "ntp.example", None, NONCE, || 0, || {}, 1).unwrap();
+    assert_eq!(from, v6);
     assert!(matches!(r, Reply::Sample(_)));
     let sent = fake.sent.borrow();
     assert_eq!((sent[0].0, sent[1].0), (SERVER, v6));
+}
+
+#[test]
+fn a_server_that_is_waited_on_is_asked_only_when_no_other_answers() {
+    let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 123));
+    let os = MockOs::new();
+    let fake = net_server_ntp(&os, vec![(v6, PORT, Box::new(|n| answer(n, NOW)))], vec![SERVER]);
+    let mut net = Net::connect(&os).unwrap();
+    let (from, r) = query_sources(&mut net, "ntp.example", Some(SERVER), NONCE, || 0, || {}, 4).unwrap();
+    assert!(matches!(r, Reply::Sample(_)));
+    assert_eq!((from, fake.sent.borrow().len()), (v6, 1), "the offered server was not asked");
+    // the name leads to the same address: it is asked, once
+    let os = MockOs::new();
+    let fake = net_server_ntp(&os, vec![(v6, PORT, Box::new(|n| answer(n, NOW)))], vec![]);
+    let mut net = Net::connect(&os).unwrap();
+    let (from, _) = query_sources(&mut net, "ntp.example", Some(v6), NONCE, || 0, || {}, 4).unwrap();
+    assert_eq!((from, fake.sent.borrow().len()), (v6, 1));
 }
 
 #[test]
@@ -391,5 +438,5 @@ fn a_service_without_the_op_means_no_offered_servers() {
         }
     });
     let mut net = Net::connect(&os).unwrap();
-    assert_eq!(query_sources(&mut net, "ntp.example", NONCE, || 0, || {}, 2), Err(Error::TIMEDOUT));
+    assert_eq!(query_sources(&mut net, "ntp.example", None, NONCE, || 0, || {}, 2), Err(Error::TIMEDOUT));
 }

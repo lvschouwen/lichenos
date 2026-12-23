@@ -13,9 +13,14 @@
 //! uncertainty is `delay / 2` plus half the root delay plus the root dispersion.
 //!
 //! **Policy** (`Policy::decide`): an unknown clock takes any plausible sample; a known one keeps itself when the sample is
-//! within its own uncertainty (no jitter), steps for a difference up to a day, and for more than that needs a second
-//! sample from another server within a minute that agrees within a second (`Confirm`), so one bad or hostile server cannot
-//! drag a set clock far.
+//! within its own uncertainty (no jitter) and steps for a difference up to a day. A larger one needs a second sample from
+//! another server within a minute that agrees within a second (`Confirm`). So do the smaller steps once those taken on one
+//! server's word add up to more than a day, counted with their direction, so that one bad or hostile server cannot walk a
+//! set clock away sync by sync (#965). What the server that caused it says again is no second opinion (`Another`). Servers
+//! are told apart by address: pass `Policy::waiting_on` to the next `query_sources`, so that another one is asked.
+//!
+//! What this does not stop: two addresses that agree move the clock anywhere within the bounds `parse` checks, and an
+//! unknown clock takes the first sample. The count lasts as long as the `Policy`.
 use crate::abi::svc::system::{ClockState, TimeSource};
 use crate::net::{Addrs, Family, Net, Socket};
 use crate::os::{Error, Os, Result};
@@ -171,12 +176,17 @@ pub enum Decision {
     Keep,
     /// Too far to take on one server's word: remember it and ask another.
     Confirm,
+    /// The server whose far sample is waiting said it again: another one must be asked.
+    Another,
 }
 
 /// The step policy, with the one pending far sample.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Policy {
-    pending: Option<(u64, u64)>,
+    /// When the far sample came, what it said and who sent it.
+    pending: Option<(u64, u64, IpAddr)>,
+    /// How far one server's word has moved the clock, in all (µs, signed).
+    moved_us: i64,
 }
 
 /// How long a far sample waits for its second opinion (microseconds of the monotonic clock), and how well they must agree.
@@ -185,12 +195,17 @@ const CONFIRM_AGREE_US: u64 = 1_000_000;
 
 impl Policy {
     pub const fn new() -> Self {
-        Policy { pending: None }
+        Policy { pending: None, moved_us: 0 }
+    }
+
+    /// The server whose far sample waits for a second opinion.
+    pub fn waiting_on(&self) -> Option<IpAddr> {
+        self.pending.map(|(.., who)| who)
     }
 
     /// `wall`: the clock as `System::time` reads it right now (taken as close to `now_us` as the caller can); `now_us` the
-    /// local monotonic time of the sample.
-    pub fn decide(&mut self, wall: &WallTime, s: &Sample, now_us: u64) -> Decision {
+    /// local monotonic time of the sample, `from` the server that sent it.
+    pub fn decide(&mut self, wall: &WallTime, s: &Sample, now_us: u64, from: IpAddr) -> Decision {
         let Some(have) = wall.utc_us().filter(|_| wall.state != ClockState::Unknown) else {
             self.pending = None;
             return Decision::Set;
@@ -200,21 +215,24 @@ impl Policy {
             self.pending = None;
             return Decision::Keep;
         }
-        if off <= STEP_LIMIT_US {
+        // both are below 2^52 (`MAX_UTC_US`) when `off` is within the limit, so the difference fits
+        let moved = self.moved_us.saturating_add((s.utc_us as i64).wrapping_sub(have as i64));
+        if off <= STEP_LIMIT_US && moved.unsigned_abs() <= STEP_LIMIT_US {
             self.pending = None;
+            self.moved_us = moved;
             return Decision::Set;
         }
-        match self.pending.take() {
-            Some((at, utc))
+        match self.pending.replace((now_us, s.utc_us, from)) {
+            Some((.., who)) if who == from => Decision::Another,
+            Some((at, utc, _))
                 if now_us.saturating_sub(at) <= CONFIRM_WINDOW_US
                     && utc.abs_diff(s.utc_us) <= CONFIRM_AGREE_US + now_us.saturating_sub(at) =>
             {
+                self.pending = None;
+                self.moved_us = 0;
                 Decision::Set
             }
-            _ => {
-                self.pending = Some((now_us, s.utc_us));
-                Decision::Confirm
-            }
+            _ => Decision::Confirm,
         }
     }
 }
@@ -251,54 +269,78 @@ pub fn exchange<O: Os>(
     Err(Error::TIMEDOUT)
 }
 
-/// Resolves `host` and runs one exchange with its first address (IPv6 first, as the lookup orders them).
+/// One exchange with `server` over a socket of its own.
+fn ask<O: Os>(
+    net: &mut Net<O>,
+    server: IpAddr,
+    nonce: u64,
+    now_us: &mut impl FnMut() -> u64,
+    wait: &mut impl FnMut(),
+    tries: u32,
+) -> Result<(IpAddr, Reply)> {
+    let sock = net.udp(if server.is_ipv6() { Family::V6 } else { Family::V4 })?;
+    let r = exchange(net, sock, server, nonce, now_us, wait, tries);
+    let _ = net.release(sock);
+    r.map(|r| (server, r))
+}
+
+/// Resolves `host` and runs one exchange with its first address (IPv6 first, as the lookup orders them) that is not
+/// `avoid`. Returns the server asked with its reply.
 pub fn query<O: Os>(
     net: &mut Net<O>,
     host: &str,
+    avoid: Option<IpAddr>,
     nonce: u64,
     mut now_us: impl FnMut() -> u64,
     mut wait: impl FnMut(),
     tries: u32,
-) -> Result<Reply> {
+) -> Result<(IpAddr, Reply)> {
     let addrs: Addrs = net.lookup(host, Family::Any, tries, &mut wait)?;
-    let server = addrs.first().ok_or(Error::NOENT)?;
-    let sock = net.udp(if server.is_ipv6() { Family::V6 } else { Family::V4 })?;
-    let r = exchange(net, sock, server, nonce, &mut now_us, &mut wait, tries);
-    let _ = net.release(sock);
-    r
+    let server = addrs.iter().find(|a| Some(*a) != avoid).ok_or(Error::NOENT)?;
+    ask(net, server, nonce, &mut now_us, &mut wait, tries)
 }
 
 /// The time sources in the order to ask: the servers the network offered (DHCP option 42; the network's own clock is the
 /// nearest and needs no DNS), then `fallback`, a name the program carries. The first usable sample wins; a Kiss-o'-Death,
 /// a refusal or a timeout from one source moves on to the next, and the last source's result stands when none gives a
-/// sample.
+/// sample. `avoid` (`Policy::waiting_on`) is asked only when no other source gives a sample: what it says again is no
+/// second opinion, but it may have come round.
 pub fn query_sources<O: Os>(
     net: &mut Net<O>,
     fallback: &str,
+    avoid: Option<IpAddr>,
     nonce: u64,
     mut now_us: impl FnMut() -> u64,
     mut wait: impl FnMut(),
     tries: u32,
-) -> Result<Reply> {
+) -> Result<(IpAddr, Reply)> {
     let offered = net.ntp_servers().unwrap_or(Addrs([None; crate::abi::svc::net::ADDRS_MAX]));
-    for server in offered.iter() {
-        let sock = net.udp(if server.is_ipv6() { Family::V6 } else { Family::V4 })?;
-        let r = exchange(net, sock, server, nonce, &mut now_us, &mut wait, tries);
-        let _ = net.release(sock);
-        if matches!(r, Ok(Reply::Sample(_))) {
+    for server in offered.iter().filter(|a| Some(*a) != avoid) {
+        let r = ask(net, server, nonce, &mut now_us, &mut wait, tries);
+        if matches!(r, Ok((_, Reply::Sample(_)))) {
             return r;
         }
     }
-    query(net, fallback, nonce, now_us, wait, tries)
+    let named = query(net, fallback, avoid, nonce, &mut now_us, &mut wait, tries);
+    match avoid {
+        Some(a) if !matches!(named, Ok((_, Reply::Sample(_)))) => ask(net, a, nonce, &mut now_us, &mut wait, tries),
+        _ => named,
+    }
 }
 
-/// Applies a sample: reads the clock, asks the policy, sets it when told to. Needs `TIME_SET`. `Ok(None)`: kept or waiting
-/// for a second opinion.
-pub fn apply<O: Os>(sys: &mut System<O>, policy: &mut Policy, s: &Sample, now_us: u64) -> Result<Option<WallTime>> {
+/// Applies a sample from `from`: reads the clock, asks the policy, sets it when told to. Needs `TIME_SET`. `Ok(None)`:
+/// kept, or waiting for a second opinion (`Policy::waiting_on`), which has a minute to arrive.
+pub fn apply<O: Os>(
+    sys: &mut System<O>,
+    policy: &mut Policy,
+    s: &Sample,
+    now_us: u64,
+    from: IpAddr,
+) -> Result<Option<WallTime>> {
     let wall = sys.time()?;
-    match policy.decide(&wall, s, now_us) {
+    match policy.decide(&wall, s, now_us, from) {
         Decision::Set => sys.set_time(s.utc_us, TimeSource::Network, s.uncertainty_us).map(Some),
-        Decision::Keep | Decision::Confirm => Ok(None),
+        Decision::Keep | Decision::Confirm | Decision::Another => Ok(None),
     }
 }
 
