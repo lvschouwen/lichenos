@@ -7,6 +7,7 @@ use std::vec::Vec;
 
 use crate::dev::Link;
 
+type Mangle = std::boxed::Box<dyn FnMut(&mut Vec<u8>)>;
 type Filter = std::boxed::Box<dyn FnMut(&[u8]) -> bool>;
 
 #[derive(Default)]
@@ -16,6 +17,8 @@ pub struct Wire {
     pub up: bool,
     /// Drops host -> peer frames for which it returns true.
     pub drop_to_peer: Option<Filter>,
+    /// Rewrites a peer -> host frame on its way.
+    pub mangle_to_host: Option<Mangle>,
     pub sent_by_host: usize,
 }
 
@@ -35,7 +38,11 @@ impl Link for HostLink {
         1514
     }
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
-        let f = self.0.borrow_mut().to_host.pop_front()?;
+        let mut w = self.0.borrow_mut();
+        let mut f = w.to_host.pop_front()?;
+        if let Some(m) = w.mangle_to_host.as_mut() {
+            m(&mut f);
+        }
         let n = f.len().min(buf.len());
         buf[..n].copy_from_slice(&f[..n]);
         Some(n)

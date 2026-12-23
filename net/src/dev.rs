@@ -80,6 +80,11 @@ impl<L: Link> Dev<L> {
         let Some(n) = self.link.recv(&mut self.rx) else { return false };
         self.rx_len = n.min(FRAME_MAX);
         let frame = self.rx.get(..self.rx_len).unwrap_or(&[]);
+        if ra::refused(frame) || from_nobody(frame) {
+            // an empty frame: smoltcp drops it and goes on with the next one, where "no frame" would end its round
+            self.rx_len = 0;
+            return true;
+        }
         if let Some(t) = self.dad_target
             && ra::dad_conflict(frame, &t, self.mac)
         {
@@ -215,6 +220,12 @@ impl Egress {
         };
         (self.deny_overflow && !setup) || self.deny.contains(&Some(src))
     }
+}
+
+/// An IPv4 packet from 0.0.0.0. Only a host still asking for an address sends one, and nothing here answers those; but
+/// smoltcp takes a DHCP offer from there, sends the renewal back to it and panics on that destination.
+fn from_nobody(frame: &[u8]) -> bool {
+    crate::mss::source_of(frame).is_some_and(|a| a.is_ipv4() && a.is_unspecified())
 }
 
 pub(crate) struct Rx<'a>(&'a [u8]);

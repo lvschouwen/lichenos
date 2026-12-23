@@ -1,6 +1,6 @@
-//! Inspection of received Ethernet frames for the two things smoltcp does not do: RDNSS (RFC 8106) in router
-//! advertisements and duplicate address detection (RFC 4862 section 5.4). Input comes off the air, so every
-//! access is bounds-checked and nothing here can panic.
+//! Inspection of received Ethernet frames for what smoltcp does not do: RDNSS (RFC 8106) in router advertisements,
+//! duplicate address detection (RFC 4862 section 5.4), and refusing advertisements it would panic on. Input comes off
+//! the air, so every access is bounds-checked and nothing here can panic.
 #![deny(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -20,6 +20,7 @@ use smoltcp::wire::{
 const ICMP_RA: u8 = 134;
 const ICMP_NS: u8 = 135;
 const ICMP_NA: u8 = 136;
+const OPT_PREFIX: u8 = 3;
 const OPT_RDNSS: u8 = 25;
 /// Ethernet (14) + IPv6 (40).
 const L3: usize = 54;
@@ -49,6 +50,58 @@ fn is_link_local(a: &Ipv6Addr) -> bool {
     a.segments().first().is_some_and(|s| s & 0xffc0 == 0xfe80)
 }
 
+/// Whether smoltcp must not see this frame: a router advertisement with a prefix no address can be made of. smoltcp
+/// 0.14 takes such a prefix as it comes and panics: on the multicast address it builds from one, and on a prefix length
+/// over 128. The whole advertisement goes, also when its other prefixes are good.
+pub fn refused(frame: &[u8]) -> bool {
+    if icmp_behind_hop_by_hop(frame) {
+        return true;
+    }
+    let Some((_, _, icmp)) = nd_message(frame) else { return false };
+    if icmp.first() != Some(&ICMP_RA) {
+        return false;
+    }
+    let mut opts = icmp.get(RA_FIXED..).unwrap_or(&[]);
+    while let (Some(&kind), Some(&units)) = (opts.first(), opts.get(1)) {
+        let len = usize::from(units).saturating_mul(8);
+        let Some(opt) = opts.get(..len).filter(|_| len > 0) else { return true };
+        if kind == OPT_PREFIX && !prefix_ok(opt) {
+            return true;
+        }
+        opts = opts.get(len..).unwrap_or(&[]);
+    }
+    false
+}
+
+/// smoltcp looks for an ICMPv6 message behind a hop-by-hop header too, where [`nd_message`] does not. Only multicast
+/// listener queries come that way, and the stack does not read those.
+fn icmp_behind_hop_by_hop(frame: &[u8]) -> bool {
+    let Ok(eth) = EthernetFrame::new_checked(frame) else { return false };
+    if eth.ethertype() != EthernetProtocol::Ipv6 {
+        return false;
+    }
+    let Ok(ip) = Ipv6Packet::new_checked(eth.payload()) else { return false };
+    ip.next_header() == IpProtocol::HopByHop
+        && ip.payload().first().copied().map(IpProtocol::from) == Some(IpProtocol::Icmpv6)
+}
+
+/// A prefix information option smoltcp can take. `fe80::/64` is one it ignores by itself, as RFC 4862 asks; the rest of
+/// the link-local range it would make an address of.
+fn prefix_ok(opt: &[u8]) -> bool {
+    let (Some(&len), Some(p)) = (opt.get(2), opt.get(16..32).and_then(|b| <[u8; 16]>::try_from(b).ok())) else {
+        return false;
+    };
+    let p = Ipv6Addr::from(p);
+    let [a, b, c, d, ..] = p.segments();
+    let net = [a, b, c, d];
+    len <= 128 && !p.is_multicast() && net != [0; 4] && (!is_link_local(&p) || net == [0xfe80, 0, 0, 0])
+}
+
+/// An address one host can have, so one that can be asked something.
+fn is_host(a: &Ipv6Addr) -> bool {
+    !(a.is_unspecified() || a.is_multicast() || a.is_loopback())
+}
+
 /// Calls `f(server, lifetime_s)` for every RDNSS address of a valid router advertisement (link-local source).
 /// A lifetime of 0 withdraws the server.
 pub fn rdnss(frame: &[u8], mut f: impl FnMut(Ipv6Addr, u32)) {
@@ -64,9 +117,9 @@ pub fn rdnss(frame: &[u8], mut f: impl FnMut(Ipv6Addr, u32)) {
         if kind == OPT_RDNSS && units >= 3 && units % 2 == 1 {
             let life = opt.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
             let (servers, _) = opt.get(8..).unwrap_or(&[]).as_chunks::<16>();
-            for oct in servers {
+            for server in servers.iter().map(|o| Ipv6Addr::from(*o)).filter(is_host) {
                 if let Some(life) = life {
-                    f(Ipv6Addr::from(*oct), life);
+                    f(server, life);
                 }
             }
         }

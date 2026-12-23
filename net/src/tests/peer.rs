@@ -45,6 +45,8 @@ pub struct PeerCfg {
     /// DHCP lease, router-advertised prefix valid time (seconds): short ones let a test see them run out.
     pub lease_secs: u32,
     pub ra_valid_secs: u32,
+    /// The router option of the DHCP reply.
+    pub router: Option<Ipv4Addr>,
 }
 
 /// How the scripted NTP server answers a request (`timesync` tests).
@@ -91,6 +93,7 @@ impl Default for PeerCfg {
             ntp_server: None,
             lease_secs: 3600,
             ra_valid_secs: 86400,
+            router: Some(ROUTER4),
         }
     }
 }
@@ -449,7 +452,7 @@ impl Peer {
                 client_ip: Ipv4Addr::UNSPECIFIED,
                 your_ip: LEASE4,
                 server_ip: ROUTER4,
-                router: Some(ROUTER4),
+                router: self.cfg.router,
                 subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
                 relay_agent_ip: Ipv4Addr::UNSPECIFIED,
                 broadcast: true,

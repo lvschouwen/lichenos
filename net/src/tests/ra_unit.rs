@@ -10,7 +10,7 @@ fn collect(f: &[u8]) -> std::vec::Vec<(Ipv6Addr, u32)> {
 }
 
 /// Router advertisement frame with the given option bytes after the fixed part.
-fn ra_frame(opts: &[u8], hop: u8, src: Ipv6Addr, fix_sum: bool) -> std::vec::Vec<u8> {
+pub(super) fn ra_frame(opts: &[u8], hop: u8, src: Ipv6Addr, fix_sum: bool) -> std::vec::Vec<u8> {
     let mut icmp = std::vec![134u8, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
     icmp.extend_from_slice(opts);
     let dst = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
@@ -42,7 +42,7 @@ fn rdnss_opt(life: u32, servers: &[Ipv6Addr]) -> std::vec::Vec<u8> {
 
 #[test]
 fn parses_servers_and_lifetime_zero() {
-    let s = [REMOTE6, Ipv6Addr::LOCALHOST];
+    let s = [REMOTE6, ROUTER6];
     let f = ra_frame(&rdnss_opt(600, &s), 255, peer_ll(), true);
     assert_eq!(collect(&f), std::vec![(s[0], 600), (s[1], 600)]);
     let f = ra_frame(&rdnss_opt(0, &s[..1]), 255, peer_ll(), true);

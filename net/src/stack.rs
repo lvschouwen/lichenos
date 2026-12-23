@@ -2,7 +2,7 @@
 
 use core::net::{IpAddr, Ipv4Addr};
 
-use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet, SocketStorage};
+use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, Route, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cidr};
@@ -75,14 +75,32 @@ pub(crate) enum Phase {
 const DHCP_REQUEST: &[u8] = &[1, 3, 6, NTP_OPTION];
 const NTP_OPTION: u8 = 42;
 
+/// An address one host can have. A DHCP server may name anything, and smoltcp panics on a gateway that is not one.
+fn is_host4(a: &Ipv4Addr) -> bool {
+    !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+}
+
+/// The gateway of a lease. smoltcp keeps the routes of both families in one small table: when advertisements (from any
+/// number of routers, true or not) have filled it, one of theirs makes room.
+fn set_gateway4(iface: &mut Interface, gateway: Option<Ipv4Addr>) {
+    iface.routes_mut().remove_default_ipv4_route();
+    let Some(g) = gateway else { return };
+    iface.routes_mut().update(|t| {
+        if t.is_full() {
+            t.pop();
+        }
+        let _ = t.push(Route::new_ipv4_gateway(g));
+    });
+}
+
 /// The NTP servers of a DHCP reply (option 42: a list of IPv4 addresses). Whole addresses only, and only ones a client
-/// can use: not unspecified, loopback, multicast or broadcast.
+/// can use.
 fn ntp_servers(p: &smoltcp::wire::DhcpPacket<&[u8]>) -> AddrList {
     let mut l = AddrList::new();
     for o in p.options().filter(|o| o.kind == NTP_OPTION) {
         for q in o.data.as_chunks::<4>().0 {
             let a = Ipv4Addr::from(*q);
-            if !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast()) {
+            if is_host4(&a) {
                 l.push(IpAddr::V4(a));
             }
         }
@@ -370,16 +388,9 @@ impl<'a, L: Link> NetStack<'a, L> {
                     a.retain(|x| !matches!(x, IpCidr::Ipv4(_)));
                     let _ = a.push(IpCidr::Ipv4(c.address));
                 });
-                match c.router {
-                    Some(r) => {
-                        let _ = iface.routes_mut().add_default_ipv4_route(r);
-                    }
-                    None => {
-                        iface.routes_mut().remove_default_ipv4_route();
-                    }
-                }
-                self.gateway4 = c.router;
-                self.dhcp_dns = c.dns_servers.first().copied();
+                self.gateway4 = c.router.filter(is_host4);
+                set_gateway4(iface, self.gateway4);
+                self.dhcp_dns = c.dns_servers.iter().copied().find(is_host4);
                 self.dhcp_ntp = c.packet.as_ref().map_or_else(AddrList::new, ntp_servers);
                 if moved {
                     self.abort_family(true);

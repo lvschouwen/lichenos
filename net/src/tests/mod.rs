@@ -158,6 +158,7 @@ mod ipv4;
 mod ipv6;
 mod kernel;
 mod life;
+mod outside;
 mod ra_unit;
 mod server;
 mod timesync;
