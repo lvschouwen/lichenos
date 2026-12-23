@@ -542,8 +542,8 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
                 "wifi list",
                 &[
                     "wifi list n=2",
-                    "wifi ap i=0 ssid=a bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
-                    "wifi ap i=1 ssid=b bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open",
+                    "wifi ap i=0 ssid=\"a\" bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
+                    "wifi ap i=1 ssid=\"b\" bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open",
                 ],
             ),
             ("wifi status", &["wifi status state=2 rssi=-50 kind=none halted=false"]),

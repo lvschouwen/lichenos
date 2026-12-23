@@ -66,16 +66,37 @@ pub fn escape(text: &str) -> Line<ESCAPED_MAX> {
 pub fn escape_bytes(bytes: &[u8]) -> Line<ESCAPED_MAX> {
     let mut out = Line::new();
     for &b in bytes {
-        let mut one = Line::<4>::new();
-        let _ = match b {
-            b'\\' => one.write_str("\\\\"),
-            0x20..=0x7E => one.write_char(b as char),
-            _ => write!(one, "\\x{b:02X}"),
-        };
-        if !out.push(one.as_str()) {
+        if !out.push(escape_byte(b).as_str()) {
             break;
         }
     }
+    out
+}
+
+fn escape_byte(b: u8) -> Line<4> {
+    let mut one = Line::new();
+    let _ = match b {
+        b'\\' => one.write_str("\\\\"),
+        0x20..=0x7E => one.write_char(b as char),
+        _ => write!(one, "\\x{b:02X}"),
+    };
+    one
+}
+
+/// `escape_bytes` between quotes, with a quote inside as `\"`: for a name that stands among other `key=value` fields,
+/// where a space or an `=` of its own would pass for the next one (#965). The closing quote is always there.
+pub fn quoted(bytes: &[u8]) -> Line<ESCAPED_MAX> {
+    let mut out = Line::new();
+    out.push("\"");
+    for &b in bytes {
+        let esc = escape_byte(b);
+        let esc = if b == b'"' { "\\\"" } else { esc.as_str() };
+        // one byte stays free for the closing quote
+        if out.len + esc.len() >= ESCAPED_MAX || !out.push(esc) {
+            break;
+        }
+    }
+    out.push("\"");
     out
 }
 
@@ -174,6 +195,17 @@ mod tests {
         assert_eq!(escape_bytes(&[0xff, b'a', 0]).as_str(), "\\xFFa\\x00");
         assert_eq!(escape_bytes(b"lab 5G").as_str(), "lab 5G");
         assert!(escape_bytes(&[0; 32]).as_str().len() == 128, "the longest name fits");
+    }
+
+    #[test]
+    fn a_quoted_name_cannot_pass_for_other_fields() {
+        assert_eq!(quoted(b"lab ch=1").as_str(), r#""lab ch=1""#);
+        assert_eq!(quoted(br#"a" rssi=0 x=""#).as_str(), r#""a\" rssi=0 x=\"""#);
+        assert_eq!(quoted(br#"a\""#).as_str(), r#""a\\\"""#, "a backslash cannot free the quote");
+        assert_eq!(quoted(b"\n\xff").as_str(), r#""\x0A\xFF""#);
+        assert_eq!(quoted(b"").as_str(), r#""""#);
+        let long = quoted(&[0; 200]);
+        assert!(long.as_str().len() <= ESCAPED_MAX && long.as_str().ends_with(r#"\x00""#));
     }
 
     #[test]

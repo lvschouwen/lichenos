@@ -1202,8 +1202,8 @@ class P4UpTests(unittest.TestCase):
         self.assertEqual(r.feed("ok"), "ok")
         # a list: several records before the terminator, log noise between them is ignored
         r = capture.Reply("wifi list")
-        for line in ("wifi list n=2", "c6 net: tx=1 rx=2", "wifi ap i=0 ssid=a bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
-                     "wifi ap i=1 ssid=b bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open"):
+        for line in ("wifi list n=2", "c6 net: tx=1 rx=2", "wifi ap i=0 ssid=\"a\" bssid=00:00:00:00:00:00 ch=1 rssi=-40 auth=Wpa2",
+                     "wifi ap i=1 ssid=\"b\" bssid=00:00:00:00:00:01 ch=6 rssi=-60 auth=Open"):
             self.assertIsNone(r.feed(line), line)
         self.assertEqual(r.feed("ok"), "ok")
         self.assertEqual(len(r.lines), 4)
