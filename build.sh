@@ -250,13 +250,13 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       "${small[@]}" "${feat[@]}" --target-dir "target/app-sys-$n-$PLAT"
   else
-    # SLINK_SMALL=1: this bench-only image is built for size (opt-level z) so the bench code fits the place the prod service fills (#734)
     LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
-      ${SLINK_SMALL:+--config "profile.release.package.$1.opt-level=\"z\""} --target $TARGET \
+      --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   fi
   "$OBJCOPY" --strip-all --keep-section=.lichen.manifest "target/app-sys-$n-$PLAT/$TARGET/release/${3:-$1}" "$OUT/sys-$n.elf"
   echo "system image $n (${PLACECMD:-place} $2: text $tlen, data $dlen): $(stat -c %s "$OUT/sys-$n.elf") bytes"
+  python3 -I tools/sysbundle.py room "$OUT/sys-$n.elf"
 }
 if [ "$PLAT" = qemu-virt ]; then
   app heartbeat 0
@@ -468,7 +468,7 @@ else
       # The fs service with its bench self-test alone in the slot bundle (#630): a prod kernel (the card driver and the block
       # service) whose table holds only it, so the card gets first light with no display service in the way. It writes, reads
       # and compares a file through the server, and an app connection without the system attestation is refused. Never release.
-      SLINK_SMALL=1 SLINK_FEATURES=selftest slink fs-svc 0 "" fs-svc-selftest
+      SLINK_FEATURES=selftest slink fs-svc 0 "" fs-svc-selftest
       SYSTABLE=$PWD/$OUT/sysimg-fs-bench.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-bench.json "$OUT"
       kernel sys-fs-bench esp32p4,kcold,blk kernel-sys-fs-bench kcold
@@ -478,8 +478,7 @@ else
       # The #840 bench image: the card is a zeroed RAM disk in PSRAM (no card driver runs, nothing touches the owner's card) and
       # fs-svc, built with its benchfmt feature, provisions it with the hybrid layout, then times a 256-sector read through the
       # block service and the first idle step. A prod kernel otherwise, the fs service alone in the table. Never release.
-      # Built for size (SLINK_SMALL, as sys-fs-bench): at prod's opt level the bench code no longer fits the place (#877).
-      SLINK_SMALL=1 SLINK_FEATURES=benchfmt slink fs-svc 0 "" fs-svc-benchfmt
+      SLINK_FEATURES=benchfmt slink fs-svc 0 "" fs-svc-benchfmt
       SYSTABLE=$PWD/$OUT/sysimg-sd-image.bin
       stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-fs-image.json "$OUT"
       kernel sd-image esp32p4,kcold,blk,sd-image kernel-sd-image kcold

@@ -504,5 +504,42 @@ class BlobTests(unittest.TestCase):
         self.assertEqual(sb.KCOLD_SLOT_MAX, 0x100 + kcold_pack.BODY_MAX)
 
 
+def with_header(used: int, place: int, addr: int = 0x48280000) -> bytes:
+    """A minimal ELF with only the image header section of apps/sys.ld.in: end = start + used, the place length."""
+    hdr = struct.pack("<6I", 0x5050414C, 2, 0, 0, addr + used, place)
+    names = b"\0.header\0.shstrtab\0"
+    body_off = 52
+    shoff = body_off + len(hdr) + len(names)
+    shdr = bytes(40)
+    shdr += struct.pack("<10I", 1, 1, 2, addr, body_off, len(hdr), 0, 0, 4, 0)
+    shdr += struct.pack("<10I", 9, 3, 0, 0, body_off + len(hdr), len(names), 0, 0, 1, 0)
+    h = bytearray(52)
+    h[:4] = b"\x7fELF"
+    h[4], h[5] = 1, 1
+    struct.pack_into("<I", h, 0x20, shoff)
+    struct.pack_into("<HHH", h, 0x2E, 40, 3, 2)
+    return bytes(h) + hdr + names + shdr
+
+
+class Room(unittest.TestCase):
+    """#890: a system image says how much of its text place is left, and warns under a sixteenth of it."""
+
+    def test_the_free_bytes_are_the_place_less_the_image(self):
+        self.assertEqual(sb.text_room(with_header(114636, 0x20000)), (16436, 0x20000))
+        self.assertEqual(sb.room_lines("fs", with_header(114636, 0x20000)), ["fs: 16436 B free of the 131072 B text place"])
+
+    def test_under_a_sixteenth_warns(self):
+        self.assertEqual(len(sb.room_lines("fs", with_header(0x20000 - 8192, 0x20000))), 1)
+        lines = sb.room_lines("fs", with_header(0x20000 - 8191, 0x20000))
+        self.assertIn("WARNING: fs: text headroom 8191 B is under 8192 B", lines[1])
+        self.assertEqual(len(sb.room_lines("home", with_header(0x10000 - 4095, 0x10000))), 2)
+
+    def test_an_image_without_a_header_or_past_its_place_is_refused(self):
+        with self.assertRaises(sb.PackError):
+            sb.text_room(elf())
+        with self.assertRaises(sb.PackError):
+            sb.text_room(with_header(0x10001, 0x10000))
+
+
 if __name__ == "__main__":
     unittest.main()

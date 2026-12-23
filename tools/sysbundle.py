@@ -4,6 +4,7 @@
     sysbundle.py table  <spec.json> <elf-dir> <table.bin>
     sysbundle.py pack   <spec.json> <elf-dir> <kernel.bin> <slot.bin> [<kcold.blob>]
     sysbundle.py empty  <table.bin>
+    sysbundle.py room   <elf>                (#890: the bytes left in the image's text place, with a WARNING line when few)
     sysbundle.py place  <n>                  (prints "text data text_len data_len" of system place n, absolute addresses)
     sysbundle.py places                      (prints the number of system places)
     sysbundle.py check-prod-image <kernel.bin>...                 (the health gate, #783/#791: the table EMBEDDED in each
@@ -108,6 +109,18 @@ def section(elf: bytes, name: bytes):
     return None
 
 
+def section_addr(elf: bytes, name: bytes) -> int:
+    """The address of a section `section` found."""
+    shoff, = struct.unpack_from("<I", elf, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x2E)
+    stroff = struct.unpack_from("<10I", elf, shoff + shstrndx * shentsize)[4]
+    for i in range(shnum):
+        n, _t, _f, addr = struct.unpack_from("<4I", elf, shoff + i * shentsize)
+        if elf[stroff + n:elf.index(b"\0", stroff + n)] == name:
+            return addr
+    raise PackError(f"no section {name!r}")
+
+
 def decode_manifest(blob: bytes) -> dict:
     """lichen_abi::manifest::Manifest::decode (strict, same layout)."""
     if len(blob) < 32:
@@ -169,6 +182,29 @@ def check_elf_window(elf: bytes, window: str, place: int) -> None:
                             f"(text {t_len:#x} bytes, data {d_len:#x} bytes)")
     if loads == 0:
         raise PackError("no loadable segment")
+
+
+def text_room(elf: bytes) -> tuple:
+    """(free, place length) of a system image's text place, from its header (apps/sys.ld.in): words 4 and 5 are the
+    image's end (header, text, rodata and the .data initialisers) and the place length; the section starts the place."""
+    h = section(elf, b".header")
+    if h is None or len(h[1]) < 24:
+        raise PackError("no image header")
+    end, place = struct.unpack_from("<II", h[1], 16)
+    used = end - section_addr(elf, b".header")
+    if not 0 < used <= place:
+        raise PackError("the image header's end and place length do not match its address")
+    return place - used, place
+
+
+def room_lines(name: str, elf: bytes) -> list:
+    """#890: the headroom line, and a warning under a sixteenth of the place (8 KiB of 128, 4 KiB of 64), so the lane that
+    closes on the wall sees it before the link fails."""
+    free, place = text_room(elf)
+    lines = [f"{name}: {free} B free of the {place} B text place"]
+    if free < place // 16:
+        lines.append(f"WARNING: {name}: text headroom {free} B is under {place // 16} B (#890)")
+    return lines
 
 
 def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
@@ -339,6 +375,10 @@ def main(argv: list) -> int:
                     require_gate(pathlib.Path(f).read_bytes())
                 except PackError as e:
                     raise PackError(f"{f}: {e}")
+            return 0
+        if argv[1:2] == ["room"] and len(argv) == 3:
+            path = pathlib.Path(argv[2])
+            print("\n".join(room_lines(path.name, path.read_bytes())))
             return 0
         if argv[1:2] == ["empty"] and len(argv) == 3:
             pathlib.Path(argv[2]).write_bytes(table_bytes([]))
