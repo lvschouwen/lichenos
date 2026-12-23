@@ -6,6 +6,8 @@ use lichen_link::airtime::frame_airtime_us;
 use lichen_link::lora::{Class, Prio, RadioMode, RadioParams, RadioState, Request as Lora};
 use lichen_link::wifi::{Request, StaState, Status, W_LEAVE, W_SCAN_REQ};
 
+mod arbitrary;
+
 /// One LoRa frame on air.
 struct Shot {
     at_ms: u32,
@@ -335,7 +337,10 @@ const TX: Lora<'static> = Lora::Tx { seq: 1, class: Class::Mesh, prio: Prio::Mes
 fn assert_lawful(r: &Radios) {
     let mut total = 0u64;
     for s in &r.shots {
-        assert_eq!(s.params.check(), Ok(()), "{:?}", s.params);
+        // the limits in figures, not by the rule under test
+        let p = s.params;
+        let (centre, half) = (u64::from(p.freq_khz) * 1000, u64::from(p.bw_hz) / 2);
+        assert!(centre - half >= 869_400_000 && centre + half <= 869_650_000 && p.tx_dbm <= 22, "{p:?}");
         total += u64::from(s.us);
         // a boot starts with nothing and earns 0.6 s of air per minute
         assert!(total <= u64::from(s.at_ms / 60_000) * 600_000, "{total} us at {} ms", s.at_ms);

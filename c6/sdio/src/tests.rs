@@ -67,6 +67,8 @@ struct Sim {
     host: Link,
     armed: VecDeque<u8>,
     now: u32,
+    /// When the host last sent anything.
+    sent_ms: u32,
     nonce: u32,
     /// What the host received from the device, in order, and the channels of every frame that crossed (with carriers).
     got: Vec<Got>,
@@ -85,6 +87,7 @@ impl Sim {
             host: Link::new(Role::Host, host_cfg()),
             armed: VecDeque::new(),
             now: 1,
+            sent_ms: 0,
             nonce: 0x1111,
             got: Vec::new(),
             wire: Vec::new(),
@@ -102,6 +105,7 @@ impl Sim {
 
     /// The host's frame as the DMA delivers it: into the head armed buffer, padded to a word.
     fn deliver(&mut self, frame: &[u8]) {
+        self.sent_ms = self.now;
         self.arm();
         let b = self.armed.pop_front().expect("the host sent with no armed buffer (no token)");
         let len = frame.len().div_ceil(4) * 4;

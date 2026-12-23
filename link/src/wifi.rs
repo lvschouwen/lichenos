@@ -389,6 +389,7 @@ fn put(out: &mut [u8], at: usize, s: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::format;
 
     fn creds() -> Creds {
@@ -536,5 +537,65 @@ mod tests {
         assert_eq!(Status::decode(&b[..14]), None);
         b[1] = 9;
         assert_eq!(Status::decode(&b), None, "unknown state");
+    }
+
+    /// Whatever a decoder takes, it took whole: encoded again it is the same bytes.
+    fn canonical(bytes: &[u8]) -> Result<(), TestCaseError> {
+        let mut b = [0u8; SCAN_PAGE_MAX];
+        if let Some(r) = Request::decode(bytes) {
+            if let Request::Join(c) = &r {
+                prop_assert!((1..=SSID_MAX).contains(&c.ssid().len()) && c.psk().len() <= PSK_MAX);
+            }
+            let n = r.encode(&mut b).unwrap();
+            prop_assert_eq!(&b[..n], bytes);
+        }
+        if let Some(s) = Status::decode(bytes) {
+            let n = s.encode(&mut b).unwrap();
+            prop_assert_eq!(&b[..n], bytes);
+        }
+        if let Some(p) = ScanPage::decode(bytes) {
+            prop_assert!(p.entries().count() <= SCAN_PAGE_ENTRIES && usize::from(p.pages) <= SCAN_MAX_PAGES);
+            let n = p.encode(&mut b).unwrap();
+            prop_assert_eq!(&b[..n], bytes);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_decode_whole_or_not_at_all(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
+            canonical(&bytes)?;
+        }
+
+        #[test]
+        fn a_join_with_any_lengths_is_taken_whole_or_not_at_all(
+            sl in 0u8..40, pl in 0u8..70, psk in "[0-9a-f]{0,70}", cut in 0usize..4,
+        ) {
+            let mut v = std::vec![W_JOIN, sl];
+            v.extend((0..sl).map(|i| b'a' + i % 26));
+            v.push(pl);
+            v.extend(psk.bytes().cycle().take(if psk.is_empty() { 0 } else { usize::from(pl) }));
+            v.truncate(v.len() - cut.min(v.len()));
+            let good = cut == 0 && (1..=32).contains(&sl) && (pl == 0 || (!psk.is_empty() && (8..=64).contains(&pl)));
+            prop_assert_eq!(Request::decode(&v).is_some(), good);
+            canonical(&v)?;
+        }
+
+        #[test]
+        fn a_damaged_status_or_scan_page_decodes_whole_or_not_at_all(
+            n in 0usize..=6, at in any::<proptest::sample::Index>(), to in any::<u8>(), tail in 0usize..3,
+        ) {
+            let found: std::vec::Vec<_> = (0..n).map(|i| ap(&b"network"[..i], 1, -70, Auth::Wpa2)).collect();
+            let mut b = [0u8; SCAN_PAGE_MAX];
+            let len = ScanPage::new(0, 1, &found).unwrap().encode(&mut b).unwrap();
+            let mut st = [0u8; STATUS_LEN];
+            Status::OFF.encode(&mut st).unwrap();
+            for good in [&b[..len], &st[..]] {
+                let mut v = good.to_vec();
+                *at.get_mut(&mut v) = to;
+                v.extend(std::iter::repeat_n(0, tail));
+                canonical(&v)?;
+            }
+        }
     }
 }

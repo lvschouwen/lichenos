@@ -36,7 +36,7 @@ pub mod wifi;
 
 pub use frame::{
     decode, encode, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
-    MINOR_LORA, MINOR_NET, MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
+    MINOR_LORA, MINOR_NET, MINOR_TIME, RADIO_CAPS, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use link::{
     Block, Config, Counters, Established, Event, GrantError, Link, Role, Rx, SendError, State, CONTROL_RESERVE,

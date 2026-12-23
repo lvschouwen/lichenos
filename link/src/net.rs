@@ -67,6 +67,7 @@ pub const NOT_UP: [u8; 1] = [SIG_NOT_UP];
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn classifies_every_length_class() {
@@ -80,5 +81,24 @@ mod tests {
         assert_eq!(decode(&[0; 1515]), Err(NetRefusal::Oversize));
         assert_eq!(check_frame(&NOT_UP), Err(NetRefusal::BadSignal));
         assert_eq!(check_frame(&[0; 60]), Ok(()));
+    }
+
+    proptest! {
+        #[test]
+        fn any_payload_is_a_whole_frame_a_signal_or_refused(bytes in proptest::collection::vec(any::<u8>(), 0..1600)) {
+            match decode(&bytes) {
+                Ok(NetMsg::Frame(f)) => {
+                    prop_assert_eq!(f, &bytes[..]);
+                    prop_assert!((14..=1514).contains(&f.len()));
+                }
+                Ok(NetMsg::NotUp) => prop_assert_eq!(&bytes[..], &[1u8][..]),
+                Err(_) => prop_assert!(bytes.len() < 14 || bytes.len() > 1514),
+            }
+        }
+
+        #[test]
+        fn any_short_payload_is_a_signal_or_refused(bytes in proptest::collection::vec(0u8..3, 0..16)) {
+            prop_assert_eq!(decode(&bytes) == Ok(NetMsg::NotUp), bytes == [1]);
+        }
     }
 }

@@ -22,7 +22,8 @@
 //! - Heartbeat (#636): between minor-1 peers an idle end sends an empty control frame every `heartbeat_ms` (default
 //!   [`HEARTBEAT_DEFAULT_MS`]; no new wire message, no credit, no window slot). With `loss_ms` set, an end that accepted
 //!   no frame for that long declares the peer lost (never against a minor-0 peer, which sends none and which a device
-//!   therefore grants no radio channel, [`RADIO_CAPS`]): [`Link::tick`] reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a device accepts any
+//!   therefore grants no radio channel, [`RADIO_CAPS`]): [`Link::tick`] reports [`Event::PeerLost`] and the link goes
+//!   down; the host then starts a new handshake, and a device accepts any
 //!   HELLO whatever state it is in, so either end can reset without the other being re-initialised. Time comes only
 //!   from [`Link::tick`]; `on_frame` stamps liveness with the last tick and the first tick after a handshake rebases
 //!   the timers, so call tick every pass.
