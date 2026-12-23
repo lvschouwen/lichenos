@@ -5,6 +5,7 @@ linked in one image alone) is a bug that the bench hides. This reads the two bui
 graph (no build) and fails when they drift.
 
 Adding to ALLOWED_DEV needs a reason in the commit: it is a feature the bench image has and a user's image does not."""
+import json
 import pathlib
 import re
 import tomllib
@@ -25,9 +26,9 @@ def function_body(text, name):
 
 
 def slinks(body):
-    """The shared services and core apps an image function links, in order: its `shared <crate> ..` line (the places
-    are `shared`'s own, one table for both images)."""
-    return [" ".join(m.split()) for m in re.findall(r"^\s*(shared .*?)(?:\s+#.*)?$", body, re.M)]
+    """What an image function links of the shared services and core apps: `shared_prod` (#962: everything
+    apps/sys-prod.json names, one list for every image that packs it), or a `shared <crate> ..` line of its own."""
+    return [" ".join(m.split()) for m in re.findall(r"^\s*(shared(?:_prod| .*?))(?:\s+#.*)?$", body, re.M)]
 
 
 def kernel_call(body):
@@ -55,16 +56,18 @@ def closure(features, table):
 class ProdParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        text = (ROOT / "build.sh").read_text()
+        cls.text = text = (ROOT / "build.sh").read_text()
         cls.prod = function_body(text, "prod_image")
         cls.dev = function_body(text, "sys_dev_prod")
         cls.net = function_body(text, "sys_dev_net")
+        cls.variant = function_body(text, "prod_variant")
         cls.table = tomllib.loads((ROOT / "kernel/Cargo.toml").read_text())["features"]
 
-    def test_the_two_images_link_the_same_services_and_core_apps_in_the_same_places(self):
-        self.assertTrue(slinks(self.prod), "the scan found no shared line in prod_image")
-        self.assertEqual(slinks(self.prod), slinks(self.dev))
-        self.assertEqual(slinks(self.prod), slinks(self.net))
+    def test_every_image_that_packs_the_prod_table_links_what_the_table_names(self):
+        for body in (self.prod, self.dev, self.net, self.variant):
+            self.assertEqual(slinks(body), ["shared_prod"])
+        self.assertIn("\nPROD_SYS=$(python3 -I tools/sysbundle.py names apps/sys-prod.json)\n", self.text)
+        self.assertRegex(self.text, r"\nshared_prod\(\) \{\n(?:  #.*\n)*  shared \$PROD_SYS\n\}\n")
 
     def test_the_two_images_pack_the_same_service_table(self):
         self.assertEqual(table_args(self.prod), [("table", "apps/sys-prod.json"), ("pack", "apps/sys-prod.json")])
@@ -90,7 +93,8 @@ class ProdParity(unittest.TestCase):
         self.assertEqual(kernel_call(self.prod)[0], "prod")
         self.assertEqual(kernel_call(self.dev)[0], "sys-dev-prod")
         self.assertEqual(kernel_call(self.net)[0], "sys-dev-net")
-        self.assertIn("lichen-home-app", " ".join(slinks(self.prod)))
+        named = [e["elf"] for e in json.loads((ROOT / "apps/sys-prod.json").read_text())["images"]]
+        self.assertIn("sys-lichen-home-app.elf", named)
 
 
 if __name__ == "__main__":
