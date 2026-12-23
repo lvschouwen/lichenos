@@ -103,7 +103,8 @@ pub enum LaunchError {
     NoMemory,
     NotFound,
     Denied,
-    /// The single card-app slot is held (an app from the card is running), or its place is still being freed.
+    /// Another card app is in the way: both card-app slots are held, it is this app, or a place this one needs is taken
+    /// or still being freed (#880).
     Busy,
     Other,
 }

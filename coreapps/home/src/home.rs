@@ -156,11 +156,12 @@ pub fn empty_note(card_ready: bool, installed: usize) -> Option<&'static str> {
 pub fn launch_failure(name: &str, why: LaunchError) -> Line {
     let mut l = Line::new();
     let _ = match why {
-        LaunchError::NoMemory => write!(l, "{name} did not start: not enough memory. Close an app and try again."),
+        LaunchError::NoMemory => write!(l, "{name}: not enough memory. Close an app, try again."),
         LaunchError::NotFound => write!(l, "{name} did not start: it is gone. Check the SD card."),
         LaunchError::Denied => write!(l, "{name} did not start: it is not allowed to run."),
         LaunchError::Busy => {
-            write!(l, "{name} did not start: another card app is in the way. Stop it (Back), then try again.")
+            // the action first: a long name is what the line's end may cut
+            write!(l, "Stop the other card app (Back), then open {name}.")
         }
         LaunchError::Other => write!(l, "{name} did not start. Try again."),
     };
@@ -333,8 +334,11 @@ impl<P: Platform> Home<P> {
             self.notice = Line::new();
             // still the child although it may run behind: the parked app has the one place (#880)
             let taken = self.parked.is_some() && self.platform.background_ok(n.as_str());
-            let why = if taken { ": only one app can wait behind Home" } else { "" };
-            let _ = write!(self.notice, "{} is still running{why}.", n.as_str());
+            // the name last, where the line may cut it
+            let _ = match taken {
+                true => write!(self.notice, "Only one app waits behind Home. Running: {}", n.as_str()),
+                false => write!(self.notice, "{} is still running.", n.as_str()),
+            };
         }
     }
 

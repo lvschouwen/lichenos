@@ -116,7 +116,7 @@ fn a_failed_launch_says_why_and_what_next() {
     f.fail = Some(LaunchError::NoMemory);
     let mut h = Home::new(f);
     run(&mut h, &mut buf(), &[Key::Enter]);
-    assert_eq!(h.notice(), "app0 did not start: not enough memory. Close an app and try again.");
+    assert_eq!(h.notice(), "app0: not enough memory. Close an app, try again.");
     // the next success clears it
     h.platform().fail = None;
     run(&mut h, &mut buf(), &[Key::Enter]);
@@ -680,7 +680,7 @@ fn only_one_app_is_parked_and_a_core_app_in_front_of_it_must_close_first() {
     h.on_focus(true);
     run(&mut h, &mut b, &[Key::Right, Key::Enter]); // app1 in front, app0 parked
     h.on_focus(true);
-    assert_eq!(h.notice(), "app1 is still running: only one app can wait behind Home.");
+    assert_eq!(h.notice(), "Only one app waits behind Home. Running: app1");
     // app1 may stay behind too, but the one place is taken: the third cannot start
     run(&mut h, &mut b, &[Key::Left, Key::Down]);
     assert_eq!(h.focused(), Some(2));
@@ -744,7 +744,7 @@ fn the_card_slot_being_held_is_said_in_words() {
     f.fail = Some(LaunchError::Busy);
     let mut h = Home::new(f);
     run(&mut h, &mut buf(), &[Key::Enter]);
-    assert_eq!(h.notice(), "app0 did not start: another card app is in the way. Stop it (Back), then try again.");
+    assert_eq!(h.notice(), "Stop the other card app (Back), then open app0.");
 }
 
 #[test]
@@ -1085,4 +1085,35 @@ fn the_clock_names_the_date() {
     let t = clock_face(1_797_771_900_000_000, "CET-1CEST,M3.5.0,M10.5.0/3");
     let line = lichen_home::clock::date(&t);
     assert_eq!(line.as_str(), "20 DEC 2026");
+}
+
+/// A notice is one line of the screen and is clipped there, so what to do must not be at a cut end (#880).
+#[test]
+fn every_launch_notice_fits_its_line_for_a_name_like_meshcores() {
+    use lichen_home::home::launch_failure;
+    const AVAIL: i32 = 720 - 2 * 36;
+    let fits = |text: &str| {
+        let w = Surface::text_width(text, lichen_ui::TextSize::Body);
+        assert!(w <= AVAIL, "{w} px: {text:?}");
+    };
+    use LaunchError::{Busy, Denied, NoMemory, NotFound, Other};
+    for why in [NoMemory, NotFound, Denied, Busy, Other] {
+        fits(launch_failure("meshcore", why).as_str());
+    }
+    // the longest name there is: the action still shows, only the name is cut
+    let long = "a".repeat(lichen_home::apps::NAME_MAX);
+    let busy = launch_failure(&long, Busy);
+    fits(busy.as_str().split(&long).next().unwrap());
+    let mut f = Fake::new(2);
+    f.background = vec!["app0".into(), "app1".into()];
+    let mut h = Home::new(f);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.on_focus(true);
+    run(&mut h, &mut b, &[Key::Right, Key::Enter]);
+    h.on_focus(true);
+    let (why, name) = h.notice().split_once("app1").expect("names the app");
+    assert_eq!(name, "", "the name comes last");
+    fits(why);
+    fits(&format!("{why}meshcore"));
 }
