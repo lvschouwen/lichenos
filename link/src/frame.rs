@@ -114,6 +114,10 @@ impl Channel {
 /// for the A/B update image channel and is never granted: its bit stays 0 until a later minor defines it.
 pub const KNOWN_CAPS: u32 = (1u32 << CHANNELS as u32) - 1 - Channel::Image.cap();
 
+/// The channels through which a host puts a radio on air. A device grants them only to a peer that has heartbeats
+/// ([`MINOR_DELTAS`]), because only such a peer's silence can be told from its absence.
+pub const RADIO_CAPS: u32 = Channel::Lora.cap() | Channel::Wifi.cap() | Channel::Hci.cap() | Channel::Net.cap();
+
 /// Why a frame was refused. Fieldless so it indexes the counters. Order is append-only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]

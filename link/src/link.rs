@@ -21,8 +21,8 @@
 //!   Both the sender (`WouldBlock`) and the receiver (`WindowOverflow`) apply it; carriers and heartbeats take no slot.
 //! - Heartbeat (#636): between minor-1 peers an idle end sends an empty control frame every `heartbeat_ms` (default
 //!   [`HEARTBEAT_DEFAULT_MS`]; no new wire message, no credit, no window slot). With `loss_ms` set, an end that accepted
-//!   no frame for that long declares the peer lost (never against a minor-0 peer, which sends none): [`Link::tick`]
-//!   reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a device accepts any
+//!   no frame for that long declares the peer lost (never against a minor-0 peer, which sends none and which a device
+//!   therefore grants no radio channel, [`RADIO_CAPS`]): [`Link::tick`] reports [`Event::PeerLost`] and the link goes down; the host then starts a new handshake, and a device accepts any
 //!   HELLO whatever state it is in, so either end can reset without the other being re-initialised. Time comes only
 //!   from [`Link::tick`]; `on_frame` stamps liveness with the last tick and the first tick after a handshake rebases
 //!   the timers, so call tick every pass.
@@ -31,7 +31,7 @@
 
 use crate::frame::{
     decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, KNOWN_CAPS,
-    MAX_FRAME, MINOR_DELTAS, MINOR_TIME, VERSION_MAJOR, VERSION_MINOR,
+    MAX_FRAME, MINOR_DELTAS, MINOR_TIME, RADIO_CAPS, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK, T_REFUSE};
 
@@ -570,6 +570,13 @@ impl Link {
         }
     }
 
+    /// Device: what a HELLO gets of what it asks. No radio for a peer without heartbeats: it could be gone for hours and
+    /// the radio would stay on for it.
+    fn granted(&self, h: &Hello) -> u32 {
+        let radio = if h.minor < MINOR_DELTAS { RADIO_CAPS } else { 0 };
+        h.caps & self.cfg.caps & KNOWN_CAPS & !radio
+    }
+
     /// Device: judges a HELLO. `None` = accept.
     fn judge_hello(&self, h: &Hello) -> Option<RefuseReason> {
         if h.major != VERSION_MAJOR {
@@ -578,7 +585,7 @@ impl Link {
         if self.seen_nonce(h.nonce) {
             return Some(RefuseReason::Nonce);
         }
-        let caps = h.caps & self.cfg.caps & KNOWN_CAPS;
+        let caps = self.granted(h);
         if caps & Channel::Control.cap() == 0 || caps & self.cfg.required != self.cfg.required {
             return Some(RefuseReason::Caps);
         }
@@ -616,7 +623,7 @@ impl Link {
         if let Some(reason) = self.judge_hello(h) {
             return self.refuse(reason, (h.major, h.minor), h.nonce, reply);
         }
-        let caps = h.caps & self.cfg.caps & KNOWN_CAPS;
+        let caps = self.granted(h);
         let max_frame = h.max_frame.min(self.cfg.max_frame);
         let session = session_tag(h.nonce, self.s.nonce, self.s.last_session);
         let ack = Control::HelloAck { hello: self.hello_body(caps, max_frame), echo: h.nonce, session };

@@ -1171,17 +1171,51 @@ fn a_new_session_after_a_long_down_period_starts_fresh() {
     assert_eq!(d.state(), State::Up, "no flapping");
 }
 
+/// A minor-0 peer sends no heartbeat, so its silence says nothing: it is never dropped for it, and for that reason it
+/// holds no channel that can put a radio on air.
 #[test]
-fn a_minor_zero_peer_gets_no_heartbeat_and_is_never_dropped_for_silence() {
+fn a_minor_zero_peer_is_never_dropped_for_silence_and_so_gets_no_radio_channel() {
     let mut d = Link::new(Role::Device, hb_cfg());
     let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
     d.set_nonce(7);
     let n = hello_frame(base_hello(1), 1, &mut b); // base_hello speaks minor 0
-    assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Up(e) if e.peer_minor == 0));
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    let wired = Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap();
+    assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 0 && e.caps == wired), "{:?}", rx.event);
+    let ack = decode(&r[..rx.reply]).unwrap();
+    assert!(matches!(Control::decode(ack.payload), Some(Control::HelloAck { hello, .. }) if hello.caps == wired));
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Wifi, session: d.session(), seq: 0, ack: 0, credit: 0 };
+    let n = encode(&hdr, b"x", &mut b).unwrap();
+    assert_eq!(d.on_frame(&b[..n], &mut r).unwrap_err(), Refusal::ChannelOff);
     assert!(d.tick(0, &mut b).unwrap().is_none());
     assert!(d.tick(5_000, &mut b).unwrap().is_none(), "no heartbeat to a minor-0 peer, no loss either");
     assert!(d.tick(500_000, &mut b).unwrap().is_none());
     assert_eq!(d.state(), State::Up);
+}
+
+#[test]
+fn every_peer_that_holds_a_radio_channel_is_dropped_for_silence() {
+    for minor in 0..=u8::MAX {
+        let mut d = Link::new(Role::Device, Config { caps: u32::MAX, ..hb_cfg() });
+        let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
+        d.set_nonce(7);
+        let n = hello_frame(Hello { minor, caps: u32::MAX, ..base_hello(1) }, 1, &mut b);
+        assert!(matches!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Up(_)));
+        let radio = d.caps() & RADIO_CAPS;
+        assert_eq!(radio, if minor == 0 { 0 } else { RADIO_CAPS }, "minor {minor}");
+        d.tick(0, &mut b).unwrap();
+        let lost = tick_all(&mut d, 1, 10_000, 1);
+        assert_eq!(lost.is_some(), radio != 0, "minor {minor}");
+    }
+}
+
+#[test]
+fn a_device_that_requires_a_radio_refuses_a_minor_zero_host() {
+    let mut d = Link::new(Role::Device, Config { required: Channel::Wifi.cap(), ..hb_cfg() });
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 2048]);
+    let n = hello_frame(base_hello(1), 1, &mut b);
+    let rx = d.on_frame(&b[..n], &mut r).unwrap();
+    assert!(matches!(rx.event, Event::Refused { reason: RefuseReason::Caps, local: true, .. }));
 }
 
 #[test]
@@ -1273,12 +1307,12 @@ fn a_minor_one_receiver_takes_a_full_window_from_a_real_minor_zero_sender() {
     let rx = d.on_frame(&b[..n], &mut r).unwrap();
     assert!(matches!(rx.event, Event::Up(e) if e.peer_minor == 0));
     let session = d.session();
-    for seq in 0..4u32 {
-        let hdr = Header { major: 1, minor: 0, channel: Channel::Lora, session, seq, ack: 0, credit: 0 };
+    for (seq, channel) in (0..4u32).zip([Channel::Diag, Channel::Diag, Channel::Backlight, Channel::Backlight]) {
+        let hdr = Header { major: 1, minor: 0, channel, session, seq, ack: 0, credit: 0 };
         let n = encode(&hdr, b"x", &mut b).unwrap();
         assert!(d.on_frame(&b[..n], &mut r).is_ok(), "frame {seq}: no reserve against a minor-0 sender");
     }
-    let hdr = Header { major: 1, minor: 0, channel: Channel::Hci, session, seq: 4, ack: 0, credit: 0 };
+    let hdr = Header { major: 1, minor: 0, channel: Channel::Control, session, seq: 4, ack: 0, credit: 0 };
     let n = encode(&hdr, b"x", &mut b).unwrap();
     assert_eq!(d.on_frame(&b[..n], &mut r).unwrap_err(), Refusal::WindowOverflow, "the full window is still the limit");
 }
