@@ -139,6 +139,11 @@ impl Host for Badge {
     fn net(&self) -> Option<lichen_abi::svc::system::Net> {
         Some(crate::c6::cold::wifi::net())
     }
+    #[cfg(feature = "c6-mgr")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn radio(&self) -> Option<lichen_abi::svc::system::Radio> {
+        Some(crate::c6::cold::lora::status())
+    }
     // The Wi-Fi ops (#863), cold with the rest of the service: only the cold entry reaches them.
     #[cfg(feature = "c6-link")]
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
@@ -199,6 +204,8 @@ impl Host for Badge {
     }
     fn setting_changed(&mut self, key: &str, value: &[u8]) {
         super::light::changed(key, value);
+        #[cfg(feature = "c6-link")]
+        crate::c6::cold::radios::changed(key, value);
         // the splash and the status screen follow the palette too (#926); a deleted key is the default, dark
         if key == lichen_gfx::SETTING_KEY {
             lichen_gfx::set_from_setting(Some(value));
@@ -327,6 +334,13 @@ pub(crate) fn stored_kernel(key: &str, out: &mut [u8; lichen_abi::svc::system::V
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn save_kernel(key: &str, value: &[u8]) -> bool {
     with(|s| s.save_kernel(key, value).is_ok())
+}
+
+/// The saved radio switches (#952), for the link pass.
+#[cfg(feature = "c6-link")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(crate) fn radio_switches() -> lichen_kcore::radios::Switches {
+    with(|s| s.radio_switches())
 }
 
 /// `load_backlight` through the cold entry (null connection: not a request). False when the cold code is not there.

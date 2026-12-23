@@ -192,3 +192,18 @@ fn a_report_of_a_session_that_ended_before_the_slots_is_not_delivered() {
     r.run(300);
     assert_eq!(params_events(&r).len(), 1, "the new session's own");
 }
+
+#[test]
+fn a_frame_dropped_because_the_radio_was_switched_off_never_leaves_and_the_off_still_does() {
+    let mut r = listening();
+    let sent = r.h.stats().lora_tx;
+    r.h.lora_send(4, Prio::Message, b"queued").unwrap();
+    r.h.lora_drop_tx();
+    r.h.lora_radio(RadioMode::Off).unwrap();
+    // a mode body waiting is not a frame: it stays
+    r.h.lora_drop_tx();
+    r.run(200);
+    assert!(r.s.eng.lora.next_job().is_none());
+    assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
+    assert_eq!(r.h.stats().lora_tx, sent + 1, "the Off alone");
+}

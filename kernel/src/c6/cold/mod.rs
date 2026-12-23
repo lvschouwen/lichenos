@@ -5,4 +5,5 @@
 pub mod lora;
 #[cfg(feature = "c6-mgr")]
 pub mod netlink;
+pub mod radios;
 pub mod wifi;

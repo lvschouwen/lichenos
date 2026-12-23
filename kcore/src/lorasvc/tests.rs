@@ -327,14 +327,51 @@ mod wire {
     }
 
     #[test]
-    fn airplane_mode_turns_the_radio_off_and_fails_what_had_not_left() {
+    fn switching_the_radio_off_fails_what_had_not_left() {
         let mut s = ready();
         let id = call(&mut s, cap::LORA, &tx(b"x")).unwrap().unwrap();
-        s.set_airplane(true);
+        s.set_off(true);
         assert!(!s.wants_rx() && s.peek_tx().is_none());
         assert_eq!(s.handle(5, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(TxState::Refused(Refusal::Off))));
-        s.set_airplane(false);
+        s.set_off(false);
         assert!(s.wants_rx());
+    }
+
+    #[test]
+    fn a_send_with_the_radio_off_is_refused_while_the_c6_still_reports_ready() {
+        let mut s = ready();
+        call(&mut s, cap::LORA, &tx(b"x")).unwrap();
+        s.set_off(true);
+        assert_eq!(call(&mut s, cap::LORA, &tx(b"y")), Err(err::ENODEV), "not EAGAIN: asking again does not help");
+        assert!(s.peek_tx().is_none() && !s.wants_rx());
+        assert!(matches!(s.handle(5, 0, &Request::Info), Ok(Reply::Info(i)) if i.state == RadioState::Off));
+        // the C6's report of the mode, and one from before it: neither opens the radio
+        s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 1 });
+        assert_eq!(call(&mut s, cap::LORA, &tx(b"y")), Err(err::ENODEV));
+    }
+
+    #[test]
+    fn a_radio_switched_off_before_the_link_never_asks_to_receive() {
+        let mut s = LoraSvc::new();
+        s.set_off(true);
+        ask_info(&mut s, 1);
+        s.set_link(true);
+        assert!(!s.wants_rx() && s.peek_tx().is_none());
+        assert_eq!(call(&mut s, cap::LORA, &tx(b"x")), Err(err::ENODEV));
+    }
+
+    #[test]
+    fn the_radio_reports_off_only_when_it_cannot_listen() {
+        use lichen_abi::svc::system::RadioState as Shown;
+        let mut s = LoraSvc::new();
+        assert_eq!(s.radio(), (Shown::Off, 0), "no link");
+        s.set_link(true);
+        assert_eq!(s.radio().0, Shown::Idle, "may listen, nobody does");
+        ask_info(&mut s, 1);
+        s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 1 });
+        assert_eq!(s.radio().0, Shown::Rx);
+        s.set_off(true);
+        assert_eq!(s.radio().0, Shown::Off);
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub enum Halt {
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     wanted: bool,
+    /// The owner switched Wi-Fi off (#952): the wish is kept and not asked for.
+    blocked: bool,
     link: bool,
     halted: Option<Halt>,
     auth_streak: u8,
@@ -107,6 +109,7 @@ impl Policy {
     pub const fn new() -> Self {
         Policy {
             wanted: false,
+            blocked: false,
             link: false,
             halted: None,
             auth_streak: 0,
@@ -134,10 +137,28 @@ impl Policy {
         self.fault_streak = 0;
         self.retry_at = None;
         self.last_kind = FailKind::None;
-        match (self.link, wanted) {
+        match (self.link, wanted && !self.blocked) {
             (false, _) => Act::Nothing,
             (true, true) => Act::Join,
             (true, false) => Act::Leave,
+        }
+    }
+
+    /// The owner's switch (#952), to be told at every pass: blocked leaves the network and nothing joins; unblocked joins the
+    /// wish that was kept. Nothing to do while it does not change.
+    pub fn block(&mut self, blocked: bool) -> Act {
+        if blocked == self.blocked {
+            return Act::Nothing;
+        }
+        self.blocked = blocked;
+        self.auth_streak = 0;
+        self.fault_streak = 0;
+        self.retry_at = None;
+        self.last_kind = FailKind::None;
+        match (self.link, blocked, self.wanted && self.halted.is_none()) {
+            (true, true, _) => Act::Leave,
+            (true, false, true) => Act::Join,
+            _ => Act::Nothing,
         }
     }
 
@@ -148,7 +169,7 @@ impl Policy {
         self.last_fails = 0;
         self.fault_streak = 0;
         self.retry_at = None;
-        match (self.wanted, self.halted) {
+        match (self.wanted && !self.blocked, self.halted) {
             (true, None) => Act::Join,
             _ => Act::Leave,
         }
@@ -164,6 +185,13 @@ impl Policy {
     pub fn status(&mut self, state: Sta, reason: u8, fails: u16, now: u32) -> Act {
         let new_failure = fails != self.last_fails && fails != 0;
         self.last_fails = fails;
+        if self.blocked {
+            // a station still on a network lost the LEAVE: say it again
+            return match state {
+                Sta::Joining | Sta::Up | Sta::Retry => Act::Leave,
+                Sta::Off | Sta::Fault => Act::Nothing,
+            };
+        }
         let kind = classify(reason);
         match state {
             Sta::Up => {
@@ -205,7 +233,7 @@ impl Policy {
     /// Called every pass: a radio that could not start is asked again when its backoff is over.
     pub fn tick(&mut self, now: u32) -> Act {
         match self.retry_at {
-            Some(t) if self.link && self.wanted && reached(now, t) => {
+            Some(t) if self.link && self.wanted && !self.blocked && reached(now, t) => {
                 self.retry_at = None;
                 Act::Join
             }

@@ -12,7 +12,10 @@ const N: usize = 720;
 const BRIGHTNESS: usize = 0;
 const TIMEOUT: usize = 1;
 const KBD: usize = 2;
-const AIRPLANE: usize = 4;
+const AIRPLANE: usize = 3;
+const WIFI: usize = 4;
+const LORA: usize = 5;
+const BLUETOOTH: usize = 6;
 
 fn get(s: &mut impl Store, key: &str) -> Option<String> {
     let mut b = [0u8; 160];
@@ -71,7 +74,7 @@ fn a_stored_value_the_kind_cannot_hold_is_the_default() {
 #[test]
 fn read_only_rows_refuse_and_nothing_is_written() {
     let mut s = Settings::new(MemStore::new());
-    assert_eq!(s.change(AIRPLANE, Dir::Up, true), Err(ChangeError::ReadOnly));
+    assert_eq!(s.change(BLUETOOTH, Dir::Up, true), Err(ChangeError::ReadOnly));
     assert_eq!(s.store().sets, 0);
 }
 
@@ -249,8 +252,8 @@ fn the_system_store_maps_the_services_answers() {
     assert_eq!(s.change(TIMEOUT, Dir::Up, false), Err(ChangeError::Store(StoreError::Denied)), "no capability");
     assert_eq!(s.change(KBD, Dir::Up, false), Err(ChangeError::Store(StoreError::Busy)), "the rate limit");
     assert!(s.available(), "a refused change is not a missing store");
-    assert_eq!(get(s.store(), "radio.wifi"), None);
-    assert_eq!(s.store().set("radio.wifi", b"1"), Err(StoreError::ReadOnly));
+    assert_eq!(get(s.store(), "radio.bt"), None);
+    assert_eq!(s.store().set("radio.bt", b"1"), Err(StoreError::ReadOnly));
 }
 
 #[test]
@@ -266,7 +269,7 @@ fn enter_on_the_date_and_time_row_opens_its_page_and_the_arrows_there_change_not
     let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
     let mut p = px();
     draw(&mut sc, &mut p, None);
-    for _ in 0..6 {
+    for _ in 0..7 {
         draw(&mut sc, &mut p, Some(Key::Down));
     }
     draw(&mut sc, &mut p, Some(Key::Right));
@@ -277,7 +280,7 @@ fn enter_on_the_date_and_time_row_opens_its_page_and_the_arrows_there_change_not
     assert_eq!(sc.take_page(), None, "once");
 }
 
-const THEME: usize = 7;
+const THEME: usize = 8;
 
 #[test]
 fn the_theme_row_is_dark_until_light_is_chosen_and_is_stored_as_text() {
@@ -345,4 +348,44 @@ fn the_pocket_lock_row_is_reachable_with_the_arrows_and_a_right_turns_it_on() {
     draw(&mut sc, &mut p, Some(Key::Right));
     assert_eq!(sc.settings().value(i), 1, "the last row took the key");
     assert_eq!(sc.notice(), "");
+}
+
+#[test]
+fn the_radio_rows_are_public_switches_that_start_as_a_fresh_badge() {
+    let mut s = Settings::new(MemStore::new());
+    for (i, key, on) in [(AIRPLANE, "radio.airplane", 0), (WIFI, "radio.wifi", 1), (LORA, "radio.lora", 1)] {
+        assert_eq!((DEFS[i].key, s.value(i)), (key, on));
+        assert!(lichen_abi_public(key));
+        assert_eq!(s.change(i, Dir::Up, true), Ok(1 - on));
+        assert_eq!(get(s.store(), key), Some((1 - on).to_string()));
+    }
+}
+
+#[test]
+fn a_damaged_radio_value_shows_as_the_kernel_takes_it() {
+    let mut m = MemStore::new();
+    for key in ["radio.airplane", "radio.wifi", "radio.lora"] {
+        m.set(key, b"yes").unwrap();
+    }
+    let s = Settings::new(m);
+    assert_eq!((s.value(AIRPLANE), s.value(WIFI), s.value(LORA)), (1, 0, 0));
+}
+
+#[test]
+fn a_radio_switch_is_stored_at_the_key_press_and_airplane_mode_says_it_overrides() {
+    let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    for _ in 0..AIRPLANE {
+        draw(&mut sc, &mut p, Some(Key::Down));
+    }
+    draw(&mut sc, &mut p, Some(Key::Right));
+    assert!(!sc.pending(), "no quiet moment first");
+    assert_eq!(get(sc.settings().store(), "radio.airplane").as_deref(), Some("1"));
+    use lichen_settings::screen::row_value;
+    assert_eq!(row_value(WIFI, 1, true).as_str(), "On, off in airplane mode");
+    assert_eq!(row_value(LORA, 1, true).as_str(), "On, off in airplane mode");
+    assert_eq!(row_value(LORA, 0, true).as_str(), "Off");
+    assert_eq!(row_value(LORA, 1, false).as_str(), "On");
+    assert_eq!(row_value(AIRPLANE, 1, true).as_str(), "On");
 }

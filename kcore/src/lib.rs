@@ -74,6 +74,7 @@ pub mod procdiag;
 pub mod procman;
 pub mod procsvc;
 pub mod pubtrust;
+pub mod radios;
 pub mod restart;
 pub mod ring;
 pub mod saverraise;

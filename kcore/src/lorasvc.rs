@@ -21,6 +21,7 @@ use lichen_abi::svc::lora::{
     op, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request, TxState, CHUNK,
     FRAME_MAX,
 };
+use lichen_abi::svc::system::RadioState as Radio;
 use lichen_abi::wire::{WireEnum, WireError};
 
 /// How long a session's radio is kept from listening while the saved preset is applied (#936): a C6 that does not answer in
@@ -125,7 +126,9 @@ pub struct LoraSvc {
     /// The connections that hold the service (bit = connection slot, `ipc::CONN_MAX` of them, at most 32: see its assert): the radio receives only
     /// while there is one.
     holders: u32,
-    airplane: bool,
+    /// The owner switched the radio off (#952: airplane mode or the LoRa switch). False, the fresh service's zero, is on:
+    /// the kernel sets it at every access, before anything else.
+    off: bool,
     /// Receive was just wanted and the C6 has not reported since: a TX is `EAGAIN`, not `ENODEV`.
     awaiting: bool,
     /// The radio parameters in force as the C6 last reported them (#936), and whether it has reported in this session: an
@@ -191,7 +194,7 @@ impl LoraSvc {
             wanted: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
             link_up: false,
             holders: 0,
-            airplane: false,
+            off: false,
             awaiting: false,
             params: Params { freq_khz: 0, bw_hz: 0, sf: 0, cr: 0, tx_dbm: 0 },
             params_known: false,
@@ -211,15 +214,36 @@ impl LoraSvc {
 
     // ---- the radio mode ----
 
-    /// Whether the radio should receive (`Radio { mode: Rx }`): somebody holds the service and airplane mode is off.
+    /// Whether the radio should receive (`Radio { mode: Rx }`): somebody holds the service and it is not switched off.
     /// There is no transmit mode: a frame is its own request.
     pub fn wants_rx(&self) -> bool {
-        self.holders != 0 && !self.airplane && !self.boot_holds()
+        self.holders != 0 && !self.off && !self.boot_holds()
     }
 
-    /// Airplane mode. Nothing calls this yet: `radio.airplane` has no writer and no consumer in the kernel.
-    pub fn set_airplane(&mut self, on: bool) {
-        self.change_holding(|s| s.airplane = on);
+    /// The owner's switch (#952). Off: nothing is received or accepted, and what had not left fails now, whatever the C6
+    /// last reported.
+    pub fn set_off(&mut self, off: bool) {
+        if off == self.off {
+            return;
+        }
+        self.change_holding(|s| s.off = off);
+        if off {
+            self.awaiting = false;
+            self.asm = [NO_ASM; ASSEMBLERS];
+            self.fail_pending();
+        }
+    }
+
+    /// The radio as RADIO_STATUS reports it (#952) and its frequency (0 unknown): switched off and no link are Off, a radio
+    /// that may listen and has no listener is Idle.
+    pub fn radio(&self) -> (Radio, u32) {
+        let state = match self.info.state {
+            _ if self.off || !self.link_up => Radio::Off,
+            RadioState::Ready => Radio::Rx,
+            RadioState::Fault => Radio::Fault,
+            RadioState::Off => Radio::Idle,
+        };
+        (state, self.params_known().map_or(0, |p| p.freq_khz))
     }
 
     /// A connection made a request: it holds the service until it closes.
@@ -483,6 +507,7 @@ impl LoraSvc {
 
     fn ready(&self) -> Result<(), isize> {
         match self.info.state {
+            _ if self.off => Err(err::ENODEV),
             RadioState::Ready => Ok(()),
             RadioState::Off if self.awaiting || self.boot_holds() => Err(err::EAGAIN),
             RadioState::Off => Err(err::ENODEV),
@@ -502,6 +527,7 @@ impl LoraSvc {
         };
         permits(out_caps, id::LORA, o, None)?;
         match *req {
+            Request::Info if self.off => Ok(Reply::Info(Info { state: RadioState::Off, ..self.info })),
             Request::Info => Ok(Reply::Info(self.info)),
             Request::Tx { prio, total, off, part } => self.tx_part(pid, prio, total, off, part),
             Request::Rx { after, off } => self.rx_frame(after, off),

@@ -102,6 +102,15 @@ impl Session {
         Ok(())
     }
 
+    /// Drops a frame still waiting to leave: the owner switched the radio off (#952). A mode or parameter body stays.
+    pub fn lora_drop_tx(&mut self) {
+        if let Some(l) = self.lora.as_deref_mut()
+            && let Ok(Request::Tx { .. }) = Request::decode(l.tx.get(..l.tx_len).unwrap_or(&[]))
+        {
+            l.tx_len = 0;
+        }
+    }
+
     /// Ask the device for other radio parameters (#936). Only when it said it knows them (a `HostEvent::LoraParams` in this
     /// session): an older device drops the body unread. The answer is `HostEvent::LoraParams`.
     pub fn lora_params(&mut self, params: RadioParams) -> Result<(), ReqError> {

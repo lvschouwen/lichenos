@@ -10,9 +10,14 @@ pub enum Kind {
         step: u16,
     },
     Toggle,
+    /// A radio switch (#952): a toggle that is stored at once, and whose stored value that is neither 0 nor 1, or cannot be
+    /// read, shows as `fail` (what the kernel does with it: that radio off).
+    Switch {
+        fail: u16,
+    },
     /// One of these seconds, in order; 0 means never.
     Seconds(&'static [u16]),
-    /// Shown, never changed here (the radio keys: the store refuses every writer).
+    /// Shown, never changed here (Bluetooth: there is no stack yet, and the store refuses every writer).
     ReadOnlyFlag,
     /// One of these words, stored as text (`ui.theme`: dark or light); the value is the index. Up, Down and Enter
     /// all cycle: there is no ordering to clamp at.
@@ -36,12 +41,13 @@ const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
 /// writes any app may read. There is no Volume row: `audio.volume` is stored but nothing plays sound yet (docs/sysdata.md),
 /// so a row for it would be a control that does nothing (ui-standard 10); it returns with the audio service.
-pub const DEFS: [Def; 11] = [
+pub const DEFS: [Def; 12] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
-    Def { key: "radio.airplane", label: "Airplane mode", kind: Kind::ReadOnlyFlag, default: 0 },
-    Def { key: "radio.lora", label: "LoRa", kind: Kind::ReadOnlyFlag, default: 0 },
+    Def { key: "radio.airplane", label: "Airplane mode", kind: Kind::Switch { fail: 1 }, default: 0 },
+    Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Switch { fail: 0 }, default: 1 },
+    Def { key: "radio.lora", label: "LoRa", kind: Kind::Switch { fail: 0 }, default: 1 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "time.zone", label: "Date and time", kind: Kind::Page, default: 0 },
     Def { key: "ui.theme", label: "Theme", kind: Kind::Choice(&THEMES), default: 0 },
@@ -80,7 +86,7 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
                 (Dir::Down, false) => v,
             }
         }
-        Kind::Toggle => u16::from(v == 0),
+        Kind::Toggle | Kind::Switch { .. } => u16::from(v == 0),
         Kind::Seconds(list) => {
             let at = list.iter().position(|&s| s == v).unwrap_or(0);
             let n = list.len();
@@ -109,7 +115,7 @@ fn parse(kind: Kind, bytes: &[u8]) -> Option<u16> {
 fn legal(kind: Kind, v: u16) -> bool {
     match kind {
         Kind::Percent { .. } => v <= 100,
-        Kind::Toggle | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
+        Kind::Toggle | Kind::Switch { .. } | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
         Kind::Choice(list) => (v as usize) < list.len(),
     }
@@ -139,12 +145,16 @@ impl<S: Store> Settings<S> {
         self.pending = None;
         for (i, d) in DEFS.iter().enumerate() {
             let mut buf = [0u8; 16];
+            let damaged = match d.kind {
+                Kind::Switch { fail } => fail,
+                _ => d.default,
+            };
             self.values[i] = match self.store.get(d.key, &mut buf) {
-                Ok(n) => parse(d.kind, &buf[..n]).filter(|&v| legal(d.kind, v)).unwrap_or(d.default),
+                Ok(n) => parse(d.kind, &buf[..n]).filter(|&v| legal(d.kind, v)).unwrap_or(damaged),
                 Err(StoreError::NotSet | StoreError::Denied) => d.default,
                 Err(_) => {
                     self.available = false;
-                    d.default
+                    damaged
                 }
             };
         }

@@ -2,8 +2,12 @@
 //! reported (NET_STATUS). The wifi-bench image wants the bench network from LICHEN_WIFI_FILE; every other image wants
 //! none and says so (LEAVE), so a C6 left joined by an earlier image goes quiet.
 //!
+//! The owner's switches (#952, `cold::radios`) block the policy: a blocked station is told to leave, joins nothing and is
+//! not asked to scan; the wish and the saved list stay, and unblocking rejoins.
+//!
 //! No SSID, passphrase, BSSID or MAC is ever printed (bench logs are quoted in public issues): the state, channel, RSSI,
 //! counters and the driver's reason code only.
+use crate::c6::cold::radios;
 use crate::global::Global;
 use crate::kprintln;
 use core::sync::atomic::{AtomicI8, AtomicU8, Ordering::Relaxed};
@@ -131,6 +135,28 @@ fn apply(s: &mut Session, act: Act) {
     }
 }
 
+/// Tells the policy what the owner's switches say now (#952).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn obey() -> Act {
+    policy().block(!radios::get().wifi())
+}
+
+/// The radio switched off refuses in the words of a radio that is not there.
+fn allowed() -> Result<(), Errno> {
+    if radios::get().wifi() {
+        Ok(())
+    } else {
+        Err(err::ENODEV)
+    }
+}
+
+/// The one place a scan is asked: ENODEV switched off (or no link), EBUSY while the last ask has not left.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn ask_scan(s: &mut Session) -> Result<(), Errno> {
+    allowed()?;
+    s.request_scan().map_err(|_| err::EBUSY)
+}
+
 /// The link came up: tell the C6 what is wanted (it may have rebooted, or still hold an earlier image's network).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn link_up(s: &mut Session) {
@@ -143,6 +169,8 @@ pub fn link_up(s: &mut Session) {
         restore();
         policy().want(matches!(wanted(), Request::Join(_)));
     }
+    // the link is not up for the policy yet: this only records the switch, `link_up` says it
+    obey();
     let act = policy().link_up();
     apply(s, act);
 }
@@ -150,6 +178,7 @@ pub fn link_up(s: &mut Session) {
 /// Every serve pass: a radio that could not start is asked again when its backoff is over.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn tick(s: &mut Session, now_ms: u32) {
+    apply(s, obey());
     let act = policy().tick(now_ms);
     apply(s, act);
 }
@@ -228,7 +257,7 @@ pub fn net() -> Net {
 #[cfg(feature = "c6-mgr")]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn station_up() -> bool {
-    STATE.load(Relaxed) == StaState::Up as u8
+    STATE.load(Relaxed) == StaState::Up as u8 && radios::get().wifi()
 }
 
 /// The station's MAC as last reported (zero before any report).
@@ -263,10 +292,10 @@ pub fn word(line: &str) {
     /// False when the word already ended its reply with an `err`.
     fn run(s: &mut Session, cmd: Wifi) -> bool {
         match cmd {
-            Wifi::Scan => match s.request_scan() {
+            Wifi::Scan => match ask_scan(s) {
                 Ok(()) => kreplyln!("wifi scan asked"),
-                Err(_) => {
-                    kreplyln!("err reason=busy");
+                Err(e) => {
+                    kreplyln!("err reason={}", if e == err::ENODEV { "radio_off" } else { "busy" });
                     return false;
                 }
             },
@@ -341,7 +370,7 @@ pub fn scan() -> Result<(), Errno> {
         if !s.is_up() || !s.wifi_on() {
             return Err(err::ENODEV);
         }
-        s.request_scan().map_err(|_| err::EBUSY)?;
+        ask_scan(s)?;
         SCAN.store(ScanState::Scanning as u8, Relaxed);
         Ok(())
     })
@@ -382,6 +411,7 @@ fn wire_auth(a: Auth) -> WifiAuth {
 /// link is up, and at every later link-up.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
+    allowed()?;
     let c = Creds::new(ssid, psk).ok_or(err::EINVAL)?;
     wish().set(&c);
     WISH_SET.store(1, Relaxed);
@@ -575,6 +605,8 @@ pub fn forget(ssid: &[u8]) -> Result<(), Errno> {
 /// WIFI_JOIN_SAVED: join the saved network with the passphrase kept in the sealed list.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn join_saved(ssid: &[u8]) -> Result<(), Errno> {
+    // before `select`: a refused join must not make another network the one joined at boot
+    allowed()?;
     let mut psk = [0u8; WIFI_PSK_MAX];
     let r = match saved::select(ssid, &mut psk)? {
         None => Err(err::ENOENT),

@@ -24,9 +24,15 @@ pub enum KeyClass {
     Secret,
 }
 
+/// The owner's radio switches (#952): the only `radio.*` keys a caller may write, `0` or `1`.
+pub const RADIO_AIRPLANE: &str = "radio.airplane";
+pub const RADIO_WIFI: &str = "radio.wifi";
+pub const RADIO_LORA: &str = "radio.lora";
+pub const RADIO_SWITCHES: [&str; 3] = [RADIO_AIRPLANE, RADIO_WIFI, RADIO_LORA];
+
 /// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
 /// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
-/// separate from write protection: radio keys are read-only for everyone yet may still be secret.
+/// separate from write protection: most radio keys are read-only for everyone yet may still be secret.
 pub const PUBLIC_KEYS: [&str; 13] = [
     "radio.airplane",
     "radio.wifi",

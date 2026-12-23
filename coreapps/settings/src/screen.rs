@@ -18,7 +18,7 @@ pub fn value_text(i: usize, v: u16) -> Line {
     let mut l = Line::new();
     let _ = match DEFS[i].kind {
         Kind::Percent { .. } => write!(l, "{v}%"),
-        Kind::Toggle => l.write_str(if v == 0 { "Off" } else { "On" }),
+        Kind::Toggle | Kind::Switch { .. } => l.write_str(if v == 0 { "Off" } else { "On" }),
         Kind::Page => l.write_str("Set"),
         Kind::Choice(list) => {
             let w = list.get(v as usize).copied().unwrap_or("");
@@ -33,6 +33,16 @@ pub fn value_text(i: usize, v: u16) -> Line {
         },
     };
     l
+}
+
+/// A row's value as the list shows it: a radio that is allowed but held off by airplane mode says both (#952).
+pub fn row_value(i: usize, v: u16, airplane: bool) -> Line {
+    if airplane && v == 1 && DEFS[i].kind == (Kind::Switch { fail: 0 }) {
+        let mut l = Line::new();
+        let _ = l.write_str("On, off in airplane mode");
+        return l;
+    }
+    value_text(i, v)
 }
 
 /// Why a change failed, with what to do (R3).
@@ -103,8 +113,12 @@ impl<S: Store> SettingsScreen<S> {
     fn apply(&mut self, i: usize, dir: Dir, wrap: bool) {
         self.notice = match self.settings.nudge(i, dir, wrap) {
             Ok(_) => Line::new(),
-            Err(e) => change_failure(e),
+            Err(e) => return self.notice = change_failure(e),
         };
+        // a radio switch holds from the key press, not from the next quiet moment (#952)
+        if matches!(DEFS[i].kind, Kind::Switch { .. }) {
+            self.settle();
+        }
     }
 
     /// The theme row's value is the palette in force, stepped or restored: the change shows at once, and a change that
@@ -177,10 +191,12 @@ impl<S: Store> SettingsScreen<S> {
         let b = s.bounds();
         let area = Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 120).max(ROW_H));
         let (st, scroll, notice) = (&self.settings, &mut self.scroll, self.notice);
+        // the switch airplane mode (`fail: 1`) overrides the other two
+        let airplane = DEFS.iter().position(|d| d.kind == (Kind::Switch { fail: 1 })).is_some_and(|i| st.value(i) == 1);
         Ui::frame(s, &mut self.ui, key, |ui| {
             ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Settings");
             ui.list(area, scroll, 0, DEFS.len(), ROW_H, |ui, i, r| {
-                ui.row(i as u16, r, DEFS[i].label, value_text(i, st.value(i)).as_str());
+                ui.row(i as u16, r, DEFS[i].label, row_value(i, st.value(i), airplane).as_str());
             });
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);

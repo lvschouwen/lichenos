@@ -10,7 +10,7 @@
 //! - **Memory:** `LoraSvc` (about 6.5 KB: a receive ring, four assemblies, the transmit queue and the status table) and the
 //!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
 //!   call), never in SRAM. An all-zero block is a fresh service and empty slots (a kcore test pins the first).
-//! - **Radio mode:** receive while an app holds the service (and airplane mode is off), else off; there is no transmit mode.
+//! - **Radio mode:** receive while an app holds the service and the owner's switches allow LoRa (#952), else off; there is no transmit mode.
 //!   The C6 starts every session off, so the mode is asserted at link-up, when it changes and every `METER_MS` (the answer is
 //!   the meter's status).
 //! - **Radio parameters (#936):** an app's `SET_PARAMS` waits in the service; this glue checks it against the band plan again
@@ -21,10 +21,12 @@
 //!   refuses leaves the default in force and is logged. The mesh default is stored as nothing.
 //! - **Pace:** one frame each way per serve pass. The link is polled at
 //!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
+use crate::c6::cold::radios;
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::id;
 use lichen_abi::svc::lora as abi;
+use lichen_abi::svc::system::{Radio, RadioState};
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
 use lichen_kcore::lorasvc::LoraSvc;
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
@@ -85,7 +87,28 @@ fn svc() -> Option<&'static mut LoraSvc> {
     // `LoraSvc` is a fresh one (kcore lorasvc test `an_all_zero_service_is_a_fresh_one`; no field has an invalid zero
     // pattern), and core 0's serve loop alone calls in here (one reference at a time). The service and the slots are
     // disjoint fields: the session's `&'static mut Slots` never aliases this one.
-    block().map(|b| unsafe { &mut *core::ptr::addr_of_mut!((*b).svc) })
+    let svc = block().map(|b| unsafe { &mut *core::ptr::addr_of_mut!((*b).svc) })?;
+    // every way in passes here: the switch holds before the service is asked anything
+    svc.set_off(!radios::get().lora());
+    Some(svc)
+}
+
+/// Before the session is polled: a frame still waiting there does not leave a radio that was switched off (#952).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn before_poll(s: &mut Session) {
+    if !radios::get().lora() {
+        s.lora_drop_tx();
+    }
+}
+
+/// RADIO_STATUS (#952). Takes no block: without one the link never offered the channel.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn status() -> Radio {
+    let (lora, freq_khz) = match PTR.load(Relaxed) {
+        0 => (RadioState::Off, 0),
+        _ => svc().map_or((RadioState::Off, 0), |s| s.radio()),
+    };
+    Radio { lora, freq_khz, airplane: radios::get().airplane() }
 }
 
 /// Give the session its slots, once.

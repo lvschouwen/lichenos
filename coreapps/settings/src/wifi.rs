@@ -372,7 +372,9 @@ impl<P: WifiPort> Wifi<P> {
                 self.clear_notice();
             }
             Err(PortError::Busy) => self.say("A scan is still being asked. Try again in a moment."),
-            Err(PortError::Unavailable) => self.say("The Wi-Fi radio is not ready. Try again in a moment."),
+            Err(PortError::Unavailable) => {
+                self.say("Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.")
+            }
             Err(_) => self.say("Could not start a scan."),
         }
     }
@@ -498,7 +500,9 @@ impl<P: WifiPort> Wifi<P> {
             }
             Err(PortError::Invalid) => self.say("The name or password is not valid."),
             Err(PortError::Denied) => self.say("Settings may not change the network."),
-            Err(PortError::Unavailable) => self.say("The Wi-Fi radio is not ready. Try again in a moment."),
+            Err(PortError::Unavailable) => {
+                self.say("Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.")
+            }
             Err(_) => self.say("Could not join. Try again."),
         }
     }
@@ -621,7 +625,7 @@ pub fn state_line(status: Option<WifiStatus>, name: Option<Line>) -> Line {
         (WifiSta::Retry, WifiFail::Lost, _) => l.write_str("The connection was lost. Trying again."),
         (WifiSta::Retry, _, _) => l.write_str("Could not connect. Trying again."),
         (WifiSta::Fault, _, _) => l.write_str("The Wi-Fi radio did not start. Trying again."),
-        (WifiSta::Off, _, _) if s.wanted => l.write_str("Waiting for the radio."),
+        (WifiSta::Off, _, _) if s.wanted => l.write_str("Waiting for the radio. Is Wi-Fi on in Settings?"),
         (WifiSta::Off, _, _) => l.write_str("Not connected."),
     };
     l

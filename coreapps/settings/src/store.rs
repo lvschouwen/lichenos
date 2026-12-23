@@ -63,7 +63,7 @@ impl<O: Os> Store for SystemStore<O> {
 
 const MEM_KEYS: usize = 16;
 
-/// A store in RAM, for host tests and as the model of the contract (values up to `VALUE_MAX`, `radio.*` read-only).
+/// A store in RAM, for host tests and as the model of the contract (values up to `VALUE_MAX`, `radio.*` read-only but for the switches).
 /// `fail` makes every call answer that error, to test a store that went away.
 #[derive(Default)]
 pub struct MemStore {
@@ -103,7 +103,7 @@ impl Store for MemStore {
         if let Some(e) = self.fail {
             return Err(e);
         }
-        if key.starts_with("radio.") {
+        if key.starts_with("radio.") && !lichen_sdk::abi::svc::system::RADIO_SWITCHES.contains(&key) {
             return Err(StoreError::ReadOnly);
         }
         if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX {

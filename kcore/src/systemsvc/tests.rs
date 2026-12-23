@@ -5,6 +5,7 @@ use crate::ipc::{Answer, Caller, Port, Req, Router, Rx};
 use crate::nor::Nor;
 use lichen_abi::manifest::{cap, effective_caps, Origin};
 use lichen_abi::msg::encode;
+use lichen_abi::svc::system::RADIO_SWITCHES;
 use lichen_abi::svc::system::{
     ClockState, LinkState, Psk, ScanState, TimeInfo, TimeSource, WifiAuth, WifiFail, WifiSta, WIFI_SSID_MAX,
 };
@@ -320,7 +321,8 @@ fn a_consumer_hears_of_every_stored_value_and_of_no_refused_one() {
     set(&mut s, CORE, "display.brightness", b"30").unwrap();
     set(&mut s, CORE, "display.brightness", b"").unwrap();
     assert_eq!(set(&mut s, SD, "display.brightness", b"1"), Err(err::EPERM));
-    assert_eq!(set(&mut s, CORE, "radio.wifi", b"1"), Err(err::EROFS));
+    assert_eq!(set(&mut s, CORE, "radio.bt", b"1"), Err(err::EROFS));
+    assert_eq!(set(&mut s, CORE, "radio.wifi", b"yes"), Err(err::EINVAL));
     let heard =
         [(String::from("display.brightness"), b"30".to_vec()), (String::from("display.brightness"), Vec::new())];
     assert_eq!(s.host().changed, heard);
@@ -347,8 +349,10 @@ fn key_classes_are_refused_by_origin() {
     let read_only_core = effective_caps(cap::SETTINGS_READ_SECRET, Origin::System);
     assert_eq!(set(&mut s, read_only_core, "ui.theme", b"dark"), Err(err::EPERM));
     assert_eq!(get(&mut s, read_only_core, "net.wifi.psk"), Ok(b"secret".to_vec()));
-    // radio keys: read-only for everyone, a core app with SETTINGS_WRITE included
-    assert_eq!(set(&mut s, CORE, "radio.airplane", b"1"), Err(err::EROFS));
+    // radio keys: read-only for everyone, a core app with SETTINGS_WRITE included, but for the three switches
+    for key in ["radio.bt", "radio.wifi.psk", "radio.other"] {
+        assert_eq!(set(&mut s, CORE, key, b"1"), Err(err::EROFS), "{key}");
+    }
     assert_eq!(set(&mut s, CORE, "radio.lora.key", b"k"), Err(err::EROFS));
     // the refused writes wrote nothing
     assert_eq!(get(&mut s, CORE, "display.brightness"), Err(err::ENOENT));
@@ -382,6 +386,8 @@ fn store_errors_map_to_errnos() {
         asked_as_shell: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
+    let sw = s.radio_switches();
+    assert_eq!((sw.airplane(), sw.wifi(), sw.lora()), (true, false, false), "a store that does not read: all off");
 }
 
 #[test]
@@ -1061,4 +1067,35 @@ fn a_notice_is_never_oneway_and_never_carries_a_handle() {
     let c = ConnInfo { conn: 1, client: 0, pid: 7, badge: 0, caps: BG };
     assert_eq!(s.call(id::SYSTEM, &c, &mut buf, n, Moved::NONE, true), SvcOut::Fail(err::ENOTSUP));
     assert!(call_as(&mut s, 5, 9, SHELL, Request::NotifyGet { index: 0 }).is_err());
+}
+
+#[test]
+fn the_radio_switches_take_0_and_1_from_a_settings_writer_only() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    assert_eq!(s.radio_switches(), crate::radios::Switches::FRESH);
+    for key in RADIO_SWITCHES {
+        assert_eq!(set(&mut s, SD, key, b"0"), Err(err::EPERM), "{key}");
+        // empty would delete the key, and a deleted switch is on again
+        for bad in [&b""[..], b"2", b"on"] {
+            assert_eq!(set(&mut s, CORE, key, bad), Err(err::EINVAL), "{key}");
+        }
+    }
+    assert!(s.host().changed.is_empty(), "a refused value reaches no consumer");
+    s.host().now += SET_WINDOW_MS;
+    set(&mut s, CORE, "radio.wifi", b"0").unwrap();
+    set(&mut s, CORE, "radio.airplane", b"1").unwrap();
+    assert_eq!(get(&mut s, 0, "radio.airplane"), Ok(b"1".to_vec()), "an app may read the state");
+    assert_eq!(s.host().changed.len(), 2);
+}
+
+#[test]
+fn the_saved_switches_are_there_at_the_next_boot_and_off_when_the_flash_does_not_read() {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    {
+        let mut s = svc(&mut ram);
+        set(&mut s, CORE, "radio.wifi", b"0").unwrap();
+    }
+    let sw = svc(&mut ram).radio_switches();
+    assert_eq!((sw.airplane(), sw.wifi(), sw.lora()), (false, false, true));
 }

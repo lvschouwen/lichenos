@@ -152,3 +152,44 @@ fn authentication_timeouts_never_halt_the_wish_so_the_tx_power_ladder_can_climb(
     }
     assert_eq!(p.halted(), None);
 }
+
+#[test]
+fn a_blocked_radio_never_joins_and_leaves_what_it_is_on() {
+    // boot with the switch saved off: told before the wish, and before the link
+    let mut p = Policy::new();
+    assert_eq!(p.block(true), Act::Nothing);
+    assert_eq!(p.want(true), Act::Nothing);
+    assert_eq!(p.link_up(), Act::Leave);
+    assert_eq!(p.want(true), Act::Leave, "a person asking again is no way round it");
+    for st in [Sta::Joining, Sta::Up, Sta::Retry] {
+        assert_eq!(p.status(st, 0, 0, 0), Act::Leave, "{st:?}");
+    }
+    for st in [Sta::Off, Sta::Fault] {
+        assert_eq!(p.status(st, 0, 0, 0), Act::Nothing, "{st:?}");
+    }
+    assert_eq!(p.tick(u32::MAX / 2), Act::Nothing);
+}
+
+#[test]
+fn switching_off_and_on_again_rejoins_the_kept_wish() {
+    let mut p = up_with_wish();
+    p.status(Sta::Fault, 0, 1, 0);
+    assert_eq!(p.block(true), Act::Leave);
+    assert_eq!(p.block(true), Act::Nothing, "told every pass, sent once");
+    assert_eq!(p.tick(100_000), Act::Nothing, "the pending restart is dropped");
+    assert_eq!(p.block(false), Act::Join);
+    assert_eq!(p.block(false), Act::Nothing);
+    // no wish: nothing to join
+    let mut p = Policy::new();
+    p.link_up();
+    p.block(true);
+    assert_eq!(p.block(false), Act::Nothing);
+    // switched while the link is down: the next link-up says it
+    let mut p = up_with_wish();
+    p.link_down();
+    assert_eq!(p.block(true), Act::Nothing);
+    assert_eq!(p.link_up(), Act::Leave);
+    p.link_down();
+    assert_eq!(p.block(false), Act::Nothing);
+    assert_eq!(p.link_up(), Act::Join);
+}

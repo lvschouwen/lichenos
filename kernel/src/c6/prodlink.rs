@@ -93,6 +93,8 @@ fn net() -> &'static mut Net {
 
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn step(want: Levels) {
+    // the owner's radio switches first (#952): nothing below starts a radio before they are read
+    super::cold::radios::refresh();
     let n = net();
     let asking = n.session.is_up() && n.light.due(want).is_some();
     let now = now_us();
@@ -116,6 +118,8 @@ fn step(want: Levels) {
         n.light.asked(want);
     }
     let entropy = (now as u32).wrapping_mul(2_654_435_761).rotate_left(11) ^ (now >> 7) as u32;
+    #[cfg(feature = "c6-mgr")]
+    super::cold::lora::before_poll(&mut n.session);
     n.session.poll(&mut Essl { h, card: &mut n.card, bufs }, (now / 1000) as u32, entropy);
     while let Some(e) = n.session.pop_event() {
         on_event(n, e);

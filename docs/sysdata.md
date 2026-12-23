@@ -51,11 +51,27 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `display.status_led`  | `0` or `1`                | `1`     | the blue LED (GPIO51): a short pulse every 3 s for unread notices, a fast blink while an update is written; dark in power-off and sleep |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
 | `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
-| `radio.*`             | `0` or `1`, read-only     | `0`     | none yet                                                      |
+| `radio.airplane`      | `0` or `1`                | `0`     | the radio switches (below): on, both radios are off           |
+| `radio.wifi`          | `0` or `1`                | `1`     | the radio switches: off, Wi-Fi neither joins nor scans        |
+| `radio.lora`          | `0` or `1`                | `1`     | the radio switches: off, LoRa neither receives nor sends      |
+| other `radio.*`       | read-only                 |         | none yet                                                      |
 
 The consumer is `kernel/src/prod/light.rs` over `kcore::backlight` (the images with the card driver): it reads its keys once at boot, hears every
 accepted SET from the system service and logs each change of the wanted levels as
 `kernel: backlight: screen=<n> keyboard=<n>`. The levels reach the PWM over the C6 link (the C6 drives both lights).
+
+**The radio switches (#952).** Settings writes them (SETTINGS_WRITE, `0` or `1` only, anything else is EINVAL, so a
+key cannot be deleted); every app may read them. Airplane mode wins over the single switches; switching it off gives
+each radio back to its own switch, and Wi-Fi rejoins the saved network. LoRa off: the radio is not asked to receive,
+queued frames are refused `Off`, and `TX` is ENODEV. Wi-Fi off: the station is told to leave, and join, scan and join
+by name are ENODEV; the saved networks stay. The kernel reads the keys before the link session is first polled, so
+neither radio is started first, and logs `radio: airplane=<on|off> wifi=<on|off> lora=<on|off>` (what each may do is
+`wifi` and `lora`) at boot and at every change. **These keys fail towards off**, unlike the ones above: a stored value
+that is neither `0` nor `1` turns its radio off (airplane mode on), and a settings store that cannot be read turns
+both off. A key that was never set is the fresh default, and the store cannot tell that from a value it lost: a
+settings area wiped whole, or a record that no longer checks (the log ends there and an older value, or none,
+counts), gives back what was there before. A frame the C6 already holds when LoRa is switched off is the C6's to drop.
+Enforcement against a hostile P4 or across a lost link is #638.
 
 **The clock screensaver (#948).** On unless `display.screensaver` is `0`. The clock comes on after half of
 `display.timeout` without a key, but never before 30 s, at the dim level, and the screen goes off at the timeout as
@@ -75,12 +91,14 @@ their origin grants:
 - **SETTING_GET:** public keys (`svc::system::PUBLIC_KEYS`) are readable by anyone. Every other key is secret and
   needs SETTINGS_READ_SECRET. ENOENT for a key that is not set.
 - **SETTING_SET:** needs SETTINGS_WRITE, which is outside the SD ceiling. `radio.*` keys are read-only for every
-  caller (EROFS).
+  caller (EROFS), except the three radio switches, which take `0` or `1` (EINVAL).
 - **SYSINFO, HEALTH, C6_STATUS, LOG:** need no cap. SYSINFO names the booted slot; HEALTH counts the running processes and reports 0 where v3 has no reader yet (internal free,
   battery), and the C6 reports Off until the manager (#734) is wired into prod.
 - **POWER:** needs POWER. Reboot is booked and carried out 300 ms after the reply. Power-off and sleep are ENOTSUP
   until #631 adds the hardware path.
-- **UPDATE_STATUS, UPDATE, NET_STATUS, RADIO_STATUS:** ENOTSUP (after the cap check: UPDATE without the cap is EPERM).
+- **RADIO_STATUS:** the LoRa radio (`Off` switched off or no link, `Idle` allowed with no listener, `Rx`, `Fault`), its
+  frequency (0 unknown) and whether airplane mode is on; ENOTSUP in a kernel without the C6 manager.
+- **UPDATE_STATUS, UPDATE:** ENOTSUP (after the cap check: UPDATE without the cap is EPERM).
 
 ## Bench: the `sys-dev` image
 

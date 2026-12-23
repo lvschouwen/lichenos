@@ -208,7 +208,7 @@ impl Analyser {
                 ""
             }
             Err(PortError::Busy) => "A scan is still being asked. Try again in a moment.",
-            Err(PortError::Unavailable) => "The Wi-Fi radio is not ready. Try again in a moment.",
+            Err(PortError::Unavailable) => "Wi-Fi is off or not ready. Check Airplane mode and Wi-Fi in Settings.",
             Err(_) => "Could not start a scan.",
         };
     }

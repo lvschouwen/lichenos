@@ -11,7 +11,7 @@ use lichen_ui::{mode, Key, Mode};
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const N: usize = 720;
-const THEME: usize = 7;
+const THEME: usize = 8;
 
 fn answer(os: &MockOs, stored: Option<&'static [u8]>) {
     os.serve(id::SYSTEM, move |_, bytes| {

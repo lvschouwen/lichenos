@@ -5,27 +5,28 @@
 //! Every request passes `manifest::permits` against the caller's kernel-attested caps (`ConnInfo.caps`, from the
 //! origin's grant) before anything else, so a core app and an SD app reach this through the same ABI and differ only
 //! in what their origin allows: SETTING_SET needs SETTINGS_WRITE and a secret key's GET SETTINGS_READ_SECRET, both
-//! outside the SD ceiling; POWER needs POWER. Radio keys (`radio.*`) are read-only for every caller (the registry's
-//! rule, `svc::system`): their state changes through the radio's own ops, never as a stored value.
+//! outside the SD ceiling; POWER needs POWER. Radio keys (`radio.*`) are read-only for every caller, except the owner's
+//! three switches (#952, `radios`), which take `0` or `1` and nothing else.
 //!
 //! TIME_GET (any caller) and TIME_SET (needs TIME_SET) are the wall clock (#764, `clock`); the clock is unknown until
 //! a set and its monotonic input is `Host::mono_us`.
 //!
 //! POWER answers before the badge acts (`Reply::PowerAccepted`): `Host::power` only books the op, and the kernel acts
 //! on it in a later serve pass, once the reply is out. NET_STATUS answers what `Host::net` knows (#770: the C6
-//! station's state; ENOTSUP in a kernel without the C6 link). Ops without a server yet (update, radio status, sleep)
-//! are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
+//! station's state; ENOTSUP in a kernel without the C6 link), RADIO_STATUS what `Host::radio` knows. Ops without a server yet (update,
+//! sleep) are ENOTSUP. The settings store opens at its first use; a failed open is retried at the next.
 use crate::clock::{Clock, ClockError};
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use crate::logsafe::{self, Limiter, Verdict};
 use crate::notices::Notices;
+use crate::radios::{self, Switches};
 use crate::settings::{self, Settings};
 use lichen_abi::manifest;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::system::{
-    wifi_creds_ok, Health, Level, Net, PowerOp, Reply, Request, SyncInfo, SyncOutcome, SysInfo, TimeInfo, TimeSource,
-    WifiAp, WifiAuth, WifiStatus, C6, VALUE_MAX, WIFI_SSID_MAX,
+    wifi_creds_ok, Health, Level, Net, PowerOp, Radio, Reply, Request, SyncInfo, SyncOutcome, SysInfo, TimeInfo,
+    TimeSource, WifiAp, WifiAuth, WifiStatus, C6, RADIO_SWITCHES, VALUE_MAX, WIFI_SSID_MAX,
 };
 use lichen_abi::wipe;
 use lichen_abi::wire::WireError;
@@ -74,6 +75,10 @@ pub trait Host {
     fn notices_changed(&mut self, _any: bool) {}
     /// The network as NET_STATUS reports it (#770), `None` where this kernel has no Wi-Fi (the answer is ENOTSUP).
     fn net(&self) -> Option<Net> {
+        None
+    }
+    /// The radios as RADIO_STATUS reports them (#952), `None` where this kernel has no LoRa (the answer is ENOTSUP).
+    fn radio(&self) -> Option<Radio> {
         None
     }
     /// Ask the C6 for a scan (#863). EBUSY while one is asked and not answered, ENODEV without the link, ENOTSUP in a
@@ -161,7 +166,7 @@ pub trait Host {
 
 /// The keys no caller may write.
 pub fn read_only(key: &str) -> bool {
-    key.starts_with("radio.") || kernel_key(key)
+    (key.starts_with("radio.") && !radios::is_switch(key)) || kernel_key(key)
 }
 
 /// The kernel's own keys (the trusted publishers, #864): no caller reads or writes them through SETTING_GET/SET, whatever
@@ -255,6 +260,9 @@ impl<H: Host> SystemSvc<H> {
         if read_only(key) {
             return Err(err::EROFS);
         }
+        if radios::is_switch(key) && !radios::valid(value) {
+            return Err(err::EINVAL);
+        }
         if self.sets.check(pid, self.host.now_ms()) == Verdict::Drop {
             return Err(err::EAGAIN);
         }
@@ -331,6 +339,23 @@ impl<H: Host> SystemSvc<H> {
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn stored(&mut self, key: &str, out: &mut [u8; VALUE_MAX]) -> Option<usize> {
         self.setting_get(key, out).ok()
+    }
+
+    /// The saved radio switches, for the kernel: a key that was never set is its fresh default, one that cannot be read
+    /// is off (`radios`).
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn radio_switches(&mut self) -> Switches {
+        let mut sw = Switches::FRESH;
+        for key in RADIO_SWITCHES {
+            let mut v = [0u8; VALUE_MAX];
+            let saved = match self.setting_get(key, &mut v) {
+                Ok(n) => Ok(v.get(..n)),
+                Err(err::ENOENT) => Ok(None),
+                Err(_) => Err(()),
+            };
+            sw = sw.saved(key, saved);
+        }
+        sw
     }
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets
@@ -446,7 +471,7 @@ impl<H: Host> SystemSvc<H> {
                 self.host.wifi_join_saved(ssid)?;
                 Reply::WifiJoinedSaved
             }
-            Request::RadioStatus => return Err(err::ENOTSUP),
+            Request::RadioStatus => Reply::Radio(self.host.radio().ok_or(err::ENOTSUP)?),
             Request::UpdaterStatus => Reply::UpdaterStatus(self.host.updater_status().ok_or(err::ENOTSUP)?),
             Request::UpdaterInstall(i) => {
                 // refuse a path no job can carry here, before the host sees it
