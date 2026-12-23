@@ -26,7 +26,7 @@ use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::system::{
     wifi_creds_ok, Health, Level, Net, PowerOp, Radio, Reply, Request, SyncInfo, SyncOutcome, SysInfo, TimeInfo,
-    TimeSource, WifiAp, WifiAuth, WifiStatus, C6, RADIO_SWITCHES, VALUE_MAX, WIFI_SSID_MAX,
+    TimeSource, WifiAp, WifiAuth, WifiStatus, C6, RADIO_AIRPLANE, RADIO_SWITCHES, VALUE_MAX, WIFI_SSID_MAX,
 };
 use lichen_abi::wipe;
 use lichen_abi::wire::WireError;
@@ -195,6 +195,22 @@ fn store_errno(e: settings::Error) -> Errno {
     }
 }
 
+/// How often [`SystemSvc::radio_switches`] reads the store before it believes what is wrong with it.
+const RADIO_READS: usize = 3;
+
+/// How the kernel's read of the radio switches went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioRead {
+    /// These are the saved switches.
+    Saved,
+    /// The flash did not read: the radios are off, nothing was written, read again later.
+    Failed,
+    /// The store is damaged: airplane mode was saved over it.
+    Repaired,
+    /// The store is damaged and airplane mode could not be saved: it holds until the next read.
+    Unsaved,
+}
+
 pub struct SystemSvc<H: Host> {
     host: H,
     store: Option<Settings>,
@@ -266,6 +282,13 @@ impl<H: Host> SystemSvc<H> {
         if self.sets.check(pid, self.host.now_ms()) == Verdict::Drop {
             return Err(err::EAGAIN);
         }
+        self.put(key, value)?;
+        self.host.setting_changed(key, value);
+        Ok(())
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn put(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
         self.store()?;
         let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
         let r = s.set(h.flash(), key, value);
@@ -274,9 +297,7 @@ impl<H: Host> SystemSvc<H> {
         if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
             self.store = None;
         }
-        r.map_err(store_errno)?;
-        self.host.setting_changed(key, value);
-        Ok(())
+        r.map_err(store_errno)
     }
 
     /// Save the trusted publishers `new` over `old`, the set the entries hold now: entry `i` holds the key in slot `i` of the
@@ -292,13 +313,7 @@ impl<H: Host> SystemSvc<H> {
         for i in (0..crate::apppkg::MAX_PUBLISHERS).filter(|&i| old.slot(i) != new.slot(i)) {
             let k = new.slot(i);
             let name = publisher_key(i);
-            self.store()?;
-            let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
-            let r = s.set(h.flash(), key_str(&name), k.map_or(&[][..], |k| &k.0[..]));
-            if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
-                self.store = None;
-            }
-            r.map_err(store_errno)?;
+            self.put(key_str(&name), k.map_or(&[][..], |k| &k.0[..]))?;
         }
         Ok(())
     }
@@ -326,13 +341,7 @@ impl<H: Host> SystemSvc<H> {
         if !kernel_key(key) {
             return Err(err::EINVAL);
         }
-        self.store()?;
-        let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
-        let r = s.set(h.flash(), key, value);
-        if matches!(r, Err(settings::Error::Flash | settings::Error::Verify)) {
-            self.store = None;
-        }
-        r.map_err(store_errno)
+        self.put(key, value)
     }
 
     /// A stored value for the kernel's own use at boot (no caller, no caps): None when unset or unreadable.
@@ -341,21 +350,46 @@ impl<H: Host> SystemSvc<H> {
         self.setting_get(key, out).ok()
     }
 
-    /// The saved radio switches, for the kernel: a key that was never set is its fresh default, one that cannot be read
-    /// is off (`radios`).
+    /// The saved radio switches, for the kernel (never from inside a request: it may write). A key that was never set
+    /// is its fresh default. The store is read afresh, up to [`RADIO_READS`] times, so that one bad read decides
+    /// nothing. Damage that every read shows saves airplane mode, so that what the badge shows is what it does and no
+    /// later write turns a radio on by cleaning the damage away.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    pub fn radio_switches(&mut self) -> Switches {
+    pub fn radio_switches(&mut self) -> (Switches, RadioRead) {
+        let (mut damaged, mut sw) = (0, Switches::UNREADABLE);
+        for _ in 0..RADIO_READS {
+            self.store = None;
+            match self.read_switches() {
+                Ok((read, false)) => return (read, RadioRead::Saved),
+                Ok((read, true)) => (damaged, sw) = (damaged + 1, read),
+                Err(_) => {}
+            }
+        }
+        if damaged < RADIO_READS {
+            return (Switches::UNREADABLE, RadioRead::Failed);
+        }
+        let how = match self.put(RADIO_AIRPLANE, b"1") {
+            Ok(()) => RadioRead::Repaired,
+            Err(_) => RadioRead::Unsaved,
+        };
+        (sw.saved(RADIO_AIRPLANE, Ok(Some(b"1"))), how)
+    }
+
+    /// One read of the three switches, and whether the store is damaged.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn read_switches(&mut self) -> Result<(Switches, bool), Errno> {
+        let damaged = self.store()?.damaged();
         let mut sw = Switches::FRESH;
         for key in RADIO_SWITCHES {
             let mut v = [0u8; VALUE_MAX];
             let saved = match self.setting_get(key, &mut v) {
-                Ok(n) => Ok(v.get(..n)),
-                Err(err::ENOENT) => Ok(None),
-                Err(_) => Err(()),
+                Ok(n) => v.get(..n),
+                Err(err::ENOENT) => None,
+                Err(e) => return Err(e),
             };
-            sw = sw.saved(key, saved);
+            sw = sw.saved(key, Ok(saved));
         }
-        sw
+        Ok((sw, damaged))
     }
 
     /// An app's line to the console: escaped, within the pid's budget (`logsafe`). A dropped line still gets

@@ -4,6 +4,7 @@
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use lichen_kcore::radios::{self, Switches};
+use lichen_kcore::systemsvc::RadioRead;
 
 static BITS: AtomicU8 = AtomicU8::new(Switches::UNKNOWN.bits());
 /// A switch was written: the store is read again.
@@ -19,7 +20,13 @@ pub fn get() -> Switches {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn refresh() {
     if STALE.swap(false, Relaxed) || get() == Switches::UNKNOWN {
-        BITS.store(crate::prod::system::radio_switches().bits(), Relaxed);
+        let (sw, how) = crate::prod::system::radio_switches();
+        BITS.store(sw.bits(), Relaxed);
+        match how {
+            RadioRead::Repaired => kprintln!("radio: settings damaged, airplane mode saved"),
+            RadioRead::Unsaved => kprintln!("radio: settings damaged, airplane mode not saved"),
+            RadioRead::Saved | RadioRead::Failed => {}
+        }
     }
     let now = get();
     if SAID.swap(now.bits(), Relaxed) != now.bits() {

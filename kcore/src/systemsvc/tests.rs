@@ -19,11 +19,20 @@ use std::vec::Vec;
 struct Flaky<'a> {
     nor: Nor<'a>,
     fail_in: Option<usize>,
+    /// The `flip_in`th read from now has one bit wrong.
+    flip_in: Option<usize>,
 }
 
 impl settings::Flash for Flaky<'_> {
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), settings::Error> {
-        settings::Flash::read(&mut self.nor, offset, buf)
+        settings::Flash::read(&mut self.nor, offset, buf)?;
+        if let Some(n) = self.flip_in {
+            self.flip_in = n.checked_sub(1).filter(|&n| n > 0);
+            if n == 1 {
+                buf[0] ^= 1;
+            }
+        }
+        Ok(())
     }
     fn erase(&mut self, offset: u32) -> Result<(), settings::Error> {
         settings::Flash::erase(&mut self.nor, offset)
@@ -243,7 +252,7 @@ impl<'a> Host for TestHost<'a> {
 
 fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
     SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None },
+        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None, flip_in: None },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -372,7 +381,7 @@ fn store_errors_map_to_errnos() {
     // a flash that fails: EIO, and the store opens once the flash answers
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None },
+        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None, flip_in: None },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -386,8 +395,9 @@ fn store_errors_map_to_errnos() {
         asked_as_shell: None,
     });
     assert_eq!(get(&mut s, CORE, "ui.theme"), Err(err::EIO), "the window is not where the store reads");
-    let sw = s.radio_switches();
+    let (sw, how) = s.radio_switches();
     assert_eq!((sw.airplane(), sw.wifi(), sw.lora()), (true, false, false), "a store that does not read: all off");
+    assert_eq!(how, RadioRead::Failed);
 }
 
 #[test]
@@ -1073,7 +1083,7 @@ fn a_notice_is_never_oneway_and_never_carries_a_handle() {
 fn the_radio_switches_take_0_and_1_from_a_settings_writer_only() {
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = svc(&mut ram);
-    assert_eq!(s.radio_switches(), crate::radios::Switches::FRESH);
+    assert_eq!(s.radio_switches(), (crate::radios::Switches::FRESH, RadioRead::Saved));
     for key in RADIO_SWITCHES {
         assert_eq!(set(&mut s, SD, key, b"0"), Err(err::EPERM), "{key}");
         // empty would delete the key, and a deleted switch is on again
@@ -1096,6 +1106,71 @@ fn the_saved_switches_are_there_at_the_next_boot_and_off_when_the_flash_does_not
         let mut s = svc(&mut ram);
         set(&mut s, CORE, "radio.wifi", b"0").unwrap();
     }
-    let sw = svc(&mut ram).radio_switches();
+    let (sw, _) = svc(&mut ram).radio_switches();
     assert_eq!((sw.airplane(), sw.wifi(), sw.lora()), (false, false, true));
+}
+
+/// Wi-Fi off saved in sector 0 and both radios off in the end: the records and headers the damage tests flip.
+fn switched_off() -> Vec<u8> {
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    set(&mut s, CORE, "radio.wifi", b"0").unwrap();
+    set(&mut s, CORE, "radio.airplane", b"0").unwrap();
+    ram
+}
+
+fn at(ram: &[u8], what: &[u8]) -> usize {
+    ram.windows(what.len()).position(|w| w == what).unwrap()
+}
+
+#[test]
+fn a_damaged_store_is_airplane_mode_saved_until_the_owner_says_otherwise() {
+    // the last record, an earlier one, and the header of a newer sector
+    let flips: [fn(&[u8]) -> usize; 3] =
+        [|r| at(r, b"radio.airplane"), |r| at(r, b"radio.wifi"), |_| crate::nor::SECTOR + 4];
+    for (i, flip) in flips.iter().enumerate() {
+        let mut ram = switched_off();
+        if i == 2 {
+            let mut newer = settings::header_for_test(9);
+            newer[4] ^= 1;
+            ram[crate::nor::SECTOR..][..newer.len()].copy_from_slice(&newer);
+        } else {
+            let at = flip(&ram);
+            ram[at] ^= 1;
+        }
+        {
+            let (sw, how) = svc(&mut ram).radio_switches();
+            assert_eq!((sw.airplane(), sw.wifi(), sw.lora()), (true, false, false), "{i}");
+            assert_eq!(how, RadioRead::Repaired, "{i}");
+        }
+        let mut s = svc(&mut ram);
+        assert_eq!(get(&mut s, 0, "radio.airplane"), Ok(b"1".to_vec()), "{i}: what Settings shows");
+        assert_eq!(s.radio_switches().1, RadioRead::Saved, "{i}: repaired once");
+        set(&mut s, CORE, "radio.airplane", b"0").unwrap();
+        let (sw, how) = svc(&mut ram).radio_switches();
+        assert_eq!((sw.airplane(), how), (false, RadioRead::Saved), "{i}: the owner's choice holds");
+    }
+}
+
+#[test]
+fn one_bad_read_neither_switches_a_radio_off_nor_writes() {
+    let saved = switched_off();
+    for nth in 1..40 {
+        let mut ram = saved.clone();
+        let mut s = svc(&mut ram);
+        s.host().nor.flip_in = Some(nth);
+        let (sw, how) = s.radio_switches();
+        assert_eq!((sw.airplane(), sw.wifi(), sw.lora(), how), (false, false, true, RadioRead::Saved), "read {nth}");
+        assert_eq!(ram, saved, "read {nth}");
+    }
+}
+
+#[test]
+fn a_cut_compaction_is_no_damage() {
+    let mut ram = switched_off();
+    // records landed in the other sector, its header did not
+    let n = crate::nor::SECTOR;
+    ram.copy_within(16..48, n + 16);
+    let (sw, how) = svc(&mut ram).radio_switches();
+    assert_eq!((sw.airplane(), sw.wifi(), how), (false, false, RadioRead::Saved));
 }

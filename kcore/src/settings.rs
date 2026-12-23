@@ -8,6 +8,11 @@
 //! ends the scan, and the dirty tail sends the next SET to a compaction. So after a power cut every key reads the
 //! value of its last completed SET, or of the SET the cut interrupted, never anything else.
 //!
+//! **A store can tell that it is damaged** ([`Settings::damaged`]): the active sector's tail is not clean (a record
+//! that no longer checks ends the log, and what it and its successors held is gone), or a header is neither valid nor
+//! erased. A torn append reads the same; a cut compaction does not, its header is still erased. The next SET, even
+//! one that changes nothing, then compacts into the other sector.
+//!
 //! Sector layout (little-endian): a 16-byte header, then records back to back, then 0xFF to the end.
 //!
 //! | header off | size | field                                  |
@@ -185,6 +190,7 @@ pub struct Settings {
     end: u32,
     /// Everything from `end` to the sector's end is 0xFF: an append may go there.
     clean: bool,
+    damaged: bool,
     n: usize,
     idx: [Entry; KEYS],
 }
@@ -193,8 +199,15 @@ impl Settings {
     /// The store as the flash holds it. Two foreign or erased sectors are an empty store (the first SET erases).
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn open(f: &mut impl Flash) -> Result<Settings, Error> {
-        let mut s = Settings { active: None, seq: 0, end: HEADER, clean: false, n: 0, idx: [NO_ENTRY; KEYS] };
-        let cur = match (header(f, 0)?, header(f, 1)?) {
+        let mut s =
+            Settings { active: None, seq: 0, end: HEADER, clean: false, damaged: false, n: 0, idx: [NO_ENTRY; KEYS] };
+        let headers = (header(f, 0)?, header(f, 1)?);
+        for (sector, h) in [(0, headers.0), (1, headers.1)] {
+            if h.is_none() && !erased(f, sector * SECTOR, sector * SECTOR + HEADER)? {
+                s.damaged = true;
+            }
+        }
+        let cur = match headers {
             (Some(a), Some(b)) if b > a => Some((1, b)),
             (Some(a), _) => Some((0, a)),
             (None, Some(b)) => Some((1, b)),
@@ -204,6 +217,7 @@ impl Settings {
             s.active = Some(sector);
             s.seq = seq;
             s.scan(f)?;
+            s.damaged |= !s.clean;
         }
         Ok(s)
     }
@@ -265,6 +279,11 @@ impl Settings {
         }
     }
 
+    /// Whether the flash did not read back as this writer leaves it: a value may be older than the last SET, or gone.
+    pub fn damaged(&self) -> bool {
+        self.damaged
+    }
+
     /// Live keys.
     pub fn len(&self) -> usize {
         self.n
@@ -289,7 +308,7 @@ impl Settings {
     }
 
     /// Set `key` to `value` (empty: delete it). Ok once the record is on the flash and read back; a SET that changes
-    /// nothing writes nothing.
+    /// nothing writes nothing, unless the store is damaged.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn set(&mut self, f: &mut impl Flash, key: &str, value: &[u8]) -> Result<(), Error> {
         if !valid_key(key) {
@@ -305,7 +324,7 @@ impl Settings {
             Some(_) => self.get(f, key, &mut cur)?.is_some_and(|n| cur[..n] == *value),
             None => value.is_empty(),
         };
-        if same {
+        if same && !self.damaged {
             return Ok(());
         }
         if found.is_none() && self.n == KEYS {
@@ -313,7 +332,7 @@ impl Settings {
         }
         let mut rec = [0u8; REC_MAX];
         let n = encode(k, value, &mut rec);
-        if self.active.is_some() && self.clean && self.end + n as u32 <= SECTOR {
+        if self.active.is_some() && self.clean && !self.damaged && self.end + n as u32 <= SECTOR {
             match write_verified(f, self.base() + self.end, &rec[..n]) {
                 Ok(()) => {
                     self.apply(found, self.end, h, value.is_empty());
@@ -364,9 +383,15 @@ impl Settings {
         }
         let seq = self.seq.wrapping_add(1);
         write_verified(f, tb, &header_bytes(seq))?;
-        *self = Settings { active: Some(target), seq, end: pos, clean: true, n: m, idx };
+        *self = Settings { active: Some(target), seq, end: pos, clean: true, damaged: false, n: m, idx };
         Ok(())
     }
+}
+
+/// A valid header, for the tests of the store's users.
+#[cfg(test)]
+pub(crate) fn header_for_test(seq: u32) -> [u8; HEADER as usize] {
+    header_bytes(seq)
 }
 
 #[cfg(test)]

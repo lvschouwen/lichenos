@@ -68,9 +68,12 @@ by name are ENODEV; the saved networks stay. The kernel reads the keys before th
 neither radio is started first, and logs `radio: airplane=<on|off> wifi=<on|off> lora=<on|off>` (what each may do is
 `wifi` and `lora`) at boot and at every change. **These keys fail towards off**, unlike the ones above: a stored value
 that is neither `0` nor `1` turns its radio off (airplane mode on), and a settings store that cannot be read turns
-both off. A key that was never set is the fresh default, and the store cannot tell that from a value it lost: a
-settings area wiped whole, or a record that no longer checks (the log ends there and an older value, or none,
-counts), gives back what was there before. A frame the C6 already holds when LoRa is switched off is the C6's to drop.
+both off. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there, so an
+older value, or none, would count), or a sector header that is neither valid nor erased. The kernel reads the store
+three times before it believes that, then saves `radio.airplane=1` itself and logs
+`radio: settings damaged, airplane mode saved`; if it cannot save, the radios stay off without it. The price: a power
+cut inside a write of any setting can start the badge in airplane mode, one toggle undoes it. A key that was never set
+is the fresh default, and a settings area wiped whole reads as that. A frame the C6 already holds when LoRa is switched off is the C6's to drop.
 Enforcement against a hostile P4 or across a lost link is #638.
 
 **The clock screensaver (#948).** On unless `display.screensaver` is `0`. The clock comes on after half of

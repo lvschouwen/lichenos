@@ -30,6 +30,8 @@ pub fn valid(value: &[u8]) -> bool {
 impl Switches {
     /// Not read yet: everything is off.
     pub const UNKNOWN: Switches = Switches(0);
+    /// The saved state could not be read: airplane mode.
+    pub const UNREADABLE: Switches = Switches(LOADED | AIRPLANE);
     /// A badge on which no switch was ever set.
     pub const FRESH: Switches = Switches(LOADED | WIFI | LORA);
 

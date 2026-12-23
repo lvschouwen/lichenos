@@ -339,7 +339,7 @@ pub(crate) fn save_kernel(key: &str, value: &[u8]) -> bool {
 /// The saved radio switches (#952), for the link pass.
 #[cfg(feature = "c6-link")]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-pub(crate) fn radio_switches() -> lichen_kcore::radios::Switches {
+pub(crate) fn radio_switches() -> (lichen_kcore::radios::Switches, lichen_kcore::systemsvc::RadioRead) {
     with(|s| s.radio_switches())
 }
 
