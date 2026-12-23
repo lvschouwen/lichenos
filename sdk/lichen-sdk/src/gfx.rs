@@ -9,7 +9,7 @@ use crate::abi::svc::id;
 use crate::abi::version::feat;
 use crate::client::Client;
 use crate::events::{fired, Hub};
-use crate::handle::{Handle, Mapping, Shm, Timer};
+use crate::handle::{Handle, Mapping, Shm};
 use crate::input::DRAIN_MAX;
 use crate::os::{Error, Os, Result, Sys};
 
@@ -77,16 +77,8 @@ impl<O: Os> Gfx<O> {
     /// the bit a second after each refusal (`RETRY_US`): the app tries again whenever the wait ends, until it has a
     /// surface. An app that makes its own `Client` sets such a timer itself and never waits on the bit alone.
     pub fn connect_with(os: O, hub: &mut Hub<O>) -> Result<Self> {
-        let bit = hub.alloc_bit()?;
-        let made = Client::connect(os, id::GFX, Some((hub.notify(), bit)))
-            .and_then(|c| Ok(c.retry_with(Timer::new(hub.notify(), 1 << bit)?)));
-        match made {
-            Ok(c) => Ok(Gfx { os, c, bit: Some(bit) }),
-            Err(e) => {
-                hub.free_bit(bit);
-                Err(e)
-            }
-        }
+        let (c, bit) = Client::connect_with(os, id::GFX, hub)?;
+        Ok(Gfx { os, c, bit: Some(bit) })
     }
     /// False after a call that lost the connection or could not make it again. The surfaces are gone then; what the app
     /// waits on ends by itself (`connect_with`), and it creates them again.

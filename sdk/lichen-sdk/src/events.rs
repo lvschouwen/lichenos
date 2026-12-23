@@ -36,7 +36,7 @@ impl BitSet {
 pub struct Hub<O: Os = Sys> {
     notify: Notify<O>,
     bits: BitSet,
-    /// Bits of other sources that `drop_timer` drained from the notification: the next `wait` returns them.
+    /// Bits of other sources that `drop_timer` and `wait_bit` took from the notification: the next `wait` returns them.
     carry: core::cell::Cell<u32>,
 }
 
@@ -93,13 +93,35 @@ impl<O: Os> Hub<O> {
     pub fn wait_forever(&self) -> Result<u32> {
         self.wait(TIMEOUT_FOREVER)
     }
+    /// Waits for one source until `deadline_us` (monotonic clock): whether its bit came. The bits of the others are kept, and
+    /// the next `wait` returns them.
+    pub(crate) fn wait_bit(&self, bit: u32, deadline_us: u64) -> Result<bool> {
+        loop {
+            let mut bits = self.carry.get();
+            let left = deadline_us.saturating_sub(self.notify.handle().os().time_mono()?);
+            let mut timed_out = false;
+            if !fired(bits, bit) {
+                let new = self.notify.wait(left.min(u64::from(TIMEOUT_FOREVER - 1)) as u32)?;
+                bits |= new;
+                timed_out = new == 0;
+            }
+            self.carry.set(bits & !(1 << bit));
+            if fired(bits, bit) || timed_out {
+                return Ok(!timed_out);
+            }
+        }
+    }
+    /// The next `wait` returns `bit` again: whoever took it did not look at everything it may stand for.
+    pub(crate) fn put_back(&self, bit: u32) {
+        self.carry.set(self.carry.get() | 1 << bit);
+    }
 }
 
-/// Pacing for a source that does not signal (#766): sockets are asked, not told (the net service does not raise a
-/// connection's bit yet). A `Pace` is a periodic timer on its own hub bit that runs only while the app watches something: the
-/// app waits on the hub for keys, its other connections and this bit together, polls its sockets when `fired`, and `stop`s it
-/// when no socket is open, so an idle app does not wake. The cost is the period (the longest a ready socket waits) and one
-/// call per socket per wake.
+/// Pacing for a source that does not signal (#766), such as a device an app asks. Sockets need none: `net::Net::connect_with`
+/// is told, and brings a timer of its own on a kernel where it is not. A `Pace` is a periodic timer on its own hub bit that runs only while the app watches something: the
+/// app waits on the hub for keys, its other connections and this bit together, asks its source when `fired`, and `stop`s it
+/// when there is nothing to watch, so an idle app does not wake. The cost is the period (the longest a ready source waits) and one
+/// call per source per wake.
 #[derive(Debug)]
 pub struct Pace<O: Os = Sys> {
     timer: Timer<O>,

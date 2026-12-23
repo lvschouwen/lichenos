@@ -96,41 +96,53 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 
 ## Waiting on sockets, keys and timers (#766)
 
-One `Hub` wait serves keys (`Input::connect`), graphics (`Gfx::connect_with`, #876), other service connections, timers and an app
-endpoint (`EP_BIND`). One signal stands for any number of events, so `drain` after it. A call that did not get through (EAGAIN, EPIPE,
+One `Hub` wait serves keys (`Input::connect`), graphics (`Gfx::connect_with`, #876), sockets (`Net::connect_with`), other service
+connections, timers and an app endpoint (`EP_BIND`). One signal stands for any number of events, so `drain` after it. A call that did not get through (EAGAIN, EPIPE,
 ETIMEDOUT) raises the connection's bit by itself, so the next wait ends and the app calls again; after EPIPE or ETIMEDOUT the surfaces and
 their subscriptions are gone, so create and subscribe again before waiting for a frame.
 
 **When connecting again fails, set a timer (1 s) and try again; never wait on the bit alone.** An ended service is started again after
 1 s at the earliest, so the call after EPIPE is usually refused (ENOENT; ENOSPC when there are too many connections), and the new service
-does not know the app, so nothing else would end the wait. `Gfx::connect_with` brings that timer along: it raises the graphics bit
+does not know the app, so nothing else would end the wait. `Gfx::connect_with` and `Net::connect_with` bring that timer along: it raises their bit
 `client::RETRY_US` after each refusal, at the cost of one timer handle. What is left for the app is one rule: a graphics call failed and
 `Gfx::is_connected()` is false, then drop the surface, wait, and create and subscribe again whenever the wait ends (`framerate` does
 this). A `Client` made directly has no such timer until `retry_with` gives it one, and an app written without the SDK does all of it itself.
 
-A **socket is not a source yet**: the net service does not raise a connection's bit (it runs in its own process and could, with
-`EP_SIGNAL`), so sockets are asked, not told. The pattern, with no busy polling:
+**A socket ends the same wait.** `Net::connect_with` binds a bit of the hub to the connection, and the network service raises it when a
+connect or a lookup ended, data or a connection came in, a peer finished, a socket failed, a send that found no room can go on, or the
+network came or went:
 
 ```rust
-let mut pace = Pace::new(&mut hub, 20_000)?;          // a timer on its own bit, 20 ms
+let mut net = Net::connect_with(Sys, &mut hub)?;
 loop {
-    if open_sockets > 0 { pace.start(now_us)?; } else { pace.stop()?; }   // an idle app is not woken
-    let bits = hub.wait_forever()?;
+    let bits = hub.wait_forever()?;                    // with nothing to do the app is not woken, whatever is open
     if input.ready(bits) { /* keys */ }
-    if pace.fired(bits) { /* net.status(sock) / recv / recv_from for each open socket, once */ }
+    if net.ready(bits) { /* every open socket and lookup: status / recv / recv_from / dns_poll, reads until AGAIN */ }
 }
 ```
 
-`Pace::stop` is what makes it cheap: with nothing open there is no timer and the wait blocks for ever. The cost of a watched socket is
-the period (the longest a ready socket waits) plus one call per socket per wake; 20 ms is 50 calls a second, which a UI app can
-afford while a transfer runs. Cancelling is `Net::cancel` (a pending connect or lookup) or the call's own deadline. The upgrade, when
-a measured miss asks for it, is a socket event op that moves an app endpoint to the service so it can send "socket n is ready" to it
-(`EP_BIND` then wakes the same wait); it needs one new `svc::net` op and a decision on service-to-app messages (kind 3), so it is not
-built.
+- **Ask everything, and read to the end.** The bit does not say which socket it was, and it is raised once until the app's next network
+  call. What was left unread is not told again: read until `AGAIN`, or `Ok(0)` at the end of the stream. An app holds four sockets and two
+  lookups at most, so that is six calls.
+- **Sending:** send until `AGAIN`. The bit comes when there is room for a whole message again; a send that fitted is not reported.
+- **One thing at a time:** `net.wait_on(&hub, timeout, |n| n.recv(s, &mut buf).map(Some))` waits for one socket (`AGAIN` is "nothing
+  yet"), `net.lookup_on(&hub, host, family, timeout)` for a name. Keys and timers do not end such a wait; their bits are kept for the
+  next `Hub::wait`. `Net::cancel` ends a pending connect.
+- **A lost service** is as above: a call answers EPIPE or ETIMEDOUT, `Net::is_connected()` is false, every socket and lookup is gone, and
+  the wait ends by itself until a call connects again.
+- **How soon:** the service looks at the network with every request and at least every 20 ms, so the bit comes within about that time.
+
+**The fallback is the SDK's, not the app's.** On a kernel without `EP_SIGNAL` (`Net::signals()` is false) the connection has a timer on
+the same bit, which runs every 20 ms while a socket or a lookup is open, or the last `info` found no network. The loop above stays as it
+is. The feature bit is the kernel's; the network service comes in the same image. After a plain `Net::connect` nothing is told, and
+`Net::wait_for` and `Net::lookup` ask the app to wait between their polls.
+
+`Pace` is that timer for any other source that cannot signal: start it while there is something to watch, ask when `fired`, and stop it
+when there is not, so an idle app does not wake.
 
 ## nettool (#770): the network bench app
 
-`sdk/examples/src/bin/nettool.rs`, an SD app (it needs `cap::NET`, which an SD app may hold). Build the bench network image (`LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<scratchpad dir> ./build.sh esp32p4 sys-dev-net`, #909: the credentials of `wifi-bench` plus the dev console's fs, pkg, key, wifi and screen words; no `wifi join` argument, nothing printed) and flash its slot image. Both dev images (`sys-dev-prod`, `sys-dev-net`) build the kernel and several crates for size (#959): timings from them are not release figures. Install nettool on the card with the console's fs words like any app, write one line `<host> <port> [cases]` to `/data/nettool/target` (the app's `/sd/data/target`), and launch it by name. `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` (default `any`) and three network-shape rows: `dual` (the interface has a v4 lease and a global v6 address; the echo works over v4, v6, `any` and UDP on both), `only6` (no v4 lease at all, a global v6 address; the echo works over v6, UDP v6 and `any`) `bulk` (256 KiB out and back over one TCP connection, interleaved, every byte checked where it lands; prints the rate each way; the C6 prints `c6 net: tx rx drop_down drop_full drop_grp notup` (counted since the C6 booted: judge a delta; `drop_full` is unicast tail drops and must not rise, `drop_grp` is dropped broadcast/multicast chatter and may) and `wifi net` on the P4's dev console prints its side, so a lost frame has a place to show) and `reconnect` (it asks the bench owner to switch the access point off, sees the link go down within 90 s, waits up to 180 s for the link and an address, then runs an echo). It prints the link, the v4 lease and router, the v6 link-local and global addresses, the DNS servers and the duplicate address detection state; then each case on its own: the name must resolve to an address of that family and a TCP (or UDP) echo runs against that very address. **A case passes only on the complete payload**: every byte sent (partial sends continued), every byte echoed back and equal; an early end of stream, a datagram from another peer or of another length, a DNS failure or a missing family is a failure. The run ends with `nettool: RESULT PASS` or `RESULT FAIL` and exits with an error unless every case passed. The target is never in the binary or the repository: a lab echo server (TCP and UDP) the bench owner runs. Its output carries the lab network's addresses: read it on the bench, do not paste it into a public issue. It is not part of any kernel image (the console cannot call a user-mode service, so the words became an app).
+`sdk/examples/src/bin/nettool.rs`, an SD app (it needs `cap::NET`, which an SD app may hold). Build the bench network image (`LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<scratchpad dir> ./build.sh esp32p4 sys-dev-net`, #909: the credentials of `wifi-bench` plus the dev console's fs, pkg, key, wifi and screen words; no `wifi join` argument, nothing printed) and flash its slot image. Both dev images (`sys-dev-prod`, `sys-dev-net`) build the kernel and several crates for size (#959): timings from them are not release figures. Install nettool on the card with the console's fs words like any app, write one line `<host> <port> [cases]` to `/data/nettool/target` (the app's `/sd/data/target`), and launch it by name. `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` (default `any`) and three network-shape rows: `dual` (the interface has a v4 lease and a global v6 address; the echo works over v4, v6, `any` and UDP on both), `only6` (no v4 lease at all, a global v6 address; the echo works over v6, UDP v6 and `any`) `bulk` (256 KiB out and back over one TCP connection, interleaved, every byte checked where it lands; prints the rate each way; the C6 prints `c6 net: tx rx drop_down drop_full drop_grp notup` (counted since the C6 booted: judge a delta; `drop_full` is unicast tail drops and must not rise, `drop_grp` is dropped broadcast/multicast chatter and may) and `wifi net` on the P4's dev console prints its side, so a lost frame has a place to show) and `reconnect` (it asks the bench owner to switch the access point off, sees the link go down within 90 s, waits up to 180 s for the link and an address, then runs an echo). `wait` (#766) has a TCP and a UDP socket, the keys and a 1 s timer in one `Hub` wait, never polls, and prints how often a wait ended, per second and by source: ten seconds with nothing to do (about one a second, the timer), then 128 KiB out and back with a datagram every second. A signal that is lost shows as a stall and fails the row, and so do idle sockets that wake the app. It prints the link, the v4 lease and router, the v6 link-local and global addresses, the DNS servers and the duplicate address detection state; then each case on its own: the name must resolve to an address of that family and a TCP (or UDP) echo runs against that very address. **A case passes only on the complete payload**: every byte sent (partial sends continued), every byte echoed back and equal; an early end of stream, a datagram from another peer or of another length, a DNS failure or a missing family is a failure. The run ends with `nettool: RESULT PASS` or `RESULT FAIL` and exits with an error unless every case passed. The target is never in the binary or the repository: a lab echo server (TCP and UDP) the bench owner runs. Its output carries the lab network's addresses: read it on the bench, do not paste it into a public issue. It is not part of any kernel image (the console cannot call a user-mode service, so the words became an app).
 
 ## Random for third-party crates (#772, #762)
 `lichen_sdk::random::Random` is the rng service client (`fill` is all-or-nothing: a failed call zeroes the buffer). A crate

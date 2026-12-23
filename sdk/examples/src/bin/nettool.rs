@@ -3,8 +3,8 @@
 //!
 //! **Nothing about the target is in the app.** The host and port come from `/sd/data/target` (the app's own directory, the
 //! card's `/data/nettool/target`): one line, `<host> <port> [cases]`, written before the run by the dev console's fs words.
-//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6`, `reconnect` and `bulk`
-//! (default `any`); each is its own acceptance case: the
+//! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6`, `reconnect` and `bulk`,
+//! and `wait` (default `any`); each is its own acceptance case: the
 //! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
 //! A missing file is a usage line and the interface report, then `RESULT NOT RUN` and an error exit.
 //!
@@ -23,7 +23,10 @@ use core::net::IpAddr;
 use core::time::Duration;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
+use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::fs::Fs;
+use lichen_sdk::gfx::{Gfx, PixelFormat};
+use lichen_sdk::input::{Event, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::net::{Family, Net, Socket, StatusExt};
 use lichen_sdk::rt::Args;
@@ -34,9 +37,10 @@ const SPEC: Spec = Spec {
     name: "nettool",
     version: "0.1.0",
     caps: cap::NET,
-    services: services(&[id::NET, id::FS]),
+    services: services(&[id::NET, id::FS, id::GFX, id::INPUT]),
     heap_max: 32 * 1024,
-    shm_max: 0,
+    // the small surface that lets the `wait` case hear keys
+    shm_max: 64 * 1024,
     handles: 16,
     cpu_permille: 100,
 };
@@ -127,6 +131,8 @@ enum Case {
     /// A TCP echo of `BULK_BYTES` of a known pattern, interleaved (a send, a receive), each byte checked where it lands: the
     /// throughput and the link's drops under a stream, not a single packet.
     Bulk,
+    /// One wait for keys, a timer and two sockets (#766): how often it ends when nothing happens and during a transfer.
+    Wait,
 }
 
 fn case_of(name: &str) -> Option<Case> {
@@ -140,6 +146,7 @@ fn case_of(name: &str) -> Option<Case> {
         "only6" => Case::Only6,
         "reconnect" => Case::Reconnect,
         "bulk" => Case::Bulk,
+        "wait" => Case::Wait,
         _ => return None,
     })
 }
@@ -352,6 +359,170 @@ fn bulk_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// `wait`: the idle part, the stream of the busy part, and the ticks without a byte after which that has failed.
+const WAIT_IDLE_TICKS: u32 = 10;
+const WAIT_BYTES: usize = 128 * 1024;
+const WAIT_STALL_TICKS: u32 = 10;
+/// Wakes by the network an idle part may have: a change of the network itself is one.
+const WAIT_IDLE_NET: u32 = 2;
+
+/// How often a wait ended, and by which source.
+#[derive(Default)]
+struct Wakes {
+    all: u32,
+    net: u32,
+    key: u32,
+    tick: u32,
+}
+
+impl Wakes {
+    fn print(&self, part: &str, ms: u64) {
+        let rate = u64::from(self.all) * 10_000 / ms.max(1);
+        println!(
+            "nettool:   {part}: {}.{} wakes/s in {ms} ms (net={} key={} tick={})",
+            rate / 10,
+            rate % 10,
+            self.net,
+            self.key,
+            self.tick
+        );
+    }
+}
+
+/// The sources of the `wait` case: the network, the keys and a tick a second, in one hub.
+struct Sources<'a> {
+    net: &'a mut Net,
+    hub: &'a mut Hub,
+    input: Input,
+    tick: u32,
+    wakes: Wakes,
+}
+
+impl Sources<'_> {
+    /// One wait; what ended it is counted, and the keys are taken. Whether the sockets are to be asked, and the tick.
+    fn next(&mut self) -> Result<(bool, bool)> {
+        let bits = self.hub.wait_forever()?;
+        self.wakes.all += 1;
+        if self.input.ready(bits) {
+            let keys = &mut self.wakes.key;
+            self.input.drain(|e| *keys += u32::from(matches!(e, Event::Key(k) if k.action == KeyAction::Down)))?;
+        }
+        let (net, tick) = (self.net.ready(bits), fired(bits, self.tick));
+        self.wakes.net += u32::from(net);
+        self.wakes.tick += u32::from(tick);
+        Ok((net, tick))
+    }
+}
+
+/// The stream of the `wait` case: `WAIT_BYTES` of the pattern out and back, moved as far as it goes at each call.
+#[derive(Default)]
+struct Stream {
+    sent: usize,
+    got: usize,
+}
+
+impl Stream {
+    /// Sends and reads until both say AGAIN: from there on the service tells when there is more to do.
+    fn pump(&mut self, net: &mut Net, s: Socket) -> Result<()> {
+        let mut buf = [0u8; BULK_CHUNK];
+        while self.sent < WAIT_BYTES {
+            let n = BULK_CHUNK.min(WAIT_BYTES - self.sent);
+            for (k, b) in buf[..n].iter_mut().enumerate() {
+                *b = pattern(self.sent + k);
+            }
+            match net.send(s, &buf[..n]) {
+                Ok(k) => self.sent += k,
+                Err(Error::AGAIN) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        while self.got < WAIT_BYTES {
+            match net.recv(s, &mut buf) {
+                Ok(0) => return Err(Error::PROTO),
+                Ok(k) if buf[..k].iter().enumerate().all(|(j, &b)| b == pattern(self.got + j)) => self.got += k,
+                Ok(_) => return Err(Error::PROTO),
+                Err(Error::AGAIN) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `wait`: a connected TCP socket, a UDP socket, the keys and a timer end one wait. First nothing happens, and only the timer
+/// may wake the app; then a stream goes out and back with a datagram every second, moved by the service's signals alone:
+/// one that is lost shows as a stall. Keys pressed meanwhile are counted.
+fn wait_case(net: &mut Net, hub: &mut Hub, t: &Target<'_>) -> Result<()> {
+    println!("nettool:   the service signals: {}", net.signals());
+    let limit = Duration::from_secs(10);
+    let addr = net.lookup_on(hub, t.host, Family::Any, limit)?.first().ok_or(Error::NOENT)?;
+    // the keys go to an app that shows something
+    let mut gfx = Gfx::connect(Sys)?;
+    let surface = gfx.create_surface(64, 64, PixelFormat::Rgb565Panel)?;
+    gfx.present(&surface)?;
+    let mut input = Input::connect(Sys, hub)?;
+    input.focus()?;
+    let family = if addr.is_ipv6() { Family::V6 } else { Family::V4 };
+    let (tcp, udp) = (net.tcp(family)?, net.udp(family)?);
+    let (timer, tick) = hub.timer()?;
+    let start = Clock(Sys).now()?.as_micros() + 1_000_000;
+    timer.set(start, 1_000_000)?;
+    let r = wait_on_both(&mut Sources { net, hub, input, tick, wakes: Wakes::default() }, (tcp, udp), addr, t.port);
+    hub.drop_timer(timer);
+    let _ = net.release(tcp);
+    let _ = net.release(udp);
+    let _ = gfx.release(surface);
+    r
+}
+
+fn wait_on_both(src: &mut Sources<'_>, (tcp, udp): (Socket, Socket), addr: IpAddr, port: u16) -> Result<()> {
+    src.net.connect_addr(tcp, addr, port)?;
+    src.net.wait_on(src.hub, Duration::from_secs(10), |n| {
+        let st = n.status(tcp)?;
+        st.failed().map_or(Ok(st.established().then_some(())), Err)
+    })?;
+    // what came until here is not the idle part's
+    src.hub.wait(0)?;
+    let t0 = now_ms();
+    while src.wakes.tick < WAIT_IDLE_TICKS {
+        src.next()?;
+    }
+    let idle = core::mem::take(&mut src.wakes);
+    idle.print("idle", now_ms() - t0);
+
+    let (mut stream, mut stalled) = (Stream::default(), 0);
+    let (mut pings, mut echoes) = (0u32, 0u32);
+    let t0 = now_ms();
+    stream.pump(src.net, tcp)?;
+    while stream.got < WAIT_BYTES || echoes == 0 {
+        let (net, tick) = src.next()?;
+        if net {
+            let before = stream.got + stream.sent;
+            stream.pump(src.net, tcp)?;
+            stalled = if stream.got + stream.sent > before { 0 } else { stalled };
+            while let Ok((n, from, _)) = src.net.recv_from(udp, &mut [0u8; 64]) {
+                echoes += u32::from(from == addr && n == PAYLOAD.len());
+            }
+        }
+        if tick {
+            src.net.send_to(udp, addr, port, PAYLOAD)?;
+            (pings, stalled) = (pings + 1, stalled + 1);
+        }
+        if stalled > WAIT_STALL_TICKS {
+            println!("nettool:   stalled at {} sent, {} back, {echoes} of {pings} datagrams", stream.sent, stream.got);
+            return Err(Error::TIMEDOUT);
+        }
+    }
+    let ms = (now_ms() - t0).max(1);
+    src.wakes.print("busy", ms);
+    println!("nettool:   {} kbit/s each way, {echoes} of {pings} datagrams back", WAIT_BYTES as u64 * 8 / ms);
+    if src.net.signals() && idle.net > WAIT_IDLE_NET {
+        println!("nettool:   the idle sockets woke the app");
+        return Err(Error::PROTO);
+    }
+    Ok(())
+}
+
 /// How long the access point may take to be seen gone, and to be back with an address.
 const LOSS_SEEN_MS: u64 = 90_000;
 const BACK_MS: u64 = 180_000;
@@ -409,14 +580,15 @@ fn run_case(net: &mut Net, t: &Target<'_>, kind: Kind, family: Family) -> Result
 }
 
 fn main(_: Args) -> Result<()> {
-    let mut net = Net::connect(Sys)?;
+    let mut hub = Hub::new(Sys)?;
+    let mut net = Net::connect_with(Sys, &mut hub)?;
     report(&mut net)?;
     let mut buf = [0u8; 160];
     let t = match target(&mut buf) {
         Ok(t) => t,
         Err(_) => {
             println!(
-                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect,bulk]' to /data/nettool/target on the card"
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect,bulk,wait]' to /data/nettool/target on the card"
             );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
@@ -438,6 +610,7 @@ fn main(_: Args) -> Result<()> {
             Case::Only6 => shape_case(&mut net, &t, true),
             Case::Reconnect => reconnect_case(&mut net, &t),
             Case::Bulk => bulk_case(&mut net, &t),
+            Case::Wait => wait_case(&mut net, &mut hub, &t),
         };
         match r {
             Ok(()) => println!("nettool: case {name} PASS ({} ms)", now_ms() - t0),

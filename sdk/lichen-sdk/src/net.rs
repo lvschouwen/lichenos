@@ -4,8 +4,12 @@
 //!
 //! **Nonblocking, handles, no hidden waiting.** No call waits on the network: `recv` with nothing queued is `AGAIN`,
 //! `send` with a full buffer is `AGAIN`, `connect` returns at once and `status` says when the socket is `Established` or
-//! `Failed`. `Net::wait_for` is the one helper that loops, and it asks the caller to wait between polls (sleep, or an
-//! event wait), so an app decides how it idles. A [`Socket`] is a plain handle, not an owner: [`Net::release`] frees it
+//! `Failed`. **What there is to ask about is told** (#766): after `Net::connect_with` the service raises a bit of the app's hub
+//! when a connect or a lookup ended, data or a connection came in, a peer finished, a socket failed, there is room to send
+//! again, or the network came or went. One `Hub::wait` then serves sockets, keys and timers: when `ready`, ask **every** open
+//! socket and lookup, and read until `AGAIN` or the end of the stream, because one bit stands for all of it and what was left
+//! unread is not told again. `Net::wait_on` waits for one thing that way. After a plain `connect` nothing is told, and
+//! `Net::wait_for` asks the caller to wait between polls. A [`Socket`] is a plain handle, not an owner: [`Net::release`] frees it
 //! (and its quota), and everything the process holds is released when its connection ends.
 //!
 //! **Family.** `Family::Any` is the explicit dual-stack choice; `connect_host` resolves per the socket's family, tries IPv6
@@ -20,9 +24,17 @@ use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::id;
 pub use crate::abi::svc::net::{AddrInfo, Dad, Family, Phase, SockKind, SockStatus, ADDRS_MAX, DATA_MAX, HOST_MAX};
 use crate::abi::svc::net::{Reply, Request};
+use crate::abi::version::feat;
 use crate::client::Client;
+use crate::events::{fired, Hub};
+use crate::handle::Timer;
 use crate::os::{Error, Os, Result, Sys};
+use crate::time::{micros, Clock};
 use core::net::IpAddr;
+use core::time::Duration;
+
+/// How often an app looks at its sockets on a kernel that cannot tell it (`Net::signals`).
+const PACE_US: u32 = 20_000;
 
 /// A socket handle (opaque; see [`Net::release`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,14 +68,101 @@ pub struct Info {
 #[derive(Debug)]
 pub struct Net<O: Os = Sys> {
     c: Client<O>,
+    /// The hub bit bound to the connection (`connect_with`).
+    bit: Option<u32>,
+    pace: Option<Pace<O>>,
+}
+
+/// Without EP_SIGNAL: a timer on the connection's own bit that runs while there is something to look at, so the app's loop is
+/// the same.
+#[derive(Debug)]
+struct Pace<O: Os> {
+    timer: Timer<O>,
+    running: bool,
+    /// Open sockets and lookups.
+    open: u32,
+    /// The last `info` said that there is no network yet.
+    offline: bool,
+}
+
+impl<O: Os> Pace<O> {
+    fn update(&mut self, clock: Clock<O>) -> Result<()> {
+        let want = self.open > 0 || self.offline;
+        if want && !self.running {
+            self.timer.set(clock.now()?.as_micros().saturating_add(u64::from(PACE_US)), PACE_US)?;
+        } else if !want && self.running {
+            self.timer.cancel()?;
+        }
+        self.running = want;
+        Ok(())
+    }
 }
 
 impl<O: Os> Net<O> {
     pub fn connect(os: O) -> Result<Self> {
-        Ok(Net { c: Client::connect(os, id::NET, None)? })
+        Ok(Net { c: Client::connect(os, id::NET, None)?, bit: None, pace: None })
+    }
+
+    /// Connects and binds a fresh bit of the hub's notification to the connection: the service raises it when something
+    /// changed for this app (the module's text says what). Then `ready`, and ask every open socket and lookup.
+    ///
+    /// When a call answers EPIPE or ETIMEDOUT the connection is gone, and with it every socket and lookup (`is_connected`).
+    /// The wait ends by itself and the next call connects again; while the service restarts that call is refused, and a timer
+    /// ends the wait a second after each refusal (`client::RETRY_US`).
+    pub fn connect_with(os: O, hub: &mut Hub<O>) -> Result<Self> {
+        let (c, bit) = Client::connect_with(os, id::NET, hub)?;
+        let mut net = Net { c, bit: Some(bit), pace: None };
+        if os.features() & feat::EP_SIGNAL == 0 {
+            match Timer::new(hub.notify(), 1 << bit) {
+                Ok(timer) => net.pace = Some(Pace { timer, running: false, open: 0, offline: false }),
+                Err(e) => {
+                    drop(net);
+                    hub.free_bit(bit);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(net)
+    }
+    /// False after a call that lost the connection or could not make it again: the sockets and lookups are gone.
+    pub fn is_connected(&self) -> bool {
+        self.c.is_connected()
+    }
+    /// The hub bit that means "ask the sockets"; None after a plain `connect`.
+    pub fn bit(&self) -> Option<u32> {
+        self.bit
+    }
+    /// Whether `bits` from `Hub::wait` say that something may have changed. It is also raised when the service ended, when a
+    /// call did not get through and a second after a refused connect: the next call then tells.
+    pub fn ready(&self, bits: u32) -> bool {
+        self.bit.is_some_and(|b| fired(bits, b))
+    }
+    /// Whether the service raises the bit itself. If not (a kernel without EP_SIGNAL) a timer raises it every 20 ms while a
+    /// socket or a lookup is open or the last `info` had no network; the app does nothing else for it.
+    pub fn signals(&self) -> bool {
+        self.bit.is_some() && self.pace.is_none()
+    }
+
+    /// One more thing to look at, or one less.
+    fn watch(&mut self, more: bool) {
+        if let Some(p) = &mut self.pace {
+            p.open = if more { p.open + 1 } else { p.open.saturating_sub(1) };
+        }
+        self.keep_pace();
+    }
+    fn keep_pace(&mut self) {
+        let clock = Clock(self.c.os());
+        if let Some(p) = &mut self.pace {
+            // a timer of our own does not refuse, and the call that led here has its own result
+            let _ = p.update(clock);
+        }
     }
 
     fn call<'b>(&mut self, req: &Request<'_>, b: &'b mut [u8; MSG_MAX]) -> Result<Reply<'b>> {
+        if let Some(p) = self.pace.as_mut().filter(|_| !self.c.is_connected()) {
+            // the sockets went with the connection
+            p.open = 0;
+        }
         self.c.call_plain::<_, Reply>(req, b)
     }
 
@@ -80,7 +179,13 @@ impl<O: Os> Net<O> {
 
     pub fn info(&mut self) -> Result<Info> {
         match self.call(&Request::Info, &mut [0; MSG_MAX])? {
-            Reply::Info { link_up, has_v4, has_v6 } => Ok(Info { link_up, has_v4, has_v6 }),
+            Reply::Info { link_up, has_v4, has_v6 } => {
+                if let Some(p) = &mut self.pace {
+                    p.offline = !(link_up && (has_v4 || has_v6));
+                }
+                self.keep_pace();
+                Ok(Info { link_up, has_v4, has_v6 })
+            }
             _ => Err(Error::PROTO),
         }
     }
@@ -111,7 +216,10 @@ impl<O: Os> Net<O> {
 
     fn open(&mut self, kind: SockKind, family: Family) -> Result<Socket> {
         match self.call(&Request::Open { kind, family }, &mut [0; MSG_MAX])? {
-            Reply::Sock(h) => Ok(Socket(h)),
+            Reply::Sock(h) => {
+                self.watch(true);
+                Ok(Socket(h))
+            }
             _ => Err(Error::PROTO),
         }
     }
@@ -202,12 +310,17 @@ impl<O: Os> Net<O> {
 
     /// Frees the socket (an established connection is reset) and its quota.
     pub fn release(&mut self, s: Socket) -> Result<()> {
-        self.ack(&Request::Release { sock: s.0 }, |r| matches!(r, Reply::Released))
+        self.ack(&Request::Release { sock: s.0 }, |r| matches!(r, Reply::Released))?;
+        self.watch(false);
+        Ok(())
     }
 
     pub fn dns_start(&mut self, host: &str, family: Family) -> Result<Lookup> {
         match self.call(&Request::DnsStart { family, host }, &mut [0; MSG_MAX])? {
-            Reply::DnsStarted(id) => Ok(Lookup(id)),
+            Reply::DnsStarted(id) => {
+                self.watch(true);
+                Ok(Lookup(id))
+            }
             _ => Err(Error::PROTO),
         }
     }
@@ -215,15 +328,21 @@ impl<O: Os> Net<O> {
     /// `Ok(None)` while the lookup runs; `Ok(Some)` once, then the lookup is gone. A failure is the error (`NOENT` for
     /// a name that does not exist, `HOSTUNREACH` without a DNS server, `TIMEDOUT`).
     pub fn dns_poll(&mut self, l: Lookup) -> Result<Option<Addrs>> {
-        match self.call(&Request::DnsPoll { id: l.0 }, &mut [0; MSG_MAX])? {
-            Reply::DnsPending => Ok(None),
-            Reply::DnsDone(a) => Ok(Some(Addrs(a))),
-            _ => Err(Error::PROTO),
-        }
+        let r = match self.call(&Request::DnsPoll { id: l.0 }, &mut [0; MSG_MAX]) {
+            Ok(Reply::DnsPending) => return Ok(None),
+            Err(Error::AGAIN) => return Err(Error::AGAIN),
+            Ok(Reply::DnsDone(a)) => Ok(Some(Addrs(a))),
+            Ok(_) => Err(Error::PROTO),
+            Err(e) => Err(e),
+        };
+        self.watch(false);
+        r
     }
 
     pub fn dns_cancel(&mut self, l: Lookup) -> Result<()> {
-        self.ack(&Request::DnsCancel { id: l.0 }, |r| matches!(r, Reply::DnsCancelled))
+        self.ack(&Request::DnsCancel { id: l.0 }, |r| matches!(r, Reply::DnsCancelled))?;
+        self.watch(false);
+        Ok(())
     }
 
     /// Polls `step` until it yields `Some` or fails, calling `wait` between polls at most `tries` times (then
@@ -244,14 +363,62 @@ impl<O: Os> Net<O> {
         Err(Error::TIMEDOUT)
     }
 
+    /// Waits until `step` yields `Some` or fails, for at most `timeout` (then `TIMEDOUT`): it runs at once, and again each
+    /// time the service says that something changed. `AGAIN` from it is "nothing yet", so a read is
+    /// `net.wait_on(&hub, t, |n| n.recv(s, &mut buf).map(Some))`. Needs `connect_with` and its hub (`INVAL` without).
+    ///
+    /// Only the network ends this wait. What the other sources of the hub signal meanwhile is kept for the next `Hub::wait`,
+    /// and so is this connection's bit, because `step` looked at one thing only. An app that shows a key press at once waits on
+    /// the hub itself instead.
+    pub fn wait_on<T>(
+        &mut self,
+        hub: &Hub<O>,
+        timeout: Duration,
+        mut step: impl FnMut(&mut Self) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let bit = self.bit.ok_or(Error::INVAL)?;
+        let deadline = Clock(self.c.os()).now()?.as_micros().saturating_add(micros(timeout));
+        let mut woken = false;
+        let r = loop {
+            match step(self) {
+                Ok(Some(v)) => break Ok(v),
+                Ok(None) | Err(Error::AGAIN) => {}
+                Err(e) => break Err(e),
+            }
+            match hub.wait_bit(bit, deadline) {
+                Ok(true) => woken = true,
+                Ok(false) => break Err(Error::TIMEDOUT),
+                Err(e) => break Err(e),
+            }
+        };
+        if woken {
+            hub.put_back(bit);
+        }
+        r
+    }
+
+    /// A whole lookup with `wait_on`. A literal address answers at once, as in `lookup`.
+    pub fn lookup_on(&mut self, hub: &Hub<O>, host: &str, family: Family, timeout: Duration) -> Result<Addrs> {
+        self.resolve(host, family, |n, l| n.wait_on(hub, timeout, |n| n.dns_poll(l)))
+    }
+
     /// A whole lookup: start, then poll with `wait` between polls. A literal address answers at once, without a
     /// request to the service (the resolver only knows names).
     pub fn lookup(&mut self, host: &str, family: Family, tries: u32, wait: impl FnMut()) -> Result<Addrs> {
+        self.resolve(host, family, |n, l| n.wait_for(tries, wait, |n| n.dns_poll(l)))
+    }
+
+    fn resolve(
+        &mut self,
+        host: &str,
+        family: Family,
+        finish: impl FnOnce(&mut Self, Lookup) -> Result<Addrs>,
+    ) -> Result<Addrs> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return literal(ip, family);
         }
         let l = self.dns_start(host, family)?;
-        let r = self.wait_for(tries, wait, |n| n.dns_poll(l));
+        let r = finish(self, l);
         if r.is_err() {
             // a lookup that timed out here is still running in the service: free its slot
             let _ = self.dns_cancel(l);
@@ -287,6 +454,9 @@ impl StatusExt for SockStatus {
         (self.phase == Phase::Failed).then(|| Error(-(self.error as isize)))
     }
 }
+
+#[cfg(test)]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

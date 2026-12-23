@@ -14,12 +14,13 @@
 //! not signalled before its first call. The client therefore raises its own bit after such a failure: the next wait ends
 //! at once, the app pulls again, and that call connects and lets signals through. When connecting again is refused
 //! (`ENOENT` while the service restarts, `ENOSPC`) nothing would ever raise the bit, and raising it at once would make the
-//! app spin: a client with a retry timer (`retry_with`; `gfx::Gfx::connect_with` gives it one) gets the bit after
+//! app spin: a client with a retry timer (`retry_with`; `connect_with` of `gfx::Gfx` and `net::Net` gives it one) gets the bit after
 //! `RETRY_US`. An app on a client without one sets a timer itself and never waits on the bit alone.
 use crate::abi::calls;
 use crate::abi::msg::{self, Kind, Payload, HEADER_LEN, MSG_MAX};
 use crate::abi::wire::{Reader, WireError, WireResult, Writer};
 use crate::abi::{svc, sys, version};
+use crate::events::Hub;
 use crate::handle::{Endpoint, Handle, Notify, Timer};
 use crate::os::{Error, Os, Received, Result, Sys};
 
@@ -104,6 +105,14 @@ impl<O: Os> Client<O> {
             retry: None,
         })
     }
+    /// Connects with a fresh bit of the hub and the retry timer on it (`retry_with`): what `Gfx` and `Net` do in their
+    /// `connect_with`. Returns the bit too; a refused connect gives it back.
+    pub(crate) fn connect_with(os: O, service: u16, hub: &mut Hub<O>) -> Result<(Self, u32)> {
+        let bit = hub.alloc_bit()?;
+        Client::connect(os, service, Some((hub.notify(), bit)))
+            .and_then(|c| Ok((c.retry_with(Timer::new(hub.notify(), 1 << bit)?), bit)))
+            .inspect_err(|_| hub.free_bit(bit))
+    }
     /// Gives the client a timer on its own bit: after a refused connect the bit is raised `RETRY_US` later, so an app
     /// that waits on nothing else calls again.
     pub fn retry_with(mut self, timer: Timer<O>) -> Self {
@@ -140,6 +149,9 @@ impl<O: Os> Client<O> {
             self.ep = Some(Self::dial(self.os, self.service, self.events.0, self.events.1)?);
         }
         self.ep.as_ref().ok_or(Error::NOENT)
+    }
+    pub(crate) fn os(&self) -> O {
+        self.os
     }
     pub fn service(&self) -> u16 {
         self.service
