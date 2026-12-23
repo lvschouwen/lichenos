@@ -12,6 +12,8 @@ use lichen_ui::{Hue, Key, Rect, State, Surface, TextSize, Ui, NONE};
 const MARGIN: i32 = 36;
 const TOP: i32 = 130;
 const BUTTON_H: i32 = 64;
+/// The colour stripe at the left of the card's box and of a ready card's erase row.
+const STRIPE: i32 = 16;
 const WORD: &[u8; 5] = b"ERASE";
 
 pub const CARD_HINT: &str = "Back: settings.";
@@ -92,7 +94,6 @@ fn col(b: Rect, y: i32, h: i32) -> Rect {
 
 /// The card's own box, the state at a glance: a stripe in its colour, the state as a word, the size at the right.
 fn card_box(ui: &mut Ui, b: Rect, size: &str, (title, hue, lines): Words) {
-    const STRIPE: i32 = 16;
     const H: i32 = 130;
     let (x, right) = (MARGIN + STRIPE + 12, b.w - MARGIN - 12);
     let at = |dy, h| Rect::new(x, TOP + dy, right - x, h);
@@ -139,9 +140,15 @@ fn card_body(ui: &mut Ui, b: Rect, shown: Shown) {
         ui.meter(col(b, 280, 30), (80, 400), "Used", used as u16, Hue::Sky, value.as_str());
         line(ui, b, 330, CHECK_LINE, true);
     }
-    if let Some(v) = shown.erasable() {
-        let label = if v == Volume::Ok { "Erase everything" } else { "Prepare this card" };
-        ui.button(0, col(b, 500, BUTTON_H), label, if v == Volume::Ok { Hue::Coral } else { Hue::Sun });
+    match shown.erasable() {
+        // nothing is wrong with this card: a quiet row, low on the page, with the danger's colour as its stripe
+        Some(Volume::Ok) => {
+            let r = col(b, 540, BUTTON_H);
+            ui.button(NONE, Rect::new(r.x, r.y, STRIPE, r.h), "", Hue::Coral);
+            ui.row(0, Rect::new(r.x + STRIPE, r.y, r.w - STRIPE, r.h), "Erase everything", "");
+        }
+        Some(_) => ui.button(0, col(b, 500, BUTTON_H), "Prepare this card", Hue::Sun),
+        None => {}
     }
 }
 

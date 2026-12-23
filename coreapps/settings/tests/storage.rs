@@ -283,6 +283,18 @@ fn every_fixed_line_fits_the_screen() {
     }
 }
 
+#[test]
+fn a_ready_card_shows_no_loud_button() {
+    let card = Fake::new(Slot { volume: Volume::Ok, ..SLOT });
+    let p = Screen::open(&card);
+    let at = |x: usize, y: usize| p.px[(N - 1 - x) * N + y];
+    // inside the erase row's stripe
+    let danger = at(44, 570);
+    assert_ne!(danger, at(360, 620), "a stripe in the danger's colour");
+    let painted = p.px.iter().filter(|&&v| v == danger).count();
+    assert!(painted <= 16 * 64, "only the stripe has it, not the whole row: {painted}");
+}
+
 /// The pages, also as pictures in the test's own directory.
 #[test]
 fn the_pages_draw() {
