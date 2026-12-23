@@ -36,6 +36,7 @@ pub mod stats;
 pub mod sx1262;
 pub mod tx;
 pub mod txpower;
+pub mod wish;
 
 #[cfg(test)]
 mod tests;

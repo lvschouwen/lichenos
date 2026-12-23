@@ -10,6 +10,8 @@ use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec::Vec;
 
+mod reconnect;
+
 #[derive(Default)]
 struct Bl {
     lvl: (u8, u8),
@@ -54,6 +56,8 @@ struct Slave {
     /// The device image predates minor 3 (the `c6rec` of #899): a HELLO longer than the minor-2 form is not understood
     /// and gets no answer, which the model makes by letting the frame arrive damaged.
     legacy: bool,
+    /// Host frames to damage on their way into the buffer.
+    lose_frames: u32,
 }
 
 impl Slave {
@@ -76,6 +80,7 @@ impl Slave {
             gen_counter: 42,
             inline_service: false,
             legacy: false,
+            lose_frames: 0,
         }
     }
 
@@ -186,6 +191,10 @@ impl Wire for Slave {
             buf[lichen_link::HEADER_LEN] ^= 0xFF;
         }
         buf[frame.len()..len].fill(0xEE);
+        if self.lose_frames > 0 && frame.len() > lichen_link::HEADER_LEN {
+            self.lose_frames -= 1;
+            buf[lichen_link::HEADER_LEN] ^= 0xFF;
+        }
         self.eng.rx_done(len as u16, true);
         if self.inline_service {
             self.service();

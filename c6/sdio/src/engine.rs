@@ -18,6 +18,7 @@ use crate::lora::LoraPath;
 use crate::rx::{Ready, RxPath};
 use crate::stats::Stats;
 use crate::tx::{TxPath, TxStart};
+use crate::wish::Wish;
 use lichen_link::wifi::{
     Request, SCAN_MAX_APS, SCAN_MAX_PAGES, SCAN_PAGE_ENTRIES, SCAN_PAGE_MAX, STATUS_LEN, ScanEntry, ScanPage,
     ScanStatus, StaState, Status,
@@ -233,10 +234,12 @@ pub struct Engine<B: Backlight> {
     /// The token of the last QUIESCE the host sent that has been acknowledged. The radio thread sees it in
     /// [`Engine::take_wifi`] as a LEAVE.
     pub quiesced: Option<u32>,
-    /// What the host wants of the station (the latest JOIN or LEAVE), and whether it asked for the status; taken by the
+    /// What the host wants of the station and for how long, and whether it asked for the status; taken by the
     /// radio thread ([`Engine::take_wifi`]).
-    wifi_want: Option<Request>,
+    wish: Wish,
     wifi_ask: bool,
+    /// The clock as of the last `poll`.
+    now_ms: u32,
     /// The station's latest status: `wifi_out` waits for the Wi-Fi credit, `wifi_last` is sent again at every link-up.
     wifi_out: Option<Status>,
     wifi_last: Option<Status>,
@@ -287,7 +290,8 @@ impl<B: Backlight> Engine<B> {
             md5,
             boot_gen: boot_gen.max(1),
             quiesced: None,
-            wifi_want: None,
+            wish: Wish::new(),
+            now_ms: 0,
             wifi_ask: false,
             wifi_out: None,
             wifi_last: None,
@@ -371,7 +375,7 @@ impl<B: Backlight> Engine<B> {
     /// The station's next request: the host's wanted network (JOIN or LEAVE) first, then a status request. A QUIESCE
     /// (install or reset: the radios must be off) reads as LEAVE, ahead of anything the host asked before it.
     pub fn take_wifi(&mut self) -> Option<Request> {
-        if let Some(w) = self.wifi_want.take() {
+        if let Some(w) = self.wish.take() {
             return Some(w);
         }
         core::mem::take(&mut self.wifi_ask).then_some(Request::StatusReq)
@@ -426,7 +430,7 @@ impl<B: Backlight> Engine<B> {
     pub fn resync(&mut self) {
         self.rx.reset();
         self.tx.reset();
-        self.drop_work();
+        self.end_session();
         self.link.link_lost();
         Stats::bump(&mut self.stats.resyncs);
     }
@@ -434,11 +438,18 @@ impl<B: Backlight> Engine<B> {
     /// All the work that needs no register: handle received frames, run the link timers, build the next frame.
     /// `entropy` is a fresh 32-bit value for the session nonce.
     pub fn poll(&mut self, bufs: &mut Bufs, t: Time, entropy: u32) {
+        self.now_ms = t.ms;
         self.link.set_nonce(entropy);
         self.lora.tick(t.us / 1000);
         while self.handle_one(bufs) {}
         self.timers(bufs, t);
         self.build_one(bufs, t);
+    }
+
+    /// The session is over and its host may be back at once: LoRa is off now, the station when nobody asks in time ([`Wish`]).
+    fn end_session(&mut self) {
+        self.drop_work();
+        self.wish.session_over(self.now_ms);
     }
 
     /// Everything waiting for a peer that is gone or a session that is void.
@@ -462,6 +473,7 @@ impl<B: Backlight> Engine<B> {
     }
 
     fn timers(&mut self, bufs: &mut Bufs, t: Time) {
+        self.wish.tick(t.ms);
         let mut scratch = [0u8; HEADER_LEN];
         if let Ok(Some(rx)) = self.link.tick(t.ms, &mut scratch) {
             if rx.event == Event::PeerLost {
@@ -469,7 +481,7 @@ impl<B: Backlight> Engine<B> {
                 self.drop_work();
                 // the radio transmits only while a host wants it: a host that went silent wants nothing until it says so
                 if self.station {
-                    self.wifi_want = Some(Request::Leave);
+                    self.wish.leave();
                 }
             } else if self.tx.queued() == 0 {
                 self.queue_scratch(bufs, &scratch, rx.reply);
@@ -504,6 +516,7 @@ impl<B: Backlight> Engine<B> {
             // cannot happen (one frame is queued at a time); keep the books right if it does
             let _ = self.tx.discard(j);
             self.link.link_lost();
+            self.end_session();
         }
     }
 
@@ -572,7 +585,7 @@ impl<B: Backlight> Engine<B> {
             Act::Nothing => {}
             Act::Up(max_frame) => {
                 // the reply is queued after this: frames built for the old session must not go out first
-                self.drop_work();
+                self.end_session();
                 self.max_frame = usize::from(max_frame);
                 // a new host session has not seen the station: tell it again
                 self.wifi_out = self.wifi_last;
@@ -709,7 +722,8 @@ impl<B: Backlight> Engine<B> {
         match r {
             Some(Request::StatusReq) => self.wifi_ask = true,
             Some(Request::ScanReq) => self.scan_request(),
-            Some(w) => self.wifi_want = Some(w),
+            Some(Request::Leave) => self.wish.leave(),
+            Some(join @ Request::Join(_)) => self.wish.join(join),
             None => {
                 Stats::bump(&mut self.stats.wifi_bad);
                 return;
@@ -757,7 +771,7 @@ impl<B: Backlight> Engine<B> {
             Control::Quiesce { token, .. } => {
                 Stats::bump(&mut self.stats.quiesce);
                 if self.station {
-                    self.wifi_want = Some(Request::Leave);
+                    self.wish.leave();
                     if !station_off(self.wifi_last) {
                         // the ack (and the credit with it) waits for the station's own report: `set_wifi_status`. A
                         // QUIESCE already waiting is superseded: its credit goes back now (review-770 M1), the host

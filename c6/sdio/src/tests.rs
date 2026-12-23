@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::vec::Vec;
 use std::{format, vec};
 
+mod hostile;
+
 #[derive(Default)]
 struct TestBl {
     lvl: (u8, u8),
