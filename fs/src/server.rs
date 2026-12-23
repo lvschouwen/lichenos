@@ -906,9 +906,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     Server<'m, M, P, FILES, B>
 {
     /// The connection with `badge` closed (its process ended: the PEER_CLOSED notice): its capability is revoked, which
-    /// closes its files, and its directories go.
-    pub fn closed(&mut self, badge: u32) {
-        let Some(i) = self.conns.iter().position(|c| c.used && c.badge == badge) else { return };
+    /// closes its files, and its directories go. False: a file of it did not close, so its last writes may be missing.
+    pub fn closed(&mut self, badge: u32) -> bool {
+        let Some(i) = self.conns.iter().position(|c| c.used && c.badge == badge) else { return true };
         let cap = self.conns[i].cap.take();
         let assets = self.conns[i].assets.take();
         self.conns[i] = CONN0;
@@ -917,25 +917,24 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 *d = None;
             }
         }
-        if let (Some(cap), Some(v)) = (cap, self.vol.as_mut()) {
-            // A failed close leaves its slot to the engine's next sync (lichen-fs `reclaim`); a failing device shows in
-            // the callers' requests, which `note` books.
-            let _ = v.revoke(cap);
-            if let Some(a) = assets {
-                let _ = v.revoke(a);
-            }
-        }
+        // A failed close leaves its slot to the engine's next sync (lichen-fs `reclaim`); a failing device shows in the
+        // callers' requests, which `note` books.
+        let Some(v) = self.vol.as_mut() else { return true };
+        [cap, assets].into_iter().flatten().fold(true, |ok, c| v.revoke(c).is_ok() && ok)
     }
 
     /// Some PEER_CLOSED notices were lost (PEER_LOST): the table cannot tell which connections are alive, so it fails
     /// closed: every connection, file and directory goes. A live client's next request takes a new slot and capability,
-    /// and its old ids answer EBADF, which is what a restarted server would say too.
-    pub fn lost(&mut self) {
+    /// and its old ids answer EBADF, which is what a restarted server would say too. How many connections had a file that
+    /// did not close.
+    pub fn lost(&mut self) -> usize {
+        let mut failed = 0;
         for i in 0..CONN_MAX {
             if let Some(b) = self.conns[i].used.then_some(self.conns[i].badge) {
-                self.closed(b);
+                failed += usize::from(!self.closed(b));
             }
         }
+        failed
     }
 
     /// One request in `buf[..len]` from `peer`: the reply message (a result or an error, whatever the request was) is

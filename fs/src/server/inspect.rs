@@ -107,15 +107,18 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         Some(Checking { owner, unclosed, stop: false })
     }
 
-    /// Runs the check with the volume out of use, mounts it again and keeps the result for INSPECT. All connections start
+    /// Runs the check with the volume out of use, mounts it again and keeps the result for INSPECT while the same
+    /// card is in. All connections start
     /// afresh afterwards, so nobody holds an id of the mount that ended, and a close notice that comes during the check
     /// finds nothing to end. An empty `scratch` (no memory) is a failed check.
     pub fn run_inspection(&mut self, scratch: &mut [u8], watch: &mut dyn Watch) -> Inspected {
         self.lost();
+        let checked = self.mounted_gen;
         let r = self.inspect_unmounted(scratch, watch).unwrap_or(Inspected::of(Verdict::Failed));
         self.refused = None;
         self.probe();
-        self.inspected = Some((self.medium.card().generation, r));
+        // about the card that was looked at: one that came up meanwhile starts without a result
+        self.inspected = (self.medium.card().generation == checked).then_some((checked, r));
         r
     }
 

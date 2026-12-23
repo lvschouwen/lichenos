@@ -19,6 +19,8 @@ const LAY: CardLayout = CardLayout { sys_sectors: 8 * 1024, min_sectors: SECTORS
 struct Card {
     disk: Disk,
     present: bool,
+    /// Another card is put in at the `attach` after this many.
+    swap_after: Option<usize>,
 }
 impl Medium<'static> for Card {
     type Dev = Disk;
@@ -29,6 +31,11 @@ impl Medium<'static> for Card {
         CardState { present: self.present, sectors: self.disk.sector_count(), write_protected, generation }
     }
     fn attach(&mut self) -> Option<(Disk, &'static mut Self::Token)> {
+        match self.swap_after.as_mut() {
+            Some(0) => self.disk.swap(),
+            Some(n) => *n -= 1,
+            None => {}
+        }
         Some((self.disk.clone(), Box::leak(Box::new(HybridToken::new()))))
     }
     fn failed(&mut self) {}
@@ -40,7 +47,7 @@ impl Medium<'static> for Card {
 type Srv<P = CoreRoles> = Server<'static, Card, P, 4, HybridBackend<'static, Disk, 4>>;
 
 fn server<P: Policy>(disk: &Disk, policy: P) -> Srv<P> {
-    Server::new(Card { disk: disk.clone(), present: true }, policy)
+    Server::new(Card { disk: disk.clone(), present: true, swap_after: None }, policy)
 }
 
 fn peer(badge: u32, caps: u32) -> Peer {
@@ -245,7 +252,8 @@ fn a_card_that_changed_and_no_memory_are_failed_checks_without_a_write() {
         });
         let r = s.run_inspection(&mut vec![0; 4096], &mut watch);
         assert_eq!((r.verdict, d.writes(), marked(&d)), (Verdict::Failed, 0, true), "early {early}");
-        assert_eq!(inspect(&mut s, Inspect::Status).unwrap().state, InspectState::Failed);
+        // the card that is in now was not the one that was looked at
+        assert_eq!(inspect(&mut s, Inspect::Status).unwrap().state, InspectState::None);
     }
     let d = left_open();
     let mut s = server(&d, CoreRoles);
@@ -253,6 +261,35 @@ fn a_card_that_changed_and_no_memory_are_failed_checks_without_a_write() {
     assert_eq!(s.run_inspection(&mut [], &mut Look(|_| true)).verdict, Verdict::Failed);
     assert_eq!((d.writes(), marked(&d)), (0, true));
     ask(&mut s, &FILES, Request::Stat { path: "/sd/a.txt" }).unwrap();
+}
+
+#[test]
+fn a_card_put_in_between_the_check_and_the_remount_gets_no_result_of_the_other() {
+    let d = left_open();
+    let mut s = server(&d, CoreRoles);
+    start(&mut s);
+    s.medium().swap_after = Some(1); // the check attaches, then the remount
+    assert_eq!(s.run_inspection(&mut vec![0; 4096], &mut Look(|_| true)).verdict, Verdict::Clean);
+    s.medium().swap_after = None;
+    let i = inspect(&mut s, Inspect::Status).unwrap();
+    assert_eq!((i.state, i.findings), (InspectState::None, 0));
+}
+
+#[test]
+fn a_file_that_does_not_close_is_told() {
+    let d = left_open();
+    let mut s = server(&d, SystemOnly);
+    // one client with bytes that wait for the close, and one without a file
+    let mut buf = [0u8; MSG_MAX];
+    let req = Request::Open { path: "/sd/b.txt", flags: open::WRITE | open::CREATE | open::TRUNC };
+    let n = encode(&req, 7, &mut buf).unwrap();
+    let n = s.serve(&peer(2, 0), &mut buf, n);
+    let Ok(Reply::Opened { file }) = decode::<Reply>(&buf[..n]).unwrap().1 else { panic!("not opened") };
+    ask(&mut s, &peer(2, 0), Request::Write { file, data: b"abc" }).unwrap();
+    ask(&mut s, &peer(3, 0), Request::Stat { path: "/sd/b.txt" }).unwrap();
+    d.cut_after(d.writes());
+    assert_eq!(s.lost(), 1);
+    assert_eq!(s.lost(), 0, "told once");
 }
 
 #[test]

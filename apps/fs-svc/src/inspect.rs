@@ -10,8 +10,8 @@ use lichen_fs::Watch;
 /// Requests answered at one look, so that a client which asks without end cannot hold the check up for ever.
 const AT_ONCE: usize = 4;
 
-/// The check's memory: a shared-memory block of this process alone, which exists while a check runs. 128 KiB would be
-/// two thirds of everything this process has, for something the owner starts once a month.
+/// The check's memory: a shared-memory block of this process alone, which exists while a check runs. 128 KiB is as
+/// much as this process's whole data place, for something the owner starts once a month.
 struct Memory {
     handle: usize,
     addr: usize,
@@ -107,6 +107,11 @@ impl Watch for Waiting<'_> {
 #[inline(never)]
 pub fn run(srv: &mut Srv, recv: usize, jobs: &mut Jobs) -> bool {
     let Some(check) = srv.start_inspection() else { return false };
+    // everybody's files are written out and closed first; nobody is left to hear that one was not
+    let failed = srv.lost();
+    if failed > 0 {
+        say(format_args!("fs-svc: inspect: the files of {failed} clients did not close, their last writes may be missing\n"));
+    }
     let t = abi::time_mono().unwrap_or(0);
     let mut waiting = Waiting { check, recv, jobs, asked_us: t, buf: [0; MSG_MAX] };
     let mut memory = Memory::new();
