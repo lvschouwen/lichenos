@@ -102,10 +102,10 @@ fn service() -> Service<Mem, Out> {
     Service::new(Mem { limit: 4 << 20, ..Mem::default() }, Out::new())
 }
 
-const A: Caller = Caller { conn: 1, pid: 10, shell: false };
+const A: Caller = Caller { conn: 1, pid: 10, shell: false, system: false };
 /// Home: the same process as `A`, holding the shell capability (its surface is where focus falls back to).
-const HOME: Caller = Caller { shell: true, ..A };
-const B: Caller = Caller { conn: 2, pid: 20, shell: false };
+const HOME: Caller = Caller { shell: true, system: true, ..A };
+const B: Caller = Caller { conn: 2, pid: 20, shell: false, system: false };
 
 fn create(s: &mut Service<Mem, Out>, who: Caller, w: u16, h: u16) -> (u32, u32) {
     let (rep, handle) =
@@ -231,9 +231,9 @@ fn a_process_holds_per_conn_surfaces_however_many_connections_it_opens() {
     let mut s = service();
     // one pid, three connections: PER_CONN in total, not per connection
     let (c1, c2, c3) = (
-        Caller { conn: 1, pid: 10, shell: false },
-        Caller { conn: 2, pid: 10, shell: false },
-        Caller { conn: 3, pid: 10, shell: false },
+        Caller { conn: 1, pid: 10, shell: false, system: false },
+        Caller { conn: 2, pid: 10, shell: false, system: false },
+        Caller { conn: 3, pid: 10, shell: false, system: false },
     );
     make(&mut s, c1).unwrap();
     make(&mut s, c2).unwrap();
@@ -250,14 +250,14 @@ fn the_last_free_slot_is_the_shells() {
     make(&mut s, A).unwrap();
     make(&mut s, A).unwrap();
     make(&mut s, B).unwrap();
-    let c = Caller { conn: 3, pid: 30, shell: false };
+    let c = Caller { conn: 3, pid: 30, shell: false, system: false };
     assert_eq!(make(&mut s, c).unwrap_err(), err::ENOSPC, "a non-shell caller cannot take the last slot");
-    let home = Caller { conn: 9, pid: 90, shell: true };
+    let home = Caller { conn: 9, pid: 90, shell: true, system: true };
     assert!(make(&mut s, home).is_ok(), "the shell still gets one");
     // and spreading over children does not starve it after a restart-like state: fill with many pids
     let mut s = service();
     for pid in 100..110 {
-        let _ = make(&mut s, Caller { conn: pid, pid, shell: false });
+        let _ = make(&mut s, Caller { conn: pid, pid, shell: false, system: false });
     }
     assert_eq!(s.slots.iter().flatten().count(), SLOTS - 1, "children stop one short");
     assert!(make(&mut s, home).is_ok());
@@ -276,7 +276,7 @@ fn a_focus_change_is_reported_once_and_rearmed_after_a_failed_send() {
     let (b, _) = create(&mut s, B, 100, 100);
     paint(&mut s, B, b, 2);
     assert_eq!(s.take_focus_change(), None, "B did not take it");
-    s.call(Caller { shell: true, ..A }, Request::Focus { pid: B.pid }).unwrap();
+    s.call(Caller { shell: true, system: true, ..A }, Request::Focus { pid: B.pid }).unwrap();
     assert_eq!(s.take_focus_change(), Some(B.pid));
     s.refocus();
     assert_eq!(s.take_focus_change(), Some(B.pid), "re-armed");
@@ -369,7 +369,7 @@ fn an_undelivered_create_reply_closes_its_handle_and_frees_the_surface() {
     let req = Request::SurfaceCreate { width: 10, height: 10, format: PixelFormat::Rgb565Panel };
     // many clients that vanish mid-create must not exhaust anything
     for conn in 1..=50u32 {
-        let who = Caller { conn, pid: conn, shell: false };
+        let who = Caller { conn, pid: conn, shell: false, system: false };
         let (rep, handle) = s.call(who, req).unwrap();
         assert_eq!(s.mem.open_handles.len(), 1);
         s.undelivered(who, &rep, handle);
@@ -409,16 +409,20 @@ fn a_delivered_handle_is_not_closed_again() {
     assert!(s.mem.closed.is_empty(), "closed {:?} after delivery (handle {handle:?})", s.mem.closed);
 }
 
-const SHELL: Caller = Caller { conn: 9, pid: 90, shell: true };
+const SHELL: Caller = Caller { conn: 9, pid: 90, shell: true, system: true };
 
 #[test]
 fn the_shell_is_derived_from_attested_capabilities_only() {
     use lichen_abi::manifest::{cap, effective_caps, Origin};
     // an SD app cannot hold cap::SHELL, whatever its manifest asks
     let sd = effective_caps(cap::ALL, Origin::Sd);
-    assert!(!Caller::attested(1, 10, sd).shell);
-    assert!(!Caller::attested(1, 10, 0).shell);
-    assert!(Caller::attested(1, 10, effective_caps(cap::SHELL, Origin::System)).shell);
+    use lichen_abi::kobj::recv;
+    assert!(!Caller::attested(1, 10, sd, 0).shell);
+    assert!(!Caller::attested(1, 10, 0, 0).shell);
+    assert!(Caller::attested(1, 10, effective_caps(cap::SHELL, Origin::System), recv::SYSTEM).shell);
+    // a core app is one by the kernel's flag, not by what it may do
+    assert!(!Caller::attested(1, 10, cap::ALL, recv::PEER_CLOSED | recv::PEER_LOST).system);
+    assert!(Caller::attested(1, 10, 0, recv::SYSTEM).system);
 }
 
 #[test]
@@ -428,7 +432,7 @@ fn focus_is_refused_for_everyone_but_the_shell() {
     paint(&mut s, HOME, a, 1);
     let (b, _) = create(&mut s, B, 100, 100);
     paint(&mut s, B, b, 2);
-    for who in [A, B, Caller { conn: 3, pid: 30, shell: false }] {
+    for who in [A, B, Caller { conn: 3, pid: 30, shell: false, system: false }] {
         assert_eq!(s.call(who, Request::Focus { pid: B.pid }).unwrap_err(), err::EPERM);
         assert_eq!(s.call(who, Request::Focus { pid: who.pid }).unwrap_err(), err::EPERM, "not even its own");
     }
@@ -448,7 +452,7 @@ fn the_shell_raises_and_focuses_a_launched_childs_surface() {
     assert!(matches!(s.step(), Step::Flipped { .. }));
     assert_eq!(at(&s.out, 1, 50, 50), 0x1111, "the child is behind Home");
     // the shell (Home itself holds cap::SHELL) names the child's pid
-    let shell_home = Caller { shell: true, ..A };
+    let shell_home = Caller { shell: true, system: true, ..A };
     assert_eq!(s.call(shell_home, Request::Focus { pid: B.pid }).map(|r| r.0), Ok(Reply::Focused));
     assert_eq!(s.focus_pid(), Some(B.pid));
     s.out.land();
@@ -464,7 +468,7 @@ fn a_focus_request_waits_for_the_childs_first_present() {
     let mut s = service();
     let (home, _) = create(&mut s, HOME, 720, 720);
     paint(&mut s, HOME, home, 0x1111);
-    let shell_home = Caller { shell: true, ..A };
+    let shell_home = Caller { shell: true, system: true, ..A };
     // the child has no surface yet
     s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
     assert_eq!(s.focus_pid(), Some(A.pid));
@@ -484,7 +488,7 @@ fn pid_zero_cancels_and_a_vanished_process_clears_the_wait() {
     let mut s = service();
     let (home, _) = create(&mut s, HOME, 720, 720);
     paint(&mut s, HOME, home, 1);
-    let shell_home = Caller { shell: true, ..A };
+    let shell_home = Caller { shell: true, system: true, ..A };
     s.call(shell_home, Request::Focus { pid: B.pid }).unwrap();
     assert_eq!(s.want_focus, Some(B.pid));
     s.call(shell_home, Request::Focus { pid: 0 }).unwrap();
@@ -508,8 +512,8 @@ fn an_app_that_shows_first_or_is_left_on_top_takes_no_focus() {
     paint(&mut s, HOME, home, 1);
     assert_eq!(s.focus_pid(), Some(HOME.pid), "the shell's first present takes it");
     // another app comes and goes: when the holder (a launched app) ends, the shell gets it back, not the topmost app
-    let (c, _) = create(&mut s, Caller { conn: 3, pid: 30, shell: false }, 100, 100);
-    paint(&mut s, Caller { conn: 3, pid: 30, shell: false }, c, 3);
+    let (c, _) = create(&mut s, Caller { conn: 3, pid: 30, shell: false, system: false }, 100, 100);
+    paint(&mut s, Caller { conn: 3, pid: 30, shell: false, system: false }, c, 3);
     s.call(HOME, Request::Focus { pid: 30 }).unwrap();
     assert_eq!(s.focus_pid(), Some(30));
     s.peer_closed(3);
@@ -719,7 +723,7 @@ fn seen(s: &mut Service<Mem, Out>) -> (u16, Option<u32>) {
 #[test]
 fn home_is_on_top_whenever_the_focus_falls_back_to_it() {
     let mut s = service();
-    let core = Caller { conn: 3, pid: 30, shell: false };
+    let core = Caller { conn: 3, pid: 30, shell: false, system: false };
     let (home, _) = create(&mut s, HOME, 720, 720);
     paint(&mut s, HOME, home, 0x1111);
     // B is opened and then parked
@@ -742,4 +746,30 @@ fn home_is_on_top_whenever_the_focus_falls_back_to_it() {
     // Home still brings it to the front on purpose, as after a choice in Notices (#956)
     s.call(HOME, Request::Focus { pid: B.pid }).unwrap();
     assert_eq!(seen(&mut s), (0x5555, Some(B.pid)));
+}
+
+/// #968: whatever apps from the card hold, a core app finds a place beside Home, and Home finds one after a restart.
+#[test]
+fn a_core_app_always_finds_a_slot_beside_home() {
+    let core = Caller { conn: 3, pid: 30, shell: false, system: true };
+    let mut s = service();
+    make(&mut s, HOME).unwrap();
+    // as many apps from the card as like to, two surfaces each
+    for pid in 100..110 {
+        for _ in 0..PER_CONN {
+            let _ = make(&mut s, Caller { conn: pid, pid, shell: false, system: false });
+        }
+    }
+    assert!(make(&mut s, core).is_ok());
+    // it ended: its place is not theirs to take
+    s.peer_closed(core.conn);
+    assert_eq!(make(&mut s, B).unwrap_err(), err::ENOSPC);
+    assert!(make(&mut s, core).is_ok());
+    // without Home the last one waits for Home, not for a core app
+    let mut s = service();
+    for pid in 100..103 {
+        make(&mut s, Caller { conn: pid, pid, shell: false, system: false }).unwrap();
+    }
+    assert_eq!(make(&mut s, core).unwrap_err(), err::ENOSPC);
+    assert!(make(&mut s, HOME).is_ok());
 }

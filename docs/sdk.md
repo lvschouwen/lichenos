@@ -163,8 +163,8 @@ meet it. The bench fps row is open.
 ## Running behind another app (#880): keep one surface
 
 An app with `cap::BACKGROUND` can stay open behind another one. Create only one gfx surface in such an app. The badge has four surface slots,
-at most two per process, and the last free one is the shell's: Home, the app behind and the app in front use three. If the app behind
-holds two, `create_surface` answers `ENOSPC` to the next app, which then cannot start.
+at most two per process, and the last free one is the shell's or a core app's: Home, the app behind and the app in front use three. If the app behind
+holds two, `create_surface` answers `ENOSPC` to the next app from the card, which then cannot start. The core apps always find a slot (#968).
 
 ## Notices (#953): telling the person something from behind another app
 

@@ -23,8 +23,8 @@ use lichen_abi::svc::gfx::{
 /// Surfaces the service holds: the shm objects it may create at once (`kcore::shm::PER_PROC_OBJECTS`).
 pub const SLOTS: usize = 4;
 /// Surfaces one process may hold, counted by its kernel-attested pid across all its connections, so one app cannot
-/// take the service's room (rev-632 L3, rev-790 M5). The last free slot is kept for the shell (`Caller::shell`), so
-/// children of an app (SPAWN) spreading surfaces over several pids cannot starve Home either.
+/// take the service's room (rev-632 L3, rev-790 M5). Apps from the card, their children (SPAWN) included, leave the last
+/// free slot: it is the shell's, and once the shell has its surface a core app's (#968).
 pub const PER_CONN: usize = 2;
 /// Surfaces mapped at once (the view's shm windows beside the framebuffer pair).
 pub const MAPPED: usize = 2;
@@ -60,20 +60,23 @@ pub trait Scanout {
     fn flip(&mut self, first: u32, rows: u32) -> Result<(), isize>;
 }
 
-/// Who is calling: the connection (kernel-assigned badge), its process id, and whether it holds the shell capability.
+/// Who is calling: the connection (kernel-assigned badge), its process id, whether it holds the shell capability and
+/// whether it came from the flash image (a core app) and not from the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
     pub conn: u32,
     pub pid: u32,
     pub shell: bool,
+    pub system: bool,
 }
 
 impl Caller {
     /// A caller as the kernel attests it: the connection's badge, the sender's pid and its effective capabilities
-    /// (`IpcDesc::out_badge`, `out_pid`, `out_caps`). The shell is whoever holds `cap::SHELL`; no message field can
+    /// (`IpcDesc::out_badge`, `out_pid`, `out_caps`), and `out_flags` for where it came from. The shell is whoever holds `cap::SHELL`; no message field can
     /// say it, and an SD app's ceiling excludes it.
-    pub fn attested(conn: u32, pid: u32, caps: u32) -> Caller {
-        Caller { conn, pid, shell: caps & lichen_abi::manifest::cap::SHELL != 0 }
+    pub fn attested(conn: u32, pid: u32, caps: u32, flags: u32) -> Caller {
+        let shell = caps & lichen_abi::manifest::cap::SHELL != 0;
+        Caller { conn, pid, shell, system: flags & lichen_abi::kobj::recv::SYSTEM != 0 }
     }
 }
 
@@ -83,6 +86,8 @@ struct Slot {
     id: u32,
     conn: u32,
     pid: u32,
+    /// The shell's surface.
+    shell: bool,
     key: u32,
     /// The client's handle, from `create` until `delivered` says it reached the client: still ours until then, so
     /// whatever ends the surface (release, peer close, an undelivered reply) closes it.
@@ -240,8 +245,9 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         let mine = self.slots.iter().flatten().filter(|s| s.pid == who.pid).count();
         let free = self.slots.iter().filter(|s| s.is_none()).count();
         let slot = self.slots.iter().position(Option::is_none);
-        // the last free slot is the shell's
-        let room = free > 1 || who.shell;
+        // the last free slot is the shell's, and a core app's once the shell has its surface
+        let home = self.slots.iter().flatten().any(|s| s.shell);
+        let room = free > 1 || who.shell || (who.system && home);
         let (true, true, Some(slot)) = (mine < PER_CONN, room, slot) else { return Err(err::ENOSPC) };
         let key = self.mem.create(bytes)?;
         let handle = match self.mem.client_handle(key) {
@@ -266,6 +272,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             id,
             conn: who.conn,
             pid: who.pid,
+            shell: who.shell,
             key,
             client: Some(handle),
             comp,

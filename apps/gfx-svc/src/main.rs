@@ -297,7 +297,7 @@ fn serve_one(svc: &mut Service<Shm, Disp>, d: &IpcDesc, buf: &mut [u8; MSG_MAX],
     let n = match msg::decode::<gfx::Request>(&buf[..len]) {
         Ok((h, Ok(req))) => {
             // the shell is whoever the kernel attests with cap::SHELL (out_caps), never a field of the message
-            let who = Caller::attested(d.out_badge, d.out_pid, d.out_caps);
+            let who = Caller::attested(d.out_badge, d.out_pid, d.out_caps, d.out_flags);
             match svc.call(who, req) {
                 Ok((rep, hv)) => match msg::encode_at(&rep, h.version, h.txn, &mut out) {
                     Ok(n) => {
