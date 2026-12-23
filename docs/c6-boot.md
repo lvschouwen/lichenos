@@ -256,8 +256,8 @@ v6.1's `esp_hal_sd` sequences (reference only). The `sdio` thread (priority 4) o
 clears status and notifies it.
 
 - **One descriptor, one frame.** The receive buffer is `FRAME_BUF` = 1536 B (`lichen_link::MAX_FRAME`), the value the
-  P4 passes to `essl::Link::new`: a packet costs one token. 11 receive and 6 transmit buffers (26,112 B of
-  `.bss`), credits 4 control, 2 diag, 2 backlight, 1 Wi-Fi (#770), window 4, heartbeat 1 s, host loss after 5 s.
+  P4 passes to `essl::Link::new`: a packet costs one token. 16 receive and 6 transmit buffers (33,792 B of
+  `.bss`), credits 4 control, 2 diag, 2 backlight, 1 LoRa, 1 Wi-Fi (#770), 4 Ethernet (#870), window 4, heartbeat 1 s, host loss after 5 s.
 - **Transmit** is packet mode, one frame on the wire at a time; `PKT_LEN` is raised to include a frame only when its DMA
   starts. The next frame is chosen as late as possible by `lichen_link::Scheduler` (control first).
 - **Backpressure.** A received frame is handled only when a transmit buffer is free for its reply; credits are granted
@@ -276,8 +276,10 @@ clears status and notifies it.
   device to host STATUS (state off/joining/up/retry/fault, last disconnect reason, channel, RSSI, station MAC, joins and
   failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` and `sys-dev-net` ones); a QUIESCE
   reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
-  retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`). Power save NONE, country NL set and read back at every
-  start. No SSID, passphrase, BSSID or MAC is printed on either side.
+  retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`), and never within 1 s of the end of the last attempt or
+  association; a scan starts at the earliest 3 s after the last one. Power save NONE. Country NL (channels 1 to 13, manual
+  policy) is set and read back at every start and before every attempt; when it does not hold, the radio does not start and
+  the station reports a fault or a failed join. No SSID, passphrase, BSSID or MAC is printed on either side.
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
   channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`; the LEDC gamma (fade) RAM is programmed as a plain duty write first (one range, the rest cleared, IDF's `ledc_duty_config`), so a duty write never starts a fade. Pins, polarity, frequency and levels are from v2's
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).
@@ -304,6 +306,28 @@ clears status and notifies it.
   `sd_stack=` in the diag tail is the sdio thread's free stack; `sd_drop` counts a diag line replaced before it was sent only
   while the link is up (with no host there is nothing to drop).
 - **Interrupt-driven**, plus a 2 ms wake for the link's heartbeat and loss timers.
+
+## When a radio is on (#638)
+
+**A radio is on only while a host that is alive asks for it.** The C6 holds to this itself, whatever the P4 sends.
+
+- **Airplane mode.** The switch is the P4's (`radio.airplane`, `docs/sysdata.md`): the C6 has no input of its own for it, no
+  pin and no setting. What makes it hold on the C6 is that both radios are off after every reset, off without a live session,
+  and on only when the host asks in that session (JOIN for Wi-Fi, RADIO Rx for LoRa). In airplane mode the P4 asks for
+  neither, and a P4 that is off, stuck or restarting asks for nothing.
+- **A live session.** The radio channels (LoRa, Wi-Fi, HCI, Ethernet) are granted only to a host that speaks link minor 1 or
+  later, which sends heartbeats; an older one gets control, diag and backlight. A host that is silent for 5 s (`LOSS_MS`)
+  is lost and both radios stop. A HELLO that was seen before is refused and is no sign of life.
+- **The end of a session** (a counter resync, a new HELLO): LoRa stops at once. The station keeps its association for 5 s at
+  most (`lichen_c6_sdio::wish`), so a host that comes back and sends its JOIN again keeps the connection; without that JOIN
+  the station leaves, also when the new session is alive. A JOIN the radio had not yet taken is void.
+- **QUIESCE** stops both radios. QUIESCE_ACK goes out when the station has left and is in no scan or join, and LoRa has no
+  frame on air and is off. A scan that was asked for and had not started is answered `Busy`.
+- **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour
+  (`lichen_link::airtime`), the Wi-Fi country and transmit power (`txpower`), and the pauses between attempts and scans.
+
+Host tests: `c6/sdio/src/tests/hostile.rs` (a hostile host, and arbitrary frames), `linkhost/src/tests/reconnect.rs` (what a
+reconnect costs with the P4's own session code).
 
 ## The P4 end in prod (#794, #825)
 

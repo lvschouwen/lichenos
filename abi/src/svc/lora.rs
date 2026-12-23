@@ -244,7 +244,7 @@ pub struct Budget {
     pub used_ms: u32,
     /// The longest time on air a frame of it may have now.
     pub free_ms: u32,
-    /// Seconds until a frame of the asked length goes: 0 now, `u16::MAX` not within the hour.
+    /// Seconds until a frame of the asked length goes: 0 now, `u16::MAX` not within the window.
     pub wait_s: u16,
 }
 
