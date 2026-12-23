@@ -6,6 +6,9 @@
 //! given up like that (#965): its passphrase was right once, and anyone can put up an access point with its name. It is
 //! asked again every `AUTH_WAIT_MS`, with the radio off in between.
 //!
+//! The C6's status does not name the network. After a join of another one (`switched`) an "up" counts only once "joining"
+//! or "off" was reported, or the old network's last word would pass for the new one's success (#965).
+//!
 //! Pure: no clock reads (time comes in as a wrapping ms count), no credentials (the kernel holds them and sends the JOIN;
 //! this says only when), nothing printed that names a network.
 //!
@@ -103,6 +106,10 @@ pub struct Policy {
     known: bool,
     /// A known network's passphrase keeps failing: nothing is asked until `retry_at`.
     auth_wait: bool,
+    /// Another network was asked for and the C6 has not yet left the old one.
+    stale_up: bool,
+    /// The wanted network was reported up.
+    joined: bool,
     /// The owner switched Wi-Fi off (#952): the wish is kept and not asked for.
     blocked: bool,
     link: bool,
@@ -130,6 +137,8 @@ impl Policy {
             wanted: false,
             known: false,
             auth_wait: false,
+            stale_up: false,
+            joined: false,
             blocked: false,
             link: false,
             halted: None,
@@ -148,6 +157,18 @@ impl Policy {
     /// Whether a known network is left alone for a while because its passphrase keeps failing.
     pub fn auth_waiting(&self) -> bool {
         self.auth_wait
+    }
+
+    /// Whether the wanted network has been up since it was asked for.
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// The wish that follows is for another network, or other credentials, than the one before. (The same JOIN again
+    /// changes nothing on the C6, so it reports nothing new and there is nothing to wait for.)
+    pub fn switched(&mut self) {
+        self.stale_up = true;
+        self.joined = false;
     }
 
     /// The kind of the last failure reported (None while nothing failed since the wish changed).
@@ -217,12 +238,18 @@ impl Policy {
     pub fn status(&mut self, state: Sta, reason: u8, fails: u16, now: u32) -> Act {
         let new_failure = fails != self.last_fails && fails != 0;
         self.last_fails = fails;
+        if matches!(state, Sta::Joining | Sta::Off) {
+            self.stale_up = false;
+        }
         if self.blocked {
             // a station still on a network lost the LEAVE: say it again
             return match state {
                 Sta::Joining | Sta::Up | Sta::Retry => Act::Leave,
                 Sta::Off | Sta::Fault => Act::Nothing,
             };
+        }
+        if state == Sta::Up && self.stale_up {
+            return Act::Nothing;
         }
         if self.auth_wait {
             return match state {
@@ -279,6 +306,7 @@ impl Policy {
 
     fn up(&mut self) {
         self.known = true;
+        self.joined = true;
         self.auth_wait = false;
         self.auth_streak = 0;
         self.fault_streak = 0;

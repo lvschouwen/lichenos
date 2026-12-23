@@ -250,11 +250,11 @@ pub fn status(s: &mut Session, st: Status, now_ms: u32) {
         StaState::Retry => wp::Sta::Retry,
         StaState::Fault => wp::Sta::Fault,
     };
-    if st.state == StaState::Up {
-        persist_first_join();
-    }
     let before = (policy().halted(), policy().auth_waiting());
     let act = policy().status(sta, st.reason, st.fails, now_ms);
+    if st.state == StaState::Up && policy().joined() {
+        persist_first_join();
+    }
     if policy().auth_waiting() && !before.1 {
         kprintln!(
             "c6 wifi: the passphrase of a known network keeps failing; next try in {} s",
@@ -453,6 +453,9 @@ pub fn join(ssid: &[u8], psk: &[u8]) -> Result<(), Errno> {
 fn join_as(ssid: &[u8], psk: &[u8], saved: bool) -> Result<(), Errno> {
     allowed()?;
     let c = Creds::new(ssid, psk).ok_or(err::EINVAL)?;
+    if wish().creds().as_ref() != Some(&c) {
+        policy().switched();
+    }
     wish().set(&c);
     wish().persisted = saved;
     WISH_SET.store(1, Relaxed);

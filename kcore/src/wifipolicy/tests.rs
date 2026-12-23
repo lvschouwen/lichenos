@@ -284,3 +284,38 @@ fn a_leave_that_was_lost_is_said_again_and_a_join_that_got_through_is_kept() {
     assert_eq!(p.status(Sta::Up, 0, fails + 1, 20), Act::Join);
     assert!(!p.auth_waiting());
 }
+
+#[test]
+fn an_up_from_the_network_before_the_join_is_not_the_new_one() {
+    let mut p = up_with_wish();
+    p.status(Sta::Up, 0, 0, 0);
+    // the user joins another network; the old one's "up" is still on its way
+    p.switched();
+    assert_eq!(p.want(Want::New), Act::Join);
+    assert_eq!(p.status(Sta::Up, 0, 0, 0), Act::Nothing);
+    assert!(!p.joined(), "nothing to remember as joined");
+    // so a wrong password still ends the asking
+    p.status(Sta::Off, 0, 0, 0);
+    for n in 1..AUTH_FAILS_MAX {
+        p.status(Sta::Retry, 15, u16::from(n), 0);
+    }
+    assert_eq!(p.status(Sta::Retry, 15, u16::from(AUTH_FAILS_MAX), 0), Act::Leave);
+    assert_eq!(p.halted(), Some(Halt::BadPassphrase));
+}
+
+#[test]
+fn an_up_after_a_joining_or_an_off_is_believed() {
+    for first in [Sta::Joining, Sta::Off] {
+        let mut p = up_with_wish();
+        p.switched();
+        p.want(Want::New);
+        p.status(first, 0, 0, 0);
+        p.status(Sta::Up, 0, 0, 0);
+        assert!(p.joined(), "{first:?}");
+    }
+    // the same network asked again: the C6 says nothing new, so what it says counts
+    let mut p = up_with_wish();
+    p.want(Want::New);
+    p.status(Sta::Up, 0, 0, 0);
+    assert!(p.joined());
+}
