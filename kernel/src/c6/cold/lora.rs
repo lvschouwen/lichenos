@@ -238,6 +238,9 @@ fn sweep_refusal(r: link::SweepRefusal) -> abi::SweepRefusal {
     }
 }
 
+// the byte goes from the link to the apps as it is
+const _: () = assert!(link::SWEEP_NO_LEVEL == abi::SWEEP_NO_LEVEL);
+
 /// What the C6 said about sweeps (#954) to the service: that it knows them, or how one ended (one log line).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn take_sweep(s: &mut Session, svc: &mut LoraSvc) {
@@ -251,10 +254,17 @@ fn take_sweep(s: &mut Session, svc: &mut LoraSvc) {
         link::SweepEnd::Done => {
             // a level is -v / 2 dBm: the largest byte is the quietest step
             let real = || w.levels.iter().copied().filter(|&v| v != link::SWEEP_NO_LEVEL);
-            let quiet = real().max().unwrap_or(0) / 2;
-            let loud = real().min().unwrap_or(0) / 2;
             let (n, none, ms) = (w.levels.len(), w.levels.len() - real().count(), w.took_ms);
-            kprintln!("lora: sweep done, {n} steps, {ms} ms, -{quiet} to -{loud} dBm, {none} without a level");
+            match real().max().zip(real().min()) {
+                Some((q, l)) => {
+                    kprintln!(
+                        "lora: sweep done, {n} steps, {ms} ms, -{} to -{} dBm, {none} without a level",
+                        q / 2,
+                        l / 2
+                    )
+                }
+                None => kprintln!("lora: sweep done, {n} steps, {ms} ms, no level at all"),
+            }
             // every level as the C6 sent it (-v / 2 dBm). A `sweep-trace` C6 (#954) sends the levels over time, 0 for a
             // chip not in receive, and names its receiver set-up in the step
             #[cfg(feature = "sys-dev")]

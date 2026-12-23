@@ -30,7 +30,7 @@
 //!
 //! **Band sweep (#954), receive only.** `SWEEP` (needs `cap::LORA_SWEEP`) asks for one measurement of the signal level across
 //! the band plan; the call only queues it, `GET_SWEEP` (needs nothing) has `pending` while it runs, then how it ended and the
-//! last measurement, which every app reads: `seq` counts them. The mesh is not heard during a sweep (about a tenth of a
+//! last measurement, which every app reads: `seq` counts them. The mesh is not heard during a sweep (about a sixth of a
 //! second), so the C6 takes one per 10 s whoever asks: `SWEEP` is `EBUSY` for the `wait_ms` that `GET_SWEEP` names, and an app
 //! that asks while one is pending shares it. `ENODEV` without the link or with the radio off, `EIO` on a radio fault, `EAGAIN`
 //! while the radio is being turned on or for a C6 that has not said it knows sweeps. The C6 says so before it reports its
@@ -212,11 +212,14 @@ pub struct SweepInfo<'a> {
     /// The carrier of the first level, and the distance to the next.
     pub start_khz: u32,
     pub step_khz: u16,
-    /// One per step: `-v / 2` dBm (`sweep_dbm`).
+    /// One per step: `-v / 2` dBm (`sweep_dbm`); [`SWEEP_NO_LEVEL`] is a step the radio gave no level for.
     pub levels: &'a [u8],
 }
 
-/// A sweep's level in whole dBm.
+/// A step without a level. The kernel pins it to the link's constant of the same name.
+pub const SWEEP_NO_LEVEL: u8 = 255;
+
+/// A sweep's level in whole dBm; not for [`SWEEP_NO_LEVEL`], which is no level.
 pub const fn sweep_dbm(v: u8) -> i16 {
     -((v as i16) / 2)
 }

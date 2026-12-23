@@ -7,7 +7,7 @@
 //! sees that. Nothing waits: no frame heard is `AGAIN`, a radio that is off `NODEV`, a full transmit queue `BUSY`.
 use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::id;
-use crate::abi::svc::lora::{Reply, Request, CHUNK, SWEEP_STEPS_MAX};
+use crate::abi::svc::lora::{Reply, Request, CHUNK, SWEEP_NO_LEVEL, SWEEP_STEPS_MAX};
 use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
@@ -48,9 +48,13 @@ pub struct Sweep {
 }
 
 impl Sweep {
-    /// The carriers measured, in kHz, and the level at each in half dBm (-221 is -110.5 dBm).
-    pub fn levels(&self) -> impl ExactSizeIterator<Item = (u32, i16)> + '_ {
-        let at = |(i, v): (usize, &u8)| (self.start_khz + u32::from(self.step_khz) * i as u32, -i16::from(*v));
+    /// The carriers measured, in kHz, and the level at each in half dBm (-221 is -110.5 dBm). Every step is there; `None`
+    /// is a carrier the radio gave no level for, which is not a quiet one.
+    pub fn levels(&self) -> impl ExactSizeIterator<Item = (u32, Option<i16>)> + '_ {
+        let at = |(i, v): (usize, &u8)| {
+            let level = (*v != SWEEP_NO_LEVEL).then(|| -i16::from(*v));
+            (self.start_khz + u32::from(self.step_khz) * i as u32, level)
+        };
         self.levels[..self.count].iter().enumerate().map(at)
     }
 }
@@ -115,7 +119,7 @@ impl<O: Os> Lora<O> {
     }
 
     /// Asks for one measurement of the signal level across the band: needs `LORA_SWEEP` (`PERM` otherwise). Receive only, but the
-    /// mesh is not heard for about a tenth of a second, so the C6 takes one per 10 s for all apps together (`BUSY` until then;
+    /// mesh is not heard for about a sixth of a second, so the C6 takes one per 10 s for all apps together (`BUSY` until then;
     /// one already asked for serves this call too). `NODEV` when the radio is off, `IO` when it is faulty, `AGAIN` while it
     /// starts or when the C6 does not know sweeps. The outcome is in `sweep_result()` once `pending` is false.
     pub fn sweep(&mut self) -> Result<()> {
@@ -254,7 +258,7 @@ mod tests {
                         took_ms: 96,
                         start_khz: 869_410,
                         step_khz: 10,
-                        levels: &[221, 240, 180],
+                        levels: &[221, 255, 180],
                     }),
                     None,
                 ),
@@ -266,7 +270,8 @@ mod tests {
         let s = l.sweep_result().unwrap();
         assert_eq!((s.known, s.pending, s.last, s.seq, s.wait_ms), (true, false, SweepLast::Done, 4, 9_900));
         let got: Vec<_> = s.levels().collect();
-        assert_eq!(got, [(869_410, -221), (869_420, -240), (869_430, -180)]);
+        // the step without a level stays, on its own carrier
+        assert_eq!(got, [(869_410, Some(-221)), (869_420, None), (869_430, Some(-180))]);
     }
 
     #[test]
