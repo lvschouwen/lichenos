@@ -110,7 +110,9 @@ pub fn run(srv: &mut Srv, recv: usize, jobs: &mut Jobs) -> bool {
     // everybody's files are written out and closed first; nobody is left to hear that one was not
     let failed = srv.lost();
     if failed > 0 {
-        say(format_args!("fs-svc: inspect: the files of {failed} clients did not close, their last writes may be missing\n"));
+        say(format_args!(
+            "fs-svc: inspect: the files of {failed} clients did not close, their last writes may be missing\n"
+        ));
     }
     let t = abi::time_mono().unwrap_or(0);
     let mut waiting = Waiting { check, recv, jobs, asked_us: t, buf: [0; MSG_MAX] };
