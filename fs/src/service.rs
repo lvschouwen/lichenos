@@ -249,9 +249,9 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.unclosed()
     }
 
-    /// Whether anybody has a file open.
-    pub fn in_use(&self) -> bool {
-        self.slots.iter().any(|s| s.file.is_some())
+    /// How many files `cap` has open.
+    pub fn open_files(&self, cap: &Capability) -> usize {
+        self.slots.iter().filter(|s| s.file.is_some() && s.owner == cap.id).count()
     }
 
     /// Gives the device back after writing everything.

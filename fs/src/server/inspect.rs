@@ -80,11 +80,12 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         }
         let generation = self.current_card()?.generation;
         let v = self.volume()?;
-        let (unclosed, in_use) = (v.unclosed(), v.in_use());
+        let unclosed = v.unclosed();
         if act == Inspect::Start {
             let _ = unclosed.ok_or(err::ENOTSUP)?;
-            // the volume goes away under an open file: its owner would lose what it has not written yet
-            if in_use || self.dirs.iter().any(Option::is_some) {
+            // The volume goes away under an open file. A system app is asked to finish first; an installed one cannot
+            // hold the check up: its files are written out and closed (`run_inspection`), and its ids are void.
+            if self.system_holds() {
                 return Err(err::EBUSY);
             }
             self.ordered = Some(c.badge);

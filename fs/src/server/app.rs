@@ -18,7 +18,7 @@ const ASSETS: &str = "assets";
 const APPS: &str = "/apps";
 
 /// The installed app behind a connection; empty for a connection the policy admitted.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct App {
     id: [u8; APP_MAX],
     len: u8,

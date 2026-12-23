@@ -47,7 +47,8 @@ const IDLE_WAIT_US: usize = 1_000_000;
 const JOB_POLL_US: usize = 200_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
-/// Files open at once over all clients (lichen-fs slots; v2 gave each app 4, #535).
+/// Files open at once over all clients (`server::quota` says who may take them, #968). A slot costs about 4 KB of the data
+/// place, which is this process's stack room: six would leave less than its bound.
 const FILES: usize = 4;
 /// What the stack probe paints below the stack's first bytes (the data region above `_heap_start` is free: no heap).
 const PAINT: u32 = 0xA5A5_A5A5;

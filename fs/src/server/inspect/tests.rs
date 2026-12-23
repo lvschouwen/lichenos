@@ -213,7 +213,7 @@ fn a_stop_the_end_of_the_asking_app_and_a_power_off_all_keep_the_mark() {
 }
 
 #[test]
-fn a_file_or_folder_open_anywhere_refuses_the_start() {
+fn a_file_or_folder_a_system_app_has_open_refuses_the_start() {
     let d = left_open();
     for flags in [open::READ, open::DIR] {
         let mut s = server(&d, CoreRoles);

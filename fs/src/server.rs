@@ -67,7 +67,7 @@ pub struct Peer {
 pub const MOUNT: &str = "/sd";
 /// Directory ids: this bit, the slot's generation << 8 and its index.
 pub const DIR_BIT: u32 = 1 << 31;
-/// Directories open at once, over all connections.
+/// Directories open at once, over all connections (`quota` says who may take them).
 pub const DIRS: usize = 4;
 
 /// The card as its driver knows it.
@@ -619,6 +619,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     fn op<'s>(&mut self, i: usize, req: Request<'_>, s: &'s mut Scratch) -> Result<Reply<'s>, Fail> {
+        if let Request::Open { flags, .. } = req {
+            self.room(i, quota::Table::of(flags))?;
+        }
         let app = self.conns[i].app;
         let cap = self.conns[i].cap.as_ref().ok_or(Fail::Errno(err::EACCES))?;
         let assets = self.conns[i].assets.as_ref();
@@ -968,5 +971,6 @@ mod app;
 mod inspect;
 mod job;
 mod maint;
+mod quota;
 #[cfg(test)]
 mod tests;

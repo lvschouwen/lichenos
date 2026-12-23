@@ -185,7 +185,7 @@ fn over(o: Outcome) -> Words {
 fn refused(e: FilesError) -> &'static str {
     match e {
         FilesError::Unavailable => "The card was taken out or does not answer. Put it in and try again.",
-        FilesError::Busy => "Another app has a file open on the card. Close that app and try again.",
+        FilesError::Busy => "The card is in use. Try again in a moment.",
         FilesError::Unsupported => "This card has no part that can be checked here.",
         FilesError::Denied => "The system does not allow it.",
         _ => "The storage service gave no usable answer. Try again.",
