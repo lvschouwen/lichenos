@@ -75,6 +75,40 @@ impl Palloc {
         self.take(i, p, w, s)
     }
 
+    /// `alloc_kernel`, zeroing at most `budget` bytes in this call (#967: an app chooses when a shared block is made and
+    /// how large it is). The dirty pages of the first-fit range are zeroed front first; while some are left, `Dirty`
+    /// comes back with nothing taken, and the next call goes on where this one stopped. So nobody sees the block before
+    /// all of it is clean. The range is the call's own work, not queued behind the freed blocks `scrub_some` clears.
+    pub fn alloc_kernel_stepped(
+        &mut self,
+        kind: Kind,
+        req: usize,
+        purpose: super::Purpose,
+        life: super::Life,
+        budget: usize,
+        s: &mut dyn super::Scrub,
+    ) -> Result<(super::Handle, super::Block), super::Error> {
+        let w = self.rounded(super::KERNEL, kind, req, purpose, life)?;
+        let i = self.admit(super::KERNEL, kind, w.len)?;
+        let a = &mut self.arenas[kind as usize];
+        let n = w.len / PAGE;
+        let p = a.find(n).ok_or(super::Error::NoSpace)?;
+        let mut left = budget / PAGE;
+        let mut q = p;
+        while let Some(d) = (q..p + n).find(|&q| !a.clean.get(q)) {
+            if left == 0 {
+                return Err(super::Error::Dirty);
+            }
+            let run = (d..p + n).take(left).take_while(|&r| !a.clean.get(r)).count();
+            if !s.zero(a.base + d * PAGE, run * PAGE, kind) {
+                return Err(super::Error::Scrub);
+            }
+            a.clean.set(d, run, true);
+            (left, q) = (left - run, d + run);
+        }
+        self.take(i, p, w, s)
+    }
+
     /// (fallbacks, failures) since boot: a large range the full queue could not take (`alloc_scrubbed`, `drop_slot`:
     /// its pages stay dirty until a start queues them or `take` zeroes them) and a zeroing pass that failed (its range
     /// was dropped from the queue, its pages stay dirty and are zeroed before any grant, or the grant fails).
@@ -151,7 +185,7 @@ impl Palloc {
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use super::super::{fence, Life, Palloc, Purpose, Scrub, DATA_ARENA, EXEC_ARENA};
+    use super::super::{fence, Error, Handle, Life, Palloc, Purpose, Scrub, APP_BLOCKS, DATA_ARENA, EXEC_ARENA};
     use super::*;
     use std::vec::Vec;
 
@@ -210,6 +244,58 @@ mod tests {
         z.0.clear();
         assert_eq!(heap(&mut a, 2, 4 * MB, &mut z), off);
         assert!(z.0.is_empty());
+    }
+
+    /// #967: a dirty kernel block is made over several calls, none of which zeroes more than its budget, and it is only
+    /// given out once every page of it was zeroed.
+    #[test]
+    fn a_kernel_block_is_cleared_in_steps_before_it_is_given_out() {
+        let (mut a, mut z) = (palloc(), Rec(Vec::new()));
+        let make = |a: &mut Palloc, budget, z: &mut Rec| {
+            a.alloc_kernel_stepped(Kind::Data, MB, Purpose::ShmObject, Life::Service, budget, z)
+        };
+        // boot leaves every page dirty
+        let mut steps = 1;
+        let b = loop {
+            let before = z.0.len();
+            let r = make(&mut a, SCRUB_PASS, &mut z);
+            assert!(z.0[before..].iter().map(|r| r.1).sum::<usize>() <= SCRUB_PASS, "over the budget");
+            match r {
+                Ok((_, b)) => break b,
+                Err(e) => assert_eq!(e, Error::Dirty),
+            }
+            assert_eq!(a.blocks().count(), 0, "nothing taken yet");
+            steps += 1;
+        };
+        assert_eq!(steps, MB / SCRUB_PASS);
+        let mut at = b.off;
+        for &(off, len) in &z.0 {
+            assert_eq!(off, at, "front first, each page once");
+            at += len;
+        }
+        assert_eq!(at, b.off + b.len);
+        // clean pages cost nothing: no budget is needed
+        let h = a.kernel_block(Handle(APP_BLOCKS as u32)).map(|_| Handle(APP_BLOCKS as u32)).unwrap();
+        assert_eq!(a.free_shm(h, &mut z), Ok(true));
+        while a.scrub_some(SCRUB_PASS, &mut z) > 0 {}
+        z.0.clear();
+        assert_eq!(make(&mut a, 0, &mut z).unwrap().1.off, b.off);
+        assert!(z.0.is_empty());
+    }
+
+    /// A step that fails to zero gives nothing out.
+    #[test]
+    fn a_failed_step_gives_out_nothing() {
+        struct Bad;
+        impl Scrub for Bad {
+            fn zero(&mut self, _: usize, _: usize, _: Kind) -> bool {
+                false
+            }
+        }
+        let mut a = palloc();
+        let r = a.alloc_kernel_stepped(Kind::Data, MB, Purpose::ShmObject, Life::Service, SCRUB_PASS, &mut Bad);
+        assert_eq!(r.unwrap_err(), Error::Scrub);
+        assert_eq!(a.blocks().count(), 0);
     }
 
     /// A queued range is never granted dirty, and the scrub never zeroes a page a new block took meanwhile.

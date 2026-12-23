@@ -85,6 +85,37 @@ pub fn recv<I: Inbox>(i: &mut I) -> (Option<I::Msg>, bool) {
     (m, ended)
 }
 
+/// What core 0 takes from core 1 in one round of its loop (#967): at most so many messages, and no new one once `span`
+/// ticks have gone by. What an app makes core 1 send may come in as fast as core 0 takes it, so a loop that ran until
+/// the queue is empty might never get to the keys, the services and the watchdog.
+#[derive(Clone, Copy, Debug)]
+pub struct Share {
+    pub messages: u32,
+    /// Ticks of the clock `drain` is given.
+    pub span: u64,
+}
+
+/// Take messages from `l` (`recv`) and `serve` them, up to `share`. True: the queue was found empty, by a `recv` that
+/// cleared the doorbell first, so the caller may sleep and any later message wakes it. False: the share is used up and
+/// there may be more. The doorbell was not looked at then and the caller must not sleep, but go round again.
+pub fn drain<L, M>(
+    l: &mut L,
+    share: Share,
+    now: impl Fn() -> u64,
+    mut recv: impl FnMut(&mut L) -> Option<M>,
+    mut serve: impl FnMut(&mut L, M),
+) -> bool {
+    let start = now();
+    for _ in 0..share.messages {
+        let Some(m) = recv(l) else { return true };
+        serve(l, m);
+        if now().wrapping_sub(start) >= share.span {
+            break;
+        }
+    }
+    false
+}
+
 /// After this many wakes in a row with the doorbell held after its clear, it is masked for good on that hart. A
 /// working doorbell is held only when the other hart rang again within the settle reads; it rings once per message,
 /// and at most a few messages are on their way at once (one forwarded call per process, one control request).
@@ -443,6 +474,31 @@ mod tests {
         assert_eq!(b.read(), IdleStats { wakes: Wakes { run: 0, ..s.wakes }, ..s });
     }
 
+    /// #967: messages that never stop cost a round its share and no more, by number and by time.
+    #[test]
+    fn a_flood_ends_the_round() {
+        let clock = core::cell::Cell::new(u64::MAX - 5); // across the wrap
+        let share = Share { messages: 32, span: 100 };
+        let round = |cost: u64| {
+            let mut served = 0;
+            let idle = drain(
+                &mut served,
+                share,
+                || clock.get(),
+                |_| Some(()),
+                |n, ()| {
+                    *n += 1;
+                    clock.set(clock.get().wrapping_add(cost));
+                },
+            );
+            assert!(!idle, "there is more: no sleep");
+            served
+        };
+        assert_eq!(round(0), 32);
+        assert_eq!(round(30), 4, "no new one past the span");
+        assert_eq!(round(1000), 1, "one that takes long is one");
+    }
+
     /// The L6 model: core 1's `post_exit` (an optional last report, then the flag, then the ring) at every point of
     /// one `recv` on core 0, each core 0 access one step.
     mod exit {
@@ -527,6 +583,32 @@ mod tests {
                 m = i.pop();
             }
             (m, m.is_none() && exited)
+        }
+
+        /// #967: rounds with a share, `n` messages queued at first and one more pushed and rung at every point: core
+        /// 0 sleeps only with an empty queue, or with the line up so that it wakes at once.
+        #[test]
+        fn a_round_that_leaves_messages_does_not_sleep() {
+            let share = Share { messages: 3, span: u64::MAX };
+            for n in 0..8 {
+                for at in 0..64 {
+                    let script = Vec::from([(at, Peer::Report), (at, Peer::Ring)]);
+                    let w: W = Rc::new(RefCell::new(World { queue: n, line: n > 0, script, ..World::default() }));
+                    let (mut c, mut served) = (Core0(w.clone()), 0);
+                    let mut rounds = 1;
+                    while !drain(&mut c, share, || 0, |c| recv(c).0, |_, ()| served += 1) {
+                        rounds += 1;
+                    }
+                    assert!(rounds <= (n + 1) / 3 + 1);
+                    let slept_at = w.borrow().step;
+                    if at < slept_at {
+                        assert!(w.borrow().queue == 0 || w.borrow().line, "n {n} at {at}: asleep on a message");
+                        assert_eq!(served + w.borrow().queue, n + 1);
+                    } else {
+                        assert_eq!((served, w.borrow().queue), (n, 0));
+                    }
+                }
+            }
         }
 
         /// What went wrong in one run: the exit (or a report) left with the line down, so core 0 sleeps until its

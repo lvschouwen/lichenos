@@ -145,6 +145,8 @@ pub fn request(l: &mut Link, m: Msg) {
 /// touches no hardware, so core 0's wait loop stays what the timing rows measured.
 pub fn poll(l: &mut Link) {
     crate::ipc::serve::poll(l);
+    #[cfg(shm_palloc)]
+    crate::shm::poll_creates(l);
     // SAFETY: core 0 inside Link::call; the only reference for this call.
     let s = unsafe { svc() };
     if s.held.is_empty() {
@@ -164,6 +166,8 @@ pub fn poll(l: &mut Link) {
 #[cfg(feature = "check")]
 pub fn settle(l: &mut Link) {
     crate::ipc::serve::settle(l);
+    #[cfg(shm_palloc)]
+    crate::shm::settle_creates(l);
     // SAFETY: core 0 at the end of Link::call; the only reference for this call.
     let s = unsafe { svc() };
     while s.held.pop().is_some() {

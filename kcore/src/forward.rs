@@ -343,6 +343,16 @@ impl<T: Copy, const N: usize> Fifo<T, N> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Offer every held entry to `f` once, oldest first; it stays, in its place, where `f` returns false.
+    pub fn sweep(&mut self, mut f: impl FnMut(T) -> bool) {
+        for _ in 0..self.len {
+            if let Some(v) = self.pop()
+                && !f(v)
+            {
+                let _ = self.push(v); // the slot it just left
+            }
+        }
+    }
     /// Any held entry matches `f`.
     pub fn any(&self, f: impl Fn(&T) -> bool) -> bool {
         (0..self.len).any(|i| self.buf[(self.head + i) % N].as_ref().is_some_and(&f))
@@ -365,6 +375,24 @@ pub fn fits(cost: usize, free: usize, reserve: usize) -> bool {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// #967: creates that wait for clean memory: each is offered once per sweep, and those that stay keep their order.
+    #[test]
+    fn a_sweep_offers_each_once_and_keeps_the_order_of_the_rest() {
+        let mut q: Fifo<u32, 4> = Fifo::new();
+        // so the entries lie across the end of the buffer
+        q.push(0).unwrap();
+        q.push(0).unwrap();
+        assert_eq!((q.pop(), q.pop()), (Some(0), Some(0)));
+        (1..=4).for_each(|v| q.push(v).unwrap());
+        let mut seen = std::vec::Vec::new();
+        q.sweep(|v| {
+            seen.push(v);
+            v % 2 == 0
+        });
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert_eq!((q.pop(), q.pop(), q.pop()), (Some(1), Some(3), None));
+    }
     use proptest::prelude::*;
     use std::vec::Vec;
 

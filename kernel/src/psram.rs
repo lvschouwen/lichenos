@@ -304,6 +304,18 @@ pub fn alloc_at(owner: usize, kind: Kind, off: usize, len: usize) -> Result<(Han
 pub fn alloc_kernel(kind: Kind, req: usize, purpose: Purpose, life: Life) -> Result<(Handle, Block), Error> {
     with(|a| a.alloc_kernel(kind, req, purpose, life, &mut CachedZero))
 }
+/// `alloc_kernel`, zeroing at most `budget` bytes now (`Palloc::alloc_kernel_stepped`, #967): `Dirty` while there is more
+/// to zero; call again.
+#[cfg_attr(not(shm_palloc), allow(dead_code))]
+pub fn alloc_kernel_stepped(
+    kind: Kind,
+    req: usize,
+    purpose: Purpose,
+    life: Life,
+    budget: usize,
+) -> Result<(Handle, Block), Error> {
+    with(|a| a.alloc_kernel_stepped(kind, req, purpose, life, budget, &mut CachedZero))
+}
 /// Give a kernel block back, zeroed. Ok(false): freed, but the zeroing failed (the pages are zeroed before reuse).
 #[cfg_attr(feature = "check", allow(dead_code))]
 pub fn free_kernel(h: Handle) -> Result<bool, Error> {

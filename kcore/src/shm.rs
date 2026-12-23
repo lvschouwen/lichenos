@@ -38,7 +38,8 @@ pub const OBJECTS: usize = 16;
 /// bytes are capped at a quarter of the system total (`create_begin`).
 pub const RESERVE_OBJECTS: usize = 4;
 pub const RESERVE_BYTES: u32 = 2 << 20;
-/// The largest block a System-origin process may create: bounds the inline zeroing of one block (its total is its grant).
+/// The largest block a System-origin process may create: bounds how long one block is being cleared (its total is its
+/// grant).
 pub const SYSTEM_PROC_MAX: u32 = 2 << 20;
 // palloc's kernel blocks (the SHM objects' blocks) must cover the table and a few kernel blocks of the kernel's own
 const _: () =

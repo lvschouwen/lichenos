@@ -341,26 +341,95 @@ pub fn settled(k: &mut Kernel) -> bool {
     k.objects.shm.live() == 0 && free == POOL_BYTES
 }
 
+/// Creates whose block is not clean yet (#967), oldest first, and the mtime of the last clearing step.
+#[cfg(shm_palloc)]
+struct Creates {
+    waiting: lichen_kcore::forward::Fifo<crate::smp::Msg, MAX_PROCS>,
+    last: u64,
+}
+#[cfg(shm_palloc)]
+static CREATES: crate::global::Global<Creates> =
+    crate::global::Global::new(Creates { waiting: lichen_kcore::forward::Fifo::new(), last: 0 });
+
+/// The least time between two clearing steps: one per tick, as the reaper's passes and for the same reason (core 1's
+/// PSRAM accesses wait while core 0 writes). A step is `SCRUB_PASS`, so a dirty 1 MiB block takes about 32 ms.
+#[cfg(shm_palloc)]
+const STEP_GAP_US: u64 = 1_000;
+
 /// Core 0: a forwarded SHM_CREATE (a = [place, SHM_CREATE, block size]): a zeroed kernel block of that size from palloc
 /// (`Purpose::ShmObject`: no process owns it, so no process end can free it under a recipient), answered with its token
-/// (the palloc handle) and its U address. Palloc zeroes the pages it takes, a 1 MiB block inline (a few ms, once).
+/// (the palloc handle) and its U address. A block that needs more clearing than one step waits for `poll_creates`; its
+/// caller stays blocked and nobody has the block before it is clean.
 #[cfg(shm_palloc)]
 pub fn serve_create(l: &mut crate::smp::Link, m: crate::smp::Msg) {
+    // SAFETY: core 0's service loop, the one user of CREATES; the reference ends with this call.
+    let c = unsafe { CREATES.get() };
+    // the oldest waiting create has the clearing to itself; a block that is clean already passes it
+    let budget = if c.waiting.is_empty() { lichen_kcore::palloc::SCRUB_PASS } else { 0 };
+    if !give(l, m, budget)
+        && let Err(m) = c.waiting.push(m)
+    {
+        // cannot happen (one call in flight per place): refuse rather than lose it
+        refuse(l, m, err::ENOMEM);
+    }
+}
+
+/// Between mailbox polls: one clearing step for the oldest waiting create, and an answer to each whose block is clean.
+#[cfg(shm_palloc)]
+pub fn poll_creates(l: &mut crate::smp::Link) {
+    // SAFETY: as `serve_create`.
+    let c = unsafe { CREATES.get() };
+    let now = crate::platform::hw::clint::mtime();
+    if c.waiting.is_empty() || now.wrapping_sub(c.last) < crate::timebase::us_to_ticks(STEP_GAP_US) {
+        return;
+    }
+    c.last = now;
+    step(l, c);
+}
+
+/// A stage is over: its waiting creates get their blocks now, so core 1 gives them back like any other.
+#[cfg(all(shm_palloc, feature = "check"))]
+pub fn settle_creates(l: &mut crate::smp::Link) {
+    // SAFETY: core 0 at the end of `Link::call`; the reference ends with this call.
+    let c = unsafe { CREATES.get() };
+    while !c.waiting.is_empty() {
+        step(l, c);
+    }
+}
+
+#[cfg(shm_palloc)]
+fn step(l: &mut crate::smp::Link, c: &mut Creates) {
+    let mut budget = lichen_kcore::palloc::SCRUB_PASS;
+    c.waiting.sweep(|m| give(l, m, core::mem::take(&mut budget)));
+}
+
+/// Answer create `m` if its block is clean after zeroing at most `budget` bytes, or cannot be had; false: not yet.
+#[cfg(shm_palloc)]
+fn give(l: &mut crate::smp::Link, m: crate::smp::Msg, budget: usize) -> bool {
     use crate::smp::{Msg, OP_SYS, REPLY};
-    use lichen_kcore::palloc::{Life, Purpose, CACHED_BASE};
+    use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
     let (i, size) = (m.a[0] as usize, m.a[2] as usize);
-    let got = if i < MAX_PROCS && size.is_power_of_two() {
-        crate::psram::alloc_kernel(lichen_kcore::palloc::Kind::Data, size, Purpose::ShmObject, Life::Service)
-            .map_err(|_| err::ENOMEM)
-    } else {
-        Err(err::EINVAL)
-    };
-    let a = match got {
-        // a[4] marks the answer as SHM_CREATE's, so core 1 can return the block of one that matches no create
-        Ok((h, b)) => [m.a[0], 0, h.0, (CACHED_BASE + b.off) as u32, sys::SHM_CREATE as u32, 0],
-        Err(e) => [m.a[0], e as i32 as u32, 0, 0, sys::SHM_CREATE as u32, 0],
-    };
-    // a lost answer leaves the caller blocked until its stage ends (`Link::answer`), as for any forwarded call
+    if i >= MAX_PROCS || !size.is_power_of_two() {
+        refuse(l, m, err::EINVAL);
+        return true;
+    }
+    match crate::psram::alloc_kernel_stepped(Kind::Data, size, Purpose::ShmObject, Life::Service, budget) {
+        Ok((h, b)) => {
+            // a[4] marks the answer as SHM_CREATE's, so core 1 can return the block of one that matches no create
+            let a = [m.a[0], 0, h.0, (CACHED_BASE + b.off) as u32, sys::SHM_CREATE as u32, 0];
+            // a lost answer leaves the caller blocked until its stage ends (`Link::answer`), as for any forwarded call
+            let _ = l.answer(Msg { op: OP_SYS | REPLY, seq: m.seq, a });
+        }
+        Err(Error::Dirty) => return false,
+        Err(_) => refuse(l, m, err::ENOMEM),
+    }
+    true
+}
+
+#[cfg(shm_palloc)]
+fn refuse(l: &mut crate::smp::Link, m: crate::smp::Msg, e: isize) {
+    use crate::smp::{Msg, OP_SYS, REPLY};
+    let a = [m.a[0], e as i32 as u32, 0, 0, sys::SHM_CREATE as u32, 0];
     let _ = l.answer(Msg { op: OP_SYS | REPLY, seq: m.seq, a });
 }
 
