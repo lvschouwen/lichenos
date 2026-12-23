@@ -201,19 +201,26 @@ impl Accounts {
         a.ledger.add(is.saturating_sub(c.us));
     }
 
-    /// The other running apps, once each. An app is as old as its oldest connection.
+    /// An app is as old as its oldest connection; one with none is the newest.
+    fn since(&self, name: &Name) -> u32 {
+        let its = self.senders.iter().filter(|s| s.pid != 0 && s.name == *name);
+        its.map(|s| s.since).min().unwrap_or(u32::MAX)
+    }
+
+    /// The other running apps, once each.
     fn others(&self, me: &Name) -> Others {
-        let live = || self.senders.iter().enumerate().filter(|(_, s)| s.pid != 0);
-        let since = |name: &Name| live().filter(|(_, s)| s.name == *name).map(|(_, s)| s.since).min();
-        let mine = since(me).unwrap_or(u32::MAX);
+        let mine = self.since(me);
         let mut o = Others { apps: [(0, false); SENDERS], n: 0 };
-        for (i, s) in live().filter(|(_, s)| s.name != *me) {
-            if live().take_while(|(k, _)| *k < i).any(|(_, e)| e.name == s.name) {
+        for (i, s) in self.senders.iter().enumerate() {
+            let seen = || self.senders.iter().take(i).any(|e| e.pid != 0 && e.name == s.name);
+            if s.pid == 0 || s.name == *me || seen() {
                 continue;
             }
             let account = self.account_of(&s.name).unwrap_or(ACCOUNTS) as u8;
-            o.apps[o.n] = (account, since(&s.name).is_some_and(|t| t < mine));
-            o.n += 1;
+            if let Some(to) = o.apps.get_mut(o.n) {
+                *to = (account, self.since(&s.name) < mine);
+                o.n += 1;
+            }
         }
         o
     }
