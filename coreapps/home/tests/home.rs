@@ -548,7 +548,7 @@ fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
     assert!(words(Sd::Missing).starts_with("No SD card"));
     // the line points to the page that can prepare the card (#836)
     assert!(words(Sd::Unreadable).ends_with("Settings, Storage"));
-    assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
+    assert!(words(Sd::Unavailable).starts_with("Storage is busy: wait"));
     assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Apps"));
     assert_eq!(lichen_home::home::empty_note(true, 1), None);
     assert_eq!(lichen_home::home::empty_note(false, 0), None, "no card: the strip says so");

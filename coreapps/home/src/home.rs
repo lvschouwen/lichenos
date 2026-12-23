@@ -98,8 +98,9 @@ fn build(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>
         (Sd::Missing, true) => l.write_str("No SD card"),
         (Sd::Unreadable, false) => l.write_str("SD card not readable: Settings, Storage"),
         (Sd::Unreadable, true) => l.write_str("SD card not readable"),
-        (Sd::Unavailable, false) => l.write_str("Storage is not answering: restart the badge"),
-        (Sd::Unavailable, true) => l.write_str("Storage not answering"),
+        // also while a card is formatted, longer than a call waits: a restart then would cut the format
+        (Sd::Unavailable, false) => l.write_str("Storage is busy: wait, restart if it stays"),
+        (Sd::Unavailable, true) => l.write_str("Storage is busy: wait"),
     };
     if let (Some(p), true) = (status.battery_pct, level < 4) {
         let _ = write!(l, " {SEP} Battery {p}%");
