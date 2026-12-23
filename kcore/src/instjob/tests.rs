@@ -18,6 +18,10 @@ fn pkg(kp: &KeyPair, name: &str, min_abi: u32) -> Vec<u8> {
 }
 
 fn package(kp: &KeyPair, name: &str, version: &str, min_abi: u32, elf: &[u8]) -> Vec<u8> {
+    titled(kp, name, version, min_abi, elf, "Hello")
+}
+
+fn titled(kp: &KeyPair, name: &str, version: &str, min_abi: u32, elf: &[u8], title: &str) -> Vec<u8> {
     let key = PublisherKey(*kp.pk);
     let m = PkgManifest {
         publisher: publisher_id(&key),
@@ -27,7 +31,7 @@ fn package(kp: &KeyPair, name: &str, version: &str, min_abi: u32, elf: &[u8]) ->
         elf_sha256: Sha256::digest(elf).into(),
         name,
         version,
-        title: "Hello",
+        title,
         icon: &[],
     };
     let mut b = [0u8; MANIFEST_MAX];

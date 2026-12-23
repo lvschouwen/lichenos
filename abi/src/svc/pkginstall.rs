@@ -39,9 +39,8 @@ wire_enum! {
 }
 
 /// PKG_STATUS's reply. Wire: phase u8, reason str, then publisher (8 raw), title str, version str, caps u32: the
-/// question's content, zeros and empty strings outside `Asking`. A question that is not about a publisher adds, at the
-/// end, question u8 (never `Publisher`), heap u32, shm u32 (#968): without them it is `Publisher`, so one encoding per
-/// value stays.
+/// question's content, zeros and empty strings outside `Asking`. At the end come question u8, heap u32, shm u32 and
+/// services u32 (#968), left out when they would say `Publisher` and three zeros, so one encoding per value stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PkgStatus<'a> {
     pub phase: Phase,
@@ -53,9 +52,12 @@ pub struct PkgStatus<'a> {
     /// The app's rights; of `Question::MoreRights` only the new ones.
     pub caps: u32,
     pub question: Question,
-    /// The memory grants in bytes, 0 for a `Publisher` question; of `MoreRights` only one that grew.
+    /// The memory granted in bytes: the heap block past the default heap, and the graphics memory; 0 for none beyond
+    /// what every app has. Of `MoreRights` only one that grew.
     pub heap: u32,
     pub shm: u32,
+    /// Service bits (`svc::id`) that give something without a capability; of `MoreRights` only new ones.
+    pub services: u32,
 }
 
 impl<'a> PkgStatus<'a> {
@@ -66,27 +68,28 @@ impl<'a> PkgStatus<'a> {
         w.str(self.title, TITLE_MAX)?;
         w.str(self.version, VERSION_MAX)?;
         w.u32(self.caps)?;
-        if self.question == Question::Publisher {
-            return if self.heap | self.shm == 0 { Ok(()) } else { Err(WireError::BadValue) };
+        if self.question == Question::Publisher && self.heap | self.shm | self.services == 0 {
+            return Ok(());
         }
         self.question.put(w)?;
         w.u32(self.heap)?;
-        w.u32(self.shm)
+        w.u32(self.shm)?;
+        w.u32(self.services)
     }
     pub fn get(r: &mut Reader<'a>) -> WireResult<Self> {
         let (phase, reason) = (Phase::get(r)?, r.str(REASON_MAX)?);
         let mut publisher = [0u8; ID_LEN];
         publisher.copy_from_slice(r.raw(ID_LEN)?);
         let (title, version, caps) = (r.str(TITLE_MAX)?, r.str(VERSION_MAX)?, r.u32()?);
-        let (mut question, mut heap, mut shm) = (Question::Publisher, 0, 0);
+        let (mut question, mut heap, mut shm, mut services) = (Question::Publisher, 0, 0, 0);
         if r.remaining() != 0 {
             question = Question::get(r)?;
-            if question == Question::Publisher {
+            (heap, shm, services) = (r.u32()?, r.u32()?, r.u32()?);
+            if question == Question::Publisher && heap | shm | services == 0 {
                 return Err(WireError::BadValue);
             }
-            (heap, shm) = (r.u32()?, r.u32()?);
         }
-        Ok(PkgStatus { phase, reason, publisher, title, version, caps, question, heap, shm })
+        Ok(PkgStatus { phase, reason, publisher, title, version, caps, question, heap, shm, services })
     }
 }
 
@@ -219,24 +222,26 @@ mod tests {
             question: Question::Publisher,
             heap: 0,
             shm: 0,
+            services: 0,
         };
         let mut b = [0u8; 128];
         let mut w = Writer::new(&mut b);
         s.put(&mut w).unwrap();
         let n = w.len();
         assert_eq!(PkgStatus::get(&mut Reader::new(&b[..n])).unwrap(), s);
-        // #968: the other questions add their three fields at the end, and only they
-        let more = PkgStatus { question: Question::MoreRights, heap: 2 << 20, shm: 4096, ..s };
+        // #968: the fields at the end, there only when they say something
+        let more = PkgStatus { question: Question::MoreRights, heap: 2 << 20, shm: 4096, services: 1 << 16, ..s };
         let mut c = [0u8; 128];
         let mut w = Writer::new(&mut c);
         more.put(&mut w).unwrap();
         let m = w.len();
-        assert_eq!((m, &c[..n]), (n + 9, &b[..n]));
+        assert_eq!((m, &c[..n]), (n + 13, &b[..n]));
         assert_eq!(PkgStatus::get(&mut Reader::new(&c[..m])).unwrap(), more);
         assert!(PkgStatus::get(&mut Reader::new(&c[..m - 1])).is_err(), "cut short");
         c[n] = Question::Publisher as u8;
-        assert!(PkgStatus::get(&mut Reader::new(&c[..m])).is_err(), "the publisher question has no tail");
-        assert!(PkgStatus { heap: 1, ..s }.put(&mut Writer::new(&mut c)).is_err());
+        assert!(PkgStatus::get(&mut Reader::new(&c[..m])).is_ok(), "a publisher question may name memory");
+        c[n + 1..m].fill(0);
+        assert!(PkgStatus::get(&mut Reader::new(&c[..m])).is_err(), "an empty tail is not written");
         let p = Publisher { count: 2, id: Some([9; ID_LEN]) };
         let mut w = Writer::new(&mut b);
         p.put(&mut w).unwrap();
@@ -271,6 +276,7 @@ mod tests {
             question: Question::NewApp,
             heap: 1,
             shm: 2,
+            services: 4,
         };
         let replies: [(Reply, PkgReply); 4] = [
             (Reply::PkgAccepted, PkgReply::Accepted),

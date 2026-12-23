@@ -16,6 +16,7 @@ use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
 use lichen_abi::svc::pkginstall::Question;
 use lichen_abi::svc::proc::NAME_MAX;
+use lichen_gfx::Words;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -34,20 +35,20 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ask {
     pub publisher: [u8; ID_LEN],
-    title: [u8; TITLE_MAX],
-    title_len: u8,
+    title: Words<TITLE_MAX>,
     version: [u8; VERSION_MAX],
     version_len: u8,
     pub question: Question,
-    /// The rights and memory asked about (`Unapproved`; a publisher question has all the rights and no memory).
+    /// What is asked about (`Unapproved`; a publisher question has all the app gets).
     pub caps: u32,
     pub heap: u32,
     pub shm: u32,
+    pub services: u32,
 }
 
 impl Ask {
     pub fn title(&self) -> &str {
-        core::str::from_utf8(&self.title[..usize::from(self.title_len)]).unwrap_or("")
+        self.title.as_str()
     }
     pub fn version(&self) -> &str {
         core::str::from_utf8(&self.version[..usize::from(self.version_len)]).unwrap_or("")
@@ -133,6 +134,8 @@ pub struct InstallJob {
     /// The record the question was decided against (`record_digest`), and whether the second read is awaited.
     judged_record: [u8; 32],
     rereading: bool,
+    /// Whose package the question was about: still trusted when the second read ends.
+    judged_publisher: [u8; ID_LEN],
 }
 
 impl Default for InstallJob {
@@ -162,6 +165,7 @@ impl InstallJob {
             orphan: false,
             judged_record: [0; 32],
             rereading: false,
+            judged_publisher: [0; ID_LEN],
         }
     }
     pub fn phase(&self) -> Phase {
@@ -206,10 +210,10 @@ impl InstallJob {
             Phase::Failed => P::Failed,
         };
         let (mut publisher, mut caps, mut tl, mut vl) = ([0; ID_LEN], 0, 0, 0);
-        let (mut question, mut heap, mut shm) = (Question::Publisher, 0, 0);
+        let (mut question, mut heap, mut shm, mut services) = (Question::Publisher, 0, 0, 0);
         if let Some(a) = self.ask() {
             (publisher, caps) = (a.publisher, a.caps);
-            (question, heap, shm) = (a.question, a.heap, a.shm);
+            (question, heap, shm, services) = (a.question, a.heap, a.shm, a.services);
             let (t, v) = (a.title().as_bytes(), a.version().as_bytes());
             (tl, vl) = (t.len(), v.len());
             val[..tl].copy_from_slice(t);
@@ -218,7 +222,7 @@ impl InstallJob {
         let (t, v) = val.split_at(tl);
         // both are the whole strings just copied from `str`s
         let (title, version) = (core::str::from_utf8(t).unwrap_or(""), core::str::from_utf8(&v[..vl]).unwrap_or(""));
-        PkgStatus { phase, reason: self.reason, publisher, title, version, caps, question, heap, shm }
+        PkgStatus { phase, reason: self.reason, publisher, title, version, caps, question, heap, shm, services }
     }
     /// The status for the process that started the install (`asker`): reading the question is what makes it answerable.
     pub fn status_for<'v>(
@@ -327,10 +331,7 @@ impl InstallJob {
                 Some(u) => (self.gate.ask_trusted(&signed, now_ms), ask_of(&signed, u)),
             },
             // one question, not two: it shows every right the app gets
-            j => {
-                let all = Unapproved { question: Question::Publisher, caps: grants.caps, heap: 0, shm: 0 };
-                (j, ask_of(&signed, all))
-            }
+            j => (j, ask_of(&signed, appinstall::all_of(grants, Question::Publisher))),
         };
         match judged {
             Judge::Asked => self.post(ask, pkg, old),
@@ -346,6 +347,7 @@ impl InstallJob {
         (self.phase, self.ask, self.shown, self.announced) = (Phase::Asking, Some(ask), false, false);
         (self.judged, self.judged_len) = (sha256_parts(&[pkg]), pkg.len());
         self.judged_record = record_digest(old);
+        self.judged_publisher = self.ask.map_or([0; ID_LEN], |a| a.publisher);
         Step::Wait
     }
 
@@ -360,6 +362,10 @@ impl InstallJob {
         }
         if record_digest(old) != self.judged_record {
             return self.fail("record_changed");
+        }
+        // revoked between the confirm and the end of this read
+        if self.gate.store().find(&self.judged_publisher).is_none() {
+            return self.fail("publisher_revoked");
         }
         Step::Write
     }
@@ -493,16 +499,16 @@ fn ask_of(s: &Signed<'_>, u: Unapproved) -> Ask {
     let m = s.manifest();
     let mut a = Ask {
         publisher: m.publisher,
-        title: [0; TITLE_MAX],
-        title_len: m.title.len() as u8,
+        // the publisher's words are one line: a break in them would write into the rows below
+        title: Words::clean(m.title),
         version: [0; VERSION_MAX],
         version_len: m.version.len() as u8,
         question: u.question,
         caps: u.caps,
         heap: u.heap,
         shm: u.shm,
+        services: u.services,
     };
-    a.title[..m.title.len()].copy_from_slice(m.title.as_bytes());
     a.version[..m.version.len()].copy_from_slice(m.version.as_bytes());
     a
 }

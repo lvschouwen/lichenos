@@ -104,6 +104,7 @@ pub mod cap {
     pub const ALL: u32 = (1 << 20) - 1;
     /// The most an app loaded from SD may hold: never update, power control, settings writes, raw radio or raw devices
     /// (#624 decision 8; whether a user may raise it per app is an open owner question).
+    // A later OS that widens this gives installed apps the new right without a question: the record cannot tell it (#968).
     pub const SD_CEILING: u32 = SPAWN | NET | APP_SECRETS | LORA | LORA_CONFIG | LORA_SWEEP | BACKGROUND;
 }
 

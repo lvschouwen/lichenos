@@ -2,6 +2,7 @@
 //! the confirm trusts nobody, and what was asked about is what is read again and written.
 use super::*;
 use lichen_abi::manifest::cap;
+use lichen_abi::svc::id;
 use lichen_abi::svc::pkginstall::Question;
 
 const AUTHOR: u8 = 31;
@@ -9,10 +10,14 @@ const AUTHOR: u8 = 31;
 /// HELLO with its manifest asking for `caps`, `heap` and `shm` (the manifest is magic, format u16, abi u32, caps u32,
 /// services u32, heap_max u32, shm_max u32, ...).
 fn elf(caps: u32, heap: u32, shm: u32) -> Vec<u8> {
+    elf_with(caps, 0, heap, shm)
+}
+
+fn elf_with(caps: u32, services: u32, heap: u32, shm: u32) -> Vec<u8> {
     let m = crate::elf::manifest_of(HELLO).unwrap();
     let at = m.as_ptr() as usize - HELLO.as_ptr() as usize;
     let mut out = HELLO.to_vec();
-    for (off, v) in [(10, caps), (18, heap), (22, shm)] {
+    for (off, v) in [(10, caps), (14, services), (18, heap), (22, shm)] {
         out[at + off..at + off + 4].copy_from_slice(&v.to_le_bytes());
     }
     out
@@ -226,4 +231,72 @@ fn what_changed_on_the_card_while_it_was_asked_is_not_written() {
     allow(&mut j, &p);
     assert_eq!(j.arrived(Some(&p), Some(&rec.record()), 2, 700), Step::Ended);
     assert_eq!(j.reason(), "record_changed");
+}
+
+#[test]
+fn a_service_that_needs_no_capability_is_asked_about() {
+    const BASE: u32 = 1 << id::SYSTEM | 1 << id::FS | 1 << id::GFX;
+    const LORA: u32 = 1 << id::LORA;
+    const SENSOR: u32 = 1 << id::SENSOR;
+    const NET: u32 = 1 << id::NET;
+    let asks = |services, caps| package(&pair(AUTHOR), "hello", "1.1", 2, &elf_with(caps, BASE | services, 0, 0));
+    let v1 = package(&pair(AUTHOR), "hello", "1.0", 2, &elf_with(0, BASE, 0, 0));
+    let rec = installed(&v1, trusting().store(), |_| {});
+    for (p, told) in [(asks(LORA, 0), LORA), (asks(SENSOR | NET, 0), SENSOR | NET)] {
+        let (j, step) = judged(&p, Some(&rec.record()));
+        assert_eq!(step, Step::Wait);
+        assert_eq!(j.status(&mut [0; 160]).services, told);
+        assert_eq!(shown(&j), (Question::MoreRights, 0, 0, 0));
+        // a new app says it too
+        assert_eq!(judged(&p, None).0.status(&mut [0; 160]).services, told);
+    }
+    // the network service beside `cap::NET` is that right; a service that gives nothing more is not told
+    let (j, _) = judged(&asks(NET, cap::NET), Some(&rec.record()));
+    assert_eq!((j.status(&mut [0; 160]).services, shown(&j).1), (0, cap::NET));
+    assert_eq!(judged(&asks(1 << id::INPUT, 0), Some(&rec.record())).1, Step::Write);
+}
+
+/// What is compared and shown is the block the heap gets, and the default heap for a grant within it.
+#[test]
+fn memory_is_what_is_granted() {
+    const MB: u32 = 1 << 20;
+    let v1 = app("1.0", 0, 5 * MB, 0);
+    let rec = installed(&v1, trusting().store(), |_| {});
+    assert_eq!(judged(&app("1.1", 0, 6 * MB, 0), Some(&rec.record())).1, Step::Write, "the same block");
+    let small = installed(&app("1.0", 0, 0, 0), trusting().store(), |_| {});
+    assert_eq!(judged(&app("1.1", 0, MB, 0), Some(&small.record())).1, Step::Write, "within the default heap");
+    let (j, _) = judged(&app("1.1", 0, 4 * MB + 1, 0), Some(&small.record()));
+    assert_eq!(shown(&j), (Question::MoreRights, 0, 8 * MB, 0));
+    let (j, _) = judged(&app("1.0", 0, MB / 2, 0), None);
+    assert_eq!(shown(&j), (Question::NewApp, 0, 0, 0));
+}
+
+#[test]
+fn an_unknown_publishers_question_names_the_memory_the_record_will_hold() {
+    let p = app("1.0", 0, 3 << 20, 4096);
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    j.arrived(Some(&p), None, 2, 0);
+    assert_eq!(shown(&j), (Question::Publisher, 0, 4 << 20, 4096));
+}
+
+#[test]
+fn a_title_is_one_line_in_both_questions() {
+    let p = titled(&pair(AUTHOR), "hello", "1.0", 2, HELLO, "A\nmay use:\r nothing");
+    let (j, _) = judged(&p, None);
+    assert_eq!(j.ask().unwrap().title(), "A may use: nothing");
+    let mut j = InstallJob::new();
+    j.begin("hello").unwrap();
+    j.arrived(Some(&p), None, 2, 0);
+    assert_eq!(j.ask().unwrap().title(), "A may use: nothing");
+}
+
+#[test]
+fn a_revoke_during_the_second_read_installs_nothing() {
+    let p = app("1.0", cap::NET, 0, 0);
+    let (mut j, _) = judged(&p, None);
+    assert_eq!(allow(&mut j, &p), Step::Reread);
+    j.revoke(&publisher_id(&PublisherKey(*pair(AUTHOR).pk)));
+    assert_eq!(j.arrived(Some(&p), None, 2, 700), Step::Ended);
+    assert_eq!(j.reason(), "publisher_revoked");
 }

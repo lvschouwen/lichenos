@@ -22,9 +22,11 @@ pub struct PkgStatus {
     /// The app's rights; of `Question::MoreRights` only the new ones.
     pub caps: u32,
     pub question: Question,
-    /// The memory grants asked about in bytes (0 for a publisher question; of `MoreRights` only one that grew).
+    /// The memory asked about in bytes (`abi::svc::pkginstall::PkgStatus`), 0 for none beyond what every app has.
     pub heap: u32,
     pub shm: u32,
+    /// Service bits that give something without a capability.
+    pub services: u32,
 }
 
 impl<O: Os> System<O> {
@@ -50,6 +52,7 @@ impl<O: Os> System<O> {
                 question: s.question,
                 heap: s.heap,
                 shm: s.shm,
+                services: s.services,
             }),
             _ => Err(Error::PROTO),
         }
@@ -105,6 +108,7 @@ mod tests {
                         question: Question::Publisher,
                         heap: 0,
                         shm: 0,
+                        services: 0,
                     }),
                     None,
                 ),

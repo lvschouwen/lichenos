@@ -8,8 +8,9 @@ use crate::apppkg::{self, Install, TrustStore};
 use crate::elf;
 use crate::sha::sha256_parts;
 use lichen_abi::apprec::{self, Action, AppRecord, Grants, Part, Phase, Refusal, MAX_LEN};
-use lichen_abi::manifest::Manifest;
+use lichen_abi::manifest::{cap, Manifest, SD_LIMITS};
 use lichen_abi::svc::blk::JOB_PATH_MAX;
+use lichen_abi::svc::id;
 use lichen_abi::svc::pkginstall::Question;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,27 +121,59 @@ pub struct Unapproved {
     pub question: Question,
     /// All the rights of a new app; only the new ones of an update.
     pub caps: u32,
-    /// The heap and the graphics memory granted, in bytes; of an update only one that grew, else 0.
+    /// The heap block past the default heap and the graphics memory, in bytes; of an update only one that grew, else 0.
     pub heap: u32,
     pub shm: u32,
+    /// The services that give something without a capability; of an update only new ones.
+    pub services: u32,
+}
+
+/// Services through which an app gets something while holding no capability for it: LoRa frames, the sensors, the
+/// network's addresses. The others give nothing beyond what every app has, or need a capability for all they do.
+const UNGATED: u32 = 1 << id::LORA | 1 << id::SENSOR | 1 << id::NET;
+
+/// Those of `services` to tell about: with `cap::NET` the network service is the "network" right itself.
+fn ungated(services: u32, caps: u32) -> u32 {
+    let told = if caps & cap::NET != 0 { UNGATED & !(1 << id::NET) } else { UNGATED };
+    services & told
+}
+
+/// The heap a start gives: the block of a grant past the default, else the default heap (not what was asked).
+fn granted_heap(g: &Grants) -> u32 {
+    if g.heap_block == 0 {
+        SD_LIMITS.heap_max
+    } else {
+        g.heap_block
+    }
 }
 
 /// Whether an install of an app with the grants `new` over the record `old` needs the owner's word, also when the
 /// publisher is trusted: always for an app that is not installed, and for an update that gets a right or more memory than
 /// the record has. None: the same or less.
 pub fn unapproved(old: Option<&AppRecord<'_>>, new: &Grants) -> Option<Unapproved> {
-    let (heap, shm) = (new.limits.heap_max, new.limits.shm_max);
     let Some(old) = old.filter(|o| o.phase != Phase::Removed) else {
-        return Some(Unapproved { question: Question::NewApp, caps: new.caps, heap, shm });
+        return Some(all_of(new, Question::NewApp));
     };
     let grown = |new: u32, old: u32| if new > old { new } else { 0 };
     let u = Unapproved {
         question: Question::MoreRights,
         caps: new.caps & !old.grants.caps,
-        heap: grown(heap, old.grants.limits.heap_max),
-        shm: grown(shm, old.grants.limits.shm_max),
+        heap: grown(granted_heap(new), granted_heap(&old.grants)),
+        shm: grown(new.limits.shm_max, old.grants.limits.shm_max),
+        services: ungated(new.services & !old.grants.services, new.caps),
     };
-    (u.caps | u.heap | u.shm != 0).then_some(u)
+    (u.caps | u.heap | u.shm | u.services != 0).then_some(u)
+}
+
+/// Everything the grants `new` give, as `question` shows it.
+pub fn all_of(new: &Grants, question: Question) -> Unapproved {
+    Unapproved {
+        question,
+        caps: new.caps,
+        heap: new.heap_block,
+        shm: new.limits.shm_max,
+        services: ungated(new.services, new.caps),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
