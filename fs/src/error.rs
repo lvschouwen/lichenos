@@ -14,6 +14,8 @@ pub enum FsError {
     NotEmpty,
     /// The volume is full.
     NoSpace,
+    /// A write that starts more than `GAP_MAX` past the end of the file.
+    TooFar,
     ReadOnly,
     /// A name or path component is too long.
     NameTooLong,

@@ -869,6 +869,7 @@ pub const fn errno(e: FsError) -> isize {
         FsError::IsADirectory => err::EISDIR,
         FsError::NotEmpty => err::ENOTEMPTY,
         FsError::NoSpace => err::ENOSPC,
+        FsError::TooFar => err::E2BIG,
         FsError::ReadOnly => err::EROFS,
         FsError::NameTooLong => err::ENAMETOOLONG,
         FsError::TooManyOpen => err::EMFILE,

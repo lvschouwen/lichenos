@@ -9,6 +9,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// Next capability id; 0 is never issued (the empty-slot owner).
 static NEXT_CAP: AtomicU32 = AtomicU32::new(1);
 
+/// How far past the end of its file a write may start (#968). Both engines fill the gap with zeros inside that one
+/// request, and the service has one thread: without a limit a single byte written far out holds everybody up for as long
+/// as the card takes, and fills it. This much is 128 sectors of zeros. A file grows further by being written.
+pub const GAP_MAX: u64 = 64 * 1024;
+
 /// What a capability allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights {
@@ -147,6 +152,8 @@ struct Slot<F> {
     owner: u32,
     readable: bool,
     writable: bool,
+    /// The position may be past the file's end: looked at before the next write.
+    moved: bool,
 }
 
 /// The mounted volume and its open-file table: capability checks and handle bookkeeping over a [`Backend`].
@@ -165,8 +172,14 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     pub fn mount(dev: B::Dev, token: &'m mut B::Token) -> Result<Self, MountError> {
         let () = Self::FILES_FIT;
         let vol = B::mount(dev, token)?;
-        let slots =
-            core::array::from_fn(|_| Slot { file: None, generation: 0, owner: 0, readable: false, writable: false });
+        let slots = core::array::from_fn(|_| Slot {
+            file: None,
+            generation: 0,
+            owner: 0,
+            readable: false,
+            writable: false,
+            moved: false,
+        });
         Ok(Self { vol, slots, _token: core::marker::PhantomData })
     }
 
@@ -292,10 +305,21 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         }
         check::<B, FILES>(cap, path, writes, true)?;
         let index = self.slots.iter().position(|s| s.file.is_none()).ok_or(FsError::TooManyOpen)?;
+        if mode == OpenMode::Create {
+            // it may empty a file that another handle is far into
+            self.slots.iter_mut().for_each(|s| s.moved = true);
+        }
         let file = self.vol.open(path, mode)?;
         let s = &mut self.slots[index];
         s.generation = s.generation.wrapping_add(1);
-        *s = Slot { file: Some(file), generation: s.generation, owner: cap.id, readable: reads, writable: writes };
+        *s = Slot {
+            file: Some(file),
+            generation: s.generation,
+            owner: cap.id,
+            readable: reads,
+            writable: writes,
+            moved: false,
+        };
         Ok(FileHandle { index: index as u8, generation: s.generation })
     }
 
@@ -322,11 +346,24 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
             return Err(FsError::Denied);
         }
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
-        self.vol.write(file, data)
+        // an append handle too: LittleFS fills the gap there as well
+        if self.slots[i].moved {
+            let at = self.vol.seek(file, SeekFrom::Current(0))?;
+            let end = self.vol.seek(file, SeekFrom::End(0))?;
+            self.vol.seek(file, SeekFrom::Start(at))?;
+            if at.saturating_sub(end) > GAP_MAX {
+                return Err(FsError::TooFar);
+            }
+        }
+        let n = self.vol.write(file, data)?;
+        self.slots[i].moved = false;
+        Ok(n)
     }
 
+    /// Moves the position, past the end too: that costs nothing until something is written there (`GAP_MAX`).
     pub fn seek(&mut self, cap: &Capability, h: FileHandle, to: SeekFrom) -> Result<u64, FsError> {
         let i = self.slot(cap, h)?;
+        self.slots[i].moved = true;
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
         self.vol.seek(file, to)
     }
@@ -337,6 +374,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         if !self.slots[i].writable || !cap.rights.write {
             return Err(FsError::Denied);
         }
+        self.slots.iter_mut().for_each(|s| s.moved = true);
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
         self.vol.truncate(file, len)
     }
@@ -372,3 +410,6 @@ fn check<'m, B: Backend<'m, FILES>, const FILES: usize>(
         Err(FsError::Denied)
     }
 }
+
+#[cfg(test)]
+mod tests;

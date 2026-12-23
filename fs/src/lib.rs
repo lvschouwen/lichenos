@@ -33,7 +33,9 @@ pub use error::FsError;
 pub use fatcheck::{Inspected, Verdict, Watch, SCRATCH};
 pub use mbr::{find_fat_partition, Partition};
 pub use path::{Prefix, MAX_PATH, NAME_MAX};
-pub use service::{Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat};
+pub use service::{
+    Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat, GAP_MAX,
+};
 
 pub use fat::{FatBackend, MountToken};
 pub use hybrid::{format_hybrid, format_hybrid_in, HybridBackend, HybridFile, HybridToken, SYS_ROOTS};
