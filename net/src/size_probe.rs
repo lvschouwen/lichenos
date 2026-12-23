@@ -48,6 +48,7 @@ pub extern "C" fn _start() -> ! {
     loop {
         t = t.wrapping_add(black_box(5));
         net.poll(t);
+        server.signal(&mut net, |b| black_box(b) as isize);
         let _ = net.next_wakeup();
         let _ = net.status();
         let ip = IpAddr::V4(Ipv4Addr::from(black_box(0x0a000001u32)));
@@ -75,9 +76,9 @@ pub extern "C" fn _start() -> ! {
         }
         let mut reply = [0u8; 256];
         let req = [0u8; 64];
-        let _ = server.serve(&mut net, black_box(1), black_box(0x40), &req[..black_box(16)], &mut reply);
+        let _ = server.serve(&mut net, black_box(1), black_box(1), black_box(0x40), &req[..black_box(16)], &mut reply);
         if black_box(false) {
-            server.closed(&mut net, 1);
+            server.closed(&mut net, 1, 1);
             net.release_owner(o);
         }
     }

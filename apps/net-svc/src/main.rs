@@ -11,6 +11,8 @@
 //!   as the frame service reports it; nothing is configured here.
 //! - **Clients** are told apart by the kernel-attested pid and capabilities, never by anything in a message; a client that
 //!   goes away (PEER_CLOSED) loses every socket.
+//! - **Signals** (#766): when a socket, a lookup or the network changed, the service raises the bit the client bound to its
+//!   connection (EP_SIGNAL), once until its next request; the client then asks. Which changes count is `lichen_net`'s `ready`.
 //! - It stays up with no link, no frame service and no random service: requests are answered ENETDOWN until the stack exists,
 //!   so the health window (#783) sees a running service whatever the radio does.
 #![no_std]
@@ -297,6 +299,8 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
     loop {
         net.dev_link().refresh();
         net.poll(now_ms());
+        // what the poll changed is told here, at one place in the loop: at most one call per client and pass (#766)
+        server.signal(net, |badge| abi::syscall(abi::sys::EP_SIGNAL, recv_handle, badge as usize, 0));
         if let Some(ev) = sync.poll(net, now_ms(), &mut || random_u64(&rng_wire), &mut || wall(&sys_wire)) {
             apply(&mut sync, &sys_wire, ev);
         }
@@ -305,7 +309,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
             continue;
         }
         if d.out_flags & recv::PEER_CLOSED != 0 {
-            server.closed(net, d.out_pid);
+            server.closed(net, d.out_badge, d.out_pid);
             continue;
         }
         if d.out_handle != 0 {
@@ -320,7 +324,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
         let req_len = d.out_len as usize;
         let mut out = [0u8; MSG_MAX];
         let n = match buf.get(..req_len) {
-            Some(req) => server.serve(net, d.out_pid, d.out_caps, req, &mut out),
+            Some(req) => server.serve(net, d.out_badge, d.out_pid, d.out_caps, req, &mut out),
             None => None,
         };
         let n = n.unwrap_or_else(|| error(&mut out, &buf, req_len, abi::err::EPROTO));

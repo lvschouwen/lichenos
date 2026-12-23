@@ -336,11 +336,11 @@ fn the_sync_owner_slot_is_never_a_clients() {
     let caps = lichen_abi::manifest::cap::NET;
     let mut out = [0u8; lichen_abi::msg::MSG_MAX];
     for pid in 0..CLIENT_OWNERS as u32 {
-        assert!(server.serve(&mut l.net, 100 + pid, caps, &req, &mut out).is_some());
+        assert!(server.serve(&mut l.net, 1 + pid, 100 + pid, caps, &req, &mut out).is_some());
     }
     assert_eq!(server.clients(), CLIENT_OWNERS);
     // one more client finds no slot: the last owner slot is the sync's
-    let n = server.serve(&mut l.net, 999, caps, &req, &mut out).expect("an error reply");
+    let n = server.serve(&mut l.net, 999, 999, caps, &req, &mut out).expect("an error reply");
     assert!(matches!(lichen_abi::msg::decode::<lichen_abi::svc::net::Reply>(&out[..n]), Ok((_, Err(_)))));
     assert_eq!(server.clients(), CLIENT_OWNERS);
     assert!(l.net.owner_usage(SERVICE_OWNER).is_some(), "the sync's own slot stays registered");

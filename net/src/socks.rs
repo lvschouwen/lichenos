@@ -7,6 +7,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::dev::Link;
 use crate::icmperr::{Inner, Msg};
+use crate::ready::Facts;
 use crate::stack::{NetStack, Phase, SERVICE_OWNER};
 use crate::storage::UDP_PER_APP;
 use crate::types::*;
@@ -50,6 +51,9 @@ pub(crate) struct TcpSlot {
     /// The peer once established: smoltcp clears the socket's remote endpoint when it resets the socket itself (an
     /// address it held went away), and the family of the loss is read from here.
     pub peer: Option<IpAddr>,
+    /// What the owner knows (`ready`), and that its last send found no room for all of it.
+    pub known: Facts,
+    pub full: bool,
 }
 
 impl TcpSlot {
@@ -64,6 +68,8 @@ impl TcpSlot {
         closing: false,
         job: None,
         peer: None,
+        known: 0,
+        full: false,
     };
 }
 
@@ -77,11 +83,22 @@ pub(crate) struct UdpSlot {
     pub last_dst: Option<(IpAddr, u16)>,
     /// A router or the peer said the last datagram did not arrive: reported by the next send or receive, once.
     pub err: Option<Error>,
+    /// As in `TcpSlot`.
+    pub known: Facts,
+    pub full: bool,
 }
 
 impl UdpSlot {
-    pub const FREE: UdpSlot =
-        UdpSlot { owner: None, gen_no: 0, family: Family::Any, lost: false, last_dst: None, err: None };
+    pub const FREE: UdpSlot = UdpSlot {
+        owner: None,
+        gen_no: 0,
+        family: Family::Any,
+        lost: false,
+        last_dst: None,
+        err: None,
+        known: 0,
+        full: false,
+    };
 }
 
 impl<'a, L: Link> NetStack<'a, L> {
@@ -188,12 +205,12 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.sockets.get_mut::<tcp::Socket>(h)
     }
 
-    fn tcp_sock_ref(&self, i: usize) -> &tcp::Socket<'a> {
+    pub(crate) fn tcp_sock_ref(&self, i: usize) -> &tcp::Socket<'a> {
         let h = self.tcp_h.get(i).copied().flatten().expect("a tcp slot of the class");
         self.sockets.get::<tcp::Socket>(h)
     }
 
-    fn udp_sock_ref(&self, i: usize) -> &udp::Socket<'a> {
+    pub(crate) fn udp_sock_ref(&self, i: usize) -> &udp::Socket<'a> {
         let h = self.udp_h.get(i).copied().flatten().expect("a udp slot of the class");
         self.sockets.get::<udp::Socket>(h)
     }
@@ -306,10 +323,12 @@ impl<'a, L: Link> NetStack<'a, L> {
         if !sock.may_send() {
             return Err(Error::State);
         }
-        match sock.send_slice(data) {
-            Ok(0) if !data.is_empty() => Err(Error::WouldBlock),
-            Ok(n) => Ok(n),
-            Err(_) => Err(Error::State),
+        let n = sock.send_slice(data).map_err(|_| Error::State)?;
+        self.tcp[i].full = n < data.len();
+        if n == 0 && !data.is_empty() {
+            Err(Error::WouldBlock)
+        } else {
+            Ok(n)
         }
     }
 
@@ -347,7 +366,8 @@ impl<'a, L: Link> NetStack<'a, L> {
             self.free_job_dns(slot.owner, &j);
         }
         self.tcp_sock(i).abort();
-        self.tcp[i] = TcpSlot { phase: TcpPhase::Idle, ..TcpSlot { job: None, err: None, closing: false, ..slot } };
+        self.tcp[i] =
+            TcpSlot { phase: TcpPhase::Idle, ..TcpSlot { job: None, err: None, closing: false, full: false, ..slot } };
         Ok(())
     }
 
@@ -363,7 +383,8 @@ impl<'a, L: Link> NetStack<'a, L> {
         let slot = self.tcp[i];
         let sock = self.tcp_sock(i);
         let peer = sock.remote_endpoint().map(|e| (IpAddr::from(e.addr), e.port));
-        Ok(TcpStatus {
+        let full = sock.may_send() && !sock.can_send();
+        let status = TcpStatus {
             phase: slot.phase,
             can_send: sock.may_send() && sock.can_send(),
             can_recv: sock.can_recv(),
@@ -371,7 +392,9 @@ impl<'a, L: Link> NetStack<'a, L> {
             recv_avail: sock.recv_queue(),
             error: slot.err,
             peer,
-        })
+        };
+        self.tcp[i].full |= full;
+        Ok(status)
     }
 
     pub fn udp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
@@ -436,7 +459,9 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(Error::Invalid);
         }
         let ep = IpEndpoint::new(IpAddress::from(addr), port);
-        self.udp_sock(i).send_slice(data, ep).map_err(|e| match e {
+        let sent = self.udp_sock(i).send_slice(data, ep);
+        self.udp[i].full = sent == Err(udp::SendError::BufferFull);
+        sent.map_err(|e| match e {
             udp::SendError::BufferFull => Error::WouldBlock,
             udp::SendError::Unaddressable => Error::Invalid,
         })?;
@@ -473,7 +498,9 @@ impl<'a, L: Link> NetStack<'a, L> {
         let i = self.udp_idx(owner, s)?;
         let lost = self.udp[i].lost;
         let sock = self.udp_sock(i);
-        Ok(UdpStatus { bound: sock.is_open(), can_recv: sock.can_recv(), can_send: sock.can_send() && !lost, lost })
+        let (bound, can_recv, room) = (sock.is_open(), sock.can_recv(), sock.can_send());
+        self.udp[i].full |= !room;
+        Ok(UdpStatus { bound, can_recv, can_send: room && !lost, lost })
     }
 
     pub fn udp_release(&mut self, owner: OwnerId, s: Sock) -> Result<(), Error> {

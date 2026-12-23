@@ -54,16 +54,34 @@ fn family(f: wire::Family) -> Family {
     }
 }
 
-/// Client table: the kernel pid of each connected client and the owner slot it holds.
+/// Connections the service keeps for `signal`: as many as the kernel has for every service together (`kcore`'s `CONN_MAX`,
+/// which a test compares), so there is always room for one more.
+pub(crate) const CONNS: usize = 48;
+
+/// A connection a request came over, by the badge the kernel gave it.
+#[derive(Clone, Copy)]
+struct Conn {
+    badge: u32,
+    pid: u32,
+    /// Something changed for its client that it has not been told.
+    owed: bool,
+    /// It was signalled and has not called since: it will ask about everything, so what changes until then is no further signal.
+    told: bool,
+}
+
+/// Client table: the kernel pid of each connected client and the owner slot it holds, and the connections to signal.
 pub struct Server {
     pids: [Option<u32>; CLIENT_OWNERS],
     quota: Quota,
+    conns: [Option<Conn>; CONNS],
+    /// The network as every client was told: link, IPv4, link-local and global IPv6 address.
+    network: [bool; 4],
 }
 
 impl Server {
     /// `quota` is what each client gets (sockets, buffer bytes, lookups).
     pub const fn new(quota: Quota) -> Self {
-        Server { pids: [None; CLIENT_OWNERS], quota }
+        Server { pids: [None; CLIENT_OWNERS], quota, conns: [None; CONNS], network: [false; 4] }
     }
 
     /// Owner slots in use.
@@ -86,17 +104,81 @@ impl Server {
     }
 
     /// A client's connection ended (PEER_CLOSED) or the process died: abort and free everything it held.
-    pub fn closed<L: Link>(&mut self, net: &mut NetStack<'_, L>, pid: u32) {
+    pub fn closed<L: Link>(&mut self, net: &mut NetStack<'_, L>, badge: u32, pid: u32) {
+        self.forget(badge);
         if let Some(i) = self.pids.iter().position(|p| *p == Some(pid)) {
             net.release_owner(OwnerId(i as u8));
             self.pids[i] = None;
         }
     }
 
-    /// The whole boundary for one message: bytes in, bytes out (the reply length). A request that does not decode, or
-    /// speaks another version, is answered the way every service does (`EPROTO`/`ENOTSUP` replies cannot be built
-    /// without a header, so an undecodable header is `None`: the loop drops it).
+    fn forget(&mut self, badge: u32) {
+        self.conns.iter_mut().filter(|c| c.is_some_and(|c| c.badge == badge)).for_each(|c| *c = None);
+    }
+
+    /// A request came over the connection: whatever changes from here on is worth a signal again.
+    fn heard(&mut self, badge: u32, pid: u32) {
+        if let Some(c) = self.conns.iter_mut().flatten().find(|c| c.badge == badge) {
+            c.told = false;
+        } else if let Some(free) = self.conns.iter_mut().find(|c| c.is_none()) {
+            *free = Some(Conn { badge, pid, owed: false, told: false });
+        }
+    }
+
+    /// What changed on its own since the last look is owed to the clients it concerns: the network to every one, a socket or
+    /// a lookup to its owner's connections.
+    fn note<L: Link>(&mut self, net: &mut NetStack<'_, L>) {
+        let owners = net.changed();
+        let s = net.status();
+        let network = [s.link_up, s.ipv4.is_some(), s.link_local.is_some(), s.global6.is_some()];
+        let all = network != self.network;
+        self.network = network;
+        if !all && owners.is_empty() {
+            return;
+        }
+        for c in self.conns.iter_mut().flatten().filter(|c| !c.told) {
+            let owner = self.pids.iter().position(|p| *p == Some(c.pid));
+            c.owed |= all || owner.is_some_and(|i| owners.has(OwnerId(i as u8)));
+        }
+    }
+
+    /// Signals the clients something changed for, each at most once until its next request. Call it after `poll`. `send`
+    /// raises the notify bit of the connection with that badge (EP_SIGNAL) and returns the kernel's answer: after EAGAIN it
+    /// comes again at the next call, after ENOENT the connection is forgotten. The signal only says "ask": it carries
+    /// nothing, and a client that has no bit loses nothing.
+    pub fn signal<L: Link>(&mut self, net: &mut NetStack<'_, L>, mut send: impl FnMut(u32) -> isize) {
+        self.note(net);
+        for slot in &mut self.conns {
+            let Some(c) = slot.as_mut().filter(|c| c.owed) else { continue };
+            match send(c.badge) {
+                err::EAGAIN => {}
+                err::ENOENT => *slot = None,
+                _ => (c.owed, c.told) = (false, true),
+            }
+        }
+    }
+
+    /// The whole boundary for one message over the connection `badge`: bytes in, bytes out (the reply length). A request
+    /// that does not decode, or speaks another version, is answered the way every service does (`EPROTO`/`ENOTSUP` replies
+    /// cannot be built without a header, so an undecodable header is `None`: the loop drops it).
     pub fn serve<L: Link>(
+        &mut self,
+        net: &mut NetStack<'_, L>,
+        badge: u32,
+        pid: u32,
+        out_caps: u32,
+        req: &[u8],
+        out: &mut [u8; MSG_MAX],
+    ) -> Option<usize> {
+        self.note(net);
+        self.heard(badge, pid);
+        let n = self.answer(net, pid, out_caps, req, out);
+        // the request's own work: its answer tells
+        let _ = net.changed();
+        n
+    }
+
+    fn answer<L: Link>(
         &mut self,
         net: &mut NetStack<'_, L>,
         pid: u32,

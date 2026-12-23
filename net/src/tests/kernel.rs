@@ -111,7 +111,7 @@ fn dhcp_dns_tcp_and_udp_through_the_kernel_frame_service() {
         let mut rq = [0u8; MSG_MAX];
         let n = msg::encode(r, 1, &mut rq).unwrap();
         let mut out = [0u8; MSG_MAX];
-        let got = srv.serve(&mut p.net, 7, caps, &rq[..n], &mut out)?;
+        let got = srv.serve(&mut p.net, 7, 7, caps, &rq[..n], &mut out)?;
         Some(std::format!("{:?}", msg::decode::<wire_net::Reply>(&out[..got]).unwrap().1))
     };
     // TCP echo to the off-link IPv6 peer by name: the frames cross the kernel service in parts both ways

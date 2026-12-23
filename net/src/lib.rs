@@ -20,6 +20,7 @@ mod kernellink;
 mod mss;
 mod pmtu;
 mod ra;
+mod ready;
 mod server;
 pub mod sntp;
 mod socks;
@@ -33,6 +34,7 @@ mod tests;
 
 pub use dev::{Link, FRAME_MAX};
 pub use kernellink::{KernelLink, Transport};
+pub use ready::Owners;
 pub use server::{caps_of, errno, Server};
 pub use stack::{Config, NetStack, V4Mode, CLIENT_OWNERS, OWNERS, SERVICE_OWNER};
 pub use storage::{empty_slots, Aux, Class, Slots, DNS_SLOTS, MAX_SLOTS, MAX_TCP, MAX_UDP, SERVICE_OVERHEAD, UDP_PKTS};

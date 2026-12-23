@@ -161,4 +161,5 @@ mod life;
 mod outside;
 mod ra_unit;
 mod server;
+mod signal;
 mod timesync;

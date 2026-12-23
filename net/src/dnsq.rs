@@ -30,6 +30,8 @@ pub(crate) struct DnsJob {
     pub started: u64,
     pub first_at: Option<u64>,
     pub fin: Option<DnsState>,
+    /// The owner was told that it finished (`ready`).
+    pub known: bool,
 }
 
 impl DnsJob {
@@ -42,6 +44,7 @@ impl DnsJob {
         started: 0,
         first_at: None,
         fin: None,
+        known: false,
     };
 }
 

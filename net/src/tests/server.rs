@@ -9,19 +9,21 @@ use lichen_abi::svc::net::{self as wire, Phase, Reply, Request};
 const NET: u32 = cap::NET;
 const NET_LISTEN: u32 = cap::NET | cap::NET_LISTEN;
 
-struct Client {
-    pid: u32,
+pub(super) struct Client {
+    /// Of its connection: the same number as the pid unless a test gives it a second connection.
+    pub badge: u32,
+    pub pid: u32,
     caps: u32,
     txn: u32,
 }
 
 impl Client {
-    fn new(pid: u32, caps: u32) -> Client {
-        Client { pid, caps, txn: 0 }
+    pub fn new(pid: u32, caps: u32) -> Client {
+        Client { badge: pid, pid, caps, txn: 0 }
     }
 
     /// One call through the byte boundary; the reply borrows `buf`.
-    fn call<'b>(
+    pub fn call<'b>(
         &mut self,
         l: &mut Lab,
         srv: &mut Server,
@@ -31,7 +33,7 @@ impl Client {
         self.txn += 1;
         let mut rq = [0u8; MSG_MAX];
         let n = msg::encode(req, self.txn, &mut rq).unwrap();
-        let got = srv.serve(&mut l.net, self.pid, self.caps, &rq[..n], buf).expect("a reply");
+        let got = srv.serve(&mut l.net, self.badge, self.pid, self.caps, &rq[..n], buf).expect("a reply");
         let (h, rep) = msg::decode::<Reply>(&buf[..got]).unwrap();
         assert_eq!((h.txn, h.op), (self.txn, req_op(req)), "a reply carries its request's txn and op");
         rep.map_err(|c| c as isize)
@@ -42,7 +44,7 @@ fn req_op(r: &Request<'_>) -> u16 {
     msg::Payload::op(r)
 }
 
-fn dual() -> (Lab, Server) {
+pub(super) fn dual() -> (Lab, Server) {
     let pc = PeerCfg { rdnss: Some(REMOTE6), dns: names(), ntp: std::vec![192, 0, 2, 123], ..PeerCfg::default() };
     let mut l = lab(pc, V4Mode::Dhcp, true);
     // the lab registers two owners of its own; the server manages its own slots from empty
@@ -59,7 +61,7 @@ macro_rules! rpc {
     }};
 }
 
-fn sock(c: &mut Client, l: &mut Lab, s: &mut Server, kind: wire::SockKind, family: wire::Family) -> u32 {
+pub(super) fn sock(c: &mut Client, l: &mut Lab, s: &mut Server, kind: wire::SockKind, family: wire::Family) -> u32 {
     let mut b = [0u8; MSG_MAX];
     match c.call(l, s, &Request::Open { kind, family }, &mut b) {
         Ok(Reply::Sock(h)) => h,
@@ -222,7 +224,7 @@ fn a_client_that_goes_away_leaves_nothing_behind() {
     );
     assert!(l.until(5000, |l| status(&mut c, l, &mut srv, h).phase == Phase::Established));
     assert!(l.until(2000, |l| l.peer.established() == 1));
-    srv.closed(&mut l.net, 5);
+    srv.closed(&mut l.net, 5, 5);
     assert_eq!(srv.clients(), 0);
     assert!(l.until(3000, |l| l.peer.established() == 0), "the peer saw the reset");
     assert_eq!(l.net.owner_usage(OwnerId(0)), None);
@@ -252,19 +254,19 @@ fn malformed_and_foreign_messages_get_protocol_errors_not_panics() {
     let (mut l, mut srv) = dual();
     let mut out = [0u8; MSG_MAX];
     // a header that does not parse, another service's request, and a reply sent as a request: no answer
-    assert_eq!(srv.serve(&mut l.net, 1, NET, &[1, 2, 3], &mut out), None);
+    assert_eq!(srv.serve(&mut l.net, 1, 1, NET, &[1, 2, 3], &mut out), None);
     let mut rq = [0u8; MSG_MAX];
     let n = msg::encode(&Request::Info, 1, &mut rq).unwrap();
     rq[0] = 0xEE;
-    assert_eq!(srv.serve(&mut l.net, 1, NET, &rq[..n], &mut out), None);
+    assert_eq!(srv.serve(&mut l.net, 1, 1, NET, &rq[..n], &mut out), None);
     // a request with a body that does not decode: EPROTO; another protocol version: ENOTSUP
     let n = msg::encode(&Request::Recv { sock: 1, max: 4 }, 1, &mut rq).unwrap();
     rq[n - 1] = 0;
-    let got = srv.serve(&mut l.net, 1, NET, &rq[..n], &mut out).unwrap();
+    let got = srv.serve(&mut l.net, 1, 1, NET, &rq[..n], &mut out).unwrap();
     assert_eq!(msg::decode::<Reply>(&out[..got]).unwrap().1.err(), Some(err::EPROTO as i32));
     let n = msg::encode(&Request::Info, 1, &mut rq).unwrap();
     rq[2] = 9;
-    let got = srv.serve(&mut l.net, 1, NET, &rq[..n], &mut out).unwrap();
+    let got = srv.serve(&mut l.net, 1, 1, NET, &rq[..n], &mut out).unwrap();
     assert_eq!(
         msg::Header::peek(&out[..got]).unwrap().status,
         err::ENOTSUP as i32,
