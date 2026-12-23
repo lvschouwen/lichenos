@@ -12,16 +12,22 @@
 //!   processes that wait take turns; full is `EBUSY`), a receive ring of the last `RXQ` frames with the
 //!   loss counted per reader, the last `STATUSES` frame results kept for `TX_STATUS`, each
 //!   told only to the process that sent the frame.
+//! - **Airtime has an account per app** (`budget`, #974): a frame beyond what its app may send now ends `Airtime` without
+//!   going to the C6, which keeps at most `HANDED_MAX` unanswered ones.
 //! - **A radio that is not ready answers with its state**, never with a stale frame: off is `ENODEV`, a fault `EIO`, and
 //!   losing the link empties the transmit queue and fails what was pending.
+mod budget;
+
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
+pub use budget::account_key;
+use budget::{cost_us, Accounts, Allowance, Meter};
 use lichen_abi::err;
-use lichen_abi::manifest::permits;
+use lichen_abi::manifest::{cap, permits};
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::lora::{
-    op, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request, SweepInfo,
-    SweepLast, SweepRefusal, TxState, CHUNK, FRAME_MAX, SWEEP_STEPS_MAX,
+    op, Budget, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, Reply, Request,
+    SweepInfo, SweepLast, SweepRefusal, TxState, CHUNK, FRAME_MAX, SWEEP_STEPS_MAX,
 };
 use lichen_abi::svc::system::RadioState as Radio;
 use lichen_abi::wire::{WireEnum, WireError};
@@ -38,6 +44,9 @@ pub const TXQ: usize = 4;
 pub const TX_PER_PROC: usize = 2;
 const _: () = assert!(TX_PER_PROC < TXQ);
 pub const STATUSES: usize = 16;
+/// Frames the C6 has and has not answered for: what its queue holds, so it never refuses one as `Busy` and a second app
+/// waits for one frame at most (#974).
+pub const HANDED_MAX: usize = 2;
 /// Connections that may be assembling a frame at once.
 pub const ASSEMBLERS: usize = 4;
 
@@ -99,9 +108,15 @@ struct Status {
     kind: u8,
     airtime_us: u32,
     refusal: u8,
+    /// Airtime charged to `account` that an answer of the C6 may still correct (#974).
+    cost_us: u32,
+    account: u32,
+    /// The driver sent the frame to the C6.
+    handed: bool,
 }
 
-const NO_STATUS: Status = Status { used: false, id: 0, pid: 0, kind: 0, airtime_us: 0, refusal: 0 };
+const NO_STATUS: Status =
+    Status { used: false, id: 0, pid: 0, kind: 0, airtime_us: 0, refusal: 0, cost_us: 0, account: 0, handed: false };
 
 impl Status {
     fn new(pid: u32, id: u16, state: TxState) -> Status {
@@ -110,7 +125,11 @@ impl Status {
             TxState::Sent { airtime_us } => (1, airtime_us, 0),
             TxState::Refused(r) => (2, 0, r as u8),
         };
-        Status { used: true, id, pid, kind, airtime_us, refusal }
+        Status { used: true, id, pid, kind, airtime_us, refusal, ..NO_STATUS }
+    }
+    fn set(&mut self, state: TxState) {
+        let Status { cost_us, account, handed, .. } = *self;
+        *self = Status { cost_us, account, handed, ..Status::new(self.pid, self.id, state) };
     }
     fn state(&self) -> TxState {
         match self.kind {
@@ -167,6 +186,7 @@ pub struct LoraSvc {
     saved_once: bool,
     saved_at: u32,
     sweep: Sweep,
+    air: Accounts,
 }
 
 /// The band sweep (#954): one at a time and one result, for every app.
@@ -271,6 +291,7 @@ impl LoraSvc {
             saved_once: false,
             saved_at: 0,
             sweep: NO_SWEEP,
+            air: Accounts::new(),
         }
     }
 
@@ -316,6 +337,7 @@ impl LoraSvc {
     }
 
     fn drop_hold(&mut self, conn: u8) {
+        self.air.forget(conn);
         self.change_holding(|s| s.holders &= !1u64.checked_shl(u32::from(conn)).unwrap_or(0));
     }
 
@@ -582,11 +604,13 @@ impl LoraSvc {
                 if self.tx[i].used {
                     let id = self.tx[i].id;
                     self.tx[i] = NO_TX;
-                    self.record(id, TxState::Refused(Refusal::Off));
+                    // it never left, so it costs nothing
+                    self.settle(id, TxState::Refused(Refusal::Off), Some(0));
                 }
             }
+            // one the C6 has may have gone on air: its charge stays unless the C6 says otherwise
             for s in self.statuses.iter_mut().filter(|s| s.used && s.state() == TxState::Pending) {
-                *s = Status::new(s.pid, s.id, TxState::Refused(Refusal::Off));
+                s.set(TxState::Refused(Refusal::Off));
             }
         }
     }
@@ -625,6 +649,10 @@ impl LoraSvc {
     /// driver's choice). The processes that wait take turns (#968), by rising pid from the last one served; a priority
     /// only orders one process's own frames.
     pub fn peek_tx(&self) -> Option<&TxOut> {
+        let with_c6 = |s: &&Status| s.used && s.handed && s.state() == TxState::Pending;
+        if self.statuses.iter().filter(with_c6).count() >= HANDED_MAX {
+            return None;
+        }
         let turn = self.last_pid.wrapping_add(1);
         self.tx.iter().filter(|t| t.used).min_by_key(|t| (t.pid.wrapping_sub(turn), t.prio, t.id))
     }
@@ -635,37 +663,49 @@ impl LoraSvc {
             self.last_pid = slot.pid;
             *slot = NO_TX;
         }
+        if let Some(s) = self.statuses.iter_mut().find(|s| s.used && s.id == id) {
+            s.handed = true;
+        }
     }
 
     /// TX_ACK from the C6.
     pub fn on_ack(&mut self, id: u16, status: Result<(), Refusal>) {
         if let Err(r) = status {
-            self.record(id, TxState::Refused(r));
+            self.settle(id, TxState::Refused(r), Some(0));
         }
     }
 
     /// TX_DONE from the C6.
     pub fn on_done(&mut self, id: u16, airtime_us: u32) {
-        self.record(id, TxState::Sent { airtime_us });
+        self.settle(id, TxState::Sent { airtime_us }, Some(airtime_us));
+        // the C6's next status says the same; until it comes, what is left counts this frame
+        let ms = airtime_us.div_ceil(1000);
+        self.info.left_ms = self.info.left_ms.saturating_sub(ms);
+        self.info.used_ms = self.info.used_ms.saturating_add(ms);
     }
 
-    /// How frame `id` ended, or nothing when it is no longer remembered.
-    fn record(&mut self, id: u16, state: TxState) {
-        if let Some(s) = self.statuses.iter_mut().find(|s| s.used && s.id == id) {
-            *s = Status::new(s.pid, id, state);
+    /// How frame `id` ended, or nothing when it is no longer remembered; `airtime_us` is what it turned out to cost.
+    fn settle(&mut self, id: u16, state: TxState, airtime_us: Option<u32>) {
+        let Some(s) = self.statuses.iter_mut().find(|s| s.used && s.id == id) else { return };
+        if let Some(us) = airtime_us.filter(|_| s.cost_us != 0) {
+            self.air.adjust(s.account, s.cost_us, us);
+            s.cost_us = 0;
         }
+        s.set(state);
     }
 
-    /// Remembers a queued frame. When all are taken, the oldest of the process that has the most goes, so that one that
-    /// sends much forgets its own before another's (#968).
-    fn remember(&mut self, pid: u32, id: u16) {
+    /// Remembers a frame. When all are taken, one that has ended goes before one that waits, and of those the oldest of
+    /// the process that has the most, so that one that sends much forgets its own before another's (#968).
+    fn remember(&mut self, entry: Status) {
+        let pid = entry.pid;
         let held = |p: u32| self.statuses.iter().filter(|s| s.used && s.pid == p).count() + usize::from(p == pid);
         let slot = self.statuses.iter().position(|s| !s.used).or_else(|| {
-            let rank = |s: &Status| (held(s.pid), self.next_id.wrapping_sub(s.id));
+            let ended = |s: &Status| s.state() != TxState::Pending;
+            let rank = |s: &Status| (ended(s), held(s.pid), self.next_id.wrapping_sub(s.id));
             (0..STATUSES).max_by_key(|&i| rank(&self.statuses[i]))
         });
         if let Some(s) = slot.and_then(|i| self.statuses.get_mut(i)) {
-            *s = Status::new(pid, id, TxState::Pending);
+            *s = entry;
         }
     }
 
@@ -699,10 +739,17 @@ impl LoraSvc {
             Request::GetParams => op::GET_PARAMS,
             Request::Sweep => op::SWEEP,
             Request::GetSweep => op::GET_SWEEP,
+            Request::Budget { .. } => op::BUDGET,
         };
         permits(out_caps, id::LORA, o, None)?;
         match *req {
             Request::Info if self.off => Ok(Reply::Info(Info { state: RadioState::Off, ..self.info })),
+            // to an app that may send, what is left is what it may send
+            Request::Info if out_caps & cap::LORA != 0 => {
+                let free = self.allowance(pid).free_us / 1000;
+                let left_ms = self.info.left_ms.min(u32::try_from(free).unwrap_or(u32::MAX));
+                Ok(Reply::Info(Info { left_ms, ..self.info }))
+            }
             Request::Info => Ok(Reply::Info(self.info)),
             Request::Tx { prio, total, off, part } => self.tx_part(pid, prio, total, off, part),
             Request::Rx { after, off } => self.rx_frame(after, off),
@@ -714,6 +761,7 @@ impl LoraSvc {
             Request::SetParams(p) => self.set_params(p),
             Request::Sweep => self.ask_sweep(),
             Request::GetSweep => Ok(Reply::Sweep(self.sweep_info())),
+            Request::Budget { len } => self.budget(pid, len),
             Request::GetParams => Ok(Reply::Params(ParamsInfo {
                 known: self.params_known,
                 pending: self.params_want,
@@ -775,9 +823,60 @@ impl LoraSvc {
         // a zeroed service starts at 0: ids are never 0
         let id = self.next_id.max(1);
         self.next_id = id.wrapping_add(1).max(1);
+        let (cost, account) = (self.cost(a.total), self.air.key_of(pid));
+        if u64::from(cost) > self.allowance(pid).free_us {
+            // answered as the C6 would, which every app already reads
+            self.remember(Status::new(pid, id, TxState::Refused(Refusal::Airtime)));
+            return Ok(Reply::TxQueued { id });
+        }
+        self.air.charge(account, cost);
         self.tx[slot] = TxOut { used: true, id, pid, prio: a.prio, len: a.total, data: a.data };
-        self.remember(pid, id);
+        self.remember(Status { cost_us: cost, account, ..Status::new(pid, id, TxState::Pending) });
         Ok(Reply::TxQueued { id })
+    }
+
+    // ---- airtime per app (#974) ----
+
+    /// The kernel's clock, at every access: the accounts' hour moves with it, link or no link.
+    pub fn set_clock(&mut self, now_ms: u32) {
+        self.air.tick(now_ms);
+    }
+
+    /// Connection `conn` of process `pid` holds `cap::LORA`; `name` is its app's as the launch booked it, when it did.
+    pub fn sender(&mut self, conn: u8, pid: u32, name: Option<&str>) {
+        self.air.sender(conn, pid, name.map(account_key));
+    }
+
+    /// A frame's time on air at the preset in force (every C6 session starts at the default).
+    fn cost(&self, len: u8) -> u32 {
+        let d = lichen_link::lora::RadioParams::DEFAULT;
+        let default = Params { freq_khz: d.freq_khz, bw_hz: d.bw_hz, sf: d.sf, cr: d.cr, tx_dbm: d.tx_dbm };
+        cost_us(len, &self.params_known().unwrap_or(default))
+    }
+
+    /// The C6's figures less what is queued or on its way.
+    fn meter(&self) -> Meter {
+        let waiting = self.statuses.iter().filter(|s| s.used && s.state() == TxState::Pending);
+        let pending: u64 = waiting.map(|s| u64::from(s.cost_us)).sum();
+        let (used, left) = (u64::from(self.info.used_ms) * 1000, u64::from(self.info.left_ms) * 1000);
+        Meter { left_us: left.saturating_sub(pending), budget_us: used + left, used_us: used }
+    }
+
+    fn allowance(&self, pid: u32) -> Allowance {
+        self.air.allowance(self.air.key_of(pid), self.meter(), 0)
+    }
+
+    fn budget(&self, pid: u32, len: u8) -> Result<Reply<'static>, isize> {
+        self.ready()?;
+        let a = self.allowance(pid);
+        let wait = self.air.wait_s(self.air.key_of(pid), self.meter(), u64::from(self.cost(len)));
+        let ms = |us: u64| u32::try_from(us / 1000).unwrap_or(u32::MAX);
+        Ok(Reply::Budget(Budget {
+            share_ms: ms(a.share_us),
+            used_ms: ms(a.used_us),
+            free_ms: ms(a.free_us),
+            wait_s: wait.unwrap_or(u16::MAX),
+        }))
     }
 
     fn rx_frame(&self, after: u32, off: u8) -> Result<Reply<'_>, isize> {
@@ -834,6 +933,9 @@ impl Services for LoraSvc {
         };
         // listening needs no capability, so any well-formed request holds the service
         self.hold(c.conn);
+        if c.caps & cap::LORA != 0 {
+            self.air.sender(c.conn, c.pid, None);
+        }
         let rep = match self.handle(c.pid, c.caps, &req) {
             Ok(r) => r,
             Err(e) => return SvcOut::Fail(e),

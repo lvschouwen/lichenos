@@ -259,7 +259,7 @@ pub(crate) mod plaunch {
     pub(in crate::prod) fn name(_: usize) -> &'static str {
         "?"
     }
-    pub(in crate::prod) fn app_name(_: u32, _: &mut [u8; lichen_abi::svc::proc::NAME_MAX]) -> Result<usize, isize> {
+    pub(crate) fn app_name(_: u32, _: &mut [u8; lichen_abi::svc::blk::APP_MAX]) -> Result<usize, isize> {
         Ok(0)
     }
     pub(in crate::prod) fn next_start(_: u32) -> Option<Launch<'static>> {

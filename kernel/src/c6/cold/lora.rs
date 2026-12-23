@@ -7,7 +7,7 @@
 //!   as it came: no payload or key is ever logged (ids, lengths and state changes only).
 //! - **Who:** any app holding `cap::LORA` may send and one holding `cap::LORA_CONFIG` may choose the preset (the service checks the connection's attested caps); listening and the meter
 //!   need none. The service state is not an app's: it lives in one kernel PSRAM block.
-//! - **Memory:** `LoraSvc` (about 6.5 KB: a receive ring, four assemblies, the transmit queue and the status table) and the
+//! - **Memory:** `LoraSvc` (about 9.5 KB: a receive ring, four assemblies, the transmit queue, the status table and the airtime accounts) and the
 //!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
 //!   call), never in SRAM. An all-zero block is a fresh service and empty slots (a kcore test pins the first).
 //! - **Radio mode:** receive while an app holds the service and the owner's switches allow LoRa (#952), else off; there is no transmit mode.
@@ -26,6 +26,7 @@
 //!   full speed for `HOT_MS` after a frame moved (like the Ethernet channel).
 use crate::c6::cold::radios;
 use crate::kprintln;
+use crate::timebase::now_us;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::id;
 use lichen_abi::svc::lora as abi;
@@ -93,6 +94,8 @@ fn svc() -> Option<&'static mut LoraSvc> {
     let svc = block().map(|b| unsafe { &mut *core::ptr::addr_of_mut!((*b).svc) })?;
     // every way in passes here: the switch holds before the service is asked anything
     svc.set_off(!radios::get().lora());
+    // the accounts' hour moves whether the link is up or not (#974)
+    svc.set_clock((now_us() / 1000) as u32);
     Some(svc)
 }
 
@@ -130,9 +133,25 @@ fn attach(s: &mut Session) {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut {
     match svc() {
-        Some(s) => s.call(id::LORA, c, buf, len, Moved::NONE, false),
+        Some(s) => {
+            name_sender(s, c);
+            s.call(id::LORA, c, buf, len, Moved::NONE, false)
+        }
         None => SvcOut::Fail(lichen_abi::err::EAGAIN),
     }
+}
+
+/// Which app a connection that may send belongs to, for its airtime account (#974): the launch's book says, never the
+/// app. One the book has no name for (a child process) is left on the shared account.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn name_sender(s: &mut LoraSvc, c: &ConnInfo) {
+    if c.caps & lichen_abi::manifest::cap::LORA == 0 {
+        return;
+    }
+    let mut name = [0; lichen_abi::svc::blk::APP_MAX];
+    let n = crate::prod::plaunch::app_name(c.pid, &mut name).unwrap_or(0);
+    let name = name.get(..n).and_then(|n| core::str::from_utf8(n).ok()).filter(|n| !n.is_empty());
+    s.sender(c.conn, c.pid, name);
 }
 
 /// A connection to the service ended.

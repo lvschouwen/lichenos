@@ -208,7 +208,7 @@ pub(super) fn identity_of(pid: u32, out: &mut Id) -> Result<usize, isize> {
 /// The kernel's name of the app that is process `pid`, in `out`: its length, 0 for none (a service, a child of a card app,
 /// a process gone), EAGAIN while a card app starts at its place. Two core apps can share a place (#864), so the book is asked, never the place alone.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-pub(super) fn app_name(pid: u32, out: &mut Id) -> Result<usize, isize> {
+pub(crate) fn app_name(pid: u32, out: &mut Id) -> Result<usize, isize> {
     let place = usize::from(lichen_abi::kobj::pid_place(pid));
     let Some(i) = place.checked_sub(crate::sched::MAX_PROCS) else { return Ok(0) };
     match lichen_kcore::procman::core_app_at(i, name_of(i, pid)) {

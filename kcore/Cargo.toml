@@ -13,6 +13,8 @@ kcold = []
 
 [dependencies]
 lichen-abi = { path = "../abi" }
+# The LoRa airtime formula and ledger the C6 meters with (#974): no dependencies of its own.
+lichen-link = { path = "../link" }
 # SHA-256 of the system images (#782), the version boot-core uses; no std, no asm feature.
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # Ed25519 verification of the update manifest (#866): MIT, no_std, no dependencies; `random`/`std`/`pem` stay off. `opt_size`: without it the verify path inlines to about 800 KB (measured).

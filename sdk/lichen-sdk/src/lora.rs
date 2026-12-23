@@ -12,8 +12,8 @@ use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
 pub use crate::abi::svc::lora::{
-    Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, SweepLast, SweepRefusal, TxState,
-    FRAME_MAX, SWEEP_BW_HZ,
+    Budget, Info, Params, ParamsInfo, ParamsLast, ParamsRefusal, Prio, RadioState, Refusal, SweepLast, SweepRefusal,
+    TxState, FRAME_MAX, SWEEP_BW_HZ,
 };
 
 /// A frame heard.
@@ -122,6 +122,16 @@ impl<O: Os> Lora<O> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::Sweep, &mut b)? {
             Reply::SweepQueued => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// This app's part of the airtime, and how long until a frame of `len` (1..=255) bytes goes. A kernel that predates
+    /// it refuses the call.
+    pub fn budget(&mut self, len: u8) -> Result<Budget> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::Budget { len }, &mut b)? {
+            Reply::Budget(a) => Ok(a),
             _ => Err(Error::PROTO),
         }
     }
@@ -367,9 +377,11 @@ mod tests {
                 Request::Tx { .. } => error(&h, crate::abi::err::EPERM),
                 Request::TxStatus { .. } => reply(&h, &Reply::TxStatus(TxState::Refused(Refusal::Airtime)), None),
                 Request::Rx { .. } => error(&h, crate::abi::err::ENODEV),
-                Request::SetParams(_) | Request::GetParams | Request::Sweep | Request::GetSweep => {
-                    error(&h, crate::abi::err::ENOSYS)
-                }
+                Request::SetParams(_)
+                | Request::GetParams
+                | Request::Sweep
+                | Request::GetSweep
+                | Request::Budget { .. } => error(&h, crate::abi::err::ENOSYS),
             }
         });
         let mut l = Lora::connect(&os).unwrap();

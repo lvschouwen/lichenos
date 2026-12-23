@@ -75,9 +75,10 @@ pub enum Refuse {
     Airtime,
 }
 
-/// Airtime used per one-minute slot over the last hour.
+/// Airtime used per one-minute slot over the last hour. All zero is an empty one. The P4 keeps one per app with the same
+/// window (#974).
 #[derive(Clone, Copy)]
-struct Ledger {
+pub struct Ledger {
     slots: [u32; SLOTS],
     total_us: u64,
     /// The minute (since the clock's zero) the newest slot stands for.
@@ -85,7 +86,7 @@ struct Ledger {
 }
 
 impl Ledger {
-    const fn new() -> Ledger {
+    pub const fn new() -> Ledger {
         Ledger { slots: [0; SLOTS], total_us: 0, minute: 0 }
     }
     /// The whole window's `limit_us` as already used, spread evenly: one slot's share ages out every minute.
@@ -93,7 +94,17 @@ impl Ledger {
         let share = limit_us / SLOTS as u64;
         Ledger { slots: [share as u32; SLOTS], total_us: share * SLOTS as u64, minute: 0 }
     }
-    fn advance(&mut self, now_ms: u64) {
+    /// Microseconds in the window.
+    pub fn used_us(&self) -> u64 {
+        self.total_us
+    }
+    /// What will have left the window `minutes` slot changes from now.
+    pub fn aged_us(&self, minutes: u64) -> u64 {
+        let n = minutes.min(SLOTS as u64);
+        let oldest = (self.minute + 1..=self.minute + n).map(|k| (k % SLOTS as u64) as usize);
+        oldest.map(|i| u64::from(self.slots.get(i).copied().unwrap_or(0))).sum()
+    }
+    pub fn advance(&mut self, now_ms: u64) {
         let m = now_ms / SLOT_MS;
         if m <= self.minute {
             return;
@@ -113,20 +124,27 @@ impl Ledger {
         }
         self.minute = m;
     }
-    fn add(&mut self, us: u32) {
+    pub fn add(&mut self, us: u32) {
         let i = (self.minute % SLOTS as u64) as usize;
         if let Some(s) = self.slots.get_mut(i) {
             *s = s.saturating_add(us);
         }
         self.total_us = self.total_us.saturating_add(u64::from(us));
     }
-    fn sub(&mut self, us: u32) {
+    /// Gives back airtime that was added in the current minute; older minutes keep what they have.
+    pub fn sub(&mut self, us: u32) {
         let i = (self.minute % SLOTS as u64) as usize;
         if let Some(s) = self.slots.get_mut(i) {
             let take = (*s).min(us);
             *s -= take;
             self.total_us = self.total_us.saturating_sub(u64::from(take));
         }
+    }
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

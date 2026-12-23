@@ -158,6 +158,7 @@ fn the_transmit_queue_is_bounded_and_one_process_goes_out_by_priority_then_age()
         let id = t.id;
         order.push(id);
         s.took_tx(id);
+        s.on_done(id, 1_000);
     }
     assert!(order.iter().position(|&i| i == path) < order.iter().position(|&i| i == advert));
     assert!(send(&mut s, 1, Prio::Message, &[1]).is_ok(), "room again");
@@ -188,6 +189,7 @@ fn processes_that_wait_take_turns_whatever_priority_they_ask_for() {
         let Some(t) = s.peek_tx() else { break };
         let (id, who) = (t.id, t.frame()[0]);
         s.took_tx(id);
+        s.on_done(id, 1_000);
         order.push(who);
         // the greedy one fills its place again at once
         if who == 1 && order.len() < 4 {
@@ -493,7 +495,13 @@ mod wire {
         let mut fresh: Box<LoraSvc> = Box::default();
         for s in [&mut zeroed, &mut fresh] {
             s.set_link(true);
-            s.on_status(Info { state: RadioState::Ready, region_cap_pm: 100, window_s: 3600, used_ms: 0, left_ms: 1 });
+            s.on_status(Info {
+                state: RadioState::Ready,
+                region_cap_pm: 100,
+                window_s: 3600,
+                used_ms: 0,
+                left_ms: 36_000,
+            });
             assert!(s.on_rx(-90, 4, &[9, 9, 9]));
         }
         for s in [&mut zeroed, &mut fresh] {
@@ -512,7 +520,7 @@ mod wire {
     fn the_service_fits_a_small_psram_block() {
         let n = core::mem::size_of::<LoraSvc>();
         std::println!("lorasvc: {n} bytes");
-        assert!(n <= 8192, "{n}");
+        assert!(n <= 12288, "{n}");
     }
 }
 
@@ -882,4 +890,249 @@ fn switching_the_radio_off_ends_a_sweep_at_once_whether_it_was_sent_or_not() {
         assert!(!s.wants_sweep());
         assert_eq!(s.handle(1, SWEEP, &Request::Sweep), Err(err::ENODEV));
     }
+}
+
+// ---- airtime per app (#974) ----
+
+const LONG: [u8; 255] = [7; 255];
+
+/// A badge whose C6 keeps its own hour, as the real one does: it is what the service is judged by.
+struct Air {
+    s: LoraSvc,
+    meter: lichen_link::airtime::Meter,
+    now_ms: u64,
+}
+
+impl Air {
+    /// A C6 that has been up for long: nothing used.
+    fn new() -> Air {
+        let meter = lichen_link::airtime::Meter::new(Default::default());
+        let mut a = Air { s: ready(), meter, now_ms: 0 };
+        a.report();
+        a
+    }
+
+    fn report(&mut self) {
+        let m = self.meter.status(lichen_link::lora::RadioState::Ready, self.now_ms).mesh;
+        self.s.set_clock(self.now_ms as u32);
+        self.s.on_status(Info {
+            state: RadioState::Ready,
+            region_cap_pm: 100,
+            window_s: 3600,
+            used_ms: m.used_ms,
+            left_ms: m.left_ms,
+        });
+    }
+
+    fn minutes(&mut self, n: u64) {
+        self.now_ms += n * 60_000;
+        self.report();
+    }
+
+    fn app(&mut self, conn: u8, pid: u32, name: &str) {
+        self.s.sender(conn, pid, Some(name));
+    }
+
+    /// One frame of `pid`: whether it went on air. The C6 must never have to refuse one the kernel let through.
+    fn send(&mut self, pid: u32, frame: &[u8]) -> bool {
+        let id = send(&mut self.s, pid, Prio::Message, frame).unwrap();
+        let Some(t) = self.s.peek_tx().map(|t| (t.id, t.frame().len())) else {
+            let refused = TxState::Refused(Refusal::Airtime);
+            assert_eq!(self.s.handle(pid, 0, &Request::TxStatus { id }), Ok(Reply::TxStatus(refused)));
+            return false;
+        };
+        assert_eq!(t.0, id);
+        self.s.took_tx(id);
+        let p =
+            self.s.params_known().map_or(lichen_link::lora::RadioParams::DEFAULT, |p| lichen_link::lora::RadioParams {
+                freq_khz: p.freq_khz,
+                bw_hz: p.bw_hz,
+                sf: p.sf,
+                cr: p.cr,
+                tx_dbm: p.tx_dbm,
+            });
+        let cost = lichen_link::airtime::frame_airtime_us(t.1, &p.airtime());
+        self.meter
+            .try_spend(lichen_link::lora::Class::Mesh, cost, self.now_ms)
+            .expect("the C6 is never asked too much");
+        self.s.on_done(id, cost);
+        self.report();
+        true
+    }
+
+    /// Sends as fast as it may; the frames that went.
+    fn flood(&mut self, pid: u32) -> u32 {
+        let mut n = 0;
+        while self.send(pid, &LONG) {
+            n += 1;
+            assert!(n < 100);
+        }
+        n
+    }
+
+    fn budget(&mut self, pid: u32, len: u8) -> Budget {
+        match self.s.handle(pid, 0, &Request::Budget { len }) {
+            Ok(Reply::Budget(b)) => b,
+            r => panic!("{r:?}"),
+        }
+    }
+}
+
+/// A 255 byte frame at the default preset, ms.
+const LONG_MS: u32 = 816;
+
+#[test]
+fn an_app_alone_has_three_quarters_and_the_rest_is_there_for_one_that_starts_later() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    let sent = a.flood(10);
+    assert!((26_000..=27_000).contains(&(sent * LONG_MS)), "{sent}");
+    a.app(2, 20, "meshcore");
+    // the C6 counts whole milliseconds
+    assert!((8_999..=9_000).contains(&a.budget(20, 255).share_ms));
+    assert!(a.flood(20) * LONG_MS >= 8_000);
+}
+
+#[test]
+fn meshcores_busy_hour_goes_through_while_another_app_sends_all_it_may() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    a.app(2, 20, "meshcore");
+    let mut through = 0;
+    for _ in 0..30 {
+        a.flood(10);
+        // a message of up to 27 characters, and the acknowledgement of one
+        through += u32::from(a.send(20, &[1; 38])) + u32::from(a.send(20, &[1; 6]));
+        a.minutes(2);
+    }
+    assert_eq!(through, 60);
+}
+
+#[test]
+fn three_apps_one_of_them_sending_all_the_time_leave_each_running_one_its_share() {
+    let mut a = Air::new();
+    for (conn, name) in [(1, "greedy"), (2, "one"), (3, "two")] {
+        a.app(conn, u32::from(conn), name);
+    }
+    a.flood(1);
+    assert!(a.flood(2) * LONG_MS >= 8_000);
+    assert!(a.flood(3) * LONG_MS >= 8_000);
+}
+
+#[test]
+fn a_restart_and_a_second_start_find_the_account_as_it_was() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    a.flood(10);
+    a.s.release(10);
+    a.s.drop_hold(1);
+    a.app(1, 0x110, "greedy");
+    assert!(!a.send(0x110, &LONG), "no fresh account");
+    // an hour after it sent, it has its part again
+    a.minutes(61);
+    assert!(a.send(0x110, &LONG));
+}
+
+#[test]
+fn more_names_than_accounts_forget_the_smallest_user_and_not_the_greedy_one() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    a.flood(10);
+    for n in 0..budget::ACCOUNTS as u32 + 2 {
+        let name = std::format!("small{n}");
+        a.app(2, 100 + n, &name);
+        assert!(a.send(100 + n, &[1; 10]), "{n}");
+    }
+    a.s.drop_hold(2);
+    assert!(a.budget(10, 255).used_ms >= 26_000);
+}
+
+#[test]
+fn a_frame_that_never_left_or_that_the_c6_refused_costs_nothing() {
+    let mut a = Air::new();
+    a.app(1, 10, "app");
+    let queued = send(&mut a.s, 10, Prio::Message, &LONG).unwrap();
+    send(&mut a.s, 10, Prio::Message, &LONG).unwrap();
+    assert!((1_600..1_700).contains(&a.budget(10, 1).used_ms));
+    a.s.took_tx(queued);
+    a.s.on_ack(queued, Err(Refusal::Busy));
+    assert!((800..850).contains(&a.budget(10, 1).used_ms));
+    // the other one is still in the queue when the radio goes off
+    a.s.set_off(true);
+    a.s.set_off(false);
+    a.report();
+    assert_eq!(a.budget(10, 1).used_ms, 0);
+}
+
+#[test]
+fn the_c6_has_at_most_two_frames_and_the_second_app_is_next() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    a.app(2, 20, "meshcore");
+    let first = send(&mut a.s, 10, Prio::Message, &[1]).unwrap();
+    let second = send(&mut a.s, 10, Prio::Message, &[1]).unwrap();
+    a.s.took_tx(first);
+    a.s.took_tx(second);
+    send(&mut a.s, 10, Prio::Message, &[1]).unwrap();
+    let mine = send(&mut a.s, 20, Prio::Advert, &[2]).unwrap();
+    assert!(a.s.peek_tx().is_none(), "the C6's queue is full: nothing more goes to be refused");
+    a.s.on_done(first, 30_000);
+    assert_eq!(a.s.peek_tx().map(|t| t.id), Some(mine));
+}
+
+#[test]
+fn a_new_preset_in_the_middle_of_the_hour_keeps_what_was_used() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    a.app(2, 20, "meshcore");
+    for _ in 0..10 {
+        assert!(a.send(10, &LONG));
+    }
+    let before = a.budget(10, 255);
+    let slow = Params { freq_khz: 869_525, bw_hz: 250_000, sf: 11, cr: 5, tx_dbm: 22 };
+    a.s.on_params(Ok(()), slow);
+    let after = a.budget(10, 255);
+    // time, whatever the preset: the same share and the same use, and a frame costs more of it
+    assert_eq!((after.share_ms, after.used_ms), (before.share_ms, before.used_ms));
+    let sent = a.flood(10);
+    assert!((7..=9).contains(&sent), "{sent} frames of about 2.2 s");
+    assert!(a.flood(20) >= 3);
+}
+
+#[test]
+fn right_after_a_reset_of_the_c6_the_share_is_of_what_it_has_earned() {
+    let mut a = Air::new();
+    a.meter = lichen_link::airtime::Meter::after_reset(Default::default());
+    a.app(1, 10, "greedy");
+    a.app(2, 20, "meshcore");
+    a.report();
+    assert!(!a.send(10, &[1; 20]), "nothing earned, nothing sent");
+    a.minutes(5);
+    let sent = a.flood(10);
+    assert!(sent >= 1, "three of the 3 s earned");
+    assert!(a.send(20, &[1; 20]), "and a quarter is the other's");
+}
+
+#[test]
+fn an_app_is_told_how_long_to_wait() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    assert_eq!(a.budget(10, 255).wait_s, 0);
+    a.flood(10);
+    let b = a.budget(10, 255);
+    assert!((3_000..=3_600).contains(&b.wait_s), "{b:?}");
+    a.minutes(u64::from(b.wait_s) / 60 + 1);
+    assert!(a.send(10, &LONG));
+}
+
+#[test]
+fn info_says_what_an_app_that_may_send_has_left_and_others_the_badges() {
+    let mut a = Air::new();
+    a.app(1, 10, "greedy");
+    let left = |a: &mut Air, pid, caps| match a.s.handle(pid, caps, &Request::Info) {
+        Ok(Reply::Info(i)) => i.left_ms,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(left(&mut a, 10, TX), 27_000);
+    assert_eq!(left(&mut a, 10, 0), 36_000);
 }

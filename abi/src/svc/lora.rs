@@ -66,7 +66,9 @@ pub mod op {
     pub const SWEEP: u16 = 7;
     /// The last measurement and how the last request ended (#954).
     pub const GET_SWEEP: u16 = 8;
-    pub const LAST: u16 = 8;
+    /// What this app has of the airtime, and how long until a frame goes (#974); append-only.
+    pub const BUDGET: u16 = 9;
+    pub const LAST: u16 = 9;
 }
 
 wire_enum! {
@@ -230,6 +232,19 @@ pub struct Info {
     pub left_ms: u32,
 }
 
+/// This app's part of the airtime of ordinary mesh traffic (#974), all in the window's hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// What is this app's whatever others do.
+    pub share_ms: u32,
+    /// What it used.
+    pub used_ms: u32,
+    /// The longest time on air a frame of it may have now.
+    pub free_ms: u32,
+    /// Seconds until a frame of the asked length goes: 0 now, `u16::MAX` not within the hour.
+    pub wait_s: u16,
+}
+
 /// What became of a queued frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxState {
@@ -264,6 +279,10 @@ pub enum Request<'a> {
     GetParams,
     Sweep,
     GetSweep,
+    /// This app's airtime, and the wait for a frame of `len` (1..=255) bytes.
+    Budget {
+        len: u8,
+    },
 }
 
 fn part_ok(total: u8, off: u8, len: usize) -> WireResult<()> {
@@ -286,6 +305,7 @@ impl Request<'_> {
             Request::GetParams => op::GET_PARAMS,
             Request::Sweep => op::SWEEP,
             Request::GetSweep => op::GET_SWEEP,
+            Request::Budget { .. } => op::BUDGET,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -305,6 +325,7 @@ impl Request<'_> {
             Request::TxStatus { id } => w.u16(id),
             Request::SetParams(p) => p.put(w),
             Request::GetParams | Request::Sweep | Request::GetSweep => Ok(()),
+            Request::Budget { len } => w.u8(len),
         }
     }
 }
@@ -326,6 +347,10 @@ impl<'a> Request<'a> {
             op::GET_PARAMS => Request::GetParams,
             op::SWEEP => Request::Sweep,
             op::GET_SWEEP => Request::GetSweep,
+            op::BUDGET => match r.u8()? {
+                0 => return Err(WireError::BadValue),
+                len => Request::Budget { len },
+            },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -358,6 +383,7 @@ pub enum Reply<'a> {
     /// `SWEEP` was queued (or one already was); read the outcome with `GET_SWEEP`.
     SweepQueued,
     Sweep(SweepInfo<'a>),
+    Budget(Budget),
 }
 
 impl Reply<'_> {
@@ -371,6 +397,7 @@ impl Reply<'_> {
             Reply::Params(_) => op::GET_PARAMS,
             Reply::SweepQueued => op::SWEEP,
             Reply::Sweep(_) => op::GET_SWEEP,
+            Reply::Budget(_) => op::BUDGET,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -433,6 +460,12 @@ impl Reply<'_> {
                 w.u32(i.start_khz)?;
                 w.u16(i.step_khz)?;
                 w.bytes(i.levels, SWEEP_STEPS_MAX)
+            }
+            Reply::Budget(b) => {
+                w.u32(b.share_ms)?;
+                w.u32(b.used_ms)?;
+                w.u32(b.free_ms)?;
+                w.u16(b.wait_s)
             }
         }
     }
@@ -501,6 +534,9 @@ impl<'a> Reply<'a> {
                     levels: r.bytes(SWEEP_STEPS_MAX)?,
                 })
             }
+            op::BUDGET => {
+                Reply::Budget(Budget { share_ms: r.u32()?, used_ms: r.u32()?, free_ms: r.u32()?, wait_s: r.u16()? })
+            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -531,6 +567,7 @@ mod tests {
                 Request::GetParams,
                 Request::Sweep,
                 Request::GetSweep,
+                Request::Budget { len: 255 },
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]), "every op has a sample");
@@ -599,6 +636,7 @@ mod tests {
                     step_khz: 0,
                     levels: &[],
                 }),
+                Reply::Budget(Budget { share_ms: 9_000, used_ms: 26_928, free_ms: 0, wait_s: u16::MAX }),
             ]
         );
         assert!((op::INFO..=op::LAST).all(|o| ops[o as usize]));
@@ -641,6 +679,7 @@ mod tests {
         );
         assert_eq!(permits(cap::SD_CEILING, id::LORA, op::SET_PARAMS, None), Ok(()), "an SD app may hold it");
         assert_eq!(op_needs(id::LORA, op::GET_PARAMS), 0);
+        assert_eq!(op_needs(id::LORA, op::BUDGET), 0, "reading an allowance sends nothing");
         for o in [op::INFO, op::RX, op::TX_STATUS, op::GET_PARAMS] {
             assert_eq!(op_needs(id::LORA, o), 0, "op {o}");
         }

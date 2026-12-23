@@ -204,8 +204,13 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-compact",
  "lichen-abi",
+ "lichen-link",
  "sha2",
 ]
+
+[[package]]
+name = "lichen-link"
+version = "0.1.0"
 
 [[package]]
 name = "md-5"
