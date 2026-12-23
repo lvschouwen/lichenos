@@ -7,7 +7,8 @@
 //! | mode      | what it does                                        | what has to happen on the badge                    |
 //! |-----------|-----------------------------------------------------|----------------------------------------------------|
 //! | `slots`   | takes every connection, endpoint, timer and         | it gets its own share and no more; meanwhile       |
-//! |           | notification it can get, each kind for 2 s          | another app can be opened from Home                |
+//! |           | notification it can get, the connections for 8 s,   | another app can be opened from Home                |
+//! |           | the others for 1 s each                             |                                                    |
 //! | `flood`   | makes core 0 work without a pause for 8 s           | keys answer at once, no reset by the watchdog      |
 //! | `shm`     | makes, checks and drops 1 MiB of shared memory for  | as `flood`; every block it gets is zero            |
 //! |           | 8 s                                                 |                                                    |
@@ -23,7 +24,7 @@
 //! **Two greedy apps at once** (`hold`): they fill the share of all card apps, and a core app must still start, because
 //! the system's part is not theirs. Build this file twice, the second time with another name and for another place:
 //! `HOSTILE_NAME=hostile2 LICHEN_APP_TEXT=0x48420000 LICHEN_APP_DATA=0x48720000`. Put `hold` in both apps' `mode`, start
-//! both, and within the 60 s open Settings from Home. The lines have to say 10 connections for the first app and 6 for
+//! both, and within the 60 s open Settings from Home. The lines have to say 9 connections for the first app and 7 for
 //! the second, 4 endpoints for each, and Settings has to come up and answer.
 #![no_std]
 #![no_main]
@@ -59,7 +60,9 @@ manifest!(SPEC);
 
 const RUN_US: u64 = 8_000_000;
 /// The kernel's limits for one process (docs/abi.md, "Objects").
-const CONNECTIONS: usize = 10;
+const CONNECTIONS: usize = 9;
+/// What all card apps have together, less the first app's share: the second app of `hold` gets this.
+const CONNECTIONS_LEFT: usize = 16 - CONNECTIONS;
 const ENDPOINTS: usize = 4;
 const TIMERS: usize = 6;
 const NOTIFICATIONS: usize = 8;
@@ -76,11 +79,19 @@ fn all<T>(mut one: impl FnMut() -> Result<T>) -> ([Option<T>; 16], usize) {
     (held, n)
 }
 
+/// A connection the display service got a message over: only then does it hear of the end.
+fn heard() -> Result<Gfx<Sys>> {
+    let mut gfx = Gfx::connect(Sys)?;
+    gfx.display_info()?;
+    Ok(gfx)
+}
+
 fn slots(clock: Clock<Sys>) -> Result<bool> {
-    let hold = || clock.sleep(Duration::from_micros(RUN_US / 4));
+    let hold = || clock.sleep(Duration::from_secs(1));
     let conns = {
-        let (_held, n) = all(|| Gfx::connect(Sys));
-        hold()?;
+        let (_held, n) = all(heard);
+        // time to open another app
+        clock.sleep(Duration::from_micros(RUN_US))?;
         n
     };
     let endpoints = {
@@ -100,7 +111,7 @@ fn slots(clock: Clock<Sys>) -> Result<bool> {
         n
     };
     println!("hostile: slots connections={conns} endpoints={endpoints} notifications={notes} timers={timers}");
-    Ok(conns <= CONNECTIONS && endpoints <= ENDPOINTS && notes <= NOTIFICATIONS && timers <= TIMERS)
+    Ok((conns, endpoints, notes, timers) == (CONNECTIONS, ENDPOINTS, NOTIFICATIONS, TIMERS))
 }
 
 fn flood(clock: Clock<Sys>) -> Result<bool> {
@@ -114,7 +125,7 @@ fn flood(clock: Clock<Sys>) -> Result<bool> {
         }
     }
     while clock.now()?.as_micros() < start + RUN_US {
-        match Gfx::connect(Sys) {
+        match heard() {
             Ok(_) => conns += 1,
             Err(_) => refused += 1,
         }
@@ -178,15 +189,15 @@ fn handles(clock: Clock<Sys>) -> Result<bool> {
 }
 
 fn hold(clock: Clock<Sys>) -> Result<bool> {
-    let (_conns, c) = all(|| Gfx::connect(Sys));
+    let (_conns, c) = all(heard);
     let (_endpoints, e) = all(|| Endpoint::new(Sys));
     println!("hostile: hold connections={c} endpoints={e} for 60 s");
     clock.sleep(Duration::from_secs(60))?;
-    Ok(c <= CONNECTIONS && e <= ENDPOINTS)
+    Ok((c == CONNECTIONS || c == CONNECTIONS_LEFT) && e == ENDPOINTS)
 }
 
 fn ends() {
-    let (held, n) = all(|| Gfx::connect(Sys));
+    let (held, n) = all(heard);
     println!("hostile: ends with connections={n}, look at Home now");
     // kept to the end: the kernel closes them after the process is gone
     core::mem::forget(held);
@@ -197,7 +208,11 @@ fn run() -> Result<()> {
     let mut buf = [0u8; 16];
     let n = Fs::connect(Sys).and_then(|mut fs| fs.read_file("/sd/data/mode", &mut buf)).unwrap_or(0);
     let only = core::str::from_utf8(buf.get(..n).unwrap_or(&[])).unwrap_or("").trim();
-    let wanted = |mode: &str| only.is_empty() || only == mode;
+    let wanted = |mode: &str| {
+        // what the mode before (or the read above) closed counts as this app's until its service has read of it
+        let _ = clock.sleep(Duration::from_millis(200));
+        only.is_empty() || only == mode
+    };
     let mut ok = true;
     if wanted("slots") {
         ok &= slots(clock)?;
@@ -211,7 +226,7 @@ fn run() -> Result<()> {
     if wanted("handles") {
         ok &= handles(clock)?;
     }
-    if only == "hold" {
+    if !only.is_empty() && wanted("hold") {
         ok &= hold(clock)?;
     }
     println!("hostile: RESULT {}", if ok { "PASS" } else { "FAIL" });

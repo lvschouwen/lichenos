@@ -58,11 +58,11 @@ fn notices(r: &mut Router<P>, w: &mut Wire) -> Vec<(u32, u32)> {
 fn the_end_of_an_app_with_many_connections_is_never_lost() {
     let (mut r, mut w) = bound_world();
     heard(&mut r, &mut w, HOME, 1, 1);
-    let ids = heard(&mut r, &mut w, APP, 100, 10);
+    let ids = heard(&mut r, &mut w, APP, 100, 9);
     r.ended(APP, &mut NoServices, &mut w);
     // the connections close after the end, some before the service read its notices and some after
     ids[..5].iter().for_each(|&c| r.disconnect(c, &mut NoServices, &mut w));
-    let want: Vec<(u32, u32)> = (100..110).map(|b| (b, 1 << 8 | APP as u32)).collect();
+    let want: Vec<(u32, u32)> = (100..109).map(|b| (b, 1 << 8 | APP as u32)).collect();
     assert_eq!(notices(&mut r, &mut w), want);
     ids[5..].iter().for_each(|&c| r.disconnect(c, &mut NoServices, &mut w));
     assert!(read(&mut r, &mut w).is_none(), "each once");
@@ -87,13 +87,13 @@ fn an_end_wakes_the_waiting_service() {
 #[test]
 fn what_an_app_left_behind_counts_against_it_until_the_service_read_it() {
     let (mut r, mut w) = bound_world();
-    let ids = heard(&mut r, &mut w, APP, 100, 10);
+    let ids = heard(&mut r, &mut w, APP, 100, 9);
     ids.iter().for_each(|&c| r.disconnect(c, &mut NoServices, &mut w));
     assert_eq!(r.connections(), 0);
     assert_eq!(open(&mut r, &mut w, who(APP, 1, 200), APP), err::ENOSPC);
     let home = open(&mut r, &mut w, who(HOME, 1, 1), HOME);
     assert!(home > 0, "Home connects");
-    assert_eq!(notices(&mut r, &mut w).len(), 10);
+    assert_eq!(notices(&mut r, &mut w).len(), 9);
     assert!(open(&mut r, &mut w, who(APP, 1, 201), APP) > 0, "and so does the app now");
 }
 
@@ -116,7 +116,7 @@ fn apps_leave_the_system_its_connections() {
 #[test]
 fn unread_notices_go_with_the_service() {
     let (mut r, mut w) = bound_world();
-    heard(&mut r, &mut w, APP, 100, 10);
+    heard(&mut r, &mut w, APP, 100, 9);
     r.ended(APP, &mut NoServices, &mut w);
     r.ended(SVC, &mut NoServices, &mut w);
     for i in 0..CONN_MAX as u32 {
@@ -128,8 +128,8 @@ fn unread_notices_go_with_the_service() {
     let rx = Rx { poll: true, ..RX };
     r.request(SVC, Caller::default(), Req::Recv { id: ep, rx }, &mut NoServices, &mut w);
     assert_eq!(answers(&mut w).pop().unwrap().1.a0, err::ETIMEDOUT);
-    let again = (0..10).filter(|&b| open(&mut r, &mut w, who(APP, 1, 300 + b), APP) > 0).count();
-    assert_eq!(again, 10);
+    let again = (0..9).filter(|&b| open(&mut r, &mut w, who(APP, 1, 300 + b), APP) > 0).count();
+    assert_eq!(again, 9);
 }
 
 /// #967: an endpoint entry reused more often than its generation counts never comes back under the id the router has

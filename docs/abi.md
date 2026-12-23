@@ -24,7 +24,7 @@ TIME, HANDLE, NOTIFY and TIMER, and the client-side records of IPC endpoints and
   | notifications | 8 | 16 of 32 |
   | timers | 6 | 10 of 16 |
   | endpoints | 4 | 8 of 16 |
-  | service connections | 10 | 16 of 48 |
+  | service connections | 9 | 16 of 48 |
 
   A connection an app closed counts until the service behind it has read of the close. An object somebody still holds after its app ended counts as an app's.
 - **Rights per kind (pinned, rev-627-abi M1):** a created handle holds exactly `Kind::create()` (= `Kind::valid()`): Notify SIGNAL WAIT DUP TRANSFER, Timer CONTROL DUP TRANSFER, Endpoint SEND RECV DUP TRANSFER; an SVC_CONNECT endpoint holds `rights::CONNECT` (SEND DUP). Host-tested against `Kind::create`. Rights only narrow: HANDLE_DUP and a move go through `rights::derive`. A move is atomic: the receiver's entry is made first and the sender's is retired only after; on EMFILE nothing moves.

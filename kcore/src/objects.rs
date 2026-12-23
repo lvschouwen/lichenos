@@ -48,13 +48,14 @@ pub const NOTIFY_QUOTA: Quota = Quota { proc: 8, apps: 16 };
 pub const TIMER_QUOTA: Quota = Quota { proc: 6, apps: 10 };
 /// Only the services have one each today, made by the kernel.
 pub const ENDPOINT_QUOTA: Quota = Quota { proc: 4, apps: 8 };
-/// The SDK reaches ten services; a graphical app with the radio needs six (#639), which are left whatever the other of
-/// the two apps that can live at once took.
-pub const CONN_QUOTA: Quota = Quota { proc: 10, apps: 16 };
+/// Two apps from the card can live at once, and whatever one took, the other has to find enough: MeshCore holds six (gfx,
+/// input, lora, fs, system, notices) and for a moment a seventh, when it looks up a password. The SDK reaches ten
+/// services, but no app needs them all at once.
+pub const CONN_QUOTA: Quota = Quota { proc: 9, apps: 16 };
 const _: () = {
     assert!(NOTIFY_QUOTA.apps < NOTIFY_MAX && TIMER_QUOTA.apps < TIMER_MAX);
     assert!(ENDPOINT_QUOTA.apps < ENDPOINT_MAX && CONN_QUOTA.apps < CONN_MAX);
-    assert!(CONN_QUOTA.apps - CONN_QUOTA.proc >= 6, "a graphical radio app beside a greedy one");
+    assert!(CONN_QUOTA.apps - CONN_QUOTA.proc >= 7, "MeshCore beside a greedy app");
 };
 impl Quota {
     /// May a process that holds `mine` have one more, with `apps` held by apps from the card? The system's own processes
