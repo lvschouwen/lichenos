@@ -121,11 +121,11 @@ impl Slave {
             let t = Time { ms: self.now, us: u64::from(self.now) * 1000 };
             self.eng.poll(&mut self.bufs, t, self.now.wrapping_mul(2654435761));
             self.arm();
-            if self.inflight.is_none() {
-                if let Some(s) = self.eng.tx_next() {
-                    self.inflight = Some((s.buf, s.len));
-                    self.last_pkt = s.pkt_len;
-                }
+            if self.inflight.is_none()
+                && let Some(s) = self.eng.tx_next()
+            {
+                self.inflight = Some((s.buf, s.len));
+                self.last_pkt = s.pkt_len;
             }
         }
     }

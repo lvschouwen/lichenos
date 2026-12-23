@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -206,6 +207,62 @@ class SharedWithTheGate(unittest.TestCase):
         crates = re.fullmatch(r"cargo test --locked -q (-p .*)" + host, first).group(1)
         self.assertEqual(set(crates.split()[1::2]), set(ca.HOST_TESTED))
         self.assertEqual(second, "cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622" + host)
+
+    # #969: root workspace members (path dependencies are members too) whose tests another script of the gate runs
+    OWN_CHECK = {"lichen-perflab": "probe-perf/check.sh", "lichen-appmgr": "coreapps/check.sh",
+                 "lichen-home": "coreapps/check.sh", "lichen-sdk": "sdk/check.sh"}
+
+    def metadata(self, workspace="."):
+        out = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
+                             cwd=os.path.join(ca.ROOT, workspace), check=True, capture_output=True, text=True).stdout
+        return json.loads(out)
+
+    def members_with_tests(self):
+        """Root workspace members (from cargo metadata) with a test target of their own or a #[test] in their sources."""
+        found = set()
+        for p in self.metadata()["packages"]:
+            d = os.path.dirname(p["manifest_path"])
+            if any("test" in t["kind"] for t in p["targets"]):
+                found.add(p["name"])
+            for top, dirs, files in os.walk(d):
+                dirs[:] = [x for x in dirs if x != "target"]
+                for f in files:
+                    if f.endswith(".rs") and re.search(r"(?m)^\s*#\[test\]", read(os.path.join(top, f))):
+                        found.add(p["name"])
+        return found
+
+    def test_every_member_with_tests_is_run_by_the_gate(self):
+        steps = self.steps()
+        listed = set(re.findall(r"-p (\S+)", steps["host-tests"][1]))
+        members = self.members_with_tests()
+        self.assertIn("lichen-kcore", members)  # the scan finds tests at all
+        self.assertEqual(sorted(members - listed - set(self.OWN_CHECK)), [], "tests that no script of the gate runs")
+        commands = [command for _, command in steps.values()]
+        for crate, script in self.OWN_CHECK.items():
+            self.assertIn(f"./{script}", commands, f"the gate does not call {script}")
+            self.assertRegex(read(script), rf"-p {re.escape(crate)}(\s|$)", f"{script} does not name {crate}")
+            tests = [line for line in read(script).splitlines() if line.lstrip().startswith("cargo test ")]
+            named = any(crate in re.findall(r"-p (\S+)", line) for line in tests)
+            if not named:  # a `cargo test` without -p runs the default members of the script's workspace
+                meta = self.metadata(os.path.dirname(script))
+                default = {p["name"] for p in meta["packages"] if p["id"] in meta["workspace_default_members"]}
+                named = crate in default and any(" -p " not in line for line in tests)
+            self.assertTrue(named, f"{script} does not test {crate}")
+
+    def test_host_clippy_lints_what_is_host_tested(self):
+        loop = re.search(r"(?m)^for c in (.*); do\n  if want", read("tools/gate_clippy.sh")).group(1)
+        # the platform crate has lines of its own (two feature sets and the target build)
+        self.assertEqual(set(loop.split()) | {"lichen-platform-esp32p4"}, set(ca.HOST_TESTED))
+
+    def test_ci_runner_tests_what_the_gate_tests(self):
+        src = read("tools/ci/run.sh")
+        tiers = re.search(r"(?m)^ALL=\((.*)\)$", src).group(1).split()
+        tested = set()
+        for tier in tiers:
+            body = re.search(rf"(?m)^t_{tier.replace('-', '_')}\(\) \{{(.*)$", src)
+            self.assertIsNotNone(body, f"tier {tier} has no function")
+            tested |= set(re.findall(r"-p (\S+)", body.group(1)))
+        self.assertEqual(sorted(set(ca.HOST_TESTED) - tested), [])
 
 
 if __name__ == "__main__":

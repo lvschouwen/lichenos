@@ -18,7 +18,7 @@ cl() { # crate, further cargo and rustc arguments
 }
 
 host=()
-for c in lichen-kcore lichen-abi lichen-gfx lichen-ui lichen-link lichen-fs lichen-rng meshcore-proto; do
+for c in lichen-kcore lichen-abi lichen-gfx lichen-ui lichen-link lichen-fs lichen-rng meshcore-proto lichen-net lichen-link-host; do
   if want "$c"; then host+=(-p "$c"); fi
 done
 [ ${#host[@]} -eq 0 ] || "${CL[@]}" "${host[@]}" --all-targets --target $HOST -- -D warnings
