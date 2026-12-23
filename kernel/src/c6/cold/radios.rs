@@ -9,9 +9,9 @@ use lichen_kcore::systemsvc::RadioRead;
 static BITS: AtomicU8 = AtomicU8::new(Switches::UNKNOWN.bits());
 /// A switch was written: the store is read again.
 static STALE: AtomicBool = AtomicBool::new(false);
-/// When a store that did not read is read again (ms, odd); 0: it read.
+/// When the store is read again (ms, odd; 0: not), and the delay that set it.
 static RETRY_AT: AtomicU32 = AtomicU32::new(0);
-const RETRY_MS: u32 = 1000;
+static RETRY_MS: AtomicU32 = AtomicU32::new(0);
 /// What the last log line said.
 static SAID: AtomicU8 = AtomicU8::new(Switches::UNKNOWN.bits());
 
@@ -27,13 +27,14 @@ pub fn refresh(now_ms: u32) {
     if STALE.swap(false, Relaxed) || get() == Switches::UNKNOWN || again {
         let (sw, how) = crate::prod::system::radio_switches();
         BITS.store(sw.bits(), Relaxed);
-        let next = if how == RadioRead::Failed { now_ms.wrapping_add(RETRY_MS) | 1 } else { 0 };
-        let before = RETRY_AT.swap(next, Relaxed);
+        let delay = how.retry_ms(RETRY_MS.load(Relaxed));
+        RETRY_MS.store(delay, Relaxed);
+        let before = RETRY_AT.swap(if delay == 0 { 0 } else { now_ms.wrapping_add(delay) | 1 }, Relaxed);
         match how {
             RadioRead::Repaired => kprintln!("radio: settings damaged, airplane mode saved"),
-            RadioRead::Unsaved => kprintln!("radio: settings damaged, airplane mode not saved"),
+            RadioRead::Unsaved if before == 0 => kprintln!("radio: settings damaged, airplane mode not saved"),
             RadioRead::Failed if before == 0 => kprintln!("radio: settings unreadable, off until they read"),
-            RadioRead::Saved | RadioRead::Failed => {}
+            RadioRead::Saved | RadioRead::Failed | RadioRead::Unsaved => {}
         }
     }
     let now = get();

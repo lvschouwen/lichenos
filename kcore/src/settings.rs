@@ -10,7 +10,7 @@
 //!
 //! **A store can tell that it is damaged** ([`Settings::damaged`]): the active sector's tail is not clean (a record
 //! that no longer checks ends the log, and what it and its successors held is gone), or a header is neither valid nor
-//! erased. A torn append reads the same; a cut compaction does not, its header is still erased. The next SET, even
+//! erased while at least one sector has the magic (two that lack it were never this store's). A torn append reads the same; a cut compaction does not, its header is still erased. The next SET, even
 //! one that changes nothing, then compacts into the other sector.
 //!
 //! Sector layout (little-endian): a 16-byte header, then records back to back, then 0xFF to the end.
@@ -112,14 +112,24 @@ fn header_bytes(seq: u32) -> [u8; HEADER as usize] {
     h
 }
 
-/// The seq of sector `s`'s header, None for an erased, torn or foreign one.
+/// What a sector's header says.
+#[derive(Clone, Copy)]
+struct Header {
+    /// None for an erased, torn or foreign one.
+    seq: Option<u32>,
+    magic: bool,
+    /// Neither valid nor erased.
+    bad: bool,
+}
+
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn header(f: &mut impl Flash, s: u32) -> Result<Option<u32>, Error> {
+fn header(f: &mut impl Flash, s: u32) -> Result<Header, Error> {
     let mut h = [0u8; HEADER as usize];
     f.read(s * SECTOR, &mut h)?;
     let w = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
     let ok = w(0) == MAGIC && h[8] == VERSION && h[9..12] == [0; 3] && w(12) == crc32(0, &h[..12]);
-    Ok(ok.then(|| w(4)))
+    let bad = !ok && h != [0xFF; HEADER as usize];
+    Ok(Header { seq: ok.then(|| w(4)), magic: w(0) == MAGIC, bad })
 }
 
 /// The record at `at` (absolute in the window, `pos` inside its sector) into `rec`: its length, or None where the log
@@ -202,12 +212,8 @@ impl Settings {
         let mut s =
             Settings { active: None, seq: 0, end: HEADER, clean: false, damaged: false, n: 0, idx: [NO_ENTRY; KEYS] };
         let headers = (header(f, 0)?, header(f, 1)?);
-        for (sector, h) in [(0, headers.0), (1, headers.1)] {
-            if h.is_none() && !erased(f, sector * SECTOR, sector * SECTOR + HEADER)? {
-                s.damaged = true;
-            }
-        }
-        let cur = match headers {
+        s.damaged = (headers.0.magic || headers.1.magic) && (headers.0.bad || headers.1.bad);
+        let cur = match (headers.0.seq, headers.1.seq) {
             (Some(a), Some(b)) if b > a => Some((1, b)),
             (Some(a), _) => Some((0, a)),
             (None, Some(b)) => Some((1, b)),
@@ -383,6 +389,10 @@ impl Settings {
         }
         let seq = self.seq.wrapping_add(1);
         write_verified(f, tb, &header_bytes(seq))?;
+        // a bad header left behind would read as damage for ever; a valid one is the old log and stays
+        if header(f, 1 - target)?.bad {
+            f.erase((1 - target) * SECTOR)?;
+        }
         *self = Settings { active: Some(target), seq, end: pos, clean: true, damaged: false, n: m, idx };
         Ok(())
     }

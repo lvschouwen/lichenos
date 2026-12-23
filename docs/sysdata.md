@@ -69,12 +69,15 @@ neither radio is started first, and logs `radio: airplane=<on|off> wifi=<on|off>
 `wifi` and `lora`) at boot and at every change. **These keys fail towards off**, unlike the ones above: a stored value
 that is neither `0` nor `1` turns its radio off (airplane mode on), and a settings store that cannot be read turns
 both off; nothing is written then, the kernel logs `radio: settings unreadable, off until they read` and reads again
-about once a second. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there, so an
-older value, or none, would count), or a sector header that is neither valid nor erased. The kernel reads the store
-three times before it believes that, then saves `radio.airplane=1` itself and logs
-`radio: settings damaged, airplane mode saved`; if it cannot save, the radios stay off without it. The price: a power
-cut inside a write of any setting can start the badge in airplane mode, one toggle undoes it. A key that was never set
-is the fresh default, and a settings area wiped whole reads as that. A frame the C6 already holds when LoRa is switched off is the C6's to drop.
+about once a second. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there,
+so an older value, or none, would count), or a sector header that is neither valid nor erased (two sectors that both
+lack the magic were never this store's, that is a fresh badge). The kernel reads the store afresh until two reads in a
+row agree, then saves `radio.airplane=1` itself and logs `radio: settings damaged, airplane mode saved`. If it cannot
+save, the radios stay off (`radio: settings damaged, airplane mode not saved`), it tries again after 1 s, 2 s and so on
+up to once a minute, and every other SET saves airplane mode first or fails. The price: a power cut inside a write of
+any setting can start the badge in airplane mode, one toggle undoes it. A key that was never set is the fresh
+default, and a settings area wiped whole reads as that. A frame or JOIN already handed to the link leaves ahead of the
+Off or LEAVE, and a frame the C6 already holds when LoRa is switched off is the C6's to drop.
 Enforcement against a hostile P4 or across a lost link is #638.
 
 **The clock screensaver (#948).** On unless `display.screensaver` is `0`. The clock comes on after half of

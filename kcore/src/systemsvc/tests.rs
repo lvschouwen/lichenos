@@ -23,6 +23,9 @@ struct Flaky<'a> {
     flip_in: Option<usize>,
     /// No read works.
     unreadable: bool,
+    /// Reads so far, and whether the one that goes wrong does so in its last byte instead of its first.
+    reads: usize,
+    flip_end: bool,
 }
 
 impl settings::Flash for Flaky<'_> {
@@ -31,10 +34,12 @@ impl settings::Flash for Flaky<'_> {
             return Err(settings::Error::Flash);
         }
         settings::Flash::read(&mut self.nor, offset, buf)?;
+        self.reads += 1;
         if let Some(n) = self.flip_in {
             self.flip_in = n.checked_sub(1).filter(|&n| n > 0);
             if n == 1 {
-                buf[0] ^= 1;
+                let at = if self.flip_end { buf.len() - 1 } else { 0 };
+                buf[at] ^= 1;
             }
         }
         Ok(())
@@ -257,7 +262,14 @@ impl<'a> Host for TestHost<'a> {
 
 fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
     SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None, flip_in: None, unreadable: false },
+        nor: Flaky {
+            nor: Nor::new(0, ram).unwrap(),
+            fail_in: None,
+            flip_in: None,
+            unreadable: false,
+            reads: 0,
+            flip_end: false,
+        },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -386,7 +398,14 @@ fn store_errors_map_to_errnos() {
     // a flash that fails: EIO, and the store opens once the flash answers
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None, flip_in: None, unreadable: false },
+        nor: Flaky {
+            nor: Nor::new(0x10_0000, &mut ram).unwrap(),
+            fail_in: None,
+            flip_in: None,
+            unreadable: false,
+            reads: 0,
+            flip_end: false,
+        },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -1192,4 +1211,73 @@ fn a_store_that_does_not_read_is_off_without_a_write_and_is_read_again() {
     let (sw, how) = s.radio_switches();
     assert_eq!((sw.airplane(), sw.wifi(), sw.lora(), how), (false, false, true, RadioRead::Saved));
     assert_eq!(ram, saved, "nothing was saved over it");
+}
+
+/// A bad read in a key compare is under no CRC: the key would read as never set, or as an older value (#952).
+#[test]
+fn no_single_bad_read_of_a_boot_turns_a_radio_on() {
+    let mut saved = switched_off();
+    set(&mut svc(&mut saved), CORE, "radio.airplane", b"1").unwrap();
+    let reads = {
+        let mut ram = saved.clone();
+        let mut s = svc(&mut ram);
+        assert!(s.radio_switches().0.airplane());
+        s.host().nor.reads
+    };
+    for (nth, end) in (1..=reads).flat_map(|n| [(n, false), (n, true)]) {
+        let mut ram = saved.clone();
+        let mut s = svc(&mut ram);
+        (s.host().nor.flip_in, s.host().nor.flip_end) = (Some(nth), end);
+        let (sw, how) = s.radio_switches();
+        assert_eq!((sw.airplane(), how), (true, RadioRead::Saved), "read {nth} {end}");
+        assert_eq!(ram, saved, "read {nth} {end}");
+    }
+}
+
+#[test]
+fn a_repair_of_two_bad_headers_holds_and_foreign_sectors_are_a_fresh_badge() {
+    let mut ram = switched_off();
+    for sector in 0..2 {
+        let mut h = settings::header_for_test(sector as u32);
+        h[5] ^= 1;
+        ram[sector * crate::nor::SECTOR..][..h.len()].copy_from_slice(&h);
+    }
+    assert_eq!(svc(&mut ram).radio_switches().1, RadioRead::Repaired);
+    set(&mut svc(&mut ram), CORE, "radio.airplane", b"0").unwrap();
+    let (sw, how) = svc(&mut ram).radio_switches();
+    assert_eq!((sw.airplane(), how), (false, RadioRead::Saved), "the owner's choice holds");
+
+    let mut foreign = vec![0x5Au8; 2 * crate::nor::SECTOR];
+    let before = foreign.clone();
+    assert_eq!(svc(&mut foreign).radio_switches(), (crate::radios::Switches::FRESH, RadioRead::Saved));
+    assert_eq!(foreign, before);
+}
+
+#[test]
+fn a_repair_that_could_not_be_saved_goes_in_before_any_later_set() {
+    let mut ram = switched_off();
+    let flip = at(&ram, b"radio.airplane");
+    ram[flip] ^= 1;
+    let mut s = svc(&mut ram);
+    s.host().nor.fail_in = Some(1);
+    let (sw, how) = s.radio_switches();
+    assert_eq!((sw.airplane(), how), (true, RadioRead::Unsaved));
+    // the flash still refuses: the SET fails with it, and the damage is not cleaned away
+    s.host().nor.fail_in = Some(1);
+    assert_eq!(set(&mut s, CORE, "ui.theme", b"light"), Err(err::EIO));
+    set(&mut s, CORE, "ui.theme", b"light").unwrap();
+    assert_eq!(get(&mut s, 0, "radio.airplane"), Ok(b"1".to_vec()));
+    let (sw, how) = svc(&mut ram).radio_switches();
+    assert_eq!((sw.airplane(), how), (true, RadioRead::Saved));
+}
+
+#[test]
+fn an_unsaved_repair_is_tried_again_ever_slower_and_a_failed_read_each_second() {
+    let mut ms = 0;
+    for want in [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000] {
+        ms = RadioRead::Unsaved.retry_ms(ms);
+        assert_eq!(ms, want);
+    }
+    assert_eq!(RadioRead::Failed.retry_ms(ms), 1000);
+    assert_eq!((RadioRead::Saved.retry_ms(ms), RadioRead::Repaired.retry_ms(ms)), (0, 0));
 }

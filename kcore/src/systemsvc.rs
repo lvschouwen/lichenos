@@ -195,20 +195,34 @@ fn store_errno(e: settings::Error) -> Errno {
     }
 }
 
-/// How often [`SystemSvc::radio_switches`] reads the store before it believes what is wrong with it.
-const RADIO_READS: usize = 3;
+/// How often [`SystemSvc::radio_switches`] reads the store at most: two reads in a row must say the same.
+const RADIO_READS: usize = 4;
+/// The longest wait before a repair that could not be saved is tried again.
+const REPAIR_RETRY_MAX_MS: u32 = 60_000;
 
 /// How the kernel's read of the radio switches went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RadioRead {
     /// These are the saved switches.
     Saved,
-    /// The flash did not read: the radios are off, nothing was written, read again later.
+    /// The flash did not read the same twice: the radios are off, nothing was written, read again later.
     Failed,
     /// The store is damaged: airplane mode was saved over it.
     Repaired,
-    /// The store is damaged and airplane mode could not be saved: it holds until the next read.
+    /// The store is damaged and airplane mode could not be saved: it is tried again, and before any SET.
     Unsaved,
+}
+
+impl RadioRead {
+    /// When the store is read again (ms, 0: never), `last` being the delay before this read.
+    #[inline]
+    pub fn retry_ms(self, last: u32) -> u32 {
+        match self {
+            RadioRead::Failed => 1000,
+            RadioRead::Unsaved => (last * 2).clamp(1000, REPAIR_RETRY_MAX_MS),
+            RadioRead::Saved | RadioRead::Repaired => 0,
+        }
+    }
 }
 
 pub struct SystemSvc<H: Host> {
@@ -222,6 +236,8 @@ pub struct SystemSvc<H: Host> {
     sync: Option<(SyncOutcome, u64)>,
     /// The counts background apps leave for the shell (#880).
     notices: Notices,
+    /// The store is damaged and airplane mode is not saved over it yet: no other write may clean the damage away first.
+    repair: bool,
 }
 
 impl<H: Host> SystemSvc<H> {
@@ -234,6 +250,7 @@ impl<H: Host> SystemSvc<H> {
             clock: Clock::new(),
             sync: None,
             notices: Notices::new(),
+            repair: false,
         }
     }
 
@@ -289,6 +306,15 @@ impl<H: Host> SystemSvc<H> {
 
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn put(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
+        if self.repair {
+            self.write(RADIO_AIRPLANE, b"1")?;
+            self.repair = false;
+        }
+        self.write(key, value)
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), Errno> {
         self.store()?;
         let (Some(s), h) = (self.store.as_mut(), &mut self.host) else { return Err(err::EIO) };
         let r = s.set(h.flash(), key, value);
@@ -351,28 +377,29 @@ impl<H: Host> SystemSvc<H> {
     }
 
     /// The saved radio switches, for the kernel (never from inside a request: it may write). A key that was never set
-    /// is its fresh default. The store is read afresh, up to [`RADIO_READS`] times, so that one bad read decides
-    /// nothing. Damage that every read shows saves airplane mode, so that what the badge shows is what it does and no
-    /// later write turns a radio on by cleaning the damage away.
+    /// is its fresh default. The store is read afresh until two reads in a row say the same, at most [`RADIO_READS`]
+    /// times: a key compare is under no CRC, so one bad read can lose a record unnoticed. Damage that both show saves
+    /// airplane mode, so that what the badge shows is what it does and no later write turns a radio on by cleaning
+    /// the damage away.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn radio_switches(&mut self) -> (Switches, RadioRead) {
-        let (mut damaged, mut sw) = (0, Switches::UNREADABLE);
+        let mut last = None;
         for _ in 0..RADIO_READS {
             self.store = None;
-            match self.read_switches() {
-                Ok((read, false)) => return (read, RadioRead::Saved),
-                Ok((read, true)) => (damaged, sw) = (damaged + 1, read),
-                Err(_) => {}
+            let Ok(read) = self.read_switches() else { continue };
+            if last.replace(read) != Some(read) {
+                continue;
             }
+            let (sw, damaged) = read;
+            if !damaged {
+                self.repair = false;
+                return (sw, RadioRead::Saved);
+            }
+            self.repair = self.write(RADIO_AIRPLANE, b"1").is_err();
+            let how = if self.repair { RadioRead::Unsaved } else { RadioRead::Repaired };
+            return (sw.saved(RADIO_AIRPLANE, Ok(Some(b"1"))), how);
         }
-        if damaged < RADIO_READS {
-            return (Switches::UNREADABLE, RadioRead::Failed);
-        }
-        let how = match self.put(RADIO_AIRPLANE, b"1") {
-            Ok(()) => RadioRead::Repaired,
-            Err(_) => RadioRead::Unsaved,
-        };
-        (sw.saved(RADIO_AIRPLANE, Ok(Some(b"1"))), how)
+        (Switches::UNREADABLE, RadioRead::Failed)
     }
 
     /// One read of the three switches, and whether the store is damaged.
