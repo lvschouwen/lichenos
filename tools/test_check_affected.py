@@ -63,6 +63,27 @@ class Plan(unittest.TestCase):
         p = ca.plan(["tools/check_image.py"], PKGS)
         self.assertTrue(any("unittest" in c for c in p["commands"]))
 
+    def test_littlefs_change_runs_its_tests_and_its_users(self):
+        fs = pkg("lichen-fs", "fs", deps=["littlefs"])
+        pkgs = [p for p in PKGS if p["name"] != "lichen-fs"] + [fs, pkg("littlefs", "third_party/littlefs", ws="third_party/littlefs")]
+        p = ca.plan(["third_party/littlefs/src/dir.rs"], pkgs)
+        self.assertIn(ca.LITTLEFS, p["commands"])
+        self.assertEqual(p["affected"], ["fs-svc", "lichen-fs", "littlefs"])
+        self.assertNotIn(ca.LITTLEFS, ca.plan(["fs/src/a.rs"], pkgs)["commands"])
+        self.assertIn("littlefs", {x["name"] for x in ca.load_workspaces()})
+
+    def test_the_stack_check_follows_the_images_it_reads(self):
+        stack = ["python3", "-I", "tools/image_stack.py", "bundle"]
+        links = ["./build.sh", "esp32p4", "links"]
+        pkgs = PKGS + [pkg("lichen-files", "coreapps/files", ws="coreapps")]
+        c = ca.plan(["apps/fs-svc/src/main.rs"], pkgs)["commands"]
+        self.assertLess(c.index(["./build.sh", "esp32p4"]), c.index(stack))
+        for f in ("coreapps/files/src/a.rs", "tools/image_stack.toml", "tools/stack_depth.py", "apps/sys.ld.in"):
+            c = ca.plan([f], pkgs)["commands"]
+            self.assertLess(c.index(links), c.index(stack), f)
+            self.assertEqual(["./boot/check.sh"] in c, f == "tools/stack_depth.py", f)  # the stage's check uses the parser
+        self.assertNotIn(stack, ca.plan(["boot/boot-core/src/x.rs"], pkgs)["commands"])
+
     def test_owner_is_longest_prefix(self):
         self.assertEqual(ca.owner("boot/boot-core/src/a.rs", PKGS)["name"], "boot-core")
         self.assertIsNone(ca.owner("tools/x.py", PKGS))
@@ -107,6 +128,8 @@ class SharedWithTheGate(unittest.TestCase):
         "links": "./build.sh esp32p4 links",
         "image-qemu": "./build.sh qemu-virt",
         "probe-perf": "./probe-perf/check.sh",
+        "littlefs": "cargo test --locked -q --manifest-path third_party/littlefs/Cargo.toml"
+                    " --target x86_64-unknown-linux-gnu --target-dir target/littlefs",
         "clippy": "tools/gate_clippy.sh",
         "probe-p4": "LICHEN_PROBE_ID=check cargo build --locked -q --release -p lichen-probe-p4"
                     " --target riscv32imac-unknown-none-elf --target-dir target/probe-p4",
@@ -217,10 +240,10 @@ class SharedWithTheGate(unittest.TestCase):
                              cwd=os.path.join(ca.ROOT, workspace), check=True, capture_output=True, text=True).stdout
         return json.loads(out)
 
-    def members_with_tests(self):
-        """Root workspace members (from cargo metadata) with a test target of their own or a #[test] in their sources."""
+    def members_with_tests(self, workspace="."):
+        """Members of a workspace (from cargo metadata) with a test target of their own or a #[test] in their sources."""
         found = set()
-        for p in self.metadata()["packages"]:
+        for p in self.metadata(workspace)["packages"]:
             d = os.path.dirname(p["manifest_path"])
             if any("test" in t["kind"] for t in p["targets"]):
                 found.add(p["name"])
@@ -248,6 +271,31 @@ class SharedWithTheGate(unittest.TestCase):
                 default = {p["name"] for p in meta["packages"] if p["id"] in meta["workspace_default_members"]}
                 named = crate in default and any(" -p " not in line for line in tests)
             self.assertTrue(named, f"{script} does not test {crate}")
+
+    def workspaces(self):
+        """Every directory of the repository whose Cargo.toml opens a workspace."""
+        files = subprocess.run(["git", "ls-files", "Cargo.toml", "**/Cargo.toml"], cwd=ca.ROOT, check=True,
+                               capture_output=True, text=True).stdout.split()
+        return {os.path.dirname(f) or "." for f in files if re.search(r"(?m)^\[workspace\]", read(f))}
+
+    def test_every_other_workspace_has_its_tests_run_too(self):
+        """#969: a crate outside the root workspace (c6, coreapps, a vendored one) that no script of the gate tests."""
+        steps = self.steps()
+        self.assertLessEqual({"c6", "coreapps", "third_party/littlefs"}, self.workspaces())
+        for ws in sorted(self.workspaces() - {"."}):
+            crates = self.members_with_tests(ws)
+            if not crates:
+                continue
+            if any(f"--manifest-path {ws}/Cargo.toml" in c and "cargo test" in c for _, c in steps.values()):
+                self.assertEqual(len(crates), 1, ws)  # a run without -p: the one package of its workspace
+                continue
+            self.assertIn(f"./{ws}/check.sh", [c for _, c in steps.values()], f"nothing in the gate tests {ws}")
+            lines = [x for x in read(f"{ws}/check.sh").splitlines() if x.lstrip().startswith("cargo test ")]
+            tested = {c for x in lines for c in re.findall(r"-p (\S+)", x)}
+            if any(" -p " not in x for x in lines):  # the default members
+                meta = self.metadata(ws)
+                tested |= {p["name"] for p in meta["packages"] if p["id"] in meta["workspace_default_members"]}
+            self.assertEqual(sorted(crates - tested), [], f"tests that {ws}/check.sh does not run")
 
     def test_host_clippy_lints_what_is_host_tested(self):
         loop = re.search(r"(?m)^for c in (.*); do\n  if want", read("tools/gate_clippy.sh")).group(1)

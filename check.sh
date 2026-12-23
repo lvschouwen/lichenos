@@ -92,6 +92,8 @@ gate_steps() {
   printf 'boot\t-\t./boot/check.sh\n'
   printf 'host-tests\t-\t%s\n' "cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-ui -p lichen-link -p lichen-bt -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-net -p lichen-link-host -p lichen-platform-esp32p4 --target $HOST; \
 cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST"
+  # vendored, a workspace of its own (#969): three seconds
+  printf 'littlefs\t-\tcargo test --locked -q --manifest-path third_party/littlefs/Cargo.toml --target %s --target-dir target/littlefs\n' "$HOST"
   printf 'c6\tboot\t./c6/check.sh\n'
   for t in $IMAGES; do
     case $t in
@@ -838,6 +840,12 @@ stack_depth() { # image name, or qemu
 }
 export -f stack_depth
 
+# The deepest stack of every service and core app against the room above its static data; the SDK's examples as well (#970)
+guard_the_stack_of_every_service_and_app() {
+  python3 -I tools/image_stack.py bundle &&
+    python3 -I tools/image_stack.py examples
+}
+
 guard_qemu_harness() {
   QLOG=target/qemu-run.log
   set +e
@@ -903,6 +911,7 @@ guard_steps() {
   printf '%s\t-\t%s\n' "image check (RAM-only, inside the limits), both profiles" guard_image_check_both_profiles
   printf '%s\t-\t%s\n' "update trust: no dev update key outside sys-dev images, one version record equal to IMAGE_VERSION (#866, #886)" guard_update_trust_no_dev_update_key_outside_s
   for t in $STACK_IMAGES qemu; do printf 'stack depth %s\t-\tstack_depth %s\n' "$t" "$t"; done
+  printf '%s\t-\t%s\n' "the stack of every service and app fits (#970)" guard_the_stack_of_every_service_and_app
   printf '%s\t-\t%s\n' "QEMU harness (28 cases: #623 added the scheduler-disable CSRs, #625 the object calls and two two-party IPC cases, #626 shared memory)" guard_qemu_harness
   printf '%s\t-\t%s\n' "size report" guard_size_report
   printf '%s\t-\t%s\n' "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD)" guard_licences

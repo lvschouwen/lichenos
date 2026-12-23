@@ -20,6 +20,11 @@ HOST = "x86_64-unknown-linux-gnu"
 TARGET = "riscv32imac-unknown-none-elf"
 # The crates the full gate tests on the host (check.sh, "host tests") and lints with --all-targets on the host.
 HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-bt", "lichen-fs", "lichen-rng", "meshcore-proto", "lichen-net", "lichen-link-host", "lichen-platform-esp32p4"]
+# The vendored littlefs, a workspace of its own (#969).
+LITTLEFS = ["cargo", "test", "--locked", "-q", "--manifest-path", "third_party/littlefs/Cargo.toml", "--target", HOST, "--target-dir", "target/littlefs"]
+# What the stack check of the services and core apps reads besides their code (#970). boot/stack_check.py uses the parser too.
+STACK_PARSER = "tools/stack_depth.py"
+STACK_FILES = ("tools/image_stack.", STACK_PARSER, "tools/sysbundle.py", "apps/sys.ld.in", "apps/sys-prod.json")
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
 IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
 INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/par.py", "tools/pool.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
@@ -56,6 +61,7 @@ def load_workspaces():
             d = os.path.relpath(os.path.dirname(p["manifest_path"]), ROOT)
             pkgs.append({"name": p["name"], "dir": "" if d == "." else d, "ws": ws,
                          "deps": {x["name"] for x in p["dependencies"] if x.get("path")}})
+    pkgs.append({"name": "littlefs", "dir": "third_party/littlefs", "ws": "third_party/littlefs", "deps": set()})
     return pkgs
 
 
@@ -73,6 +79,7 @@ def plan(files, pkgs):
     by_name = {p["name"]: p for p in pkgs}
     seeds, notes = set(), []
     py = sh = rs = infra = False
+    stack = any(f.startswith(STACK_FILES) for f in files)
     for f in files:
         p = owner(f, pkgs)
         if p:
@@ -102,6 +109,8 @@ def plan(files, pkgs):
     if host:
         pa = [a for c in host for a in ("-p", c)]
         cmds.append(["cargo", "test", "--locked", "-q", *pa, "--target", HOST])
+    if "littlefs" in affected:
+        cmds.append(LITTLEFS)
     if affected & IMAGE_CRATES:
         cmds.append(["./build.sh", "qemu-virt"])
         cmds.append(["./build.sh", "esp32p4"])
@@ -112,8 +121,14 @@ def plan(files, pkgs):
     if root:
         cmds.append(["tools/gate_clippy.sh", *root])
     for ws in WORKSPACES[1:]:
-        if any(by_name[n]["ws"] == ws for n in affected):
+        if any(by_name[n]["ws"] == ws for n in affected) or (ws == "boot" and STACK_PARSER in files):
             cmds.append([f"./{ws}/check.sh"])
+    if affected & IMAGE_CRATES or stack or any(by_name[n]["ws"] == "coreapps" for n in affected):
+        if not affected & IMAGE_CRATES:
+            cmds.append(["./build.sh", "esp32p4", "links"])
+        cmds.append(["python3", "-I", "tools/image_stack.py", "bundle"])
+    if any(by_name[n]["ws"] == "sdk" for n in affected):
+        cmds.append(["python3", "-I", "tools/image_stack.py", "examples"])  # sdk/check.sh built them
     if py:
         cmds.append(["python3", "-I", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"])
     if sh:
