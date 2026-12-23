@@ -618,7 +618,7 @@ fn sweeping(steps: usize) -> (Chip, Direct, Service, u64) {
     let _ = sweep_status(&mut p);
     ask_sweep(&mut p);
     let mut t = pass(&mut c, &mut p, &mut s, 10_000);
-    while c.count(GET_RSSI_INST) < steps * usize::from(SAMPLES) {
+    while c.count(GET_RSSI_INST) < steps {
         assert!(matches!(s.st, St::Sweep { .. }), "the sweep ended before {steps} levels were read");
         t = pass(&mut c, &mut p, &mut s, t + 3_000);
     }
@@ -681,8 +681,8 @@ const WIDEST: SweepPlan = SweepPlan { start_khz: 869_410, step_khz: 7, count: 32
 
 #[test]
 fn the_longest_sweep_stays_inside_its_bound_with_a_level_at_every_step() {
-    // the longest a step can be: two late reads, then a level and the whole averaging
-    for (plan, late, most_ms) in [(BAND, 0, 165), (WIDEST, 0, 220), (BAND, 2, 190), (WIDEST, 2, 245)] {
+    // the longest a step can be: two late reads, then a level
+    for (plan, late, most_ms) in [(BAND, 0, 150), (WIDEST, 0, 200), (BAND, 2, 175), (WIDEST, 2, 230)] {
         let (mut c, mut p, mut s) = listening();
         assert!(late <= u32::from(NO_LEVEL_RETRIES));
         c.late_each_rx = late;
@@ -819,7 +819,7 @@ fn a_preset_and_a_frame_that_come_during_a_sweep_follow_it_in_that_order() {
         t += 3_000;
         t = pass(&mut c, &mut p, &mut s, t);
     }
-    assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "the sweep was finished first");
+    assert_eq!(c.count(GET_RSSI_INST), 24, "the sweep was finished first");
     assert_eq!((c.word, c.txen), (frf(sf11.freq_khz), true), "sent at the parameters it was charged for");
     assert!(c.log.contains(&vec![SET_MODULATION, 11, 0x05, 1, 0]));
 }
@@ -909,7 +909,7 @@ fn every_frame_leaves_with_both_corrections_set_and_one_that_waited_out_a_sweep_
     let t = pass(&mut c, &mut p, &mut s, t + 3_000);
     assert!(matches!(s.st, St::Sweep { .. }));
     let t = send(&mut c, &mut p, &mut s, 2, t);
-    assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "after the sweep");
+    assert_eq!(c.count(GET_RSSI_INST), 24, "after the sweep");
     // and after a preset change
     ask_params(&mut p, preset(869_525, 250_000, 11, 5));
     send(&mut c, &mut p, &mut s, 3, t);

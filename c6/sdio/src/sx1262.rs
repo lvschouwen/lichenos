@@ -14,7 +14,7 @@
 //! datasheet (chapters 9, 13 and the known limitations of chapter 15).
 //!
 //! **Band sweep (#954).** From the receiving state only: for each step standby, carrier, receive, and [`SETTLE_US`] after
-//! SetRx the mean of a few instantaneous levels (SF5 at 15.625 kHz: the spreading factor sets how soon the chip has a level).
+//! SetRx one instantaneous level (SF5 at 15.625 kHz: the spreading factor sets how soon the chip has a level).
 //! One step per pass, so a mode switched off or a session that ended stops it between two
 //! steps, and no step starts after [`SWEEP_LIMIT_MS`] (the radio is back a few ms after that at the latest). It issues no SetTx and leaves TXEN low, and every end goes through
 //! [`reconfigure`] (the parameters in force), the sleep of a mode that is off, or a fault's reset.
@@ -108,9 +108,6 @@ const SETTLE_US: u64 = 6_000;
 /// The most of that wait one pass busy-waits. No less than the thread's sleep between passes (up to 3 ms), so the level is
 /// read on time and not a pass late.
 const WAIT_IN_PASS_US: u64 = 3_000;
-/// Levels averaged per step, and the time between them.
-const SAMPLES: u16 = 8;
-const SAMPLE_GAP_US: u64 = 64;
 /// A step whose chip has no level yet is asked this often again, this far apart, then reported without one.
 const NO_LEVEL_RETRIES: u8 = 2;
 const NO_LEVEL_GAP_US: u64 = 500;
@@ -240,8 +237,8 @@ fn rssi_inst<B: Bus>(b: &mut B) -> Result<u8, Fault> {
     Ok(v[0])
 }
 
-/// The mean instantaneous level now, in the chip's unit (`-v / 2` dBm), or [`SWEEP_NO_LEVEL`] when the chip stays without
-/// one. Its "no level" answers never count toward the mean.
+/// The instantaneous level now, in the chip's unit (`-v / 2` dBm), or [`SWEEP_NO_LEVEL`] when the chip stays without one.
+/// One reading: the level changes once per symbol, 2 ms, so more readings close together would see the same value.
 fn level<B: Bus>(b: &mut B) -> Result<u8, Fault> {
     let mut v = rssi_inst(b)?;
     for _ in 0..NO_LEVEL_RETRIES {
@@ -251,19 +248,7 @@ fn level<B: Bus>(b: &mut B) -> Result<u8, Fault> {
         b.delay_us(NO_LEVEL_GAP_US);
         v = rssi_inst(b)?;
     }
-    if v == SWEEP_NO_LEVEL {
-        return Ok(SWEEP_NO_LEVEL);
-    }
-    let (mut sum, mut n) = (u16::from(v), 1u16);
-    for _ in 1..SAMPLES {
-        b.delay_us(SAMPLE_GAP_US);
-        let v = rssi_inst(b)?;
-        if v != SWEEP_NO_LEVEL {
-            sum = sum.saturating_add(u16::from(v));
-            n = n.saturating_add(1);
-        }
-    }
-    Ok(sum.checked_div(n).and_then(|m| u8::try_from(m).ok()).unwrap_or(SWEEP_NO_LEVEL))
+    Ok(v)
 }
 
 /// Reset and put to sleep: at boot, for a chip a reset C6 left receiving or sending. Sends nothing.
