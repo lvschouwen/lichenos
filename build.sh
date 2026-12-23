@@ -246,11 +246,11 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     # a crate of the coreapps workspace (#805; its binary is $3): the system place's script replaces the SDK app one
     # Apps (#864) shares the Updater's 64 KiB place with the install pages in it: its own target dir builds the drawing
     # libraries for size, so Status and Settings keep their speed-tuned ui and gfx. Home does too since #863 (its place was
-    # full), and Files since #960 (the card check's page).
+    # full), and Files since #960 (the card check's page) and Settings since #836 (the Storage page).
     # LICHEN_HOME_REDRAW_LOG=1 makes Home log "home: redraw N us (WxH)", never in a prod image. That variant reuses
     # sys-lichen-home-app.elf's name: remove it from the build's output directory before the next build without it.
     local small=() feat=()
-    case $1 in lichen-apps-app | lichen-home-app | lichen-files-app)
+    case $1 in lichen-apps-app | lichen-home-app | lichen-files-app | lichen-settings-app)
       small=(--config 'profile.release.package.lichen-ui.opt-level="z"' --config 'profile.release.package.lichen-gfx.opt-level="z"') ;;
     esac
     [ "$1" = lichen-home-app ] && [ -n "${LICHEN_HOME_REDRAW_LOG:-}" ] && feat=(--features redraw-log)

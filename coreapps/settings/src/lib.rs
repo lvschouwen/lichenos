@@ -9,6 +9,8 @@ pub mod analyserscreen;
 pub mod model;
 pub mod port;
 pub mod screen;
+pub mod storage;
+pub mod storagescreen;
 pub mod store;
 pub mod timepage;
 pub mod wifi;

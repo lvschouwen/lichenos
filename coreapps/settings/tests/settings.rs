@@ -280,7 +280,7 @@ fn enter_on_the_date_and_time_row_opens_its_page_and_the_arrows_there_change_not
     assert_eq!(sc.take_page(), None, "once");
 }
 
-const THEME: usize = 8;
+const THEME: usize = 9;
 
 #[test]
 fn the_theme_row_is_dark_until_light_is_chosen_and_is_stored_as_text() {
@@ -400,4 +400,25 @@ fn a_radio_switch_is_stored_at_the_key_press_and_airplane_mode_says_it_overrides
     assert_eq!(row_value(LORA, 0, true).as_str(), "Off");
     assert_eq!(row_value(LORA, 1, false).as_str(), "On");
     assert_eq!(row_value(AIRPLANE, 1, true).as_str(), "On");
+}
+
+#[test]
+fn the_storage_row_opens_its_page_and_has_no_setting_behind_it() {
+    let at = DEFS.iter().position(|d| d.key == "storage").unwrap();
+    let mut screen = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut px = vec![0u16; N * N];
+    let mut draw = |screen: &mut SettingsScreen<MemStore>, key| {
+        render_with(&mut px, N as u16, N as u16, |s| screen.frame(s, key).damage);
+    };
+    draw(&mut screen, None);
+    for _ in 0..at {
+        draw(&mut screen, Some(Key::Down));
+    }
+    for k in [Key::Right, Key::Left] {
+        draw(&mut screen, Some(k));
+        assert_eq!(screen.take_page(), None);
+    }
+    draw(&mut screen, Some(Key::Enter));
+    assert_eq!(screen.take_page(), Some("storage"));
+    assert_eq!(screen.settings().store().sets, 0);
 }

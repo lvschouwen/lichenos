@@ -20,6 +20,7 @@ pub fn value_text(i: usize, v: u16) -> Line {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle | Kind::Switch { .. } => l.write_str(if v == 0 { "Off" } else { "On" }),
         Kind::Page => l.write_str("Set"),
+        Kind::Storage => l.write_str("SD card"),
         Kind::Choice(list) => {
             let w = list.get(v as usize).copied().unwrap_or("");
             let mut c = w.chars();
@@ -157,7 +158,7 @@ impl<S: Store> SettingsScreen<S> {
         let focus = (self.ui.focus() != lichen_ui::NONE).then(|| self.ui.focus() as usize).filter(|&i| i < DEFS.len());
         // Left, Right and Enter change the focused value here (Enter steps it round); the library would only move the
         // focus or report the activation after the frame was drawn
-        let on_page = focus.is_some_and(|i| DEFS[i].kind == Kind::Page);
+        let on_page = focus.is_some_and(|i| matches!(DEFS[i].kind, Kind::Page | Kind::Storage));
         if on_page && key == Some(Key::Enter) {
             self.page = focus;
         }

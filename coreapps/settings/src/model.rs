@@ -24,6 +24,8 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     /// Opens a page of its own (date and time, #863): Enter opens it, the arrows do nothing.
     Page,
+    /// The Storage page (#836): a `Page` with no setting behind it, so nothing is read from or written to the store.
+    Storage,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +43,7 @@ const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
 /// writes any app may read. There is no Volume row: `audio.volume` is stored but nothing plays sound yet (docs/sysdata.md),
 /// so a row for it would be a control that does nothing (ui-standard 10); it returns with the audio service.
-pub const DEFS: [Def; 14] = [
+pub const DEFS: [Def; 15] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
@@ -50,6 +52,7 @@ pub const DEFS: [Def; 14] = [
     Def { key: "radio.lora", label: "LoRa", kind: Kind::Switch { fail: 0 }, default: 1 },
     Def { key: "radio.bt", label: "Bluetooth", kind: Kind::ReadOnlyFlag, default: 0 },
     Def { key: "time.zone", label: "Date and time", kind: Kind::Page, default: 0 },
+    Def { key: "storage", label: "Storage", kind: Kind::Storage, default: 0 },
     Def { key: "ui.theme", label: "Theme", kind: Kind::Choice(&THEMES), default: 0 },
     Def { key: "input.pocket_lock", label: "Pocket lock", kind: Kind::Toggle, default: 0 },
     Def { key: "display.screensaver", label: "Clock when idle (30 s to 5 min)", kind: Kind::Toggle, default: 1 },
@@ -101,7 +104,7 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
             list[to]
         }
         Kind::Choice(list) => ((v as usize + 1) % list.len().max(1)) as u16,
-        Kind::ReadOnlyFlag | Kind::Page => v,
+        Kind::ReadOnlyFlag | Kind::Page | Kind::Storage => v,
     }
 }
 
@@ -117,7 +120,7 @@ fn parse(kind: Kind, bytes: &[u8]) -> Option<u16> {
 fn legal(kind: Kind, v: u16) -> bool {
     match kind {
         Kind::Percent { .. } => v <= 100,
-        Kind::Toggle | Kind::Switch { .. } | Kind::ReadOnlyFlag | Kind::Page => v <= 1,
+        Kind::Toggle | Kind::Switch { .. } | Kind::ReadOnlyFlag | Kind::Page | Kind::Storage => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
         Kind::Choice(list) => (v as usize) < list.len(),
     }
@@ -146,6 +149,9 @@ impl<S: Store> Settings<S> {
         self.available = true;
         self.pending = None;
         for (i, d) in DEFS.iter().enumerate() {
+            if d.kind == Kind::Storage {
+                continue;
+            }
             let mut buf = [0u8; 16];
             let damaged = match d.kind {
                 Kind::Switch { fail } => fail,
@@ -182,7 +188,7 @@ impl<S: Store> Settings<S> {
     /// fails, `i` is not stepped.
     pub fn nudge(&mut self, i: usize, dir: Dir, wrap: bool) -> Result<u16, ChangeError> {
         let d = DEFS[i];
-        if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page) {
+        if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page | Kind::Storage) {
             return Err(ChangeError::ReadOnly);
         }
         if self.pending.is_some_and(|(other, _)| other != i) {

@@ -1,0 +1,117 @@
+//! What the Storage page knows of the card (#836): read through [`CardPort`], shown by `storagescreen`. A card is offered
+//! for erasing only when it was read: a write-protected card, one too small and one that fails a read never are.
+use core::fmt::Write;
+use lichen_home::home::Line;
+use lichen_sdk::fs::{Card, Fs, Volume, CARD_MIN_BYTES};
+use lichen_sdk::Error;
+use lichen_sdk::Os;
+
+/// What the page needs of the file service.
+pub trait CardPort {
+    fn card(&mut self) -> Result<Card, Error>;
+    /// What is on a card that is not mounted.
+    fn volume(&mut self) -> Result<Volume, Error>;
+    /// (free, total) bytes for files; None while the service is still counting.
+    fn space(&mut self) -> Result<Option<(u64, u64)>, Error>;
+    /// Erases the card that holds `expect`, and returns when it is ready.
+    fn prepare(&mut self, expect: Volume) -> Result<(), Error>;
+}
+
+/// The card in the slot as it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub bytes: u64,
+    pub read_only: bool,
+    /// `Failed` also for a mounted card that does not answer a read.
+    pub volume: Volume,
+    pub space: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    NoAnswer,
+    NoCard,
+    Card(Seen),
+}
+
+impl Shown {
+    pub fn read<P: CardPort>(port: &mut P) -> Shown {
+        let Ok(c) = port.card() else { return Shown::NoAnswer };
+        if !c.present {
+            return Shown::NoCard;
+        }
+        let mut volume = if c.mounted { Volume::Ok } else { port.volume().unwrap_or(Volume::Failed) };
+        let mut space = None;
+        if volume == Volume::Ok {
+            match port.space() {
+                Ok(s) => space = s,
+                Err(_) => volume = Volume::Failed,
+            }
+        }
+        Shown::Card(Seen { bytes: c.capacity, read_only: c.read_only, volume, space })
+    }
+
+    /// What may be erased, as the service is to find it: None for a card that is never offered.
+    pub fn erasable(self) -> Option<Volume> {
+        match self {
+            Shown::Card(s) if !s.read_only && s.bytes >= CARD_MIN_BYTES && s.volume != Volume::Failed => Some(s.volume),
+            _ => None,
+        }
+    }
+
+    /// Whether the person who saw `self` would still be erasing the same card (free space may move).
+    pub fn same_card(self, other: Shown) -> bool {
+        match (self, other) {
+            (Shown::Card(a), Shown::Card(b)) => (a.bytes, a.read_only, a.volume) == (b.bytes, b.read_only, b.volume),
+            _ => self == other,
+        }
+    }
+}
+
+/// A size as cards are labelled (1 GB is 10^9 bytes). In sectors and `u32`: no 64-bit divider in a 64 KiB image.
+pub fn size_text(bytes: u64) -> Line {
+    let sectors = u32::try_from(bytes >> 9).unwrap_or(u32::MAX);
+    // tenths of a GB, rounded: a "32 GB" card holds 31.9
+    let tenths = sectors.saturating_add(97_656) / 195_312;
+    let mut l = Line::new();
+    let _ = match tenths {
+        0..=9 => write!(l, "{} MB", sectors / 1_953),
+        10..=99 => write!(l, "{}.{} GB", tenths / 10, tenths % 10),
+        _ => write!(l, "{} GB", (tenths + 5) / 10),
+    };
+    l
+}
+
+/// The real port: the fs service, connected when the page opens.
+pub struct SystemCard<O: Os> {
+    fs: Option<Fs<O>>,
+}
+
+impl<O: Os> SystemCard<O> {
+    pub fn connect(os: O) -> Self {
+        SystemCard { fs: Fs::connect(os).ok() }
+    }
+
+    fn fs(&mut self) -> Result<&mut Fs<O>, Error> {
+        self.fs.as_mut().ok_or(Error::NOENT)
+    }
+}
+
+impl<O: Os> CardPort for SystemCard<O> {
+    fn card(&mut self) -> Result<Card, Error> {
+        self.fs()?.card()
+    }
+    fn volume(&mut self) -> Result<Volume, Error> {
+        self.fs()?.volume()
+    }
+    fn space(&mut self) -> Result<Option<(u64, u64)>, Error> {
+        match self.fs()?.space("/sd") {
+            Ok(s) => Ok(Some((s.free_bytes, s.total_bytes))),
+            Err(Error::AGAIN) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn prepare(&mut self, expect: Volume) -> Result<(), Error> {
+        self.fs()?.provision(expect)
+    }
+}

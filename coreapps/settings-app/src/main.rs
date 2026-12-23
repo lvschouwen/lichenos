@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-use lichen_home::keys::Presses;
+use lichen_home::keys::{ui_key, BATCH};
 use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
@@ -16,16 +16,21 @@ use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
 use lichen_settings::port::SystemTime;
+use lichen_settings::storage::SystemCard;
+use lichen_settings::storagescreen::StorageScreen;
 use lichen_settings::timepage::TimeScreen;
+use lichen_settings::wifiscreen::press_of;
 use lichen_settings::{Settings, SettingsScreen, SystemStore};
-use lichen_ui::Key;
 
 const SPEC: Spec = Spec {
     name: "Settings",
     version: "0.1.0",
-    // SETTINGS_WRITE: setting writes (the zone too); TIME_SET: the date and time page sets the clock
-    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE | lichen_sdk::abi::manifest::cap::TIME_SET,
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
+    // SETTINGS_WRITE: setting writes (the zone too); TIME_SET: the date and time page sets the clock; CARD_FORMAT: the
+    // Storage page looks at the card and prepares it (#836)
+    caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE
+        | lichen_sdk::abi::manifest::cap::TIME_SET
+        | lichen_sdk::abi::manifest::cap::CARD_FORMAT,
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 128 * 1024,
     shm_max: 1152 * 1024,
@@ -38,6 +43,8 @@ manifest!(SPEC);
 const SETTLE_US: u64 = 600_000;
 /// The next try after the system service said it had too many writes.
 const RETRY_US: u64 = 2_000_000;
+/// How often the Storage page looks at the card again (it can come, go and finish being counted).
+const CARD_US: u64 = 3_000_000;
 
 /// The page the app shows.
 // One value in main's frame; a Box would pull the allocator's code into a 64 KiB image.
@@ -45,6 +52,7 @@ const RETRY_US: u64 = 2_000_000;
 enum Page {
     List,
     Time(TimeScreen<SystemTime<Sys>>),
+    Storage(StorageScreen<SystemCard<Sys>>),
 }
 
 fn main(_: Args) -> Result<()> {
@@ -65,12 +73,18 @@ fn main(_: Args) -> Result<()> {
         }
         // Settings changes nothing on its own: wait for a key, the focus or a stepped value to settle.
         let bits = hub.wait_forever()?;
-        let mut keys = Presses::new();
+        // the key and the character it types, which only the Storage page reads
+        let mut keys = [(0u16, 0u32); BATCH];
+        let mut n = 0;
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
+                Event::Key(k) if k.action == KeyAction::Down && n < BATCH => {
+                    keys[n] = (k.code, k.text);
+                    n += 1;
+                }
                 Event::FocusGained => match &mut page {
                     Page::Time(t) => t.refocus(),
+                    Page::Storage(t) => t.refocus(),
                     Page::List => screen.refocus(),
                 },
                 Event::FocusLost => {
@@ -79,38 +93,58 @@ fn main(_: Args) -> Result<()> {
                 Event::Key(_) => {}
             })?;
         }
-        if fired(bits, settle) && !screen.settle() && screen.pending() {
-            timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
-        }
-        for key in keys.iter() {
-            if show(&mut page, &mut screen, &mut gfx, &mut surface, key)? {
-                return Ok(());
+        if fired(bits, settle) {
+            if let Page::Storage(t) = &mut page {
+                t.tick();
+            } else if !screen.settle() && screen.pending() {
+                timer.set(clock.now()?.as_micros() + RETRY_US, 0)?;
             }
         }
-        // each key starts the rest over
-        if !keys.is_empty() && screen.pending() {
+        for &key in &keys[..n] {
+            if show(&mut page, &mut screen, &mut gfx, &mut surface, Some(key))? {
+                return Ok(());
+            }
+            if let Page::Storage(t) = &mut page
+                && t.working()
+            {
+                // the "preparing" frame is on the screen: do the work, then drop what was pressed meanwhile
+                t.finish();
+                show(&mut page, &mut screen, &mut gfx, &mut surface, None)?;
+                input.drain(|_| {})?;
+                break;
+            }
+        }
+        if matches!(page, Page::Storage(_)) {
+            timer.set(clock.now()?.as_micros() + CARD_US, 0)?;
+        } else if n > 0 && screen.pending() {
+            // each key starts the rest over
             timer.set(clock.now()?.as_micros() + SETTLE_US, 0)?;
         }
     }
 }
 
-/// One frame of the current page with `key`; true when the app should end (Back on the settings list). Enter on the
-/// date and time row opens its page, Back on it returns to the list.
+/// One frame of the current page with `key` (code and character); true when the app should end (Back on the settings
+/// list). Enter on a row with a page opens it, Back on the page returns to the list.
 fn show(
     page: &mut Page,
     screen: &mut SettingsScreen<SystemStore<Sys>>,
     gfx: &mut Gfx,
     surface: &mut lichen_sdk::gfx::Surface,
-    key: Option<Key>,
+    key: Option<(u16, u32)>,
 ) -> Result<bool> {
     let mut left = false;
     let ended = present(gfx, surface, &mut |s| match page {
         Page::List => {
-            let out = screen.frame(s, key);
+            let out = screen.frame(s, key.and_then(|(code, _)| ui_key(code)));
             (out.damage, out.back)
         }
         Page::Time(t) => {
-            let (damage, back) = t.frame(s, key);
+            let (damage, back) = t.frame(s, key.and_then(|(code, _)| ui_key(code)));
+            left = back;
+            (damage, false)
+        }
+        Page::Storage(t) => {
+            let (damage, back) = t.frame(s, key.and_then(|(code, text)| press_of(code, text)));
             left = back;
             (damage, false)
         }
@@ -118,9 +152,14 @@ fn show(
     if left {
         *page = Page::List;
         screen.refocus();
-    } else if matches!(page, Page::List) && screen.take_page().is_some() {
+    } else if matches!(page, Page::List)
+        && let Some(opened) = screen.take_page()
+    {
         screen.settle();
-        *page = Page::Time(TimeScreen::new(SystemTime::connect(Sys)));
+        *page = match opened {
+            "storage" => Page::Storage(StorageScreen::new(SystemCard::connect(Sys))),
+            _ => Page::Time(TimeScreen::new(SystemTime::connect(Sys))),
+        };
         return show(page, screen, gfx, surface, None);
     }
     Ok(ended)
