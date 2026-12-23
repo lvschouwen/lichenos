@@ -16,6 +16,8 @@ const LORA: u8 = 4;
 pub struct Switches(u8);
 
 /// Whether `key` is one of the three a caller may write.
+/// Inlined: resident `read_only` asks it, and the rest of this module is cold code.
+#[inline(always)]
 pub fn is_switch(key: &str) -> bool {
     RADIO_SWITCHES.contains(&key)
 }
