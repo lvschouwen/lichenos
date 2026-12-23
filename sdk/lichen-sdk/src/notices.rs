@@ -5,6 +5,9 @@
 //! count on Home's strip; the count goes when the app ends, a notice stays until it is removed or the badge restarts. The
 //! system adds the app's name itself, takes out control characters and cuts long text. `Error::AGAIN`: too many in a short
 //! time (drop it or put several in one), or the app has only just started (try again a little later). `Error::INVAL`: an empty title, or a Lichen from before notices.
+//!
+//! `post_tagged` gives a notice a number of the app's own (one per conversation, say). Once the person has seen it in the app,
+//! `take_back(tag)` or `take_back_all` removes it, with its banner and its share of the status LED. Only what this process posted.
 use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::id;
 use crate::abi::svc::notice::{Item, Reply, Request, TEXT_MAX, TEXT_WIRE, TITLE_MAX, TITLE_WIRE};
@@ -87,10 +90,37 @@ impl<O: Os> Notices<O> {
 
     /// Leaves a notice: `title` says who or where (kept to 32 bytes), `text` what (80 bytes, may be empty).
     pub fn post(&mut self, title: &str, text: &str) -> Result<()> {
+        self.post_tagged(title, text, 0)
+    }
+
+    /// `post` with a number for `take_back`. 0 is no tag.
+    pub fn post_tagged(&mut self, title: &str, text: &str, tag: u32) -> Result<()> {
         let mut b = [0; MSG_MAX];
-        let req = Request::Post { title: clip(title, TITLE_WIRE), text: clip(text, TEXT_WIRE) };
+        let req = Request::Post { title: clip(title, TITLE_WIRE), text: clip(text, TEXT_WIRE), tag };
         match self.c.call_plain::<_, Reply>(&req, &mut b)? {
             Reply::Posted => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// Takes away this process's notices with `tag`; fine when there are none. INVAL for 0, which is no tag, and on a Lichen
+    /// from before this call. Needs `cap::BACKGROUND`, and does not count as a post.
+    pub fn take_back(&mut self, tag: u32) -> Result<()> {
+        if tag == 0 {
+            return Err(Error::INVAL);
+        }
+        self.take(tag)
+    }
+
+    /// Takes away every notice this process posted, tagged or not.
+    pub fn take_back_all(&mut self) -> Result<()> {
+        self.take(0)
+    }
+
+    fn take(&mut self, tag: u32) -> Result<()> {
+        let mut b = [0; MSG_MAX];
+        match self.c.call_plain::<_, Reply>(&Request::TakeBack { tag }, &mut b)? {
+            Reply::TakenBack => Ok(()),
             _ => Err(Error::PROTO),
         }
     }
@@ -138,7 +168,7 @@ mod tests {
             let mut k = k.borrow_mut();
             match req.unwrap() {
                 Request::Post { title: "", .. } => error(&h, crate::abi::err::EINVAL),
-                Request::Post { title, text } => {
+                Request::Post { title, text, .. } => {
                     *k = Some((title.into(), text.into()));
                     reply(&h, &Reply::Posted, None)
                 }
@@ -153,6 +183,7 @@ mod tests {
                     *k = None;
                     reply(&h, &Reply::Removed, None)
                 }
+                Request::TakeBack { .. } => unreachable!(),
             }
         });
         let mut n = Notices::connect(&os).unwrap();
@@ -170,5 +201,37 @@ mod tests {
         assert_eq!(kept.borrow().as_ref().map(|k| (k.0.len(), k.1.len())), Some((TITLE_WIRE, TEXT_WIRE)));
         n.post("a\0b", "").unwrap();
         assert_eq!(kept.borrow().as_ref().unwrap().0, "a");
+    }
+
+    #[test]
+    fn a_tag_goes_with_a_post_and_names_what_is_taken_back() {
+        let os = MockOs::new();
+        let tags = Rc::new(RefCell::new(std::vec::Vec::new()));
+        let t = tags.clone();
+        os.serve(id::GFX, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            match req.unwrap() {
+                Request::Post { tag, .. } => {
+                    t.borrow_mut().push(tag);
+                    reply(&h, &Reply::Posted, None)
+                }
+                Request::TakeBack { tag } => {
+                    t.borrow_mut().retain(|x| tag != 0 && *x != tag);
+                    reply(&h, &Reply::TakenBack, None)
+                }
+                _ => error(&h, crate::abi::err::EPERM),
+            }
+        });
+        let mut n = Notices::connect(&os).unwrap();
+        n.post("a", "").unwrap();
+        n.post_tagged("b", "", 1).unwrap();
+        n.post_tagged("c", "", 2).unwrap();
+        n.take_back(1).unwrap();
+        assert_eq!(*tags.borrow(), [0, 2]);
+        // a variable that happens to be 0 does not empty the list
+        assert_eq!(n.take_back(0), Err(Error::INVAL));
+        assert_eq!(*tags.borrow(), [0, 2]);
+        n.take_back_all().unwrap();
+        assert!(tags.borrow().is_empty());
     }
 }

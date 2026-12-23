@@ -16,24 +16,29 @@ struct Kernel {
     settings: Vec<(&'static str, &'static str)>,
     /// What it was told about unread notices, in order.
     unread: Vec<bool>,
+    /// How often it was asked anything about the screen or a name.
+    asked: usize,
+    /// Pid 98 has started.
+    started: bool,
 }
 
 impl Desk for Kernel {
     fn alert_state(&mut self, pid: u32, unread: bool) -> Result<(bool, Name), isize> {
+        self.asked += 1;
         if self.down {
             return Err(err::ENODEV);
         }
         if self.unread.last() != Some(&unread) {
             self.unread.push(unread);
         }
-        if pid == 98 {
+        if pid == 98 && !self.started {
             return Err(err::EAGAIN);
         }
         let name = match pid {
             10 if self.reused => "poster",
             10 => "meshcore",
             11 => "poster",
-            12 => "clock",
+            12 | 98 => "clock",
             _ => "",
         };
         Ok((self.clear, Name::clean(name)))
@@ -61,11 +66,21 @@ fn keeper() -> Notices<Kernel> {
         reused: false,
         settings: vec![],
         unread: vec![],
+        asked: 0,
+        started: false,
     })
 }
 
 fn post(n: &mut Notices<Kernel>, pid: u32, title: &str, text: &str) -> Result<(), isize> {
-    n.call(pid, BG, Request::Post { title, text }).map(|r| assert_eq!(r, Reply::Posted))
+    post_as(n, pid, title, text, 0)
+}
+
+fn post_as(n: &mut Notices<Kernel>, pid: u32, title: &str, text: &str, tag: u32) -> Result<(), isize> {
+    n.call(pid, BG, Request::Post { title, text, tag }).map(|r| assert_eq!(r, Reply::Posted))
+}
+
+fn take_back(n: &mut Notices<Kernel>, pid: u32, tag: u32) {
+    assert_eq!(n.call(pid, BG, Request::TakeBack { tag }), Ok(Reply::TakenBack));
 }
 
 /// Post as often as asked, waiting out the rate limit.
@@ -112,7 +127,8 @@ fn only_a_background_app_posts_and_only_the_list_reads_and_removes() {
     let mut n = keeper();
     let sd_all = effective_caps(u32::MAX, Origin::Sd);
     for caps in [0, LIST, effective_caps(cap::SHELL, Origin::System)] {
-        assert_eq!(n.call(10, caps, Request::Post { title: "x", text: "" }), Err(err::EPERM), "{caps:#x}");
+        assert_eq!(n.call(10, caps, Request::Post { title: "x", text: "", tag: 0 }), Err(err::EPERM), "{caps:#x}");
+        assert_eq!(n.call(10, caps, Request::TakeBack { tag: 0 }), Err(err::EPERM), "{caps:#x}");
     }
     post(&mut n, 10, "mine", "").unwrap();
     // not even the sender's own, whatever an app from the card asks for
@@ -162,10 +178,12 @@ fn any_posts_reads_and_removals_keep_the_book_bounded() {
         n.desk.now += r.next(4_000_000) as u64;
         (n.desk.clear, n.desk.down) = (r.next(4) > 0, r.next(8) == 0);
         let (title, text) = (r.text(64), r.text(160));
-        let req = match r.next(8) {
+        let tag = r.next(3) as u32;
+        let req = match r.next(9) {
+            8 => Request::TakeBack { tag },
             0 => Request::Remove { id: r.next(40) as u32 },
             1 | 2 => Request::Read { before: r.next(1 << 14) as u32, seen: r.next(2) == 0 },
-            _ => Request::Post { title: &title, text: &text },
+            _ => Request::Post { title: &title, text: &text, tag },
         };
         let _ = n.call(10 + r.next(6) as u32, BG | LIST, req);
         n.poll();
@@ -335,4 +353,80 @@ fn a_look_without_the_person_marks_nothing_read() {
     }
     assert!(n.banner().is_some());
     assert_eq!(n.desk.unread.last(), Some(&true), "the LED goes on waiting");
+}
+
+#[test]
+fn an_app_takes_back_its_own_by_tag_or_all_and_never_anothers() {
+    let mut n = keeper();
+    // pid 11 uses the same tag and, once the name is taken over, the same name
+    n.desk.reused = true;
+    for (pid, title, tag) in [(10, "a1", 1), (10, "a2", 2), (11, "b1", 1), (10, "a1b", 1), (10, "a0", 0)] {
+        post_as(&mut n, pid, title, "", tag).unwrap();
+    }
+    take_back(&mut n, 10, 1);
+    assert_eq!(titles(&mut n), ["a0", "b1", "a2"]);
+    take_back(&mut n, 10, 7);
+    take_back(&mut n, 12, 0);
+    assert_eq!(titles(&mut n), ["a0", "b1", "a2"], "no such tag, and an app that posted nothing");
+    take_back(&mut n, 10, 0);
+    assert_eq!(titles(&mut n), ["b1"]);
+    take_back(&mut n, 10, 0);
+    assert_eq!(titles(&mut n), ["b1"], "again is fine");
+}
+
+#[test]
+fn the_count_the_led_and_the_banner_follow_a_take_back_in_the_same_step() {
+    let mut n = keeper();
+    post_as(&mut n, 10, "one", "", 1).unwrap();
+    post_as(&mut n, 10, "two", "", 2).unwrap();
+    // the older one goes: the banner is the other one's, and one is still unread
+    take_back(&mut n, 10, 1);
+    assert_eq!(n.banner().unwrap().title.as_str(), "two");
+    assert_eq!(n.desk.unread.last(), Some(&true));
+    take_back(&mut n, 10, 2);
+    assert!(n.banner().is_none());
+    assert_eq!(n.desk.unread.last(), Some(&false));
+    assert_eq!(all_unseen(&mut n), 0);
+    // told while the kernel was deaf: said again at the next look
+    post_as(&mut n, 10, "three", "", 3).unwrap();
+    n.desk.down = true;
+    take_back(&mut n, 10, 3);
+    n.desk.down = false;
+    n.poll();
+    assert_eq!(n.desk.unread.last(), Some(&false));
+}
+
+#[test]
+fn a_flood_of_take_backs_asks_the_kernel_nothing_and_costs_no_posts() {
+    let mut n = keeper();
+    post(&mut n, 11, "other", "").unwrap();
+    // also while the kernel is deaf, when every question would hold up the screen for its whole wait
+    n.desk.down = true;
+    n.poll();
+    let asked = n.desk.asked;
+    for i in 0..10_000 {
+        take_back(&mut n, 10, i % 3);
+    }
+    assert_eq!(n.desk.asked, asked);
+    n.desk.down = false;
+    for _ in 0..BUDGET {
+        post(&mut n, 10, "ok", "").unwrap();
+    }
+    take_back(&mut n, 10, 0);
+    assert_eq!(post(&mut n, 10, "more", ""), Err(err::EAGAIN), "taking back gives no new posts either");
+    assert_eq!(titles(&mut n), ["other"]);
+}
+
+#[test]
+fn posts_that_came_too_early_do_not_use_up_the_window() {
+    let mut n = keeper();
+    for _ in 0..BUDGET {
+        assert_eq!(post(&mut n, 98, "early", ""), Err(err::EAGAIN));
+    }
+    n.desk.started = true;
+    for _ in 0..BUDGET {
+        post(&mut n, 98, "now", "").unwrap();
+    }
+    assert_eq!(post(&mut n, 98, "flood", ""), Err(err::EAGAIN), "the limit itself holds");
+    assert_eq!(all(&mut n).len(), BUDGET as usize);
 }

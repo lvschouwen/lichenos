@@ -4,6 +4,9 @@
 //! - **Who:** the caller's pid and capabilities are the kernel's, per message; the name is the kernel's answer for that
 //!   pid, taken when it posts. A process the kernel has no name for (a child of a card app) posts nothing; when the kernel does
 //!   not answer in time the notice is kept as from an unknown app, and shows no banner.
+//! - **Taking back** (#957) goes by the pid that posted, which the kernel never gives to another process while the badge runs.
+//!   It needs no answer of the kernel, and only one that takes something away tells it anything: a flood costs a look at
+//!   `KEEP` notices per message.
 //! - **Bounds:** `KEEP` notices of fixed size and `BUDGET` posts per process in `WINDOW_US`. A full book gives up the oldest
 //!   notice of the app that has the most (the poster's own when it is level), so a flood ends up pushing out itself: an
 //!   app with half of the book or less never loses one to another.
@@ -56,12 +59,16 @@ struct Kept {
     id: u32,
     at_us: u64,
     read: bool,
+    /// Who posted it and under which of its own numbers (0: none).
+    pid: u32,
+    tag: u32,
     app: Name,
     title: Words<TITLE_MAX>,
     text: Words<TEXT_MAX>,
 }
 
-const FREE: Kept = Kept { id: 0, at_us: 0, read: true, app: Name::EMPTY, title: Words::EMPTY, text: Words::EMPTY };
+const FREE: Kept =
+    Kept { id: 0, at_us: 0, read: true, pid: 0, tag: 0, app: Name::EMPTY, title: Words::EMPTY, text: Words::EMPTY };
 
 #[derive(Clone, Copy)]
 struct Sender {
@@ -69,6 +76,8 @@ struct Sender {
     since: u64,
     posts: u8,
 }
+
+const NOBODY: Sender = Sender { pid: 0, since: 0, posts: 0 };
 
 #[derive(Clone, Copy)]
 struct Up {
@@ -93,15 +102,7 @@ const _: () = assert!(core::mem::size_of::<[Kept; KEEP]>() + core::mem::size_of:
 
 impl<D: Desk> Notices<D> {
     pub const fn new(desk: D) -> Self {
-        Notices {
-            desk,
-            kept: [FREE; KEEP],
-            last_id: 0,
-            senders: [Sender { pid: 0, since: 0, posts: 0 }; SENDERS],
-            up: None,
-            clear: false,
-            told: None,
-        }
+        Notices { desk, kept: [FREE; KEEP], last_id: 0, senders: [NOBODY; SENDERS], up: None, clear: false, told: None }
     }
 
     /// Answer one request of process `pid`, whose capabilities are `caps` (both the kernel's).
@@ -110,16 +111,21 @@ impl<D: Desk> Notices<D> {
             Request::Post { .. } => notice::op::POST,
             Request::Read { .. } => notice::op::READ,
             Request::Remove { .. } => notice::op::REMOVE,
+            Request::TakeBack { .. } => notice::op::TAKE_BACK,
         };
         manifest::permits(caps, id::GFX, op, None)?;
         match req {
-            Request::Post { title, text } => self.post(pid, title, text).map(|()| Reply::Posted),
+            Request::Post { title, text, tag } => self.post(pid, title, text, tag).map(|()| Reply::Posted),
             Request::Read { before, seen } => self.read(before, seen).map(Reply::Item),
             Request::Remove { id } => self.remove(id).map(|()| Reply::Removed),
+            Request::TakeBack { tag } => {
+                self.take_back(pid, tag);
+                Ok(Reply::TakenBack)
+            }
         }
     }
 
-    fn post(&mut self, pid: u32, title: &str, text: &str) -> Result<(), isize> {
+    fn post(&mut self, pid: u32, title: &str, text: &str, tag: u32) -> Result<(), isize> {
         let (title, text) = (Words::clean(title), Words::clean(text));
         if title.as_str().is_empty() {
             return Err(err::EINVAL);
@@ -129,8 +135,9 @@ impl<D: Desk> Notices<D> {
             return Err(err::EAGAIN);
         }
         let answer = self.desk.alert_state(pid, self.unread());
-        // the sender's start is not booked yet: it is named in a moment
+        // the sender's start is not booked yet: it is named in a moment, and this one does not count (#957)
         if matches!(answer, Err(err::EAGAIN)) {
+            self.give_back(pid);
             return Err(err::EAGAIN);
         }
         let (clear, app) = answer.unwrap_or_else(|_| (false, Name::clean(UNKNOWN)));
@@ -141,7 +148,7 @@ impl<D: Desk> Notices<D> {
         self.last_id = self.last_id.checked_add(1).unwrap_or(1);
         let at = self.place_for(&app);
         if let Some(k) = self.kept.get_mut(at) {
-            *k = Kept { id: self.last_id, at_us: now, read: false, app, title, text };
+            *k = Kept { id: self.last_id, at_us: now, read: false, pid, tag, app, title, text };
         }
         // a kernel that was silent once is not asked again now: the screen waits for this
         if answer.is_ok() {
@@ -176,6 +183,16 @@ impl<D: Desk> Notices<D> {
         ok
     }
 
+    /// Undo the count of a post that was not taken for the kernel's reasons, not the sender's.
+    fn give_back(&mut self, pid: u32) {
+        if let Some(s) = self.senders.iter_mut().find(|s| s.pid == pid && s.posts > 0) {
+            s.posts -= 1;
+            if s.posts == 0 {
+                *s = NOBODY;
+            }
+        }
+    }
+
     /// Where a new notice of `app` goes: a free place, or that of the one to give up.
     fn place_for(&self, app: &Name) -> usize {
         let of = |a: &Name| self.kept.iter().filter(|k| k.id != 0 && k.app == *a).count();
@@ -206,6 +223,20 @@ impl<D: Desk> Notices<D> {
         }
         self.tell();
         found.then_some(()).ok_or(err::ENOENT)
+    }
+
+    /// Take away what `pid` posted, all of it or what carries `tag`.
+    fn take_back(&mut self, pid: u32, tag: u32) {
+        let mut found = false;
+        for k in self.kept.iter_mut().filter(|k| k.id != 0 && k.pid == pid && (tag == 0 || k.tag == tag)) {
+            *k = FREE;
+            found = true;
+        }
+        // nothing went: nothing to tell, so no flood reaches the kernel through here (`tell` tries again while it is deaf)
+        if found {
+            self.up = self.up.filter(|u| self.kept.iter().any(|k| k.id == u.id));
+            self.tell();
+        }
     }
 
     fn unread(&self) -> bool {

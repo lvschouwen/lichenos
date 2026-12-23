@@ -170,8 +170,12 @@ started and the system has not booked it yet: drop it, or try again a little lat
 `Error::INVAL` means an empty title, or a Lichen from before notices: carry on without. The count on Home's strip is `System::notify`, on its own.
 Post only while the app is not in front (`Event::FocusLost`): what is on the screen needs no banner.
 
+When the person sees the thing in the app itself, take its notice back (#957): post with `post_tagged(title, text, tag)`, one number per
+conversation, and call `take_back(tag)` when that conversation is on the screen, or `take_back_all()`. The notice, a banner that is still up
+and the LED go at once. It reaches only what this run of the app posted; an app that was restarted leaves its older ones to the person.
+
 `sdk/examples/src/bin/noticetool.rs` is the bench tool: launch it, open another app within 20 s, and it posts one notice, a series of three
-(one with hostile text) and a flood, and ends `noticetool: RESULT PASS` when it was refused the list and held to the limit.
+(one with hostile text), one it takes back after 3 s and a flood, and ends `noticetool: RESULT PASS` when it was refused the list and held to the limit.
 
 ## Packaging an app for install (#875)
 The badge installs a signed package, `app.pkg`: a package manifest (title, icon, publisher id, minimum ABI, the ELF's length and SHA-256; the name and version are the ELF manifest's own), the publisher's Ed25519 signature, then the ELF. From an app's own directory:

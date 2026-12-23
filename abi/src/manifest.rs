@@ -144,9 +144,9 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::SYSTEM, svc::system::op::NOTIFY_SET) => cap::BACKGROUND,
         (id::SYSTEM, svc::system::op::NOTIFY_GET) => cap::SHELL,
         (id::SYSTEM, svc::system::op::LOG_READ) => cap::LOGS,
-        // the notices (#953): posted by a background app, read and removed by the Notices app alone
+        // the notices (#953): posted and taken back by a background app, read and removed by the Notices app alone
         (id::SYSTEM, svc::system::op::ALERT_STATE) => cap::NOTICES,
-        (id::GFX, svc::notice::op::POST) => cap::BACKGROUND,
+        (id::GFX, svc::notice::op::POST | svc::notice::op::TAKE_BACK) => cap::BACKGROUND,
         (id::GFX, svc::notice::op::READ | svc::notice::op::REMOVE) => cap::NOTICES,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (

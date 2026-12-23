@@ -32,7 +32,7 @@ pub mod op {
     /// Ask for (or stop) `Event::PresentDone` on one surface (#876, additive: no capability, a client only ever gets
     /// events of its own surfaces).
     pub const SUBSCRIBE: u16 = 8;
-    // 9..=11 are the notices (#953, `svc::notice`).
+    // 9..=12 are the notices (#953, #957, `svc::notice`).
 }
 
 wire_enum! {

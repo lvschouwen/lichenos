@@ -265,9 +265,7 @@ fn serve_notice(kept: &mut Notices<Sys>, d: &IpcDesc, buf: &[u8]) {
 
 /// Whether a message is about the notices, in the protocol version this service speaks.
 fn is_notice(buf: &[u8]) -> bool {
-    Header::peek(buf).is_ok_and(|h| {
-        h.service == id::GFX && h.version == gfx::VERSION && (notice::op::POST..=notice::op::REMOVE).contains(&h.op)
-    })
+    Header::peek(buf).is_ok_and(|h| h.service == id::GFX && h.version == gfx::VERSION && notice::op::is_notice(h.op))
 }
 
 /// Put the banner the notices ask for on the screen, or take it off.

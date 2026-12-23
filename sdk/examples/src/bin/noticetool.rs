@@ -1,6 +1,6 @@
 //! The notices bench tool (#953): posts notices while another app is in front. It has no screen and holds `cap::BACKGROUND`.
 //! One run, by the clock: a refusal check (an app may not read or remove notices), 20 s to open another app, one notice, 15 s,
-//! three notices 6 s apart (the second with hostile text), 15 s, then 300 posts as fast as it can. Each step prints a line;
+//! three notices 6 s apart (the second with hostile text), one that is taken back after 3 s while its banner is up (#957), 15 s, then 300 posts as fast as it can. Each step prints a line;
 //! the run ends `noticetool: RESULT PASS`, or `RESULT FAIL` when a refusal or the flood's limit was missing. Its notices stay
 //! in the list after it ended.
 #![no_std]
@@ -52,6 +52,12 @@ fn run() -> Result<bool> {
         println!("noticetool: posted one of the series");
         clock.sleep(Duration::from_secs(6))?;
     }
+    n.post_tagged("Taken back", "Gone from the screen and the list in 3 s.", 1)?;
+    clock.sleep(Duration::from_secs(3))?;
+    for _ in 0..FLOOD {
+        n.take_back(1)?;
+    }
+    println!("noticetool: took one back");
     clock.sleep(Duration::from_secs(15))?;
     let (mut kept, mut held) = (0u32, 0u32);
     for _ in 0..FLOOD {

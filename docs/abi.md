@@ -208,13 +208,16 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
   `gfx` #632) and its place. **Limit:** a card app holds the single card slot (`launch::SD`) while it runs, so no second card
   app starts until it ends (EBUSY, said on Home); core apps start beside it. The app is not told it moved (`FocusLost` from the
   input service is the only signal); the lifecycle event stays slice 3.
-- **Notices** (#953, `svc::notice`): ops 9..=11 of the gfx service, which keeps them in its own memory (PSRAM) and draws the
+- **Notices** (#953, `svc::notice`): ops 9..=12 of the gfx service, which keeps them in its own memory (PSRAM) and draws the
   banner. **NOTICE_POST** (op 9, `cap::BACKGROUND`): a title (32 bytes kept) and one line of text (80). The sender's name is the
   kernel's for the calling pid, never a field; a process the kernel cannot name (a card app's child) gets EPERM. Control,
   bidirectional and other invisible characters are taken out, long text is cut with `...`, an empty title is EINVAL. Five
-  posts per process in 10 s, then EAGAIN (also for an app whose start is not booked yet); ten notices are kept, and a full book gives up the oldest of the app that has the
+  posts per process in 10 s, then EAGAIN (also for an app whose start is not booked yet, which uses up none of the five); ten notices are kept, and a full book gives up the oldest of the app that has the
   most. **NOTICE_READ** (op 10, `before`, `seen`) and **NOTICE_REMOVE** (op 11, `id`, 0 for all) need `cap::NOTICES` (bit 17,
-  outside the ceiling: the Notices core app). A notice outlives its app and is lost when the badge restarts or the
+  outside the ceiling: the Notices core app). A post may end in a **tag** (u32, the app's own number, absent for none; a
+  written 0 is EINVAL), and **NOTICE_TAKE_BACK** (op 12, `cap::BACKGROUND`, `tag`, 0 for all; #957) takes away the caller's own
+  notices with that tag, their banner and their share of the LED in the same step. Whose they are goes by the kernel's pid, so an app
+  started again does not reach what it left before. It counts for no post and succeeds with nothing to take. A notice outlives its app and is lost when the badge restarts or the
   gfx service crashes (accepted: it is never stored). The gfx service checks the capabilities itself, as every user-mode service
   does, on the caps the kernel attests with each message. The newest shows for 5 s as a banner over the front app, which keeps its focus and keys: it is no
   surface, and what it covered is composed again when it goes. **ALERT_STATE** (system op 35, `cap::NOTICES`: the gfx service)
