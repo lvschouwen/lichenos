@@ -53,12 +53,12 @@
 #   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-net
 #   (add LICHEN_NET_V6_ONLY=1 for an IPv6-only image: the net service takes no DHCPv4 and holds no v4 address; this image only)
 #                                (#909) the same credentials built into the sys-dev-prod bundle with the dev console: fs, pkg,
-#                                key, setting, power, c6up and wifi words, `pkg app` included (no p4up words, no `wifi join` argument: the
+#                                key, setting, power, c6up, wifi and screen words, `pkg app` included (no p4up words, no `wifi join` argument: the
 #                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
 #                                Output and archive rules as wifi-bench: kernel-sys-dev-net.* in LICHEN_WIFI_OUT only
 #   ./build.sh esp32p4 sys-dev-prod
 #                                (#844, #909) the prod bundle with the dev console: fs, pkg, key, setting, power and the
-#                                p4up update words (update-usb/-sd rows). The c6up, wifi and `pkg app` words are in sys-dev-net, the `time` words in sys-dev (#944)
+#                                p4up update words (update-usb/-sd rows) and screen. The c6up, wifi and `pkg app` words are in sys-dev-net, the `time` words in sys-dev (#944)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -300,7 +300,8 @@ else
   # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
   # The two c6 bench kernels are RAM images and sit at the load-ram bound (#827): their cold or non-timing code (the
   # boot-time display text and shapes, platform init, the SHA-256 of the image table) is built for size. c6-link-bench
-  # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. Prod and every other image keep opt-level s.
+  # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. The dev images with the prod bundle size some crates too (sys_dev_prod,
+  # sys_dev_net below); prod keeps opt-level s.
   zsize() { local p; for p in "$@"; do printf -- '--config profile.release.package.%s.opt-level="z" ' "$p"; done; }
   # LICHEN_C6_MANIFEST (#734): the 64-byte file of `lichen-bench c6img manifest` for the C6 images this kernel's slot goes
   # with; kernel/build.rs embeds it. Unset: the kernel carries none. It reaches cargo through the environment.

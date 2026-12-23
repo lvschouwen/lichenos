@@ -415,7 +415,8 @@ guard_sys_dev_stays_out_of_every_other_image() {
   fi
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
     kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-c6-link-bench kernel-kcold-bench \
-    kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench; do
+    kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench \
+    kernel-sys-bench kernel-sys-bench-echo kernel-ext-app; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -Eq "$sd_syms" <<<"$k_nm" || grep -aqE "$sd_text" target/lichen/esp32p4/$k.bin; then
