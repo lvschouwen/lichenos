@@ -26,6 +26,7 @@
 extern crate std;
 
 pub mod backlight;
+pub mod country;
 pub mod engine;
 pub mod fifo;
 pub mod lora;

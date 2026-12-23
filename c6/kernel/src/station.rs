@@ -118,7 +118,8 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
             sdio::scan_fault();
         }
     }
-    if started_here && !st.wants() {
+    // also when a network is wanted: a join starts the radio itself, and until then nothing asks for it
+    if started_here {
         leave(ctl);
     }
 }
@@ -203,7 +204,12 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         st.failed(0, ms());
         return;
     }
-    // after set_config: it may have restarted the driver, which forgets the limit
+    // after set_config: it may have restarted the driver, so the country and the limit are set and read back again
+    if !set_country() {
+        leave(ctl);
+        st.failed(0, ms());
+        return;
+    }
     let want = st.tx().level();
     let tx = apply_tx_power(want);
     say(format_args!("c6 wifi: tx limit {want} (0.25 dBm), driver holds {tx}"));
@@ -251,14 +257,16 @@ fn start(level: i8) -> Option<(WifiController<'static>, [u8; 6])> {
             return None;
         }
     };
-    let country = set_country_nl();
+    if !set_country() {
+        return None;
+    }
     let (ps, tx) = set_ps_none(level);
     if tx != level.min(lichen_c6_sdio::txpower::MAX_LEVEL) {
         say(format_args!("c6 wifi: tx limit {level} not applied (driver holds {tx}), not started"));
         return None;
     }
     say(format_args!(
-        "c6 wifi: started in {} ms, ps {ps}, max tx {tx} (0.25 dBm), country {country}",
+        "c6 wifi: started in {} ms, ps {ps}, max tx {tx} (0.25 dBm), country NL 1-13",
         (now_us() - t0) / 1000
     ));
     Some((w, station_mac()))
@@ -302,16 +310,17 @@ fn apply_tx_power(level: i8) -> i8 {
 }
 
 /// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d that
-/// esp-radio applies in `WifiController::new` since 1.0.0-rc.0 ("CN" before); its setter is unstable API). Channels
-/// 1..=13, manual policy. The text says what the driver reads back.
-fn set_country_nl() -> &'static str {
+/// esp-radio applies in `WifiController::new` since 1.0.0-rc.0 ("CN" before); its setter is unstable API). False: the
+/// driver does not hold it, and nothing may be transmitted (#638, `lichen_c6_sdio::country`).
+fn set_country() -> bool {
     use esp_wifi_sys_esp32c6::include::{
         esp_wifi_get_country, esp_wifi_set_country, wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL, wifi_country_t,
     };
+    use lichen_c6_sdio::country::{Country, NL, holds};
     let want = wifi_country_t {
-        cc: *b"NL ",
-        schan: 1,
-        nchan: 13,
+        cc: [NL.code[0], NL.code[1], b' '],
+        schan: NL.first,
+        nchan: NL.channels,
         max_tx_power: 0,
         policy: wifi_country_policy_t_WIFI_COUNTRY_POLICY_MANUAL,
     };
@@ -319,12 +328,16 @@ fn set_country_nl() -> &'static str {
     // SAFETY: the driver is initialised (a controller exists); both calls take a pointer to a caller-owned struct and
     // copy it.
     let ok = unsafe { esp_wifi_set_country(&want) == 0 && esp_wifi_get_country(&mut got) == 0 };
-    let same = got.cc[..2] == *b"NL" && got.schan == 1 && got.nchan == 13;
-    match (ok, same) {
-        (true, true) => "NL 1-13",
-        (true, false) => "NOT NL (read back differs)",
-        (false, _) => "FAIL",
+    let got = ok.then_some(Country {
+        code: [got.cc[0], got.cc[1]],
+        first: got.schan,
+        channels: got.nchan,
+        manual: got.policy == want.policy,
+    });
+    if !holds(got) {
+        say(format_args!("c6 wifi: country not applied (driver holds {got:?}), nothing sent"));
     }
+    holds(got)
 }
 
 fn station_mac() -> [u8; 6] {

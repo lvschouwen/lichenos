@@ -126,11 +126,6 @@ impl Station {
         }
     }
 
-    /// Whether the host wants a network (a scan that had to start the radio stops it again when it does not).
-    pub fn wants(&self) -> bool {
-        self.want.is_some()
-    }
-
     /// The next step.
     pub fn next(&self, now: u32) -> Do {
         let switching = self.active.is_some() && self.want != self.active;
