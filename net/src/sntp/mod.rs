@@ -10,9 +10,15 @@
 //! `TIME_SET` itself enforces). Anything else is `Refused(reason)`: nothing is set.
 //!
 //! **Policy** (`Policy::decide`): an unknown clock takes any plausible sample; a known one keeps itself when the sample is within
-//! its own uncertainty (no jitter), steps for a difference up to a day, and for more than that needs a second sample from
-//! another server within a minute that agrees within a second (`Confirm`), so one bad or hostile server cannot drag a set clock far.
-//! What the server that caused it says again is no second opinion (`Another`, #965). Servers are told apart by address.
+//! its own uncertainty (no jitter) and steps for a difference up to a day. A larger one needs a second sample from another
+//! server within a minute that agrees within a second (`Confirm`). So do the smaller steps once those taken on one
+//! server's word add up to more than a day, counted with their direction, so that one bad or hostile server cannot walk a
+//! set clock away sync by sync (#965). What the server that caused it says again is no second opinion (`Another`).
+//! Servers are told apart by address.
+//!
+//! What this does not stop: two addresses that agree move the clock anywhere within the bounds `parse` checks, a network
+//! that offers a server and answers the name lookup has two, and an unknown clock takes the first sample. The count starts
+//! again when the service does.
 
 use core::net::IpAddr;
 
@@ -183,6 +189,8 @@ pub enum Decision {
 pub struct Policy {
     /// When it came, what it said and who sent it.
     pending: Option<(u64, u64, IpAddr)>,
+    /// How far one server's word has moved the clock, in all (µs, signed).
+    moved_us: i64,
 }
 
 /// How long a far sample waits for its second opinion (microseconds of the monotonic clock), and how well they must agree.
@@ -191,7 +199,7 @@ const CONFIRM_AGREE_US: u64 = 1_000_000;
 
 impl Policy {
     pub const fn new() -> Self {
-        Policy { pending: None }
+        Policy { pending: None, moved_us: 0 }
     }
 
     /// `wall`: the clock as `System::time` reads it right now (taken as close to `now_us` as the caller can); `now_us` the
@@ -206,8 +214,11 @@ impl Policy {
             self.pending = None;
             return Decision::Keep;
         }
-        if off <= STEP_LIMIT_US {
+        // both are below 2^52 (`MAX_UTC_US`) when `off` is within the limit, so the difference fits
+        let moved = self.moved_us.saturating_add((s.utc_us as i64).wrapping_sub(wall.utc_us as i64));
+        if off <= STEP_LIMIT_US && moved.unsigned_abs() <= STEP_LIMIT_US {
             self.pending = None;
+            self.moved_us = moved;
             return Decision::Set;
         }
         match self.pending.replace((now_us, s.utc_us, from)) {
@@ -217,6 +228,7 @@ impl Policy {
                     && utc.abs_diff(s.utc_us) <= CONFIRM_AGREE_US + now_us.saturating_sub(at) =>
             {
                 self.pending = None;
+                self.moved_us = 0;
                 Decision::Set
             }
             _ => Decision::Confirm,

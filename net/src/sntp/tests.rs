@@ -169,3 +169,37 @@ fn the_server_that_caused_it_is_no_second_opinion_on_a_far_sample() {
     p.decide(&w, &smp(far + 10_000_000), 20_000_000, A);
     assert_eq!(p.decide(&w, &smp(NOW), 21_000_000, B), Decision::Keep);
 }
+
+/// Hourly syncs against servers that each time are `step` ahead of the clock. Returns how far the clock got.
+fn walk(p: &mut Policy, step: i64, from: IpAddr, syncs: u64, moved: &mut i64) {
+    for n in 0..syncs {
+        let have = NOW.saturating_add_signed(*moved);
+        let s = smp(have.saturating_add_signed(step));
+        if p.decide(&wall(true, have, 100_000), &s, n * 3_600_000_000, from) == Decision::Set {
+            *moved += step;
+        }
+    }
+}
+
+#[test]
+fn one_server_moves_a_set_clock_no_more_than_a_day_in_all() {
+    let (hour, day) = (3_600_000_000i64, STEP_LIMIT_US as i64);
+    let mut p = Policy::new();
+    let mut moved = 0;
+    walk(&mut p, 23 * hour, A, 48, &mut moved);
+    assert_eq!(moved, 23 * hour, "48 syncs took it {} hours", moved / hour);
+    // the way back is free: it ends nearer where it began
+    walk(&mut p, -20 * hour, A, 1, &mut moved);
+    assert_eq!(moved, 3 * hour);
+    walk(&mut p, 20 * hour, A, 1, &mut moved);
+    assert_eq!(moved, 23 * hour);
+    // past the day, a second server that agrees settles it, and the count starts again
+    let have = NOW.saturating_add_signed(moved);
+    let w = wall(true, have, 100_000);
+    let next = have + 2 * hour as u64;
+    assert_eq!(p.decide(&w, &smp(next), 10, A), Decision::Confirm);
+    assert_eq!(p.decide(&w, &smp(next), 20, B), Decision::Set);
+    moved += 2 * hour;
+    walk(&mut p, day, A, 1, &mut moved);
+    assert_eq!(moved, 25 * hour + day);
+}
