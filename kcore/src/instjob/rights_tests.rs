@@ -207,7 +207,9 @@ fn what_changed_on_the_card_while_it_was_asked_is_not_written() {
     let rec = installed(&v1, trusting().store(), |_| {});
     let other = installed(&v1, trusting().store(), |r| r.grants.caps = cap::ALL);
     let swapped = app("1.1", cap::NET | cap::LORA | cap::SPAWN, 0, 0);
-    let cases: [(Option<&[u8]>, Option<AppRecord<'_>>, &str); 4] = [
+    // what the second read finds (the package, the record) and why that ends the job
+    type Case<'a> = (Option<&'a [u8]>, Option<AppRecord<'a>>, &'static str);
+    let cases: [Case<'_>; 4] = [
         (Some(&swapped), Some(rec.record()), "package_changed"),
         (None, Some(rec.record()), "pkg_read"),
         (Some(&p), Some(other.record()), "record_changed"),
