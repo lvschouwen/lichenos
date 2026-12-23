@@ -289,6 +289,7 @@ pub fn station_mac() -> [u8; 6] {
 /// neighbours' SSIDs and BSSIDs on purpose, for the person at the bench.
 #[cfg(feature = "dev-wifi")]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+#[inline(never)] // check.sh looks for its name: present in sys-dev-net, absent in sys-dev-prod (#909, #959)
 pub fn word(line: &str) {
     use crate::kreplyln;
     use lichen_kcore::wificmd::{self, Wifi};
