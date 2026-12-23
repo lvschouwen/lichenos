@@ -520,7 +520,7 @@ mod wire {
     fn the_service_fits_a_small_psram_block() {
         let n = core::mem::size_of::<LoraSvc>();
         std::println!("lorasvc: {n} bytes");
-        assert!(n <= 12288, "{n}");
+        assert!(n <= 16384, "{n}");
     }
 }
 
@@ -971,7 +971,7 @@ impl Air {
     }
 
     fn budget(&mut self, pid: u32, len: u8) -> Budget {
-        match self.s.handle(pid, 0, &Request::Budget { len }) {
+        match self.s.handle(pid, TX, &Request::Budget { len }) {
             Ok(Reply::Budget(b)) => b,
             r => panic!("{r:?}"),
         }
@@ -1152,4 +1152,63 @@ fn an_id_that_comes_round_again_means_the_new_frame() {
     s.on_done(new, 40_000);
     let sent = Ok(Reply::TxStatus(TxState::Sent { airtime_us: 40_000 }));
     assert_eq!(s.handle(10, 0, &Request::TxStatus { id: new }), sent);
+}
+
+#[test]
+fn an_app_that_came_and_went_does_not_cost_the_one_that_was_there_its_share() {
+    let mut a = Air::new();
+    a.app(1, 10, "meshcore");
+    a.app(2, 20, "first");
+    a.flood(20);
+    a.s.release(20);
+    a.s.drop_hold(2);
+    a.app(2, 30, "second");
+    a.flood(30);
+    assert!(a.flood(10) * LONG_MS >= 8_000);
+}
+
+#[test]
+fn each_app_has_its_own_account_whatever_its_name_hashes_to() {
+    let mut a = Air::new();
+    // the same 32-bit FNV-1a
+    a.app(1, 10, "a1039599");
+    a.app(2, 20, "a1222382");
+    a.flood(10);
+    assert_eq!(a.budget(20, 255).used_ms, 0);
+    assert!(a.send(20, &LONG));
+}
+
+#[test]
+fn frames_the_c6_never_answers_for_do_not_stop_the_sending() {
+    let mut s = ready();
+    s.tick(1_000);
+    let first = send(&mut s, 10, Prio::Message, &[1]).unwrap();
+    let second = send(&mut s, 10, Prio::Message, &[2]).unwrap();
+    s.took_tx(first);
+    s.took_tx(second);
+    let third = send(&mut s, 10, Prio::Message, &[3]).unwrap();
+    // two of the longest frames at the default preset, and a sweep, are well inside the wait
+    s.tick(5_000);
+    assert!(s.peek_tx().is_none());
+    s.tick(20_000);
+    assert_eq!(s.peek_tx().map(|t| t.id), Some(third));
+    let failed = Ok(Reply::TxStatus(TxState::Refused(Refusal::Failed)));
+    assert_eq!(s.handle(10, 0, &Request::TxStatus { id: first }), failed);
+    // it may have gone on air: the charge stays
+    let Ok(Reply::Budget(b)) = s.handle(10, TX, &Request::Budget { len: 1 }) else { panic!() };
+    assert!(b.used_ms > 100, "{b:?}");
+}
+
+#[test]
+fn a_refusal_gives_the_charge_back_in_the_minute_it_was_booked() {
+    let mut a = Air::new();
+    a.app(1, 10, "app");
+    a.now_ms = 59_000;
+    a.report();
+    let id = send(&mut a.s, 10, Prio::Message, &LONG).unwrap();
+    a.s.took_tx(id);
+    a.now_ms = 61_000;
+    a.report();
+    a.s.on_ack(id, Err(Refusal::Busy));
+    assert_eq!(a.budget(10, 1).used_ms, 0);
 }

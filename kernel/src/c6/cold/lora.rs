@@ -7,7 +7,7 @@
 //!   as it came: no payload or key is ever logged (ids, lengths and state changes only).
 //! - **Who:** any app holding `cap::LORA` may send and one holding `cap::LORA_CONFIG` may choose the preset (the service checks the connection's attested caps); listening and the meter
 //!   need none. The service state is not an app's: it lives in one kernel PSRAM block.
-//! - **Memory:** `LoraSvc` (about 9.5 KB: a receive ring, four assemblies, the transmit queue, the status table and the airtime accounts) and the
+//! - **Memory:** `LoraSvc` (about 12 KB: a receive ring, four assemblies, the transmit queue, the status table and the airtime accounts) and the
 //!   session's two frame slots (0.5 KB) in one kernel PSRAM block taken at the first pass with the channel agreed (or the first
 //!   call), never in SRAM. An all-zero block is a fresh service and empty slots (a kcore test pins the first).
 //! - **Radio mode:** receive while an app holds the service and the owner's switches allow LoRa (#952), else off; there is no transmit mode.

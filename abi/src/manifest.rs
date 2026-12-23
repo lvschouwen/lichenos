@@ -170,7 +170,8 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::NET, svc::net::op::LISTEN | svc::net::op::BIND) => cap::NET | cap::NET_LISTEN,
         (id::NET, _) => cap::NET,
         (id::SENSOR, svc::sensor::op::CALIBRATE) => cap::SETTINGS_WRITE,
-        (id::LORA, svc::lora::op::TX) => cap::LORA,
+        // BUDGET only says what an app that sends may send, and costs the kernel a search over the hour (#974)
+        (id::LORA, svc::lora::op::TX | svc::lora::op::BUDGET) => cap::LORA,
         // choosing the preset changes what the badge transmits for every app and the next boot: its own capability
         (id::LORA, svc::lora::op::SET_PARAMS) => cap::LORA_CONFIG,
         (id::LORA, svc::lora::op::SWEEP) => cap::LORA_SWEEP,

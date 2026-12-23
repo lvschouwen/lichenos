@@ -679,7 +679,7 @@ mod tests {
         );
         assert_eq!(permits(cap::SD_CEILING, id::LORA, op::SET_PARAMS, None), Ok(()), "an SD app may hold it");
         assert_eq!(op_needs(id::LORA, op::GET_PARAMS), 0);
-        assert_eq!(op_needs(id::LORA, op::BUDGET), 0, "reading an allowance sends nothing");
+        assert_eq!(op_needs(id::LORA, op::BUDGET), cap::LORA, "only an app that sends has a budget to ask for");
         for o in [op::INFO, op::RX, op::TX_STATUS, op::GET_PARAMS] {
             assert_eq!(op_needs(id::LORA, o), 0, "op {o}");
         }

@@ -98,11 +98,14 @@ impl Ledger {
     pub fn used_us(&self) -> u64 {
         self.total_us
     }
-    /// What will have left the window `minutes` slot changes from now.
-    pub fn aged_us(&self, minutes: u64) -> u64 {
-        let n = minutes.min(SLOTS as u64);
-        let oldest = (self.minute + 1..=self.minute + n).map(|k| (k % SLOTS as u64) as usize);
-        oldest.map(|i| u64::from(self.slots.get(i).copied().unwrap_or(0))).sum()
+    /// The minute the window is at, as `sub_in` takes it.
+    pub fn minute(&self) -> u64 {
+        self.minute
+    }
+    /// What leaves the window at the `k`th slot change from now (1..=60).
+    pub fn leaving_us(&self, k: u64) -> u64 {
+        let i = (self.minute.wrapping_add(k) % SLOTS as u64) as usize;
+        u64::from(self.slots.get(i).copied().unwrap_or(0))
     }
     pub fn advance(&mut self, now_ms: u64) {
         let m = now_ms / SLOT_MS;
@@ -133,7 +136,14 @@ impl Ledger {
     }
     /// Gives back airtime that was added in the current minute; older minutes keep what they have.
     pub fn sub(&mut self, us: u32) {
-        let i = (self.minute % SLOTS as u64) as usize;
+        self.sub_in(self.minute, us);
+    }
+    /// Gives back airtime that was added in `minute`, if that is still in the window.
+    pub fn sub_in(&mut self, minute: u64, us: u32) {
+        if self.minute.saturating_sub(minute) >= SLOTS as u64 {
+            return;
+        }
+        let i = (minute % SLOTS as u64) as usize;
         if let Some(s) = self.slots.get_mut(i) {
             let take = (*s).min(us);
             *s -= take;

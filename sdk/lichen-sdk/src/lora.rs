@@ -127,7 +127,7 @@ impl<O: Os> Lora<O> {
     }
 
     /// This app's part of the airtime, and how long until a frame of `len` (1..=255) bytes goes. A kernel that predates
-    /// it refuses the call.
+    /// it refuses the call. Needs the right to send, like `send`.
     pub fn budget(&mut self, len: u8) -> Result<Budget> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::Budget { len }, &mut b)? {
