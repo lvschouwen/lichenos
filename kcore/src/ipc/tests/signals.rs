@@ -95,6 +95,27 @@ fn nobody_but_the_bound_process_signals() {
     assert_eq!(signal(&mut r, &mut w, 10).0, err::EPERM, "the endpoint is closed: no service any more");
 }
 
+/// A service that still runs when its successor is bound (`bind_replacing`) signals nobody any more, not over its own
+/// endpoint and not over the new one; the successor reaches its own clients only.
+#[test]
+fn a_replaced_service_that_still_runs_signals_nobody() {
+    let (mut r, mut w) = bound_world();
+    heard(&mut r, &mut w, A, 10);
+    assert_eq!(signal(&mut r, &mut w, 10).0, 0);
+    let (next, place, new_ep) = (Caller { pid: 0x103, ..SERVICE }, 3, 0x0303);
+    assert!(r.bind_replacing(id::FS, new_ep, place, next.pid, &mut NoServices, &mut w));
+    assert_eq!(signal(&mut r, &mut w, 10), (err::EPERM, vec![]), "its old client");
+    assert_eq!(signal_as(&mut r, &mut w, SVC, SERVICE, new_ep, 10), (err::EPERM, vec![]));
+    assert_eq!(signal_as(&mut r, &mut w, place, next, new_ep, 10), (err::ENOENT, vec![]), "not the successor's client");
+    let conn = open(&mut r, &mut w, B, 20);
+    let send = Req::Send { id: conn, len: 0, moved: Moved::NONE, call: None };
+    r.request(B, who(B, 20), send, &mut NoServices, &mut w);
+    r.request(place, next, Req::Recv { id: new_ep, rx: RX }, &mut NoServices, &mut w);
+    assert!(!r.parked(B), "the successor heard from it");
+    assert_eq!(signal(&mut r, &mut w, 20), (err::EPERM, vec![]), "the new client is not the old service's");
+    assert_eq!(signal_as(&mut r, &mut w, place, next, new_ep, 20), (0, vec![conn]));
+}
+
 /// A badge that is no client the service knows is ENOENT: none at all, another service's, one that never sent it anything.
 #[test]
 fn only_a_client_the_service_heard_from_is_signalled() {

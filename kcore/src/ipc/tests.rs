@@ -1204,6 +1204,7 @@ fn unused_imports_stay_honest() {
     let _ = (RECV, SIGNAL, Moved::NONE, Rx::default());
 }
 
+mod badges;
 mod ends;
 mod peers;
 mod signals;

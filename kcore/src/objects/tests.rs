@@ -453,6 +453,49 @@ fn badges_are_never_reused_across_a_reset() {
     assert!(h.get(0, b as usize).unwrap().badge > b1);
 }
 
+/// A badge is taken by a handle that is there: a create or dup refused for a full table, its rights or a full pool takes
+/// none, and neither does a handle of another kind.
+#[test]
+fn a_refused_handle_takes_no_badge() {
+    let mut w = World::new();
+    let e = w.o.ep_create(0, &mut w.h);
+    let (eo, last) = (w.obj(0, e), w.o.badges());
+    assert_eq!(w.o.dup(0, eo, CONTROL, &mut w.h), err::EPERM);
+    assert!(w.o.notify_create(0, &mut w.h) > 0);
+    w.h.set_limit(0, 2);
+    assert_eq!(w.o.dup(0, eo, SEND, &mut w.h), err::EMFILE);
+    assert_eq!(w.o.ep_create(0, &mut w.h), err::EMFILE);
+    assert_eq!(w.o.badges(), last);
+    w.h.set_limit(0, 3);
+    let d = w.o.dup(0, eo, SEND, &mut w.h);
+    assert_eq!(w.obj(0, d).badge, last + 1);
+}
+
+/// At the end of the range an endpoint handle is refused and nothing is made; the count does not start over. What has
+/// no badge goes on.
+#[test]
+fn at_the_last_badge_handles_are_refused() {
+    let mut w = World::new();
+    let e = w.o.ep_create(0, &mut w.h);
+    let eo = w.obj(0, e);
+    let end = u32::MAX - N as u32;
+    w.o.carry_badges(end - 1);
+    let last = w.o.ep_create(1, &mut w.h);
+    assert_eq!(w.obj(1, last).badge, end);
+    let live = w.o.live();
+    for _ in 0..3 {
+        assert_eq!(w.o.ep_create(1, &mut w.h), err::ENOSPC);
+        assert_eq!(w.o.dup(0, eo, SEND, &mut w.h), err::ENOSPC);
+        assert_eq!(w.o.connect_badge(), Err(err::ENOSPC));
+    }
+    assert_eq!((w.o.live(), w.o.badges(), w.o.refs(Kind::Endpoint, eo.object)), (live, end, 1));
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    assert!(w.o.dup(0, no, WAIT, &mut w.h) > 0);
+    assert_eq!(w.o.close(1, last as usize, &mut w.h), 0);
+    assert_eq!(w.o.ep_create(1, &mut w.h), err::ENOSPC, "a closed handle gives no badge back");
+}
+
 #[test]
 fn init_at_is_new() {
     let mut w = World::new();

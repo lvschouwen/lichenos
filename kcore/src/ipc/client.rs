@@ -232,7 +232,7 @@ impl<const P: usize> Client<P> {
             }
             None => Moved::NONE,
         };
-        if matches!(kind, CallKind::Call | CallKind::Recv) {
+        if matches!(kind, CallKind::Call | CallKind::Recv) && o.badges_left() {
             x.take = h.reserve(p);
         }
         let rx = Rx { cap: c.recv_cap, take: x.take.is_some(), poll: c.poll };
@@ -272,7 +272,15 @@ impl<const P: usize> Client<P> {
                 return Err(e);
             }
         };
-        let badge = o.new_badge();
+        // the last check: a connect refused before it takes no badge
+        let badge = match o.connect_badge() {
+            Ok(b) => b,
+            Err(e) => {
+                h.unreserve(p, take);
+                o.conn_unhold(held);
+                return Err(e);
+            }
+        };
         self.pend[p] =
             Pending { kind: Some(CallKind::Connect), take: Some(take), held: Some(held), notify, badge, ..IDLE };
         self.tag[p] = self.tag[p].wrapping_add(1);
@@ -296,7 +304,7 @@ impl<const P: usize> Client<P> {
         // the received handle first: its reference is taken before the sender's original goes (one owner, never 0)
         if a.give.is_some() && !a.returned {
             if let (Some(slot), Some(kind)) = (x.take, Kind::from_u8(a.give.kind)) {
-                let badge = if kind == Kind::Endpoint { o.new_badge() } else { 0 };
+                let badge = if kind == Kind::Endpoint { o.arrival_badge() } else { 0 };
                 let v = h.fill(p, slot, kind, a.give.rights, a.give.object, badge);
                 o.take_ref(Obj { kind, rights: a.give.rights & kind.valid(), object: a.give.object, badge });
                 handle = v.max(0) as u32;
@@ -324,6 +332,7 @@ impl<const P: usize> Client<P> {
         if a.a0 < 0 {
             h.unreserve(p, take);
             o.conn_unhold(held);
+            o.return_badge(x.badge);
             return Applied { a0: a.a0, ..Applied::default() };
         }
         o.conn_bind(held, p, a.a0 as u32, x.notify);
@@ -347,6 +356,7 @@ impl<const P: usize> Client<P> {
                 o.drop_ref(Obj { kind: Kind::Endpoint, rights: rights::CONNECT, object: held, badge: 0 });
             } else {
                 o.conn_unhold(held);
+                o.return_badge(x.badge);
             }
         }
     }

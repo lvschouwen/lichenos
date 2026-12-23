@@ -210,7 +210,7 @@ pub struct Objects<const P: usize> {
     pub shm: Shm<P>,
     /// Orders queued senders, receivers and notification waiters (oldest first).
     seq: u32,
-    /// The last badge handed out (`next_badge`); never reused within a boot.
+    /// The last badge taken (`free_badge`); a badge a handle had is never given again within a boot.
     badge: u32,
 }
 
@@ -319,9 +319,21 @@ impl<const P: usize> Objects<P> {
         self.seq = self.seq.wrapping_add(1);
         self.seq
     }
-    fn next_badge(&mut self) -> u32 {
-        self.badge = self.badge.wrapping_add(1).max(1);
-        self.badge
+    /// The last badge a create, dup or connect may have. The `P` after it are for the handles that receives already in
+    /// flight may still bring, at most one per process (`badges_left`, `arrival_badge`).
+    const BADGE_LAST: u32 = u32::MAX - P as u32;
+
+    /// The badge a new handle of `kind` would have, not taken yet (`take_badge`, once the handle is there): 0 for what
+    /// carries none, ENOSPC at the end of the range, because a badge names one connection for the whole boot.
+    fn free_badge(&self, kind: Kind) -> Result<u32, isize> {
+        match kind {
+            Kind::Endpoint if !self.badges_left() => Err(err::ENOSPC),
+            Kind::Endpoint => Ok(self.badge + 1),
+            _ => Ok(0),
+        }
+    }
+    fn take_badge(&mut self, badge: u32) {
+        self.badge = self.badge.max(badge);
     }
     fn block(&mut self, p: usize, wait: Wait, deadline: Option<u64>) -> Step {
         self.waits[p].wait = wait;
@@ -468,11 +480,15 @@ impl<const P: usize> Objects<P> {
             Kind::Legacy | Kind::Shm => None,
         };
         let Some(i) = i else { return err::ENOSPC };
-        let badge = if kind == Kind::Endpoint { self.next_badge() } else { 0 };
+        let badge = match self.free_badge(kind) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let v = h.create_badged(owner, kind, kind.create(), i as u16, badge);
         if v < 0 {
             return v;
         }
+        self.take_badge(badge);
         let (c, app) = (owner as u8, !self.system[owner]);
         let u = &mut self.usage[owner];
         match kind {
@@ -493,9 +509,13 @@ impl<const P: usize> Objects<P> {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let badge = if o.kind == Kind::Endpoint { self.next_badge() } else { 0 };
+        let badge = match self.free_badge(o.kind) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let v = h.create_badged(owner, o.kind, r, o.object, badge);
         if v > 0 {
+            self.take_badge(badge);
             self.acquire(Obj { rights: r, badge, ..o });
         }
         v
@@ -788,9 +808,27 @@ impl<const P: usize> Objects<P> {
     pub fn drop_ref(&mut self, o: Obj) {
         self.release(o);
     }
-    /// A fresh badge (a new endpoint handle: create, dup, arrival).
-    pub fn new_badge(&mut self) -> u32 {
-        self.next_badge()
+    /// The badge of a connection that is asked for; ENOSPC at the end of the range.
+    pub fn connect_badge(&mut self) -> Result<u32, isize> {
+        let badge = self.free_badge(Kind::Endpoint)?;
+        self.take_badge(badge);
+        Ok(badge)
+    }
+    /// The router refused the connect: no connection ever had `badge`, so the next one may, unless a later one is out.
+    pub fn return_badge(&mut self, badge: u32) {
+        if badge != 0 && self.badge == badge {
+            self.badge -= 1;
+        }
+    }
+    /// Whether a receive may be promised a handle: at the end of the badges none is, as with a full handle table.
+    pub fn badges_left(&self) -> bool {
+        self.badge < Self::BADGE_LAST
+    }
+    /// The badge of an endpoint handle that arrives in a message. Never past the end: the receive was promised it while
+    /// `badges_left`, and each process has one receive in flight at most.
+    pub fn arrival_badge(&mut self) -> u32 {
+        self.badge = self.badge.saturating_add(1);
+        self.badge
     }
 
     /// The oldest process whose wait matches.
