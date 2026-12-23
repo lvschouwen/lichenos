@@ -10,7 +10,8 @@
 //! - **The back buffer only.** `Scanout::back` is None while a flip is pending (its window is off). A flip names the
 //!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
 //! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
-//!   surface (refused, not clipped), ids are the caller's own, a process (its attested pid, whatever its connections) holds `PER_CONN` surfaces at most, and the last free slot is the shell's.
+//!   surface (refused, not clipped), ids are the caller's own, a process (its attested pid, whatever its connections) holds `PER_CONN` surfaces at most, and
+//!   apps from the card leave the last free slot: it is the shell's, or a core app's once the shell has its surface.
 use crate::banner;
 use crate::compose::{Compositor, Layout, Rect, SURFACES};
 use crate::frame::{Frame, HEIGHT, WIDTH};

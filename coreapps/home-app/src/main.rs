@@ -87,6 +87,10 @@ fn main(_: Args) -> Result<()> {
         home.poll_child();
         home.poll_parked();
         home.poll_unseen(now);
+        // before the keys: when this opens the app chosen in Notices, they were pressed there and are nobody's now
+        if home.sync_focus(&mut ShellFocus { input: &mut input, gfx: &mut gfx }) {
+            continue;
+        }
         for key in keys.iter() {
             draw(&mut home, &mut gfx, &mut surface, key)?;
             // a card app takes seconds to start: show "Starting" first, then start it

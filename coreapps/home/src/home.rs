@@ -450,12 +450,14 @@ impl<P: Platform> Home<P> {
     /// gives its focus request up (`Unfocus` would make the OS's hold-Esc raise unable to hand the keys back): the
     /// compositor moving the screen's focus to the child is what takes the keys from Home (FOCUS_LOST), and moving it
     /// back (the child ended, or hold-Esc) is FOCUS_GAINED. A `focus` that fails is tried again on the next call.
-    pub fn sync_focus(&mut self, f: &mut impl Focus) {
+    ///
+    /// True when it took up the app chosen in Notices (#956): keys read together with the focus were pressed at Notices, so
+    /// the app loop calls this before it hands them over, and then drops them. The grid would act on them: it still has
+    /// Notices selected.
+    pub fn sync_focus(&mut self, f: &mut impl Focus) -> bool {
         // Not before Home has read that the focus is back: that event, read after the raise, would look like a held Esc.
         // `focus()` below answers "granted" with the event still in the queue, so its word is not enough.
-        if self.focused && core::mem::take(&mut self.ask_open) {
-            self.open_chosen(f);
-        }
+        let chosen = self.focused && core::mem::take(&mut self.ask_open) && self.open_chosen(f);
         // the cover may have come on during a launch, which blocks for seconds
         if self.raise.is_some() {
             self.poll_cover();
@@ -470,6 +472,7 @@ impl<P: Platform> Home<P> {
             // Ok(false) is "not granted yet": FocusGained follows
             self.regain = f.focus().is_err();
         }
+        chosen
     }
     /// A hand-over request is still pending (`sync_focus` kept it: the raise was refused, or the focus is not back yet): the
     /// app loop asks again soon instead of waiting for its slow refresh.
@@ -772,12 +775,15 @@ impl<P: Platform> Home<P> {
 
     /// Opens the app the person chose in Notices (#956) as if it was picked in the grid; it may be one the grid does not
     /// hold any more, and then the refused start says so. Under a cover the choice is dropped: nothing goes over a lock.
-    fn open_chosen(&mut self, f: &mut impl Focus) {
-        let Some(name) = f.take_open() else { return };
+    /// True when it was taken up.
+    fn open_chosen(&mut self, f: &mut impl Focus) -> bool {
+        let Some(name) = f.take_open() else { return false };
         self.poll_cover();
-        if self.cover.is_none() {
-            self.choose(name);
+        if self.cover.is_some() {
+            return false;
         }
+        self.choose(name);
+        true
     }
 
     /// The raised app took the focus. When Home had parked it meanwhile, it is the child in front again.

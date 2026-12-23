@@ -1376,6 +1376,36 @@ fn an_app_that_does_not_run_is_announced_and_then_started_by_name() {
     assert_eq!((h.visible(), h.parked()), (true, Some(("app0", 0))));
 }
 
+/// A second Enter right after the one in Notices is read together with the focus, and the grid still has Notices selected:
+/// the app loop syncs before it hands keys over and drops them when a choice was taken up.
+#[test]
+fn a_choice_that_is_taken_up_says_so_before_the_keys_reach_the_grid() {
+    for (name, started) in [("app0", 2), ("other", 3)] {
+        let mut h = in_notices();
+        let mut f = Chosen { open: Some(name), ..Default::default() };
+        end_notices(&mut h);
+        h.on_focus(true);
+        assert_eq!(h.apps().get(h.focused().unwrap()), Some("Notices"), "what Enter would open");
+        assert!(h.sync_focus(&mut f), "the keys read with the focus are dropped");
+        h.finish_launch();
+        assert_eq!(h.child(), Some(name));
+        assert_eq!(h.platform().launched.len(), started);
+        // the next ones are taken as ever, also while Home waits for an app that shows nothing (#964)
+        assert!(!h.sync_focus(&mut f));
+        let mut px = buf();
+        run(&mut h, &mut px, &[Key::Back]);
+        assert!(h.visible());
+    }
+    // nothing chosen, or a cover: keys are not dropped
+    for (open, cover) in [(None, Default::default()), (Some("app0"), SAVER)] {
+        let mut h = in_notices();
+        end_notices(&mut h);
+        h.on_focus(true);
+        h.platform().lock = cover;
+        assert!(!h.sync_focus(&mut Chosen { open, ..Default::default() }));
+    }
+}
+
 #[test]
 fn nothing_is_opened_over_a_cover_and_the_choice_is_dropped() {
     for cover in [SAVER, lichen_home::platform::Cover { locked: true, ..Default::default() }] {

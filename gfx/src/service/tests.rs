@@ -723,7 +723,7 @@ fn seen(s: &mut Service<Mem, Out>) -> (u16, Option<u32>) {
 #[test]
 fn home_is_on_top_whenever_the_focus_falls_back_to_it() {
     let mut s = service();
-    let core = Caller { conn: 3, pid: 30, shell: false, system: false };
+    let front = Caller { conn: 3, pid: 30, shell: false, system: false };
     let (home, _) = create(&mut s, HOME, 720, 720);
     paint(&mut s, HOME, home, 0x1111);
     // B is opened and then parked
@@ -732,14 +732,14 @@ fn home_is_on_top_whenever_the_focus_falls_back_to_it() {
     paint(&mut s, B, b, 0x2222);
     s.system_raise().unwrap();
     // another app is in front, and B swaps its surface behind it
-    let (c, _) = create(&mut s, core, 720, 720);
-    s.call(HOME, Request::Focus { pid: core.pid }).unwrap();
-    paint(&mut s, core, c, 0x3333);
+    let (c, _) = create(&mut s, front, 720, 720);
+    s.call(HOME, Request::Focus { pid: front.pid }).unwrap();
+    paint(&mut s, front, c, 0x3333);
     s.call(B, Request::SurfaceRelease { surface: b }).unwrap();
     let (b, _) = create(&mut s, B, 720, 720);
     paint(&mut s, B, b, 0x4444);
-    assert_eq!(seen(&mut s), (0x3333, Some(core.pid)), "the app in front is not covered");
-    s.peer_closed(core.conn);
+    assert_eq!(seen(&mut s), (0x3333, Some(front.pid)), "the app in front is not covered");
+    s.peer_closed(front.conn);
     assert_eq!(seen(&mut s), (0x1111, Some(HOME.pid)));
     paint(&mut s, B, b, 0x5555);
     assert_eq!(seen(&mut s), (0x1111, Some(HOME.pid)));
