@@ -449,9 +449,10 @@ guard_sys_dev_stays_out_of_every_other_image() {
     echo "a dev console word group is in the wrong dev image (#909)" >&2
     exit 1
   fi
-  # #916: the `screen` capture is in sys-dev-prod only (its frame lines are format pieces; the symbols are the proof)
-  if ! grep -Eq 'prod::shot::' <<<"$sdp_nm" || grep -Eq 'prod::shot::|fbcap::' <<<"$sdn_nm"; then
-    echo "the screen capture (#916) is not in kernel-sys-dev-prod alone" >&2
+  # #916, #941: the `screen` capture is in both dev images with the prod bundle (its frame lines are format pieces; the
+  # symbols are the proof)
+  if ! grep -Eq 'prod::shot::' <<<"$sdp_nm" || ! grep -Eq 'prod::shot::' <<<"$sdn_nm" || grep -Eq 'prod::shot::|fbcap::' <<<"$sd_nm"; then
+    echo "the screen capture (#916, #941) is not in exactly kernel-sys-dev-prod and kernel-sys-dev-net" >&2
     exit 1
   fi
   # #944: `pkg app ...` is in sys-dev-net only and the `time` words in sys-dev only: the other two have no KCOLD for them.

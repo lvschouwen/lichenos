@@ -159,7 +159,7 @@ pub fn send_allowed(w: &str) -> bool {
         // #917: the PSRAM flip scan of the sys-dev diagnostic image, `psram flips <kib> <fill> <wait ms>` in lowercase hex
         ["psram", "flips", k, f, w] => [k, f, w].iter().all(|x| hex_word(x)),
         // #764: the clock words of the sys-dev image
-        // #916: the frame capture of sys-dev-prod, read-only; the grammar is the codec's (`screenshot::fbcap::parse`)
+        // #916: the frame capture of sys-dev-prod and sys-dev-net, read-only; the grammar is the codec's (`screenshot::fbcap::parse`)
         ["screen", ..] => crate::screenshot::fbcap::parse(w, 720, 720).is_ok(),
         ["time", "get"] => true,
         // #764 spike: the LP SRAM / LP timer evidence words

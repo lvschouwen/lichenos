@@ -1,4 +1,4 @@
-//! `screenshot` (#916): the frame of a `sys-dev-prod` badge as a PNG. The badge's `screen` word (`lichen_kcore::fbcap`,
+//! `screenshot` (#916): the frame of a `sys-dev-prod` or `sys-dev-net` badge as a PNG. The badge's `screen` word (`lichen_kcore::fbcap`,
 //! whose source file this module includes, so both ends run one codec) prints the frame as console lines; this module
 //! turns the lines of a session or of any saved log into an image. Pure: no transport, no files.
 //!
@@ -38,7 +38,7 @@ pub fn decode(text: &str) -> Result<Shot, String> {
             return Err(format!("the badge refused: {e}"));
         }
         return Err(
-            "no `screen begin` line: the word was not answered (a sys-dev-prod image with the screen word?)".into()
+            "no `screen begin` line: the word was not answered (a sys-dev-prod or sys-dev-net image with the screen word?)".into()
         );
     };
     if let Some(e) = lines().skip(begin).find_map(|l| l.strip_prefix("screen err ")) {

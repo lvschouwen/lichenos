@@ -432,7 +432,7 @@ pub enum Remote {
     /// One diag console command through the running serial logger's socket (the logger keeps the port; nothing is
     /// paused). The reply ends at its `ok` line or after 1 s of quiet (an `err` line), at most 5 s.
     Console { port: String, line: String },
-    /// The `screen` word of a sys-dev-prod image (#916) through the same socket, but waiting for the whole capture: it
+    /// The `screen` word of a sys-dev image with the capture (#916) through the same socket, but waiting for the whole capture: it
     /// ends at the `screen end` line, or after 20 s of quiet, at most 280 s (a noisy 720x720 frame is about 170 s at 115200).
     Screen { port: String, line: String },
 }
