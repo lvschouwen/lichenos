@@ -17,6 +17,7 @@ mod check;
 mod dev;
 mod error;
 mod fat;
+mod freecount;
 mod hybrid;
 mod lfs;
 mod mbr;

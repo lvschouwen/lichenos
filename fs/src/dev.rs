@@ -11,7 +11,7 @@ impl<D> ErrorType for Adapter<D> {
     type Error = BlockError;
 }
 
-fn map(e: BlockError) -> Error<BlockError> {
+pub(crate) fn map(e: BlockError) -> Error<BlockError> {
     let kind = match e {
         BlockError::Io => ErrorKind::Io,
         BlockError::OutOfRange => ErrorKind::InvalidInput,

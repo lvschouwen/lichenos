@@ -250,17 +250,28 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     let mut last = None;
     let mut jobs = Jobs(Some(0));
     let mut asked_us = 0;
+    // background steps done since the last line about them, and whether the last one left more to do
+    let (mut steps, mut more) = (0u32, false);
     #[cfg(feature = "selftest")]
     let mut tested = false;
     #[cfg(feature = "benchfmt")]
     let mut provisioned = false;
     loop {
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, jobs.wait_us()) == 0 {
+        // Steps follow each other at once, with a look at the queue in between. A request ends the run until the loop has
+        // been quiet for the whole wait again: a client that sends one after another is not slowed by a step each (#958).
+        let wait = if more { 0 } else { jobs.wait_us() };
+        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, wait) == 0 {
             serve(srv, &d, &mut buf);
-        } else if idle_step(srv) {
-            let (spare, used) = stack::spare();
-            say(format_args!("fs-svc: idle step stack_spare={spare} stack_used={used}\n"));
+            more = false;
+        } else {
+            more = idle_step(srv);
+            steps += u32::from(more);
+            if !more && steps > 0 {
+                let (spare, used) = stack::spare();
+                say(format_args!("fs-svc: idle step done steps={steps} stack_spare={spare} stack_used={used}\n"));
+                steps = 0;
+            }
         }
         if jobs.poll(srv) {
             last = None; // the card line again, with the volume as the job left it
