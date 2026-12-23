@@ -546,7 +546,8 @@ fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
     let words =
         |sd| strip(&Status { sd, battery_pct: None, clock: None, radio: Radio::default() }, 0, 1).as_str().to_string();
     assert!(words(Sd::Missing).starts_with("No SD card"));
-    assert!(words(Sd::Unreadable).contains("blank, damaged or from another device"));
+    // the line points to the page that can prepare the card (#836)
+    assert!(words(Sd::Unreadable).ends_with("Settings, Storage"));
     assert!(words(Sd::Unavailable).starts_with("Storage is not answering"));
     assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Apps"));
     assert_eq!(lichen_home::home::empty_note(true, 1), None);

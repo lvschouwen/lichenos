@@ -96,7 +96,7 @@ fn build(status: &Status, page: usize, pages: usize, parked: Option<(&str, u16)>
         (Sd::Ready, _) => l.write_str("SD card ready"),
         (Sd::Missing, false) => l.write_str("No SD card: insert one to add apps"),
         (Sd::Missing, true) => l.write_str("No SD card"),
-        (Sd::Unreadable, false) => l.write_str("SD card not readable: blank, damaged or from another device"),
+        (Sd::Unreadable, false) => l.write_str("SD card not readable: Settings, Storage"),
         (Sd::Unreadable, true) => l.write_str("SD card not readable"),
         (Sd::Unavailable, false) => l.write_str("Storage is not answering: restart the badge"),
         (Sd::Unavailable, true) => l.write_str("Storage not answering"),
