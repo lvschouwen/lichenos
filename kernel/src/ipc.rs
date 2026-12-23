@@ -146,7 +146,7 @@ pub enum Done {
     Parked,
 }
 
-/// EP_CREATE, IPC_SEND/CALL/RECV/REPLY, SVC_CONNECT for process `cur`; None for any other call.
+/// EP_CREATE, IPC_SEND/CALL/RECV/REPLY, SVC_CONNECT, EP_SIGNAL for process `cur`; None for any other call.
 #[inline(never)]
 pub fn syscall(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Obj>) -> Option<Done> {
     let kind = match nr {
@@ -156,6 +156,7 @@ pub fn syscall(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option
         sys::IPC_RECV => CallKind::Recv,
         sys::IPC_REPLY => CallKind::Reply,
         sys::SVC_CONNECT => CallKind::Connect,
+        sys::EP_SIGNAL => CallKind::Signal,
         _ => return None,
     };
     Some(match start(k, cur, kind, a, obj) {
@@ -205,6 +206,10 @@ fn start(k: &mut Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<
 fn decode(k: &Kernel, cur: usize, kind: CallKind, a: [usize; 6], obj: Option<Obj>) -> Result<(Call, u32), isize> {
     if kind == CallKind::Connect {
         return connect_args(k, cur, a, obj);
+    }
+    if kind == CallKind::Signal {
+        // no descriptor and no wait: the router answers it at once
+        return Ok((Call { ep: obj, badge: a[1] as u32, ..Call::default() }, TIMEOUT_FOREVER));
     }
     let at = if kind == CallKind::Reply { a[0] } else { a[1] };
     let d = desc_in(k, cur, at)?;

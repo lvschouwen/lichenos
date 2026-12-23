@@ -23,6 +23,7 @@ pub const FEATURES: u32 = feat::BASE
     | feat::TIMER
     | feat::IPC
     | feat::EP_BIND
+    | feat::EP_SIGNAL
     | feat::SVC
     | feat::SHM;
 
@@ -226,6 +227,21 @@ mod tests {
         assert_eq!(ep_bind_args(&h, 0, wait_only, 3), Err(err::EPERM), "a WAIT-only holder cannot name a source");
         assert_eq!(ep_bind_args(&h, 0, ep, 3), Err(err::EBADF), "an endpoint is not a notification");
         assert_eq!(ep_bind_args(&h, 0, 99, 3), Err(err::EBADF));
+    }
+
+    /// #876: EP_SIGNAL needs RECV on an endpoint; a client's end of a connection never has it.
+    #[test]
+    fn ep_signal_rights() {
+        let mut h = table();
+        let ep = h.create(0, Kind::Endpoint, rights::SEND | rights::RECV, 1) as usize;
+        let conn = h.create(0, Kind::Endpoint, rights::CONNECT, 2) as usize;
+        let signal = h.create(0, Kind::Notify, rights::SIGNAL, 3) as usize;
+        let call = |v| gate(sys::EP_SIGNAL, [v, 7, 0, 0, 0, 0], &h, 0).map(|c| c.obj.map(|o| o.object));
+        assert_eq!(call(ep), Ok(Some(1)));
+        assert_eq!(call(conn), Err(err::EPERM), "a client's connection");
+        assert_eq!(call(signal), Err(err::EBADF), "a notification is no endpoint");
+        assert_eq!(call(0), Err(err::EBADF));
+        assert_ne!(FEATURES & feat::EP_SIGNAL, 0, "an app can ask");
     }
 
     #[test]

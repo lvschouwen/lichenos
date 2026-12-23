@@ -36,6 +36,8 @@ struct Wire {
     answers: [u32; P],
     /// The queue to the client hart refuses this many answers (rev-625b M1); refused ones wait in order.
     refuse: u32,
+    /// The queue to the client hart has no room for signals: each waits in the router.
+    no_signals: bool,
     out: outbox::Outbox<(usize, Answer), P>,
 }
 impl Wire {
@@ -45,6 +47,7 @@ impl Wire {
             back: VecDeque::new(),
             answers: [0; P],
             refuse: 0,
+            no_signals: false,
             out: outbox::Outbox::new(),
         }
     }
@@ -76,6 +79,9 @@ impl Port for Wire {
         assert!(self.out.send((p, a), |(p, a)| Self::offer(back, refuse, p, a)), "one answer per place: never full");
     }
     fn signal(&mut self, _p: usize, conn: u32) -> bool {
+        if self.no_signals {
+            return false;
+        }
         self.back.push_back(ToClient::Signal(conn));
         true
     }
@@ -851,6 +857,7 @@ fn words_round_trip() {
         Req::Recv { id: 0x0102, rx: Rx { poll: false, ..rx } },
         Req::Reply { token: 0x0702, len: 0, moved: mv },
         Req::Connect { service: id::ECHO, badge: 77 },
+        Req::Signal { id: 0x0102, badge: u32::MAX },
     ] {
         assert_eq!(Req::from_words(r.to_words()), Some(r));
     }
@@ -1199,6 +1206,7 @@ fn unused_imports_stay_honest() {
 
 mod ends;
 mod peers;
+mod signals;
 
 /// #766 EP_BIND: a bound endpoint raises its notification bit when a message waits and nobody receives, once until
 /// the next receive (the same coalescing as a connection), and raises it at the bind (a message may be queued).

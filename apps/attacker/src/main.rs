@@ -169,6 +169,8 @@ fn objects() -> isize {
     let mut d = [0u8; abi::kobj::IpcDesc::SIZE];
     if call(sys::IPC_RECV, [e as usize, d.as_mut_ptr() as usize, 0, 0]) != err::ETIMEDOUT
         || call(sys::SVC_CONNECT, [abi::svc::id::ECHO as usize, 0, 0, 0]) != err::EPERM
+        // #876: its own endpoint is no service's, whatever badge it names
+        || call(sys::EP_SIGNAL, [e as usize, 1, 0, 0]) != err::EPERM
         || call(sys::HANDLE_CLOSE, [e as usize, 0, 0, 0]) != 0
     {
         return 19;

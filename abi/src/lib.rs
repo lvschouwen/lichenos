@@ -92,8 +92,10 @@ pub mod sys {
     pub const SVC_CONNECT: usize = 30;
     /// #766: bind an endpoint's readiness to a notification bit.
     pub const EP_BIND: usize = 31;
+    /// #876: a service in its own process signals the bit a client bound to its connection.
+    pub const EP_SIGNAL: usize = 32;
     /// One past the highest number; everything at or above is ENOSYS.
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 33;
 }
 
 pub mod err {

@@ -51,7 +51,10 @@ pub mod feat {
     /// EP_BIND (#778): an app endpoint signals a notification bit when a message waits. Its own bit so an app can ask
     /// instead of probing for ENOSYS; a kernel with IPC but not this reports IPC without it.
     pub const EP_BIND: u32 = 1 << 9;
-    pub const ALL: u32 = (1 << 10) - 1;
+    /// EP_SIGNAL (#876): a service in its own process signals its clients. A client of such a service asks for it before it
+    /// waits on the bit it bound: a kernel without it never raises that bit for the service's events.
+    pub const EP_SIGNAL: u32 = 1 << 10;
+    pub const ALL: u32 = (1 << 11) - 1;
 }
 
 /// The feature bitmap from ABI_QUERY(FEATURES)'s raw result `r`: ENOSYS (an older kernel) or any other error means

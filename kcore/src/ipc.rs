@@ -101,6 +101,11 @@ pub enum Req {
         service: u16,
         badge: u32,
     },
+    /// EP_SIGNAL (#876): the process behind endpoint `id` signals the client whose messages carry `badge`.
+    Signal {
+        id: u32,
+        badge: u32,
+    },
 }
 
 impl Moved {
@@ -132,6 +137,7 @@ impl Req {
                 [4, token, len, m0, m1, 0, 0]
             }
             Req::Connect { service, badge } => [5, service as u32, badge, 0, 0, 0, 0],
+            Req::Signal { id, badge } => [6, id, badge, 0, 0, 0, 0],
         }
     }
     /// None for words no client wrote (tag 0, a stale or garbled slot).
@@ -144,6 +150,7 @@ impl Req {
             3 => Req::Recv { id: w[1], rx },
             4 => Req::Reply { token: w[1], len: w[2], moved },
             5 => Req::Connect { service: u16::try_from(w[1]).ok()?, badge: w[2] },
+            6 => Req::Signal { id: w[1], badge: w[2] },
             _ => return None,
         })
     }
@@ -535,6 +542,7 @@ impl<const P: usize> Router<P> {
             Req::Recv { id, rx } => self.recv(p, id, rx, port),
             Req::Reply { token, len, moved } => self.reply(p, who, token, len, moved, port),
             Req::Connect { service, badge } => self.connect(p, Caller { badge, ..who }, service, svc, port),
+            Req::Signal { id, badge } => self.ep_signal(p, who, id, badge, port),
         }
     }
 
@@ -993,6 +1001,25 @@ impl<const P: usize> Router<P> {
                 (conn.want, conn.sent) = (false, true);
             }
         }
+    }
+
+    /// EP_SIGNAL (#876), always answered now. EPERM unless `p` runs the very process the kernel bound `id` to a service
+    /// for: a receive handle alone is not enough, it can be passed on. ENOENT unless `badge` is a connection to `id` the
+    /// process got a message over and whose end it has not been told (`heard`), so it names no client it does not know
+    /// already. Otherwise 0, whatever becomes of the signal: the answer does not say whether the client bound a bit or
+    /// has a signal waiting. That the client gets one signal at most until its next call is `flush_signals`'.
+    fn ep_signal(&mut self, p: usize, who: Caller, id: u32, badge: u32, port: &mut impl Port) {
+        let bound = |b: &Bind| b.ep != 0 && b.ep == id && b.place as usize == p && b.pid == who.pid;
+        let a0 = if !self.bound.iter().any(bound) {
+            err::EPERM
+        } else if let Some(c) = self.conns.iter_mut().find(|c| c.used && c.heard && c.ep == id && c.badge == badge) {
+            c.want = true;
+            self.flush_signals(port);
+            0
+        } else {
+            err::ENOENT
+        };
+        port.answer(p, Answer::err(a0));
     }
 
     // ---- notices from the client hart ----

@@ -104,6 +104,9 @@ pub const TABLE: [Call; sys::COUNT] = [
     // the endpoint is the gated handle (RECV); its notification (`nfy`, SIGNAL, 0 unbinds) is checked by the handler,
     // so the table keeps one handle per call. Same arguments rules as SVC_CONNECT (`svc_connect_args`).
     h(c(sys::EP_BIND, "ep_bind(ep, nfy, bit)", 3, Value, feat::EP_BIND), 0, Some(Endpoint), RECV),
+    // `badge` is no handle: it is the one every message of that client carries (`IpcDesc::out_badge`), and the router
+    // checks it, with the caller being the process behind the service (abi.md)
+    h(c(sys::EP_SIGNAL, "ep_signal(ep, badge)", 2, Value, feat::EP_SIGNAL), 0, Some(Endpoint), RECV),
 ];
 
 /// The right `IpcDesc::send_handle` must hold (on top of the call's own); see `rights::derive`.
@@ -261,5 +264,13 @@ mod tests {
         assert_eq!(TABLE[sys::EP_BIND].feature, feat::EP_BIND);
         assert_ne!(feat::EP_BIND, feat::IPC);
         assert_eq!(TABLE.iter().filter(|c| c.feature == feat::EP_BIND).count(), 1);
+    }
+
+    /// #876: the same for EP_SIGNAL, under the number after EP_BIND's.
+    #[test]
+    fn ep_signal_has_its_own_feature_bit() {
+        assert_eq!((sys::EP_BIND, sys::EP_SIGNAL), (31, 32));
+        assert_eq!(TABLE[sys::EP_SIGNAL].feature, feat::EP_SIGNAL);
+        assert_eq!(TABLE.iter().filter(|c| c.feature == feat::EP_SIGNAL).count(), 1);
     }
 }

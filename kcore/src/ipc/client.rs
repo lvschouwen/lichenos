@@ -29,6 +29,7 @@ pub enum CallKind {
     Recv,
     Reply,
     Connect,
+    Signal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +63,7 @@ const IDLE: Pending = Pending {
 /// One IPC syscall, as the kernel decoded and checked it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Call {
-    /// The checked endpoint or connection handle (SEND, CALL, RECV).
+    /// The checked endpoint or connection handle (SEND, CALL, RECV, EP_SIGNAL).
     pub ep: Option<Obj>,
     pub send_len: u32,
     /// Where the kernel copies the message from (checked at the call; the router never sees it).
@@ -78,6 +79,8 @@ pub struct Call {
     /// SVC_CONNECT: the service, and the checked notification with its bit.
     pub service: u16,
     pub notify: Option<(Obj, u8)>,
+    /// EP_SIGNAL: the badge the caller names, as it gave it (the router checks it).
+    pub badge: u32,
     /// A timeout of 0 (RECV, CALL): no waiting for a peer.
     pub poll: bool,
 }
@@ -198,11 +201,11 @@ impl<const P: usize> Client<P> {
         self.want[p] = None;
         // the route
         let id = match (kind, c.ep) {
-            (CallKind::Send | CallKind::Call | CallKind::Recv, Some(ep)) => {
+            (CallKind::Send | CallKind::Call | CallKind::Recv | CallKind::Signal, Some(ep)) => {
                 let (conn, receivers) = o.ep_route(ep.object);
                 if conn != 0 {
                     conn
-                } else if kind != CallKind::Recv && !receivers {
+                } else if matches!(kind, CallKind::Send | CallKind::Call) && !receivers {
                     return Err(err::EPIPE);
                 } else {
                     o.ep_id(ep.object)
@@ -211,8 +214,8 @@ impl<const P: usize> Client<P> {
             (CallKind::Reply | CallKind::Connect, _) => 0,
             _ => return Err(err::EBADF),
         };
-        if kind == CallKind::Recv && id & super::CONN_BIT != 0 {
-            return Err(err::EPERM); // a connection is never received on (it holds no RECV either)
+        if matches!(kind, CallKind::Recv | CallKind::Signal) && id & super::CONN_BIT != 0 {
+            return Err(err::EPERM); // a connection is the client's end: never received on (it holds no RECV either)
         }
         let rights = Self::check_move(p, c, h)?;
         if kind == CallKind::Connect {
@@ -240,6 +243,7 @@ impl<const P: usize> Client<P> {
             CallKind::Send => Req::Send { id, len: c.send_len, moved, call: None },
             CallKind::Call => Req::Send { id, len: c.send_len, moved, call: Some(rx) },
             CallKind::Recv => Req::Recv { id, rx },
+            CallKind::Signal => Req::Signal { id, badge: c.badge },
             _ => Req::Reply { token: c.token, len: c.send_len, moved },
         })
     }
