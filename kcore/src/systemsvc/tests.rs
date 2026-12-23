@@ -21,10 +21,15 @@ struct Flaky<'a> {
     fail_in: Option<usize>,
     /// The `flip_in`th read from now has one bit wrong.
     flip_in: Option<usize>,
+    /// No read works.
+    unreadable: bool,
 }
 
 impl settings::Flash for Flaky<'_> {
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), settings::Error> {
+        if self.unreadable {
+            return Err(settings::Error::Flash);
+        }
         settings::Flash::read(&mut self.nor, offset, buf)?;
         if let Some(n) = self.flip_in {
             self.flip_in = n.checked_sub(1).filter(|&n| n > 0);
@@ -252,7 +257,7 @@ impl<'a> Host for TestHost<'a> {
 
 fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
     SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None, flip_in: None },
+        nor: Flaky { nor: Nor::new(0, ram).unwrap(), fail_in: None, flip_in: None, unreadable: false },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -381,7 +386,7 @@ fn store_errors_map_to_errnos() {
     // a flash that fails: EIO, and the store opens once the flash answers
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     let mut s = SystemSvc::new(TestHost {
-        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None, flip_in: None },
+        nor: Flaky { nor: Nor::new(0x10_0000, &mut ram).unwrap(), fail_in: None, flip_in: None, unreadable: false },
         logs: Vec::new(),
         changed: Vec::new(),
         power: None,
@@ -1100,7 +1105,7 @@ fn the_radio_switches_take_0_and_1_from_a_settings_writer_only() {
 }
 
 #[test]
-fn the_saved_switches_are_there_at_the_next_boot_and_off_when_the_flash_does_not_read() {
+fn the_saved_switches_are_there_at_the_next_boot() {
     let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
     {
         let mut s = svc(&mut ram);
@@ -1173,4 +1178,18 @@ fn a_cut_compaction_is_no_damage() {
     ram.copy_within(16..48, n + 16);
     let (sw, how) = svc(&mut ram).radio_switches();
     assert_eq!((sw.airplane(), sw.wifi(), how), (false, false, RadioRead::Saved));
+}
+
+#[test]
+fn a_store_that_does_not_read_is_off_without_a_write_and_is_read_again() {
+    let saved = switched_off();
+    let mut ram = saved.clone();
+    let mut s = svc(&mut ram);
+    s.host().nor.unreadable = true;
+    let (sw, how) = s.radio_switches();
+    assert_eq!((sw.airplane(), sw.wifi(), sw.lora(), how), (true, false, false, RadioRead::Failed));
+    s.host().nor.unreadable = false;
+    let (sw, how) = s.radio_switches();
+    assert_eq!((sw.airplane(), sw.wifi(), sw.lora(), how), (false, false, true, RadioRead::Saved));
+    assert_eq!(ram, saved, "nothing was saved over it");
 }

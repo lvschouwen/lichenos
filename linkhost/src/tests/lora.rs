@@ -207,3 +207,16 @@ fn a_frame_dropped_because_the_radio_was_switched_off_never_leaves_and_the_off_s
     assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
     assert_eq!(r.h.stats().lora_tx, sent + 1, "the Off alone");
 }
+
+#[test]
+fn a_receive_mode_still_waiting_when_the_radio_is_switched_off_never_leaves() {
+    let mut r = Rig::up();
+    r.run(50);
+    let sent = r.h.stats().lora_tx;
+    r.h.lora_radio(RadioMode::Rx).unwrap();
+    r.h.lora_drop_tx();
+    assert_eq!(r.h.lora_radio(RadioMode::Off), Ok(()), "the slot is free for the off");
+    r.run(100);
+    assert_eq!(r.s.eng.lora.mode(), RadioMode::Off);
+    assert_eq!(r.h.stats().lora_tx, sent + 1, "the Off alone");
+}

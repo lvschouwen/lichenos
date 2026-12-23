@@ -94,10 +94,10 @@ fn net() -> &'static mut Net {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn step(want: Levels) {
     // the owner's radio switches first (#952): nothing below starts a radio before they are read
-    super::cold::radios::refresh();
+    let now = now_us();
+    super::cold::radios::refresh((now / 1000) as u32);
     let n = net();
     let asking = n.session.is_up() && n.light.due(want).is_some();
-    let now = now_us();
     #[cfg(feature = "c6-mgr")]
     let hot = super::cold::netlink::hot((now / 1000) as u32) || super::cold::lora::hot((now / 1000) as u32);
     #[cfg(not(feature = "c6-mgr"))]

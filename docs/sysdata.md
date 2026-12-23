@@ -68,7 +68,8 @@ by name are ENODEV; the saved networks stay. The kernel reads the keys before th
 neither radio is started first, and logs `radio: airplane=<on|off> wifi=<on|off> lora=<on|off>` (what each may do is
 `wifi` and `lora`) at boot and at every change. **These keys fail towards off**, unlike the ones above: a stored value
 that is neither `0` nor `1` turns its radio off (airplane mode on), and a settings store that cannot be read turns
-both off. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there, so an
+both off; nothing is written then, the kernel logs `radio: settings unreadable, off until they read` and reads again
+about once a second. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there, so an
 older value, or none, would count), or a sector header that is neither valid nor erased. The kernel reads the store
 three times before it believes that, then saves `radio.airplane=1` itself and logs
 `radio: settings damaged, airplane mode saved`; if it cannot save, the radios stay off without it. The price: a power
