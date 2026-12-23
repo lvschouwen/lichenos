@@ -155,7 +155,6 @@ mod driver {
         fn delay_us(&mut self, us: u64) {
             delay_us(us);
         }
-        #[cfg(feature = "sweep-trace")]
         fn now_us(&mut self) -> u64 {
             now_us()
         }

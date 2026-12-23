@@ -34,10 +34,14 @@ struct Chip {
     receiving: bool,
     /// The level at a carrier word (`-v / 2` dBm); anything else reads 220.
     levels: std::collections::BTreeMap<u32, u8>,
-    /// The time the driver has waited, and in the bench trace when SetRx was last issued and each level read after it.
+    /// The time: what the driver waited, and what a test moved it to. SetRx was last issued at `rx_at`; until two symbols of
+    /// the set LoRa modulation have passed (`settles_us`) the chip has no level and reads 255, as measured (#954).
     us: u64,
-    #[cfg(feature = "sweep-trace")]
     rx_at: u64,
+    settles_us: u64,
+    /// This many level reads after that still give 255.
+    late_reads: u32,
+    /// In the bench trace, when each level was read after SetRx.
     #[cfg(feature = "sweep-trace")]
     read_at: Vec<u64>,
 }
@@ -75,10 +79,16 @@ impl Bus for Chip {
         match head[0] {
             SET_STANDBY | SET_SLEEP | SET_TX => self.receiving = false,
             SET_RX => self.receiving = true,
+            // LoRa's parameters are 4 bytes (GFSK's are longer, and the chip measured no settling there)
+            SET_MODULATION => {
+                self.settles_us = match *head {
+                    [_, sf, bw, _, _] => 2 * (1_000_000 << sf) / u64::from(bandwidth_hz(bw)),
+                    _ => 0,
+                }
+            }
             SET_RF_FREQUENCY => self.word = u32::from_be_bytes([head[1], head[2], head[3], head[4]]),
             _ => {}
         }
-        #[cfg(feature = "sweep-trace")]
         if head[0] == SET_RX {
             self.rx_at = self.us;
         }
@@ -108,7 +118,11 @@ impl Bus for Chip {
                 assert!(self.receiving, "a level read while the chip does not receive");
                 #[cfg(feature = "sweep-trace")]
                 self.read_at.push(self.us - self.rx_at);
-                out.fill(self.levels.get(&self.word).copied().unwrap_or(220));
+                let settled = self.us - self.rx_at >= self.settles_us;
+                let level = self.levels.get(&self.word).copied().unwrap_or(220);
+                let late = settled && self.late_reads > 0;
+                self.late_reads -= u32::from(late);
+                out.fill(if settled && !late { level } else { SWEEP_NO_LEVEL });
             }
             GET_STATUS => out.fill(self.status),
             GET_DEVICE_ERRORS => out.copy_from_slice(&self.errors.to_be_bytes()),
@@ -125,7 +139,6 @@ impl Bus for Chip {
     fn dio1(&mut self) -> bool {
         self.flags != 0 && !self.dio1_open
     }
-    #[cfg(feature = "sweep-trace")]
     fn now_us(&mut self) -> u64 {
         self.us
     }
@@ -134,6 +147,15 @@ impl Bus for Chip {
         if us >= 1 {
             self.busy_unseen = false;
         }
+    }
+}
+
+fn bandwidth_hz(code: u8) -> u32 {
+    match code {
+        0x01 => 15_625,
+        0x03 => 62_500,
+        0x04 => 125_000,
+        _ => 250_000,
     }
 }
 
@@ -318,7 +340,6 @@ fn a_chip_that_reads_back_wrong_is_a_fault() {
             rx.fill(0xFF);
         }
         fn txen(&mut self, _: bool) {}
-        #[cfg(feature = "sweep-trace")]
         fn now_us(&mut self) -> u64 {
             0
         }
@@ -553,16 +574,22 @@ fn sweep_status(p: &mut Direct) -> Option<(SweepEnd, u16, Vec<u8>)> {
     last
 }
 
+/// One pass at `t`, or later when the driver's own waits have taken the clock past it; the time it ended.
+fn pass(c: &mut Chip, p: &mut Direct, s: &mut Service, t: u64) -> u64 {
+    c.us = c.us.max(t);
+    s.step(c, p, c.us);
+    c.us
+}
+
 /// A radio in the middle of a sweep, `steps` levels in, at `t`: passes 3 ms apart as in the C6's thread.
 fn sweeping(steps: usize) -> (Chip, Direct, Service, u64) {
     let (mut c, mut p, mut s) = listening();
     let _ = sweep_status(&mut p);
     ask_sweep(&mut p);
-    let mut t = 10_000;
-    s.step(&mut c, &mut p, t);
+    let mut t = pass(&mut c, &mut p, &mut s, 10_000);
     while c.count(GET_RSSI_INST) < steps * usize::from(SAMPLES) {
-        t += 3_000;
-        s.step(&mut c, &mut p, t);
+        assert!(matches!(s.st, St::Sweep { .. }), "the sweep ended before {steps} levels were read");
+        t = pass(&mut c, &mut p, &mut s, t + 3_000);
     }
     assert!(matches!(s.st, St::Sweep { .. }));
     (c, p, s, t)
@@ -591,15 +618,13 @@ fn a_sweep_measures_every_step_sends_nothing_and_returns_to_the_mesh() {
     }
     let _ = sweep_status(&mut p);
     ask_sweep(&mut p);
-    let mut t = 10_000;
-    s.step(&mut c, &mut p, t);
-    assert!(c.log.contains(&vec![SET_MODULATION, 7, 0x01, 1, 0]), "the 15.6 kHz filter");
+    let mut t = pass(&mut c, &mut p, &mut s, 10_000);
+    assert!(c.log.contains(&vec![SET_MODULATION, 5, 0x01, 1, 0]), "SF5 at the 15.6 kHz filter");
     while matches!(s.st, St::Sweep { .. }) {
-        t += 3_000;
-        s.step(&mut c, &mut p, t);
+        t = pass(&mut c, &mut p, &mut s, t + 3_000);
     }
-    // one step per 3 ms pass
-    assert_eq!(sweep_status(&mut p), Some((SweepEnd::Done, 24 * 3, (180..204).collect())));
+    let (end, _, levels) = sweep_status(&mut p).unwrap();
+    assert_eq!((end, levels), (SweepEnd::Done, (180..204).collect()));
     back_at(&c, &RadioParams::DEFAULT);
     // and it hears the mesh again
     c.hear(&[9, 8, 7], true);
@@ -607,13 +632,53 @@ fn a_sweep_measures_every_step_sends_nothing_and_returns_to_the_mesh() {
     assert!(owed(&mut p).iter().any(|m| m.contains("Rx")));
 }
 
+/// A whole sweep of `plan` on the fake chip, the C6's thread sleeping 3 ms (its longest) after every pass.
+fn whole_sweep(c: &mut Chip, p: &mut Direct, s: &mut Service, plan: SweepPlan) -> (SweepEnd, u16, Vec<u8>) {
+    let _ = sweep_status(p);
+    let mut body = [0u8; lichen_link::lora::BODY_MAX];
+    let n = lichen_link::lora::Request::Sweep(plan).encode(&mut body).unwrap();
+    p.0.from_host(&body[..n]);
+    let mut t = pass(c, p, s, 10_000);
+    while matches!(s.st, St::Sweep { .. }) {
+        t = pass(c, p, s, t + 3_000);
+    }
+    sweep_status(p).unwrap()
+}
+
+/// The most steps the wire allows, still inside the band.
+const WIDEST: SweepPlan = SweepPlan { start_khz: 869_410, step_khz: 7, count: 32 };
+
 #[test]
-fn a_level_is_not_read_before_the_receiver_has_settled() {
-    let (mut c, mut p, mut s, t) = sweeping(0);
-    s.step(&mut c, &mut p, t + SETTLE_US - 1);
-    assert_eq!(c.count(GET_RSSI_INST), 0);
-    s.step(&mut c, &mut p, t + SETTLE_US);
-    assert_eq!(c.count(GET_RSSI_INST), usize::from(SAMPLES));
+fn the_longest_sweep_stays_inside_its_bound_with_a_level_at_every_step() {
+    for (plan, most_ms) in [(BAND, 165), (WIDEST, 220)] {
+        let (mut c, mut p, mut s) = listening();
+        let (end, took_ms, levels) = whole_sweep(&mut c, &mut p, &mut s, plan);
+        assert_eq!((end, levels), (SweepEnd::Done, vec![220; usize::from(plan.count)]));
+        // and not faster than the wait the chip was measured to need
+        assert!((u16::from(plan.count) * 6..=most_ms).contains(&took_ms), "{took_ms} ms");
+        assert!(most_ms < SWEEP_LIMIT_MS);
+    }
+}
+
+#[test]
+fn a_level_that_comes_late_is_waited_for() {
+    let (mut c, mut p, mut s) = listening();
+    c.late_reads = u32::from(NO_LEVEL_RETRIES);
+    let (_, _, levels) = whole_sweep(&mut c, &mut p, &mut s, BAND);
+    assert_eq!(levels, vec![220; 24]);
+}
+
+#[test]
+fn a_step_the_chip_gives_no_level_for_says_so_and_the_longest_sweep_of_those_still_ends() {
+    let (mut c, mut p, mut s) = listening();
+    c.levels.insert(frf(BAND.khz(3)), SWEEP_NO_LEVEL);
+    let (end, _, levels) = whole_sweep(&mut c, &mut p, &mut s, BAND);
+    assert_eq!((end, levels[2], levels[3], levels[4]), (SweepEnd::Done, 220, SWEEP_NO_LEVEL, 220));
+    let (mut c, mut p, mut s) = listening();
+    c.late_reads = u32::MAX;
+    let (end, took_ms, levels) = whole_sweep(&mut c, &mut p, &mut s, WIDEST);
+    assert_eq!((end, levels), (SweepEnd::Done, vec![SWEEP_NO_LEVEL; 32]));
+    assert!(took_ms < SWEEP_LIMIT_MS, "{took_ms} ms");
 }
 
 #[test]
@@ -635,7 +700,7 @@ fn the_mode_off_or_a_lost_session_during_a_sweep_puts_the_chip_to_sleep() {
         } else {
             mode(&mut p, RadioMode::Off);
         }
-        s.step(&mut c, &mut p, t + 3_000);
+        pass(&mut c, &mut p, &mut s, t + 3_000);
         assert_eq!(c.log.last().unwrap()[0], SET_SLEEP);
         assert_eq!(p.0.state(), RadioState::Off);
         silent(&c);
@@ -643,7 +708,7 @@ fn the_mode_off_or_a_lost_session_during_a_sweep_puts_the_chip_to_sleep() {
         assert_eq!(sweep_status(&mut p).unwrap().0, want);
         // switched on again it listens to the mesh
         mode(&mut p, RadioMode::Rx);
-        s.step(&mut c, &mut p, t + 6_000);
+        pass(&mut c, &mut p, &mut s, t + 6_000);
         back_at(&c, &RadioParams::DEFAULT);
     }
 }
@@ -658,7 +723,7 @@ fn a_mode_or_session_that_ends_and_returns_between_two_passes_still_ends_the_swe
             mode(&mut p, RadioMode::Off);
         }
         mode(&mut p, RadioMode::Rx);
-        s.step(&mut c, &mut p, t + 3_000);
+        pass(&mut c, &mut p, &mut s, t + 3_000);
         assert_eq!(s.st, St::Rx);
         back_at(&c, &RadioParams::DEFAULT);
     }
@@ -674,12 +739,12 @@ fn a_chip_that_fails_during_a_sweep_or_on_the_way_back_is_a_fault_and_comes_back
             c.dead = true;
         }
         t += 3_000;
-        s.step(&mut c, &mut p, t);
+        t = pass(&mut c, &mut p, &mut s, t);
         assert_eq!(p.0.state(), RadioState::Fault);
         assert_eq!(sweep_status(&mut p).unwrap(), (SweepEnd::Refused(SweepRefusal::Fault), 0, vec![]));
         silent(&c);
         (c.errors, c.dead) = (0, false);
-        s.step(&mut c, &mut p, t + RETRY_US);
+        pass(&mut c, &mut p, &mut s, t + RETRY_US);
         assert_eq!(p.0.state(), RadioState::Ready);
         back_at(&c, &RadioParams::DEFAULT);
     }
@@ -689,11 +754,11 @@ fn a_chip_that_fails_during_a_sweep_or_on_the_way_back_is_a_fault_and_comes_back
 fn a_refused_sweep_does_not_touch_the_chip() {
     let (mut c, mut p, mut s, mut t) = sweeping(23);
     t += 3_000;
-    s.step(&mut c, &mut p, t);
+    t = pass(&mut c, &mut p, &mut s, t);
     let _ = sweep_status(&mut p);
     let n = c.log.len();
     ask_sweep(&mut p);
-    s.step(&mut c, &mut p, t + 3_000);
+    pass(&mut c, &mut p, &mut s, t + 3_000);
     assert_eq!(sweep_status(&mut p).unwrap().0, SweepEnd::Refused(SweepRefusal::TooSoon));
     assert_eq!(c.log.len(), n);
     // and a radio kept busy asking is deaf once per interval
@@ -702,7 +767,7 @@ fn a_refused_sweep_does_not_touch_the_chip() {
         p.0.tick(3_600_000 + ms);
         ask_sweep(&mut p);
         let was = matches!(s.st, St::Sweep { .. });
-        s.step(&mut c, &mut p, t + ms * 1000);
+        pass(&mut c, &mut p, &mut s, t + ms * 1000);
         sweeps += u32::from(!was && matches!(s.st, St::Sweep { .. }));
         let _ = sweep_status(&mut p);
     }
@@ -718,7 +783,7 @@ fn a_preset_and_a_frame_that_come_during_a_sweep_follow_it_in_that_order() {
     while c.count(SET_TX) == 0 {
         assert!(!c.txen && t < 1_000_000);
         t += 3_000;
-        s.step(&mut c, &mut p, t);
+        t = pass(&mut c, &mut p, &mut s, t);
     }
     assert_eq!(c.count(GET_RSSI_INST), 24 * usize::from(SAMPLES), "the sweep was finished first");
     assert_eq!((c.word, c.txen), (frf(sf11.freq_khz), true), "sent at the parameters it was charged for");
@@ -753,7 +818,9 @@ fn sweep_trace_reads_the_level_at_each_time_after_set_rx_and_returns_to_the_mesh
     c.status = 0x50; // in receive
     c.levels.insert(frf(BAND.start_khz), 251);
     let (set_up, took_ms, levels) = traced(&mut c, &mut p, &mut s, 1);
-    assert_eq!((set_up, levels), (1, vec![251; 24]));
+    let none = trace::TIMES_US.iter().filter(|&&at| at < 16_384).count();
+    assert_eq!(set_up, 1);
+    assert_eq!(levels, [vec![SWEEP_NO_LEVEL; none], vec![251; 24 - none]].concat());
     assert!((32..i32::from(SWEEP_LIMIT_MS)).contains(&i32::from(took_ms)), "{took_ms} ms");
     assert_eq!(c.read_at.len(), trace::TIMES_US.len());
     for (read, want) in c.read_at.iter().zip(trace::TIMES_US) {

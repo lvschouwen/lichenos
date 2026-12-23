@@ -49,7 +49,8 @@
 //! one), at most [`SWEEP_STEPS_MAX`] steps and [`SWEEP_LIMIT_MS`] long, none while a frame is queued or on air. A frame
 //! accepted during a sweep goes out after it, and every end leaves the radio at the parameters in force (or off). Every SWEEP
 //! is answered by a SWEEP_STATUS (a later one replaces one not sent yet): `wait_ms` is how long until the next may be asked,
-//! `took_ms` how long the mesh was deaf, a level `v` is `-v / 2` dBm. The device also sends SWEEP_STATUS (status 0) once per
+//! `took_ms` how long the mesh was deaf, a level `v` is `-v / 2` dBm, and [`SWEEP_NO_LEVEL`] is no level at all (the radio
+//! gave none for that carrier): a host never shows it as -127 dBm. The device also sends SWEEP_STATUS (status 0) once per
 //! session, after PARAMS_STATUS and before the first AIRTIME_STATUS: **an older device never does and drops SWEEP as an
 //! unknown kind, so a host that has not seen one in the session does not send SWEEP**; an older host drops the body.
 
@@ -200,6 +201,9 @@ impl ParamsRefusal {
 
 /// The filter a sweep measures through: narrow enough to tell the mesh channels of the sub-band apart.
 pub const SWEEP_BW_HZ: u32 = 15_625;
+/// A step the radio gave no level for. It is the chip's own answer before it has one; -127.5 dBm is below any receiver's
+/// noise, so no measurement is lost to it.
+pub const SWEEP_NO_LEVEL: u8 = 255;
 /// The most carriers in one sweep.
 pub const SWEEP_STEPS_MAX: usize = 32;
 /// The device gives a sweep up after this long, whatever is left of it.
