@@ -623,7 +623,14 @@ pub fn cmd_screenshot(m: &ArgMatches, env: &Env) -> Result<i32> {
             }
         };
         let mut s = crate::screenshot::decode(&ask(&line)?).map_err(BenchError::Bench)?;
-        let why = crate::screenshot::repair(&mut s, |again| ask(again).ok());
+        let mut asked = 0;
+        let why = crate::screenshot::repair(&mut s, |again| {
+            asked += 1;
+            ask(again).ok()
+        });
+        if asked > 0 {
+            println!("screenshot: rows were lost on the way, {asked} region(s) asked for again");
+        }
         shot_to_png(s, why, out, m.get_flag("panel"))
     })
 }
