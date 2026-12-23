@@ -101,6 +101,8 @@ struct Slot {
     notify: bool,
     /// The newest frame presented and not yet reported done.
     pending: Option<u32>,
+    /// An event of this surface was queued and its client not yet told (`signal`).
+    signal: bool,
 }
 
 /// What a compose step did.
@@ -281,6 +283,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             h,
             notify: false,
             pending: None,
+            signal: false,
         });
         Ok((Reply::Surface(SurfaceInfo { surface: id, stride, bytes }), Some(handle)))
     }
@@ -326,13 +329,26 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         }
     }
 
-    /// Queue an event for the client holding surface `surface` (the shell's side: place or close it). The notify bit
-    /// is the caller's to signal: it gets the connection back.
-    pub fn push_event(&mut self, conn: u32, ev: Event) -> Option<u32> {
-        self.find(conn, event_surface(&ev))?;
+    /// Queue an event for the client holding surface `surface` (the shell's side: place or close it); `signal` tells it.
+    /// False when the connection has no such surface.
+    pub fn push_event(&mut self, conn: u32, ev: Event) -> bool {
+        let Some(slot) = self.find(conn, event_surface(&ev)).and_then(|i| self.slots[i].as_mut()) else { return false };
+        slot.signal = true;
         let at = self.events.iter().position(Option::is_none).unwrap_or(0);
         self.events[at] = Some((conn, ev));
-        Some(conn)
+        true
+    }
+
+    /// Tell every client an event was queued for since the last call, once each: `send` raises the notify bit of a
+    /// connection (EP_SIGNAL) and says whether that is done; one it could not do now comes again at the next call.
+    /// What is owed is kept with the surface, so it ends with it and a client that is gone is never signalled.
+    pub fn signal(&mut self, mut send: impl FnMut(u32) -> bool) {
+        for i in 0..SLOTS {
+            let Some(conn) = self.slots[i].filter(|s| s.signal).map(|s| s.conn) else { continue };
+            if send(conn) {
+                self.slots.iter_mut().flatten().filter(|s| s.conn == conn).for_each(|s| s.signal = false);
+            }
+        }
     }
 
     fn pop_event(&mut self, conn: u32) -> Option<Event> {
@@ -425,6 +441,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             }
             if let Some(t) = self.slots[i].as_mut() {
                 t.pending = None;
+                t.signal |= at.is_some();
             }
         }
     }

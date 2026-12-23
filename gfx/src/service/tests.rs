@@ -321,13 +321,59 @@ fn events_are_pulled_one_at_a_time_by_their_connection() {
     let (id, _) = create(&mut s, A, 10, 10);
     assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(None));
     let ev = Event::Configure { surface: id, width: 8, height: 8 };
-    assert_eq!(s.push_event(A.conn, ev), Some(A.conn));
-    assert_eq!(s.push_event(A.conn, Event::Close { surface: id }), Some(A.conn));
+    assert!(s.push_event(A.conn, ev));
+    assert!(s.push_event(A.conn, Event::Close { surface: id }));
     assert_eq!(s.call(B, Request::EventPoll).unwrap().0, Reply::Event(None), "not B's");
     assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(Some(ev)));
     assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(Some(Event::Close { surface: id })));
     assert_eq!(s.call(A, Request::EventPoll).unwrap().0, Reply::Event(None));
-    assert_eq!(s.push_event(A.conn, Event::Close { surface: 999 }), None, "no such surface");
+    assert!(!s.push_event(A.conn, Event::Close { surface: 999 }), "no such surface");
+}
+
+/// The connections `signal` tells now, each of them told.
+fn told(s: &mut Service<Mem, Out>) -> Vec<u32> {
+    let mut to = vec![];
+    s.signal(|conn| {
+        to.push(conn);
+        true
+    });
+    to
+}
+
+/// #876: whoever got an event is told once, with two surfaces too, and nobody else is.
+#[test]
+fn a_queued_event_is_one_signal_to_its_own_client() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 10, 10);
+    let (a2, _) = create(&mut s, A, 10, 10);
+    let (b, _) = create(&mut s, B, 10, 10);
+    assert_eq!(told(&mut s), [], "nothing queued");
+    assert!(!s.push_event(A.conn, Event::Close { surface: b }), "not A's surface");
+    assert_eq!(told(&mut s), [], "and nobody is told");
+    assert!(s.push_event(A.conn, Event::Close { surface: a }));
+    assert!(s.push_event(A.conn, Event::Close { surface: a2 }));
+    assert_eq!(told(&mut s), [A.conn]);
+    assert_eq!(told(&mut s), [], "once");
+    assert!(s.push_event(A.conn, Event::Close { surface: a }));
+    assert!(s.push_event(B.conn, Event::Close { surface: b }));
+    assert_eq!(told(&mut s), [A.conn, B.conn]);
+}
+
+#[test]
+fn a_signal_that_could_not_go_out_comes_again_until_the_surface_ends() {
+    let mut s = service();
+    let (a, _) = create(&mut s, A, 10, 10);
+    let (b, _) = create(&mut s, B, 10, 10);
+    assert!(s.push_event(A.conn, Event::Close { surface: a }));
+    assert!(s.push_event(B.conn, Event::Close { surface: b }));
+    s.signal(|conn| conn == B.conn);
+    assert_eq!(told(&mut s), [A.conn], "A's was refused, B's went out");
+    assert!(s.push_event(A.conn, Event::Close { surface: a }));
+    assert!(s.push_event(B.conn, Event::Close { surface: b }));
+    s.signal(|_| false);
+    s.call(A, Request::SurfaceRelease { surface: a }).unwrap();
+    s.peer_closed(B.conn);
+    assert_eq!(told(&mut s), [], "both surfaces are gone, with their events");
 }
 
 #[test]
@@ -554,7 +600,9 @@ fn present_done_comes_only_to_a_subscriber_once_the_frame_is_composed_and_queued
     paint(&mut s, A, a, 1);
     paint(&mut s, B, b, 2);
     assert_eq!(poll(&mut s, A), None, "not before the frame is composed");
+    assert_eq!(told(&mut s), [], "and no signal");
     assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    assert_eq!(told(&mut s), [A.conn], "the subscriber is told, B is not");
     let Some(Event::PresentDone { surface, frame }) = poll(&mut s, A) else { panic!("no PresentDone") };
     assert_eq!(surface, a);
     assert!(frame >= 1);
@@ -589,7 +637,7 @@ fn a_client_that_never_polls_costs_one_event_slot_and_sees_the_newest_frame() {
     let (b, _) = create(&mut s, B, 100, 80);
     subscribe(&mut s, A, a, true).unwrap();
     // B has an event waiting that the flood must not evict
-    s.push_event(B.conn, Event::Close { surface: b }).unwrap();
+    assert!(s.push_event(B.conn, Event::Close { surface: b }));
     let mut newest = 0;
     for i in 0..40u16 {
         paint(&mut s, A, a, i);

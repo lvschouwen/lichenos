@@ -9,7 +9,7 @@
 //! - `PixelFormat::Rgb565Panel`, the only format the compositor takes: pixels in the panel's own scan order, `stride`
 //!   the bytes of one run of `height` pixels (a logical column), `bytes = width * stride`. The upright formats stay in
 //!   the enum for the SDK's mock and a later per-surface layout; the service refuses them with EINVAL.
-//! - EVENT_POLL: the client asks for the next event (Configure, Close); the service signals the client's notify bit
+//! - EVENT_POLL: the client asks for the next event (Configure, Close, PresentDone); the service signals the client's notify bit
 //!   (SVC_CONNECT) when one is queued. One call, no async message type.
 //! - The service checks every rectangle against the surface and refuses one that leaves it (`Rect::inside`); it no
 //!   longer clips.
@@ -141,7 +141,7 @@ pub struct SurfaceInfo {
     pub bytes: u32,
 }
 
-/// What the service tells a client, fetched with EVENT_POLL. Wire: kind u8 (0 none, 1 configure, 2 close), surface u32,
+/// What the service tells a client, fetched with EVENT_POLL. Wire: kind u8 (0 none, 1 configure, 2 close, 3 present done), surface u32,
 /// then for configure width u16, height u16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {

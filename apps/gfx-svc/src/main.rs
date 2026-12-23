@@ -401,6 +401,8 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             Step::Idle => IDLE_WAIT_US,
             Step::Flipped { .. } | Step::Retry(_) => 0,
         };
+        // only a full mailbox to the router (EAGAIN) is tried again, at the next pass; a client that is gone (ENOENT) is not
+        svc.signal(|conn| abi::syscall(abi::sys::EP_SIGNAL, recv_handle, conn as usize, 0) != abi::err::EAGAIN);
         // the input focus moved (a present, the shell's FOCUS, a process gone): the kernel routes keys by it (rev-790 M2)
         if let Some(pid) = svc.take_focus_change()
             && svc.out.focus(pid).is_err()
