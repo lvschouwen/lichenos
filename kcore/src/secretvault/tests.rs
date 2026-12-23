@@ -106,11 +106,11 @@ fn writes_are_budgeted_and_an_unchanged_value_costs_no_erase() {
     d.with(|v| v.put(&id, "id", b"same")).unwrap();
     assert_eq!(d.places[0], flash);
     let mut refused = 0;
-    for i in 0..WriteBudget::BURST {
+    for i in 0..WriteBudget::APP_BURST {
         refused += usize::from(d.with(|v| v.put(&id, "id", &[i])) == Err(err::EAGAIN));
     }
     assert_eq!(refused, 1, "the unchanged put was free");
-    d.now_ms = WriteBudget::REFILL_MS;
+    d.now_ms = WriteBudget::APP_REFILL_MS;
     assert_eq!(d.with(|v| v.put(&id, "id", b"later")), Ok(()));
     assert_eq!(d.with(|v| v.put(&id, "id", b"again")), Err(err::EAGAIN));
 }
@@ -119,13 +119,50 @@ fn writes_are_budgeted_and_an_unchanged_value_costs_no_erase() {
 fn an_unchanged_put_is_free_even_with_the_budget_spent() {
     let mut d = Disk::new();
     let id = AppId::new("mesh", [1; 8]).unwrap();
-    for i in 0..WriteBudget::BURST {
+    for i in 0..WriteBudget::APP_BURST {
         d.with(|v| v.put(&id, "id", &[i])).unwrap();
     }
-    assert_eq!(d.with(|v| v.put(&id, "id", &[WriteBudget::BURST - 1])), Ok(()));
+    assert_eq!(d.with(|v| v.put(&id, "id", &[WriteBudget::APP_BURST - 1])), Ok(()));
     assert_eq!(d.with(|v| v.put(&id, "id", b"new")), Err(err::EAGAIN));
     // an install's pin is not an app's write
     d.with(|v| v.pin("mesh", [1; 8], &[5; 32])).unwrap();
+}
+
+fn card(name: &str) -> AppId {
+    AppId::new(name, [1; 8]).unwrap()
+}
+
+/// Puts changing values until one is refused: how many went through.
+fn drain(d: &mut Disk, who: &AppId) -> u8 {
+    let mut n = 0;
+    while d.with(|v| v.put(who, "k", &[n])) == Ok(()) {
+        n += 1;
+        assert!(n <= WriteBudget::BURST);
+    }
+    n
+}
+
+#[test]
+fn one_app_in_a_loop_leaves_another_able_to_save() {
+    let mut d = Disk::new();
+    let (greedy, mesh) = (card("greedy"), card("mesh"));
+    assert_eq!(drain(&mut d, &greedy), WriteBudget::APP_BURST);
+    assert_eq!(d.with(|v| v.put(&mesh, "id", b"node")), Ok(()));
+    // every other write the flash earns back is nobody's but the others'
+    d.now_ms = WriteBudget::REFILL_MS;
+    assert_eq!(d.with(|v| v.put(&greedy, "k", b"more")), Err(err::EAGAIN));
+    assert_eq!(d.with(|v| v.put(&mesh, "id", b"new")), Ok(()));
+    d.now_ms = WriteBudget::APP_REFILL_MS;
+    assert_eq!(d.with(|v| v.put(&greedy, "k", b"more")), Ok(()));
+}
+
+#[test]
+fn apps_from_the_card_leave_writes_for_the_system_and_the_flash_gets_no_more_than_before() {
+    let mut d = Disk::new();
+    let cards = drain(&mut d, &card("one")) + drain(&mut d, &card("two"));
+    assert_eq!(cards, WriteBudget::APPS_BURST);
+    let system = AppId::new("wifi", SYSTEM_PUBLISHER).unwrap();
+    assert_eq!(drain(&mut d, &system), WriteBudget::BURST - cards);
 }
 
 /// A key place whose reads of one sector fail.

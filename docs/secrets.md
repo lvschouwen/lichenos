@@ -20,8 +20,9 @@ pure and host-tested: `kcore::secretsvc` (the request), `secrets` (session), `se
 - **Session secrets** live in a kernel PSRAM block until reboot; 8 per app, 32 in all.
 - **Persisted secrets:** 8 per app, 12 in all; 12 pinned apps. Keys up to 32 bytes, values up to 192. A write erases both
   sectors of the pair once, so all apps together get 8 writes and then one every 10 minutes (`EAGAIN`): at most 144
-  erases a day under an app that never stops, about two years to 100,000 cycles (a reboot refills the burst). Putting the
-  value already there is free; an install's pin is not counted. One app can spend everyone's writes.
+  erases a day under apps that never stop, about two years to 100,000 cycles (a reboot refills the burst). Putting the
+  value already there is free; an install's pin is not counted. Of those writes one card app has at most 4 at once and
+  one every 20 minutes, and the card apps together leave 2 of the 8 to the system (#968).
 - **No leaks:** values are wiped on overwrite, delete and purge; the secret service wipes its own copies and the request
   in the message buffer; nothing prints a name, a key or a value. A `Get` reply stays in the kernel's per-process message
   buffer (kernel memory only) until later messages of that process overwrite it.

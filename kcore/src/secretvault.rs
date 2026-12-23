@@ -16,33 +16,95 @@ use lichen_abi::{err, Errno};
 const PIN_KEY: &[u8] = b"pin";
 const PIN_LEN: usize = 8 + 32;
 
-/// Flash writes apps may cause, all apps together: a burst (one app's whole quota), then one every ten minutes. Each write
-/// erases both sectors of the pair once, so an app in a loop makes at most 144 erases a day of each.
-pub struct WriteBudget {
-    left: u8,
+/// Writes still to be earned back: all zero is a full allowance.
+#[derive(Clone, Copy)]
+struct Bucket {
+    spent: u8,
     at_ms: u32,
+}
+
+impl Bucket {
+    const FULL: Bucket = Bucket { spent: 0, at_ms: 0 };
+
+    /// Earns back what `now_ms` (a wrapping uptime) has brought, one write every `every_ms`.
+    fn settle(&mut self, now_ms: u32, every_ms: u32) {
+        let earned = now_ms.wrapping_sub(self.at_ms) / every_ms;
+        match u8::try_from(earned) {
+            Ok(e) if e < self.spent => {
+                self.spent -= e;
+                self.at_ms = self.at_ms.wrapping_add(earned * every_ms);
+            }
+            _ => (self.spent, self.at_ms) = (0, now_ms),
+        }
+    }
+}
+
+/// Card apps whose own allowance is remembered. A new one beyond that takes the place of the one that owes the least.
+const TRACKED: usize = 8;
+
+/// Flash writes apps may cause. All together: a burst, then one every ten minutes; each write erases both sectors of the
+/// pair once, so apps in a loop make at most 144 erases a day of each. Of that, one card app gets half the burst and every
+/// other refill at most (#968), and the card apps together leave the last two of the burst to the system.
+///
+/// What normal use takes (counted 2026-12-23): the core apps keep nothing here (the Apps page only purges, which is not
+/// charged); MeshCore keeps its node identity once and a password or channel key when the user adds one.
+pub struct WriteBudget {
+    all: Bucket,
+    /// Per card app: who (0 free) and what it owes.
+    apps: [(u32, Bucket); TRACKED],
+}
+
+/// A card app's place in the table: its name and publisher, never 0.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn mark(who: &AppId) -> u32 {
+    let publisher = who.publisher();
+    let bytes = who.name().iter().chain(publisher.iter());
+    bytes.fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | 1
 }
 
 impl WriteBudget {
     pub const BURST: u8 = 8;
     pub const REFILL_MS: u32 = 600_000;
+    /// What card apps together may have out of the burst.
+    pub const APPS_BURST: u8 = Self::BURST - 2;
+    pub const APP_BURST: u8 = Self::BURST / 2;
+    pub const APP_REFILL_MS: u32 = 2 * Self::REFILL_MS;
 
     pub const fn new() -> Self {
-        WriteBudget { left: Self::BURST, at_ms: 0 }
+        WriteBudget { all: Bucket::FULL, apps: [(0, Bucket::FULL); TRACKED] }
     }
 
-    /// Spends one write at `now_ms` (a wrapping uptime); false when none is left.
-    pub fn take(&mut self, now_ms: u32) -> bool {
-        let earned = now_ms.wrapping_sub(self.at_ms) / Self::REFILL_MS;
-        if earned >= u32::from(Self::BURST - self.left) {
-            (self.left, self.at_ms) = (Self::BURST, now_ms);
-        } else {
-            self.left += earned as u8;
-            self.at_ms = self.at_ms.wrapping_add(earned * Self::REFILL_MS);
+    /// Spends one of `who`'s writes at `now_ms`; false when none is left for it.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn take(&mut self, who: &AppId, now_ms: u32) -> bool {
+        self.all.settle(now_ms, Self::REFILL_MS);
+        let system = who.publisher() == SYSTEM_PUBLISHER;
+        if self.all.spent >= if system { Self::BURST } else { Self::APPS_BURST } {
+            return false;
         }
-        let ok = self.left > 0;
-        self.left = self.left.saturating_sub(1);
-        ok
+        if !system {
+            let own = self.app(mark(who), now_ms);
+            if own.spent >= Self::APP_BURST {
+                return false;
+            }
+            own.spent += 1;
+        }
+        self.all.spent += 1;
+        true
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn app(&mut self, who: u32, now_ms: u32) -> &mut Bucket {
+        for (_, b) in &mut self.apps {
+            b.settle(now_ms, Self::APP_REFILL_MS);
+        }
+        let known = self.apps.iter().position(|a| a.0 == who);
+        let least = || (0..TRACKED).min_by_key(|&i| self.apps[i].1.spent).unwrap_or(0);
+        let i = known.unwrap_or_else(least);
+        if known.is_none() {
+            self.apps[i] = (who, Bucket { spent: 0, at_ms: now_ms });
+        }
+        &mut self.apps[i].1
     }
 }
 
@@ -208,8 +270,8 @@ impl<F: Flash> Vault<'_, F> {
         SecretStore::new(self.secrets, self.scratch, SECRETS_DOMAIN).ok_or(err::EIO)
     }
 
-    fn charge(&mut self) -> Result<(), Errno> {
-        if self.budget.take(self.now_ms) {
+    fn charge(&mut self, caller: &AppId) -> Result<(), Errno> {
+        if self.budget.take(caller, self.now_ms) {
             Ok(())
         } else {
             Err(err::EAGAIN)
@@ -230,7 +292,7 @@ impl<F: Flash> Persisted for Vault<'_, F> {
         if self.holds(caller, key, value)? {
             return Ok(());
         }
-        self.charge()?;
+        self.charge(caller)?;
         let k = self.key_or_make()?;
         self.store()?.put(&k, caller, key.as_bytes(), value).map_err(errno)
     }
@@ -245,7 +307,7 @@ impl<F: Flash> Persisted for Vault<'_, F> {
         if !held {
             return Ok(false);
         }
-        self.charge()?;
+        self.charge(caller)?;
         self.store()?.delete(&k, caller, key.as_bytes()).map_err(errno)
     }
 
