@@ -144,18 +144,19 @@ pub struct SysPlace {
     pub text: (usize, usize),
     pub data: (usize, usize),
 }
-/// The six system places (#789, redrawn by #960), by size class: S0 fs (256 KiB text), S1 gfx (64 KiB), S2 rng (32 KiB),
-/// S3 and S4 (16 KiB, the bench's echo and rogue), S5 net (128 KiB, in the exec tail). fs with its card check is over
-/// 128 KiB; the next size class took the room of a 64 KiB and a 16 KiB place that nothing used. Data is 64 KiB for S0
-/// (both engines' state and a stack of about 23 KiB, #840), 32 KiB for S1, 8 KiB for the rest; 0x5E_8000 (32 KiB) and
-/// 0x5F_6000 (8 KiB) are free. Every region is a power of two aligned to its size (one NAPOT entry) and at least `GUARD`
-/// from every other region (`sys_table_ok`, a const assert).
+/// The six system places (#789, redrawn by #960), by size class: S0 fs (256 KiB text), S1 gfx (64 KiB), S2 rng (32
+/// KiB), S3 and S4 (16 KiB, the bench's echo and rogue), S5 net (128 KiB, in the exec tail). fs with its card check
+/// is over 128 KiB; the next size class took the room of a 64 KiB and a 16 KiB place that nothing used. Data is 128
+/// KiB for S0 (both engines' state, about 45 KiB, and a stack bounded at about 25 KiB with nothing but that state
+/// below it), 32 KiB for S1, 8 KiB for the rest; no other aligned region of 8 KiB is left that keeps its guards.
+/// Every region is a power of two aligned to its size (one NAPOT entry) and at least `GUARD` from every other
+/// region (`sys_table_ok`, a const assert).
 pub const SYS_TABLE: [SysPlace; 6] = [
-    SysPlace { text: (0x28_0000, 0x4_0000), data: (0x5C_0000, 0x1_0000) },
-    SysPlace { text: (0x2D_0000, 0x1_0000), data: (0x5D_8000, 0x8000) },
-    SysPlace { text: (0x2E_8000, 0x8000), data: (0x5D_2000, 0x2000) },
-    SysPlace { text: (0x2C_4000, 0x4000), data: (0x5E_2000, 0x2000) },
-    SysPlace { text: (0x2F_4000, 0x4000), data: (0x5F_2000, 0x2000) },
+    SysPlace { text: (0x28_0000, 0x4_0000), data: (0x5C_0000, 0x2_0000) },
+    SysPlace { text: (0x2D_0000, 0x1_0000), data: (0x5E_8000, 0x8000) },
+    SysPlace { text: (0x2E_8000, 0x8000), data: (0x5E_2000, 0x2000) },
+    SysPlace { text: (0x2C_4000, 0x4000), data: (0x5F_2000, 0x2000) },
+    SysPlace { text: (0x2F_4000, 0x4000), data: (0x5F_6000, 0x2000) },
     SysPlace { text: (0x52_0000, 0x2_0000), data: (0x5F_A000, 0x2000) },
 ];
 pub const SYS_PLACES: usize = SYS_TABLE.len();

@@ -1,4 +1,4 @@
-/* Lichen v3 system image (#782, #789, ADR-001 Q2 amended): a bundle image linked at one of the eight system places, each
+/* Lichen v3 system image (#782, #789, ADR-001 Q2 amended): a bundle image linked at one of the system places (`palloc::SYS_TABLE`), each
    a text and a data size class of its own. Same layout as the SDK's app.ld.in (an SDK-style ELF the #634 reader parses):
    header + text + rodata + .data initialisers in TEXT (RX); .data/.bss in DATA (RW); heap and stack come from grants.
    The manifest blob is a non-alloc section: it stays in the ELF for the kernel's table check and out of the loaded image.

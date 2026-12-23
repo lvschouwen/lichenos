@@ -33,7 +33,7 @@
 #                                only, never release; the prod table is empty): the kernel as kernel-sys-bench.bin (+ .elf)
 #                                and the flashable slot image kernel-sys-bench.slot.bin (ESP image, padded to the bundle
 #                                offset 0x40000, then the bundle; tools/sysbundle.py)
-#   ./build.sh esp32p4 net-svc-elf the net system service's image alone, linked at system place 7 (#770): target/lichen/esp32p4/sys-net-svc.elf
+#   ./build.sh esp32p4 net-svc-elf the net system service's image alone, linked at system place 5 (#770): target/lichen/esp32p4/sys-net-svc.elf
 #   ./build.sh esp32p4 c6-link-bench prod plus the #794 P4 link host end over SDIO (a dev kernel for a slot, never the prod
 #                                image): target/lichen/esp32p4/kernel-c6-link-bench.bin (+ .elf)
 #   ./build.sh esp32p4 ext-app   an app built outside the workspace (sdk/new-app.sh, #627) as core app 0 in a slot image (bench
