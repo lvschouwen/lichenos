@@ -114,6 +114,9 @@ impl Shot {
 
 /// How often [`repair`] goes over the rows still missing.
 const ROUNDS: usize = 3;
+/// How many requests it makes in all: an unanswered one waits 20 s, and a capture with more holes than this is better
+/// taken again.
+const ASKS: usize = 12;
 
 /// The runs of consecutive rows in `rows` (ascending), as `(first, count)`.
 fn runs(rows: &[usize]) -> Vec<(usize, usize)> {
@@ -168,11 +171,17 @@ fn patch(shot: &mut Shot, part: &Shot, first: usize) -> Result<(), &'static str>
 /// per run of rows with the row on either side. `ask` sends one `screen` word and returns the console text, None when
 /// it could not. Only a capture whose screen stood still is filled in; the answer says why rows stay missing.
 pub fn repair(shot: &mut Shot, mut ask: impl FnMut(&str) -> Option<String>) -> Option<&'static str> {
+    let mut left = ASKS;
     for _ in 0..ROUNDS {
         if shot.missing.is_empty() || shot.still != Some(true) || shot.from.scale == 0 {
             break;
         }
-        for (first, n) in runs(&shot.missing) {
+        let runs = runs(&shot.missing);
+        let Some(rest) = left.checked_sub(runs.len()) else {
+            return Some("too many separate rows are missing, take it again");
+        };
+        left = rest;
+        for (first, n) in runs {
             let (top, end) = (first.saturating_sub(1), (first + n + 1).min(shot.h));
             let Origin { x, y, scale, .. } = shot.from;
             let region = (x, y + top * scale, shot.w * scale, (end - top) * scale);
@@ -345,6 +354,27 @@ mod tests {
             assert_eq!((why, asked.len()), (None, 4), "{first}: {asked:?}");
             assert_eq!(s, whole, "{first}");
         }
+    }
+
+    #[test]
+    fn a_capture_with_too_many_holes_is_not_asked_for_piece_by_piece() {
+        let (w, h) = (90, 40);
+        let px = frame(w, h);
+        let holes = |n: usize| (0..n).map(|i| i * 3).collect::<Vec<_>>();
+        let cut = |n: usize| decode(&answer(&px, w, "screen", 0, &holes(n))).unwrap();
+        let mut s = cut(ASKS);
+        assert_eq!(repair(&mut s, |word| Some(answer(&px, w, word, 0, &[]))), None);
+        assert!(s.missing.is_empty());
+        let mut s = cut(ASKS + 1);
+        assert!(repair(&mut s, |_| panic!("asked")).unwrap().contains("too many"));
+        // a badge that answers nothing: the requests are bounded too, whatever the rounds would allow
+        let (mut s, mut asked) = (cut(5), 0);
+        let why = repair(&mut s, |_| {
+            asked += 1;
+            Some(String::new())
+        });
+        assert!(why.unwrap().contains("too many") && asked <= ASKS, "{asked}");
+        assert_eq!(s, cut(5));
     }
 
     #[test]

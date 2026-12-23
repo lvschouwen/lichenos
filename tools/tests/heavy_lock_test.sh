@@ -13,7 +13,14 @@ bad() { echo "FAIL: $1: $out" >&2; fail=1; }
 mem() { printf 'MemAvailable: %s kB\n' "$(($1 * 1024))" >"$LICHEN_MEMINFO"; }
 # run a snippet in a fresh shell that sources the library
 sh_() { out=$(bash -c ". '$L'; $1" 2>&1); rc=$?; }
-held() { for _ in $(seq 300); do flock -n "$LICHEN_LOCK_DIR/heavy.lock" true || return 0; sleep 0.1; done; echo "FAIL: the test's holder never took the lock" >&2; fail=1; }
+# wait until process $1 holds the lock and has become the sleep that the checks look for by name
+held() {
+  for _ in $(seq 300); do
+    flock -n "$LICHEN_LOCK_DIR/heavy.lock" true || [ "$(cat "/proc/$1/comm" 2>/dev/null)" != sleep ] || return 0
+    sleep 0.1
+  done
+  echo "FAIL: the test's holder never took the lock" >&2; fail=1
+}
 mem 100000
 
 # preflight
@@ -62,7 +69,7 @@ wait
 # heavy.info that describes nothing: the opener is still named, nothing is taken over
 : >"$LICHEN_LOCK_DIR/heavy.info"
 bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & hold=$!
-held
+held "$hold"
 sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard x'; [ $rc = 1 ] && [[ $out == *"$hold sleep"* ]] || bad "unnamed holder not reported"
 kill "$hold"; wait "$hold" 2>/dev/null
 rm -f "$LICHEN_LOCK_DIR/heavy.info"
@@ -70,7 +77,7 @@ rm -f "$LICHEN_LOCK_DIR/heavy.info"
 # shared holder (a build coordinator): exclusive takers wait, shared holders coexist, an exclusive holder blocks shared
 coord() { # a shared holder with a live pid in heavy.info
   bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
-  held
+  held "$cpid"
   printf 'pid=%s\nstart=%s\ntree=/x\ncmd=switchyard coordinator\nepoch=%s\ntoken=t\n' "$cpid" \
     "$(bash -c ". '$L'; _hl_start $cpid")" "$(date +%s)" >"$LICHEN_LOCK_DIR/heavy.info"
 }
@@ -81,7 +88,7 @@ kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
 sh_ 'LICHEN_LOCK_WAIT_S=5 heavy_guard hand; echo got'; [ $rc = 0 ] && [[ $out == *got* ]] || bad "exclusive taker blocked after the shared holder ended"
 # the hint comes from the cmd line only: a tree path naming the coordinator is no coordinator
 bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
-held
+held "$cpid"
 printf 'pid=%s\nstart=%s\ntree=/x/switchyard\ncmd=build.sh plain\nepoch=%s\ntoken=t\n' "$cpid" \
   "$(bash -c ". '$L'; _hl_start $cpid")" "$(date +%s)" >"$LICHEN_LOCK_DIR/heavy.info"
 sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard hand'
