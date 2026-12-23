@@ -19,7 +19,8 @@ boot-secs = 20
 reply-secs = 60
 allow-crash = true
 ordered = true
-send = "time lp arm;until health bench:;until sysdev: console ready;time lp"
+# Output of the app `rogue` lands in front of the reply to an early arm, so both `time lp` words wait until it is reaped.
+send = "until app rogue reaped;time lp arm;until health bench:;until sysdev: console ready;until app rogue reaped;time lp"
 expect.01 = "time lp ok "
 expect.02 = "health bench: .wdt. now"
 expect.03 = "this boot follows an RWDT reset"
