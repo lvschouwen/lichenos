@@ -224,6 +224,20 @@ target = 53
 stretch = 60
 ratchet = false
 
+["gfx.game_fps"]
+# An app from the card (#876, sdk/examples `framerate`): a moving 320x200 palette picture drawn at twice its size into
+# a 640x400 surface and paced by PresentDone, so through the compositor and with half of core 1 at most. No game logic
+# in it. `draw_us` is the app's own time for one picture.
+key = "fps"
+direction = "higher"
+v2 = 53
+v2_fw = "todo"
+v2_conditions = "DOOM 320x200 on the VIDEO path (lichen_video.h), the game's own work included; clocks todo"
+v2_source = "docs/app-api.md on legacy/v2 (video path section)"
+target = 60
+milestone = 30
+ratchet = false
+
 ["input.to_display"]
 key = "p95_ms"
 direction = "lower"

@@ -152,7 +152,11 @@ per surface with `Gfx::subscribe_present_done(&surface, true)` (gfx op 8 SUBSCRI
 surfaces); with `Gfx::connect_with(os, &mut hub)` the event ends the hub's wait (`ready`, then `drain`), and where `Gfx::signals()` is false
 the app polls on a timer. The compositor keeps at most one pending PresentDone per surface (a late poll sees the newest frame, and
 never pushes another client's event out of the queue), and reports a present that needed no compose too. Off by default, so older clients never
-meet it. The bench fps row is open.
+meet it.
+
+`sdk/examples/src/bin/framerate.rs` is the measuring app (no capability): a moving 320x200 palette picture at scale 2, the next one drawn
+when the last one's PresentDone ends the wait. Every 5 s it prints `PERF gfx.game_fps fps=.. draw_us=.. frames=..` (`perf/targets.toml`:
+milestone 30, target 60); any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
 
 ## utc (#764): the wall clock in userspace
 
