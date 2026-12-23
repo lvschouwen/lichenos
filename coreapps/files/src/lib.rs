@@ -4,6 +4,7 @@
 //! fs service refuses it (`cap::FILES`), and the screen says so before asking.
 #![cfg_attr(not(test), no_std)]
 
+pub mod check;
 pub mod model;
 pub mod port;
 pub mod screen;

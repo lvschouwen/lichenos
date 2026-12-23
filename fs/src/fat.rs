@@ -5,6 +5,7 @@ use crate::backend::{Backend, MountError};
 use crate::block::{BlockDevice, Window, SECTOR};
 use crate::dev::Adapter;
 use crate::error::FsError;
+use crate::fatcheck::{Inspected, Watch};
 use crate::freecount::{Counted, FreeCount};
 use crate::mbr::{claims_fat, find_fat_partition};
 use crate::path::components;
@@ -15,12 +16,12 @@ use hadris_fat::embedded::{Dir, File, Options};
 use hadris_fat::FatKind;
 use hadris_fs::{DirCursor, ErrorKind, FileType, OpenOptions};
 
-type Volume<'m, D, const N: usize> = Fat<'m, Counted<'m, Window<D>>, N>;
+pub(crate) type Volume<'m, D, const N: usize> = Fat<'m, Counted<'m, Window<D>>, N>;
 
 /// One mount's memory: the engine's token, and the free count that the device under the engine keeps.
 pub struct MountToken {
-    engine: hadris_fat::embedded::MountToken,
-    count: FreeCount,
+    pub(crate) engine: hadris_fat::embedded::MountToken,
+    pub(crate) count: FreeCount,
 }
 
 impl MountToken {
@@ -95,6 +96,11 @@ pub struct FatBackend<'m, D: BlockDevice, const FILES: usize> {
 }
 
 impl<'m, D: BlockDevice, const FILES: usize> FatBackend<'m, D, FILES> {
+    #[cfg(test)]
+    pub(crate) fn geometry(&self) -> &hadris_fat::Geometry {
+        self.fat.info()
+    }
+
     /// Best-effort sync after a failed close; a read-only mount or a still-failing card simply leaves it pending.
     fn reclaim(&mut self) {
         if self.needs_sync && self.fat.sync().is_ok() {
@@ -125,7 +131,7 @@ impl<'m, D: BlockDevice, const FILES: usize> FatBackend<'m, D, FILES> {
 
 /// Finds the FAT partition of sector 0. A medium that cannot be FAT at all is `Blank` (sector 0 all zero) or `Foreign`: no
 /// boot signature, or a partition table without a FAT entry (an entry that claims FAT but is refused is `Corrupt`).
-fn locate<D: BlockDevice>(dev: &mut D) -> Result<crate::mbr::Partition, MountError> {
+pub(crate) fn locate<D: BlockDevice>(dev: &mut D) -> Result<crate::mbr::Partition, MountError> {
     let mut s0 = [0u8; SECTOR];
     dev.read_sectors(0, &mut s0).map_err(|_| MountError::Failed(FsError::Io))?;
     find_fat_partition(&s0, dev.sector_count()).ok_or(if claims_fat(&s0) {
@@ -148,7 +154,7 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
         let MountToken { engine, count } = token;
         count.reset();
         let count: &'m FreeCount = count;
-        let dev = Counted { dev: Adapter(window), count };
+        let dev = Counted { dev: Adapter(window), count, guard: None };
         let fat = Fat::mount_with(dev, engine, Options::new()).map_err(|e| match map(e.kind()) {
             FsError::Corrupt => MountError::Corrupt,
             other => MountError::Failed(other),
@@ -158,6 +164,19 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
 
     fn unmount(self) -> Result<D, FsError> {
         Ok(mapped(self.fat.unmount())?.dev.0.dev)
+    }
+
+    fn inspect(
+        dev: D,
+        token: &mut MountToken,
+        scratch: &mut [u8],
+        watch: &mut dyn Watch,
+    ) -> Result<Inspected, FsError> {
+        Ok(crate::fatcheck::inspect::<D, FILES>(dev, token, scratch, watch))
+    }
+
+    fn unclosed(&self) -> Option<bool> {
+        Some(self.fat.was_dirty())
     }
 
     fn sync(&mut self) -> Result<(), FsError> {
@@ -309,5 +328,8 @@ impl<'m, D: BlockDevice, const FILES: usize> Backend<'m, FILES> for FatBackend<'
 /// Makes a fresh FAT volume over the whole of `dev` (no partition table), the engine choosing FAT12/16/32 by size.
 pub(crate) fn format<D: BlockDevice>(dev: D) -> Result<(), FsError> {
     let opts = hadris_fat::FatOptions::new();
-    mapped(hadris_fat::sync::format(&mut Adapter(dev), &opts)).map(|_| ())
+    // as the device of a mount, so that the engine's helpers are there once
+    let count = FreeCount::new();
+    let mut dev = Counted { dev: Adapter(dev), count: &count, guard: None };
+    mapped(hadris_fat::sync::format(&mut dev, &opts)).map(|_| ())
 }

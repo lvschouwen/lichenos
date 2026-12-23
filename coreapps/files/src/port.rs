@@ -2,7 +2,7 @@
 use crate::model::{FilePort, FilesError, Item, Listing, ROOT};
 use lichen_sdk::abi::err;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
-use lichen_sdk::fs::Fs;
+use lichen_sdk::fs::{Fs, Inspect, Inspection};
 use lichen_sdk::{Error, Os};
 
 pub struct SdkFiles<O: Os> {
@@ -24,6 +24,8 @@ fn map(e: Error) -> FilesError {
         err::EACCES | err::EPERM | err::EROFS => FilesError::Denied,
         err::ENOENT => FilesError::NotFound,
         err::ENOTEMPTY => FilesError::NotEmpty,
+        err::EBUSY => FilesError::Busy,
+        err::ENOTSUP => FilesError::Unsupported,
         _ => FilesError::Failed,
     }
 }
@@ -52,5 +54,8 @@ impl<O: Os> FilePort for SdkFiles<O> {
     }
     fn remove(&mut self, path: &str) -> Result<(), FilesError> {
         self.fs()?.remove(path).map_err(map)
+    }
+    fn inspect(&mut self, act: Inspect) -> Result<Inspection, FilesError> {
+        self.fs()?.inspect(act).map_err(map)
     }
 }

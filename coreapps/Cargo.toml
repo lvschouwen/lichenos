@@ -30,5 +30,11 @@ opt-level = "z"
 [profile.release.package.lichen-home]
 opt-level = "z"
 
+# Files (#960): the card check's page is in the same 64 KiB as the browser; build.sh builds its ui and gfx for size too.
+[profile.release.package.lichen-files-app]
+opt-level = "z"
+[profile.release.package.lichen-files]
+opt-level = "z"
+
 [profile.dev]
 panic = "abort"

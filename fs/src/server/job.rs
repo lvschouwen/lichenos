@@ -31,6 +31,17 @@ fn sum_line(out: &mut Text, s: FileSum) {
     let _ = write!(out, "len={} crc={:08x}", s.len, s.crc);
 }
 
+/// Takes the kernel's job, if it has one, and answers it EBUSY: the volume is being checked (`inspect`), and whoever waits
+/// for the job must not wait until that ends.
+pub fn refuse_job<T: Transport>(kernel: &Shared<T>) -> Result<bool, isize> {
+    let (job, ..) = kernel.borrow_mut().job(&mut [0u8; JOB_PATH_MAX])?;
+    if job == Job::None {
+        return Ok(false);
+    }
+    kernel.borrow_mut().job_done(err::EBUSY as i32, "")?;
+    Ok(true)
+}
+
 impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
     Server<'m, M, P, FILES, B>
 {

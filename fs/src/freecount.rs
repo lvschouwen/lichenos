@@ -9,7 +9,7 @@
 //! needs the count. If the engine knows it, the device is not asked and nothing is counted here. If not, the first read
 //! of its scan does one slice and is refused, which ends the scan; the engine keeps no state of it.
 
-use crate::block::{BlockDevice, BlockError, SECTOR};
+use crate::block::{BlockDevice, BlockError, Stamp, SECTOR};
 use crate::dev::{map, Adapter};
 use core::cell::Cell;
 use hadris_io::{Error, ErrorType};
@@ -28,24 +28,24 @@ const FIRST: u32 = 2;
 
 /// Where the FAT that is read lies, in sectors of the volume, and how many entries it has.
 #[derive(Clone, Copy, Default)]
-struct Table {
-    start: u64,
-    entries: u32,
+pub(crate) struct Table {
+    pub start: u64,
+    pub entries: u32,
 }
 
 impl Table {
-    fn sectors(&self) -> u32 {
+    pub fn sectors(&self) -> u32 {
         self.entries.div_ceil(ENTRIES)
     }
 
     /// The index within the table of the volume's sector `lba`.
-    fn index(&self, lba: u64) -> Option<u32> {
+    pub fn index(&self, lba: u64) -> Option<u32> {
         let i = u32::try_from(lba.checked_sub(self.start)?).ok()?;
         (i < self.sectors()).then_some(i)
     }
 
     /// Free clusters in the table's sector `index`, whose bytes are `data`.
-    fn free_in(&self, index: u32, data: &[u8]) -> u32 {
+    pub fn free_in(&self, index: u32, data: &[u8]) -> u32 {
         let first = index * ENTRIES;
         let mut free = 0;
         for (entry, raw) in (first..self.entries).zip(data.as_chunks::<4>().0) {
@@ -204,10 +204,31 @@ impl FreeCount {
     }
 }
 
-/// The device the engine mounts: every transfer passes the count.
+/// Asked around every transfer of a mount that is not everybody's: the structural check's (`fatcheck`).
+pub(crate) trait Guard {
+    /// Whether this transfer may go to the medium, which is in the state `stamp`.
+    fn before(&self, stamp: Option<Stamp>, write: bool) -> Result<(), BlockError>;
+    /// What became of it: the sectors from `lba` on that were read, or nothing for a write or a flush that went well.
+    fn after(&self, lba: u64, done: Result<&[u8], BlockError>);
+}
+
+/// The device the engine mounts: every transfer passes the count. The one type the engine is compiled for: a second one
+/// costs fs-svc another copy of the engine, for which its text place has no room (#960).
 pub(crate) struct Counted<'m, D> {
     pub dev: Adapter<D>,
     pub count: &'m FreeCount,
+    pub guard: Option<&'m dyn Guard>,
+}
+
+impl<D: BlockDevice> Counted<'_, D> {
+    fn before(&self, write: bool) -> Result<(), BlockError> {
+        self.guard.map_or(Ok(()), |g| g.before(self.dev.0.stamp(), write))
+    }
+    fn after(&self, lba: u64, done: Result<&[u8], BlockError>) {
+        if let Some(g) = self.guard {
+            g.after(lba, done);
+        }
+    }
 }
 
 impl<D> ErrorType for Counted<'_, D> {
@@ -225,13 +246,21 @@ impl<D: BlockDevice> EngineDevice for Counted<'_, D> {
         EngineDevice::writable(&self.dev)
     }
     fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<BlockError>> {
-        self.count.read(&mut self.dev.0, first.get(), buf).map_err(map)
+        self.before(false).map_err(map)?;
+        let r = self.count.read(&mut self.dev.0, first.get(), buf);
+        self.after(first.get(), r.map(|()| &*buf));
+        r.map_err(map)
     }
     fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<BlockError>> {
-        self.count.write(&mut self.dev.0, first.get(), buf).map_err(map)
+        self.before(true).map_err(map)?;
+        let r = self.count.write(&mut self.dev.0, first.get(), buf);
+        self.after(first.get(), r.map(|()| &[][..]));
+        r.map_err(map)
     }
     fn flush(&mut self) -> Result<(), Error<BlockError>> {
-        EngineDevice::flush(&mut self.dev)
+        let r = self.dev.0.flush();
+        self.after(0, r.map(|()| &[][..]));
+        r.map_err(map)
     }
 }
 

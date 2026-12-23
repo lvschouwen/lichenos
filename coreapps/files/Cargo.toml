@@ -13,3 +13,4 @@ lichen-ui = { path = "../../ui" }
 
 [dev-dependencies]
 lichen-sdk = { path = "../../sdk/lichen-sdk", features = ["mock"] }
+lichen-gfx = { path = "../../gfx" }

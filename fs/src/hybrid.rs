@@ -12,6 +12,7 @@ use crate::backend::{Backend, MountError};
 use crate::block::{BlockDevice, Window, SECTOR};
 use crate::error::FsError;
 use crate::fat::{FatBackend, MountToken};
+use crate::fatcheck::{Inspected, Watch};
 use crate::lfs::{LfsBackend, LfsFile, LfsToken};
 use crate::mbr::{claims_fat, find_fat_partition, find_lfs_partition, lfs_overlaps, LFS_TYPE};
 use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
@@ -166,6 +167,23 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
 
     fn provision(dev: D, sys_sectors: u64, token: &mut HybridToken<D, FILES>) -> Result<(), FsError> {
         format_hybrid_in(dev, sys_sectors, token)
+    }
+
+    /// The bulk volume only: LittleFS has no such mark, and its writes are whole or not there.
+    fn inspect(
+        mut dev: D,
+        token: &mut HybridToken<D, FILES>,
+        scratch: &mut [u8],
+        watch: &mut dyn Watch,
+    ) -> Result<Inspected, FsError> {
+        if !layout(&mut dev)?.fat {
+            return Err(FsError::Unsupported);
+        }
+        FatBackend::<D, FILES>::inspect(dev, &mut token.fat, scratch, watch)
+    }
+
+    fn unclosed(&self) -> Option<bool> {
+        self.bulk.as_ref()?.unclosed()
     }
 
     fn unmount(self) -> Result<D, FsError> {

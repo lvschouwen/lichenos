@@ -35,6 +35,10 @@ pub mod op {
     pub const PROVISION: u16 = 14;
     /// Walk the volume read-only and report (#836). A kernel-attested system peer only.
     pub const CHECK: u16 = 15;
+    // 16 is reserved: a bulk read through shared memory (docs/abi.md)
+    /// The structural check of the FAT volume, which may clear its "not closed" mark (#960): start it, ask how it is,
+    /// stop it. A kernel-attested system peer that manages the card's files only.
+    pub const INSPECT: u16 = 17;
 }
 
 /// OPEN's flags (u32); other bits are refused.
@@ -88,6 +92,51 @@ pub struct Checked {
     pub files: u32,
     pub bytes: u64,
     pub errors: u32,
+}
+
+wire_enum! {
+    /// What INSPECT is asked to do.
+    pub enum Inspect {
+        Status = 1,
+        /// Answered at once; the check then runs on its own, and until it ends everything but this connection's INSPECT is
+        /// answered with EBUSY.
+        Start = 2,
+        Stop = 3,
+    }
+}
+
+wire_enum! {
+    /// How the structural check stands, or ended.
+    pub enum InspectState {
+        /// None was made since this card came up.
+        None = 1,
+        Running = 2,
+        /// Nothing is wrong, and the card is not marked "not closed" (any more).
+        Clean = 3,
+        /// Something is damaged; nothing was written.
+        Found = 4,
+        /// Nothing is wrong, but the mark could not be taken off: a write-protected card, or one that failed at that last
+        /// step.
+        Kept = 5,
+        /// Stopped before the end; nothing was written.
+        Stopped = 6,
+        /// A read failed or the card changed; nothing was written.
+        Failed = 7,
+    }
+}
+
+/// INSPECT's answer. Wire: state u8, unclosed bool, permille u16, findings u32, first u16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub state: InspectState,
+    /// The volume was marked "not closed" when it was mounted: the badge lost its power while it was written to.
+    pub unclosed: bool,
+    /// How far a running check is; 0 otherwise.
+    pub permille: u16,
+    /// Things found damaged.
+    pub findings: u32,
+    /// The first one's code (hadris-fat's `Detail`, listed in docs/abi.md), 0 for none.
+    pub first: u16,
 }
 
 /// STAT's answer. Wire: kind u8, size u64, mtime u64 (seconds since 1970, 0 when unknown).
@@ -195,6 +244,9 @@ pub enum Request<'a> {
     Check {
         deep: bool,
     },
+    Inspect {
+        act: Inspect,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -215,6 +267,7 @@ impl<'a> Request<'a> {
             Request::Sync => op::SYNC,
             Request::Provision { .. } => op::PROVISION,
             Request::Check { .. } => op::CHECK,
+            Request::Inspect { .. } => op::INSPECT,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -250,6 +303,7 @@ impl<'a> Request<'a> {
             Request::Card | Request::Sync => Ok(()),
             Request::Provision { expect } => expect.put(w),
             Request::Check { deep } => w.bool(deep),
+            Request::Inspect { act } => act.put(w),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
@@ -276,6 +330,7 @@ impl<'a> Request<'a> {
             op::SYNC => Request::Sync,
             op::PROVISION => Request::Provision { expect: Volume::get(r)? },
             op::CHECK => Request::Check { deep: r.bool()? },
+            op::INSPECT => Request::Inspect { act: Inspect::get(r)? },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -310,6 +365,7 @@ pub enum Reply<'a> {
     Synced,
     Provisioned,
     Checked(Checked),
+    Inspected(Inspection),
 }
 
 impl<'a> Reply<'a> {
@@ -330,6 +386,7 @@ impl<'a> Reply<'a> {
             Reply::Synced => op::SYNC,
             Reply::Provisioned => op::PROVISION,
             Reply::Checked(_) => op::CHECK,
+            Reply::Inspected(_) => op::INSPECT,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -344,6 +401,13 @@ impl<'a> Reply<'a> {
                 w.u32(c.files)?;
                 w.u64(c.bytes)?;
                 w.u32(c.errors)
+            }
+            Reply::Inspected(i) => {
+                i.state.put(w)?;
+                w.bool(i.unclosed)?;
+                w.u16(i.permille)?;
+                w.u32(i.findings)?;
+                w.u16(i.first)
             }
             Reply::Data { data } => w.bytes(data, IO_MAX),
             Reply::Written { len } => {
@@ -414,6 +478,13 @@ impl<'a> Reply<'a> {
                 bytes: r.u64()?,
                 errors: r.u32()?,
             }),
+            op::INSPECT => Reply::Inspected(Inspection {
+                state: InspectState::get(r)?,
+                unclosed: r.bool()?,
+                permille: r.u16()?,
+                findings: r.u32()?,
+                first: r.u16()?,
+            }),
             op::STATFS => Reply::StatFs(FsStat { block_size: r.u32()?, blocks: r.u64()?, free: r.u64()? }),
             op::CARD => {
                 Reply::Card(Card { present: r.bool()?, mounted: r.bool()?, read_only: r.bool()?, capacity: r.u64()? })
@@ -433,11 +504,12 @@ mod tests {
 
     const LONG: &str = "/sd/apps/a-rather-long-directory-name/with-another-level/and-a-file-name-that-fills-the-limit-xxxxxxxxxxxxxxxxxxxxxx";
 
-    fn requests() -> [Request<'static>; 16] {
+    fn requests() -> [Request<'static>; 17] {
         [
             Request::Sync,
             Request::Provision { expect: Volume::Foreign },
             Request::Check { deep: true },
+            Request::Inspect { act: Inspect::Start },
             Request::Open { path: "/sd/notes.txt", flags: open::READ | open::WRITE | open::CREATE },
             Request::Close { file: 3 },
             Request::Read { file: 3, len: IO_MAX as u16 },
@@ -454,10 +526,17 @@ mod tests {
         ]
     }
 
-    fn replies() -> [Reply<'static>; 16] {
+    fn replies() -> [Reply<'static>; 17] {
         [
             Reply::Provisioned,
             Reply::Checked(Checked { state: Volume::Ok, dirs: 3, files: 1, bytes: 9, errors: 0 }),
+            Reply::Inspected(Inspection {
+                state: InspectState::Found,
+                unclosed: true,
+                permille: 0,
+                findings: 3,
+                first: 12,
+            }),
             Reply::Opened { file: 7 },
             Reply::Closed,
             Reply::Data { data: b"hello" },
@@ -478,13 +557,13 @@ mod tests {
     #[test]
     fn fuzz_requests() {
         let ops = check_payload!(Request, &requests());
-        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).chain([op::INSPECT]).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]
     fn fuzz_replies() {
         let ops = check_payload!(Reply, &replies());
-        assert!((op::OPEN..=op::CHECK).all(|o| ops[o as usize]), "every op has a sample");
+        assert!((op::OPEN..=op::CHECK).chain([op::INSPECT]).all(|o| ops[o as usize]), "every op has a sample");
     }
 
     #[test]
@@ -513,6 +592,23 @@ mod tests {
         let mut buf = [0u8; MSG_MAX];
         let n = encode(&Request::Open { path: "/a", flags: open::READ }, 0x0102_0304, &mut buf).unwrap();
         assert_eq!(&buf[..n], &[3, 0, 1, 1, 1, 0, 8, 0, 4, 3, 2, 1, 0, 0, 0, 0, 2, 0, b'/', b'a', 1, 0, 0, 0]);
+    }
+
+    /// Ops are added, never changed: what a client built before INSPECT sends and reads is byte for byte the same.
+    #[test]
+    fn inspect_is_added_beside_check() {
+        let mut buf = [0u8; MSG_MAX];
+        let c = Checked { state: Volume::Ok, dirs: 3, files: 1, bytes: 9, errors: 0 };
+        let n = encode(&Reply::Checked(c), 1, &mut buf).unwrap();
+        assert_eq!(&buf[..8], &[3, 0, 1, 2, 15, 0, 21, 0]);
+        assert_eq!(&buf[16..n], &[4, 3, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let i = Inspection { state: InspectState::Running, unclosed: true, permille: 258, findings: 0, first: 0 };
+        let n = encode(&Reply::Inspected(i), 1, &mut buf).unwrap();
+        assert_eq!((buf[4], &buf[16..n]), (17, &[2, 1, 2, 1, 0, 0, 0, 0, 0, 0][..]));
+        // the reserved op is still nobody's: ENOTSUP
+        let n = encode(&Request::Inspect { act: Inspect::Status }, 1, &mut buf).unwrap();
+        buf[4] = 16;
+        assert_eq!(decode::<Request>(&buf[..n]).map(|_| ()), Err(WireError::UnknownOp));
     }
 
     #[test]

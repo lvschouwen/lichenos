@@ -10,7 +10,8 @@ fn main() {
         // the kernel's block side, which no other manifest names (`SD_SERVICES`)
         services: 1 << id::BLK,
         heap_max: 0,
-        shm_max: 0,
+        // the structural check's memory (#960), held only while one runs
+        shm_max: 128 * 1024,
         handles: 8,
         cpu_permille: 300,
         name: "fs-svc",

@@ -8,7 +8,7 @@ use crate::{HybridBackend, HybridToken};
 use core::cell::Cell;
 use lichen_abi::msg::{decode as dec, encode as enc};
 use lichen_abi::svc::blk::{Info, Job, State};
-use lichen_abi::svc::fs::{open, Reply as FsReply, Request as FsRequest};
+use lichen_abi::svc::fs::{open, Inspect, InspectState, Inspection, Reply as FsReply, Request as FsRequest};
 use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 use lichen_kcore::ingress::Ingress;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
@@ -721,3 +721,5 @@ fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
     let _ = call(&mut r.srv, FsRequest::Write { file: f, data: &[4; 200] });
     assert!(r.card.borrow().disk == at_cut, "nothing reaches the card after the flush");
 }
+
+mod inspect;

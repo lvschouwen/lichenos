@@ -3,7 +3,14 @@ use lichen_files::model::{
     is_text, protected, view_lines, FilePort, Files, FilesError, Item, Listing, Mode, Press, COLS, ROOT, VIEW_MAX,
 };
 use lichen_files::screen::{size_text, subject, FilesScreen};
+use lichen_sdk::fs::{Inspect, InspectState, Inspection};
 use lichen_ui::{Key, Surface};
+
+#[path = "files/check.rs"]
+mod check;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Default)]
 struct Card {
@@ -12,6 +19,9 @@ struct Card {
     files: Vec<(String, Vec<u8>)>,
     removed: Vec<String>,
     refuse: Option<FilesError>,
+    /// What the card check answers, in order; the last one stays. None at all: this card cannot be checked.
+    answers: Vec<Result<Inspection, FilesError>>,
+    asked: Rc<RefCell<Vec<Inspect>>>,
 }
 
 impl FilePort for Card {
@@ -41,6 +51,14 @@ impl FilePort for Card {
             d.1.retain(|e| e.0 != name);
         }
         Ok(())
+    }
+    fn inspect(&mut self, act: Inspect) -> Result<Inspection, FilesError> {
+        self.asked.borrow_mut().push(act);
+        match self.answers.len() {
+            0 => Err(FilesError::Unsupported),
+            1 => self.answers[0],
+            _ => self.answers.remove(0),
+        }
     }
 }
 
@@ -183,5 +201,6 @@ fn keys_map_to_presses() {
     assert_eq!(press_of(0x2A), Some(Press::Delete));
     assert_eq!(press_of(0x4C), Some(Press::Delete));
     assert_eq!(press_of(0x28), Some(key(Key::Enter)));
+    assert_eq!(press_of(0x06), Some(Press::Check));
     assert_eq!(press_of(0x04), None);
 }

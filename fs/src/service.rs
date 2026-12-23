@@ -231,6 +231,16 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         crate::check_volume::<B, FILES>(&mut self.vol, deep)
     }
 
+    /// See [`Backend::unclosed`].
+    pub fn unclosed(&self) -> Option<bool> {
+        self.vol.unclosed()
+    }
+
+    /// Whether anybody has a file open.
+    pub fn in_use(&self) -> bool {
+        self.slots.iter().any(|s| s.file.is_some())
+    }
+
     /// Gives the device back after writing everything.
     pub fn unmount(self) -> Result<B::Dev, FsError> {
         self.vol.unmount()

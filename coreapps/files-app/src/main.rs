@@ -32,6 +32,8 @@ manifest!(SPEC);
 
 /// How often the card is looked at again while the app is open (a card can come or go).
 const REFRESH_US: u64 = 3_000_000;
+/// How often a running card check is asked how far it is.
+const CHECK_US: u64 = 500_000;
 /// Key presses one wake holds (the input queue is 16).
 const BATCH: usize = 32;
 
@@ -50,7 +52,8 @@ fn main(_: Args) -> Result<()> {
         if show(&mut screen, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
-        timer.set(clock.now()?.as_micros() + REFRESH_US, 0)?;
+        let pause = if screen.files().check().running() { CHECK_US } else { REFRESH_US };
+        timer.set(clock.now()?.as_micros() + pause, 0)?;
         let bits = hub.wait_forever()?;
         let mut codes = [0u16; BATCH];
         let mut n = 0;
@@ -64,8 +67,8 @@ fn main(_: Args) -> Result<()> {
                 Event::FocusLost | Event::Key(_) => {}
             })?;
         }
-        if fired(bits, tick) && screen.files().mode() == lichen_files::model::Mode::Browse {
-            screen.files().reload();
+        if fired(bits, tick) {
+            screen.files().tick();
         }
         for &code in &codes[..n] {
             if let Some(p) = press_of(code)

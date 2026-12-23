@@ -1,6 +1,9 @@
-//! The Files state machine: the folder shown, the viewer and the delete question. No drawing, no fs service.
+//! The Files state machine: the folder shown, the viewer, the delete question and the card check. No drawing, no fs
+//! service.
+use crate::check::{Check, Step};
 use core::fmt::Write;
 use lichen_home::home::Line;
+use lichen_sdk::fs::{Inspect, Inspection};
 
 /// Entries one folder shows; the rest are counted and said (R11 of docs/ui-standard.md: a limit says so).
 pub const MAX_ITEMS: usize = 64;
@@ -26,6 +29,10 @@ pub enum FilesError {
     NotFound,
     /// A folder that is not empty.
     NotEmpty,
+    /// Something else has the card: an open file, or a check.
+    Busy,
+    /// The card has nothing the service can do this on.
+    Unsupported,
     Failed,
 }
 
@@ -102,19 +109,23 @@ pub trait FilePort {
     /// Up to `buf.len()` bytes from the start of the file.
     fn read(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, FilesError>;
     fn remove(&mut self, path: &str) -> Result<(), FilesError>;
+    /// Asks for the card check, for how it stands, or for its end.
+    fn inspect(&mut self, act: Inspect) -> Result<Inspection, FilesError>;
 }
 
-/// The keys the app uses: the UI's, and Delete.
+/// The keys the app uses: the UI's, Delete, and C for the card check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
     Key(lichen_ui::Key),
     Delete,
+    Check,
 }
 
-/// A key code as a press: Backspace and Delete delete, the rest as the UI maps it.
+/// A key code as a press: Backspace and Delete delete, C checks, the rest as the UI maps it.
 pub fn press_of(code: u16) -> Option<Press> {
     match code {
         0x2A | 0x4C => Some(Press::Delete),
+        0x06 => Some(Press::Check),
         c => lichen_home::keys::ui_key(c).map(Press::Key),
     }
 }
@@ -126,6 +137,8 @@ pub enum Mode {
     View,
     /// Delete is asked for the item at this index.
     Confirm(usize),
+    /// The card check's page.
+    Check,
 }
 
 /// The system's own trees under the card's root: shown, never changed.
@@ -150,6 +163,9 @@ pub struct Files<P: FilePort> {
     err: Option<FilesError>,
     /// The focus moves to the top: a folder was entered or left.
     reset: bool,
+    check: Check,
+    /// The card is marked "not closed"; looked at with the top folder.
+    unclosed: bool,
 }
 
 impl<P: FilePort> Files<P> {
@@ -167,6 +183,8 @@ impl<P: FilePort> Files<P> {
             vname: Item::new("", false, 0),
             err: None,
             reset: true,
+            check: Check::new(),
+            unclosed: false,
         };
         f.set_path(ROOT);
         f.reload();
@@ -200,12 +218,59 @@ impl<P: FilePort> Files<P> {
         (&self.vname, &self.view[..self.vlen], self.vtop)
     }
 
-    /// Reads the folder again (the card came or went, a file was deleted).
+    pub fn at_top(&self) -> bool {
+        self.plen == ROOT.len()
+    }
+    pub fn check(&self) -> &Check {
+        &self.check
+    }
+    /// Whether the top folder offers the check: the badge lost its power while it wrote to this card.
+    pub fn offers_check(&self) -> bool {
+        self.unclosed && self.mode != Mode::Check && self.at_top()
+    }
+
+    /// Some time went by: a running check is asked how far it is, a folder is read again.
+    pub fn tick(&mut self) {
+        match self.mode {
+            Mode::Check if self.check.running() => self.inspect(Inspect::Status),
+            Mode::Browse => self.reload(),
+            _ => {}
+        }
+    }
+
+    fn inspect(&mut self, act: Inspect) {
+        let r = self.port.inspect(act);
+        self.check.answer(r, act == Inspect::Stop);
+    }
+
+    /// A key on the check's page: Enter is its one button, Back stops a running check and else leaves.
+    fn check_key(&mut self, key: lichen_ui::Key) {
+        use lichen_ui::Key;
+        match (self.check.step, key) {
+            (Step::Offer, Key::Enter) => self.inspect(Inspect::Start),
+            (Step::Running { stopping: false, .. }, Key::Enter | Key::Back) => self.inspect(Inspect::Stop),
+            (Step::Offer, Key::Back) | (Step::Over(_), Key::Enter | Key::Back) => {
+                self.mode = Mode::Browse;
+                self.reset = true;
+                self.reload();
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads the folder again (the card came or went, a file was deleted). Not on the check's page: a running check has
+    /// the card.
     pub fn reload(&mut self) {
+        if self.mode == Mode::Check {
+            return;
+        }
         self.list.clear();
         let path = self.path;
         let path = core::str::from_utf8(&path[..self.plen]).unwrap_or(ROOT);
         self.err = self.port.list(path, &mut self.list).err();
+        if self.at_top() {
+            self.unclosed = self.err.is_none() && self.port.inspect(Inspect::Status).is_ok_and(|i| i.unclosed);
+        }
     }
 
     /// The path of `name` inside the folder shown; None when it would pass `PATH`.
@@ -238,6 +303,12 @@ impl<P: FilePort> Files<P> {
             (Mode::Browse, Press::Key(Key::Back)) => return self.up(),
             (Mode::Browse, Press::Key(Key::Enter)) => self.open(at),
             (Mode::Browse, Press::Delete) => self.ask(at),
+            (Mode::Browse, Press::Check) if self.at_top() => {
+                self.check = Check::new();
+                self.mode = Mode::Check;
+                self.reset = true;
+            }
+            (Mode::Check, Press::Key(k)) => self.check_key(k),
             (Mode::View, Press::Key(Key::Back)) => self.mode = Mode::Browse,
             (Mode::View, Press::Key(Key::Down)) => self.scroll(1),
             (Mode::View, Press::Key(Key::Up)) => self.scroll(-1),
@@ -327,8 +398,9 @@ fn failure(e: FilesError, what: &str) -> &'static str {
         (FilesError::Denied, _) => "The system does not allow opening that.",
         (FilesError::NotFound, _) => "It is gone: the folder was read again.",
         (FilesError::NotEmpty, _) => "That folder is not empty: delete what is inside first.",
-        (FilesError::Failed, "delete") => "Deleting failed. Try again.",
-        (FilesError::Failed, _) => "Opening failed. Try again.",
+        (FilesError::Busy, _) => "The card is in use. Try again in a moment.",
+        (FilesError::Failed | FilesError::Unsupported, "delete") => "Deleting failed. Try again.",
+        (FilesError::Failed | FilesError::Unsupported, _) => "Opening failed. Try again.",
     }
 }
 

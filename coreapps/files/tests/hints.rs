@@ -7,6 +7,10 @@ const AVAILABLE: i32 = 720 - 2 * 36;
 fn every_hint_fits_the_screen() {
     let hints: &[(&str, &str)] = &[
         ("lichen_files::screen::BROWSE_HINT", lichen_files::screen::BROWSE_HINT),
+        ("lichen_files::screen::TOP_HINT", lichen_files::screen::TOP_HINT),
+        ("lichen_files::screen::CHECK_HINT", lichen_files::screen::CHECK_HINT),
+        ("lichen_files::screen::RUNNING_HINT", lichen_files::screen::RUNNING_HINT),
+        ("lichen_files::screen::OVER_HINT", lichen_files::screen::OVER_HINT),
         ("lichen_files::screen::VIEW_HINT", lichen_files::screen::VIEW_HINT),
     ];
     for (name, text) in hints {

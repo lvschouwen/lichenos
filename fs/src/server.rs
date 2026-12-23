@@ -29,10 +29,13 @@
 //! carry `DIR_BIT`. Both are checked against the connection on every use.
 use crate::path::MAX_PATH;
 use crate::{
-    Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, MountError, OpenMode, SeekFrom,
+    Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, Inspected, MountError, OpenMode,
+    SeekFrom,
 };
 pub use crate::{MountToken, Rights};
 use app::App;
+pub use inspect::Checking;
+pub use job::refuse_job;
 use lichen_abi::apprec;
 use lichen_abi::err;
 use lichen_abi::manifest::cap;
@@ -151,6 +154,10 @@ pub trait Policy {
     fn maintains(&self, p: &Peer) -> bool {
         p.system && self.scope(p) == Some(("/", Rights::READ_WRITE))
     }
+    /// Whether `p` may run the structural check (INSPECT), which changes nothing but the volume's own bookkeeping.
+    fn inspects(&self, p: &Peer) -> bool {
+        self.maintains(p)
+    }
 }
 
 /// The whole card, read and write, for a kernel-attested system peer; nothing for anyone else, until #634 inc2 gives an
@@ -170,7 +177,8 @@ impl Policy for SystemOnly {
 ///   image or package, nor remove a record or a directory.
 /// - The launcher (`SHELL` or `SPAWN`: Home): reads `/apps`.
 /// - A `FILES` holder (the Files core app): reads the whole card and changes only what is outside the system's own
-///   trees (`user_allows`): never `/sys`, `/apps` or `/data`.
+///   trees (`user_allows`): never `/sys`, `/apps` or `/data`. It may also run the structural check (#960): that one
+///   changes no file, and the owner asks for it there.
 /// - Every other system process: no path at all (Status only asks about the card).
 ///
 /// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs, format and check are
@@ -194,6 +202,10 @@ impl Policy for CoreRoles {
     /// narrowed by name, a format or a check is the kernel's job.
     fn maintains(&self, _p: &Peer) -> bool {
         false
+    }
+
+    fn inspects(&self, p: &Peer) -> bool {
+        p.system && p.caps & cap::FILES != 0
     }
 
     fn allows(&self, p: &Peer, change: Change<'_>) -> bool {
@@ -322,6 +334,10 @@ pub struct Server<
     /// The card generation of the last remount, and remounts so far.
     remounted: Option<u32>,
     remounts: u32,
+    /// A structural check was asked for by this connection and has not begun (`inspect`).
+    ordered: Option<u32>,
+    /// How the last one ended, and the card generation it is about.
+    inspected: Option<(u32, Inspected)>,
     conns: [Conn; CONN_MAX],
     dirs: [Option<DirSlot>; DIRS],
     dir_gen: u8,
@@ -341,6 +357,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             io_streak: 0,
             remounted: None,
             remounts: 0,
+            ordered: None,
+            inspected: None,
             conns: [CONN0; CONN_MAX],
             dirs: [None; DIRS],
             dir_gen: 0,
@@ -367,6 +385,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             addr_of_mut!((*p).io_streak).write(0);
             addr_of_mut!((*p).remounted).write(None);
             addr_of_mut!((*p).remounts).write(0);
+            addr_of_mut!((*p).ordered).write(None);
+            addr_of_mut!((*p).inspected).write(None);
             let conns = addr_of_mut!((*p).conns) as *mut Conn;
             for i in 0..CONN_MAX {
                 conns.add(i).write(CONN0);
@@ -541,6 +561,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         if let Request::Provision { .. } | Request::Check { .. } = req {
             return self.maintain(c, req);
         }
+        if let Request::Inspect { act } = req {
+            return self.inspection(c, act).map(Reply::Inspected);
+        }
         // a card that was probed again, or is gone, ends the mount it carried: ids of the old volume die with it
         let card = self.medium.card();
         if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
@@ -710,7 +733,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 })
             }
             // CARD, PROVISION and CHECK are answered before the connection's capability is looked at (`handle`)
-            Request::Card | Request::Provision { .. } | Request::Check { .. } => return Err(Fail::Errno(err::ENOTSUP)),
+            Request::Card | Request::Provision { .. } | Request::Check { .. } | Request::Inspect { .. } => {
+                return Err(Fail::Errno(err::ENOTSUP))
+            }
         })
     }
 }
@@ -781,6 +806,7 @@ fn op_of(r: &Request) -> u16 {
         Request::Sync => fs::op::SYNC,
         Request::Provision { .. } => fs::op::PROVISION,
         Request::Check { .. } => fs::op::CHECK,
+        Request::Inspect { .. } => fs::op::INSPECT,
     }
 }
 
@@ -938,6 +964,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
 }
 
 mod app;
+mod inspect;
 mod job;
 mod maint;
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! The fault device: a RAM disk behind a shared handle, so a test can cut the power under a mounted volume and look
 //! at the bytes afterwards.
 
-use crate::{BlockDevice, BlockError, SECTOR};
+use crate::{BlockDevice, BlockError, Stamp, SECTOR};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::vec::Vec;
@@ -25,6 +25,11 @@ struct State {
     read_err_at: Option<usize>,
     /// The read call with this index returns with one bit flipped: (call, byte, mask).
     flip_at: Option<(usize, usize, u8)>,
+    /// Bumped by `swap`: another card (or the same one again) came up.
+    generation: u32,
+    /// `None` in `stamp`: a device that cannot tell.
+    mute: bool,
+    read_only: bool,
 }
 
 #[derive(Clone)]
@@ -76,6 +81,19 @@ impl Disk {
         self.0.borrow_mut().flip_at = Some((call, byte, mask));
     }
 
+    /// The card went and one came up: the same bytes, another generation.
+    pub fn swap(&self) {
+        self.0.borrow_mut().generation += 1;
+    }
+
+    pub fn mute(&self) {
+        self.0.borrow_mut().mute = true;
+    }
+
+    pub fn protect(&self) {
+        self.0.borrow_mut().read_only = true;
+    }
+
     /// Test-side poke at the medium (metadata corruption).
     pub fn poke(&self, at: usize, f: impl FnOnce(&mut [u8])) {
         let mut s = self.0.borrow_mut();
@@ -96,6 +114,15 @@ impl Disk {
 impl BlockDevice for Disk {
     fn sector_count(&self) -> u64 {
         (self.0.borrow().data.len() / SECTOR) as u64
+    }
+
+    fn writable(&self) -> bool {
+        !self.0.borrow().read_only
+    }
+
+    fn stamp(&self) -> Option<Stamp> {
+        let s = self.0.borrow();
+        (!s.mute).then_some(Stamp { generation: s.generation, writes: s.writes as u32 })
     }
 
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
@@ -130,6 +157,9 @@ impl BlockDevice for Disk {
             .ok_or(BlockError::OutOfRange)?;
         if s.data.get(at..at + buf.len()).is_none() {
             return Err(BlockError::OutOfRange);
+        }
+        if s.read_only {
+            return Err(BlockError::ReadOnly);
         }
         for (i, chunk) in buf.chunks(SECTOR).enumerate() {
             if !s.powered {

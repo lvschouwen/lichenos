@@ -7,6 +7,7 @@
 
 use crate::block::BlockDevice;
 use crate::error::FsError;
+use crate::fatcheck::{Inspected, Watch};
 use crate::service::{DirEntry, OpenMode, ReadDir, SeekFrom, Stat};
 
 /// Why a volume did not mount. Never a reason to write: a mount only reads (#836). Preparing a blank medium is an
@@ -58,6 +59,22 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     /// of a split card. Only [`crate::server::Server::provision`] calls it, on an explicit request: never a mount.
     fn provision(_dev: Self::Dev, _sys_sectors: u64, _token: &mut Self::Token) -> Result<(), FsError> {
         Err(FsError::Unsupported)
+    }
+    /// The structural check of the FAT volume on `dev`, on which nothing is mounted: takes the "not closed" mark off when
+    /// nothing is wrong, and writes nothing otherwise (`fatcheck`, #960). Only on an explicit request. `Unsupported`: no
+    /// such volume here.
+    fn inspect(
+        _dev: Self::Dev,
+        _token: &mut Self::Token,
+        _scratch: &mut [u8],
+        _watch: &mut dyn Watch,
+    ) -> Result<Inspected, FsError> {
+        Err(FsError::Unsupported)
+    }
+    /// Whether the volume `inspect` checks carried the "not closed" mark when it was mounted; `None`: there is no such
+    /// volume here.
+    fn unclosed(&self) -> Option<bool> {
+        None
     }
     /// Writes everything and gives the device back.
     fn unmount(self) -> Result<Self::Dev, FsError>;

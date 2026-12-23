@@ -110,7 +110,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 
     /// The card the mount is on, or none: a mount of an earlier card generation is dropped first.
-    fn current_card(&mut self) -> Result<CardState, isize> {
+    pub(super) fn current_card(&mut self) -> Result<CardState, isize> {
         let card = self.medium.card();
         if self.vol.is_some() && (!card.present || card.generation != self.mounted_gen) {
             self.drop_mount();

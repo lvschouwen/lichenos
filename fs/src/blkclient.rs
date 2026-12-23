@@ -10,7 +10,7 @@
 //!   streak (`IO_STREAK`) and, through `Medium::failed`, a RESET asked of the kernel.
 //! - Every call is bounded by the transport's timeout, so a dead or restarting kernel side or a hung card ends in an
 //!   error, never in a wait without end.
-use crate::block::{BlockDevice, BlockError, SECTOR};
+use crate::block::{BlockDevice, BlockError, Stamp, SECTOR};
 use crate::server::{CardState, Medium};
 use crate::MountToken;
 use core::cell::RefCell;
@@ -36,6 +36,8 @@ pub struct BlkClient<T: Transport> {
     /// Times `card` found the kernel's card `Failed` (wrapping): a RESET is asked on the first and then every
     /// `RESET_EVERY`th, the kernel's own limit (`blksvc::RESET_MIN_MS`) bounding what actually reaches the card.
     failed_seen: u32,
+    /// Sector writes tried so far (wrapping): `BlockDevice::stamp`.
+    writes: u32,
 }
 
 /// `card` asks for a reset on every this-many sightings of a failed card.
@@ -45,7 +47,7 @@ const ABSENT: Info = Info { state: State::Absent, generation: 0, sectors: 0, rea
 
 impl<T: Transport> BlkClient<T> {
     pub const fn new(t: T) -> Self {
-        BlkClient { t, txn: 0, info: ABSENT, stale: true, faults: 0, failed_seen: 0 }
+        BlkClient { t, txn: 0, info: ABSENT, stale: true, faults: 0, failed_seen: 0, writes: 0 }
     }
 
     pub fn transport(&mut self) -> &mut T {
@@ -133,6 +135,7 @@ impl<T: Transport> BlkClient<T> {
     }
 
     fn write_one(&mut self, lba: u64, data: &[u8]) -> Result<(), BlockError> {
+        self.writes = self.writes.wrapping_add(1);
         let info = self.ready()?;
         if info.read_only {
             return Err(BlockError::ReadOnly);
@@ -276,6 +279,12 @@ impl<T: Transport> BlockDevice for BlkDev<'_, T> {
     }
     fn writable(&self) -> bool {
         !self.0.borrow().info.read_only
+    }
+    /// `None` after a transfer that failed: the kernel has not said since which card is up.
+    fn stamp(&self) -> Option<Stamp> {
+        let c = self.0.borrow();
+        let up = !c.stale && c.info.state == State::Ready;
+        up.then_some(Stamp { generation: c.info.generation, writes: c.writes })
     }
 }
 

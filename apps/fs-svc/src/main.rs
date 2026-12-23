@@ -11,11 +11,13 @@
 //! - Between requests it asks the kernel for a storage job, every `JOB_POLL_US`: an app image to send (#634), and in
 //!   a dev image the console's format, check and upload (#836). The kernel cannot call a service, so this poll is how it
 //!   reaches fs; a kernel with no job source says ENOTSUP once and is not asked again.
+//! - The structural check (#960, `inspect`) runs in this one thread too: it looks at the queue between two reads.
 #![no_std]
 #![no_main]
 
 #[cfg(feature = "benchfmt")]
 mod benchfmt;
+mod inspect;
 #[cfg(feature = "selftest")]
 mod selftest;
 
@@ -187,12 +189,17 @@ struct Jobs(Option<u64>);
 impl Jobs {
     /// Ask when due and do what comes: true after a job, which may have changed the volume.
     fn poll(&mut self, srv: &mut Srv) -> bool {
+        self.when_due(|| srv.serve_job(&CLIENT.0, &CARD_LAYOUT))
+    }
+
+    /// `take` when it is time to ask again: true when it found a job.
+    fn when_due(&mut self, take: impl FnOnce() -> Result<bool, isize>) -> bool {
         let Some(due) = self.0 else { return false };
         let now = abi::time_mono().unwrap_or(0);
         if now < due {
             return false;
         }
-        let got = srv.serve_job(&CLIENT.0, &CARD_LAYOUT);
+        let got = take();
         // from after the job, which can take minutes (a format of a large card)
         let again = abi::time_mono().unwrap_or(0) + JOB_POLL_US as u64;
         self.0 = (got != Err(abi::err::ENOTSUP)).then_some(again);
@@ -264,6 +271,9 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, wait) == 0 {
             serve(srv, &d, &mut buf);
             more = false;
+            if inspect::run(srv, recv_handle, &mut jobs) {
+                last = None; // the card line again: the volume was mounted anew
+            }
         } else {
             more = idle_step(srv);
             steps += u32::from(more);

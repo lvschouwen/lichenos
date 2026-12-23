@@ -13,7 +13,9 @@ use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
 use crate::abi::svc::fs::{fit_name, DirEntry};
-pub use crate::abi::svc::fs::{open, Card, FileKind, FsStat, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX};
+pub use crate::abi::svc::fs::{
+    open, Card, FileKind, FsStat, Inspect, InspectState, Inspection, Stat, Whence, IO_MAX, NAME_MAX, PATH_MAX,
+};
 
 /// An open file or directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +180,13 @@ impl<O: Os> Fs<O> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::Card, &mut b)?, Reply::Card(c) => c)
     }
+    /// The structural check of the card's FAT volume (`cap::FILES`, system apps only). `Start` is answered at once; ask
+    /// `Status` a few times a second until the state is no longer `Running`. Until then everything else on the card is
+    /// EBUSY, and afterwards every file id is void. The check stops when this connection ends.
+    pub fn inspect(&mut self, act: Inspect) -> Result<Inspection> {
+        let mut b = [0; MSG_MAX];
+        expect!(self.call(&Request::Inspect { act }, &mut b)?, Reply::Inspected(i) => i)
+    }
     /// Reads a whole small file into `out`; returns its length. Fails with E2BIG when it does not fit.
     pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize> {
         let f = self.open(path, open::READ)?;
@@ -328,6 +337,34 @@ mod tests {
                 _ => error(&h, crate::abi::err::ENOSYS),
             }
         });
+    }
+
+    #[test]
+    fn a_check_is_started_followed_and_a_refusal_is_its_error() {
+        let os = MockOs::new();
+        let mut asked = 0;
+        os.serve(id::FS, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Request::Inspect { act } = req.unwrap() else { return error(&h, crate::abi::err::ENOSYS) };
+            asked += 1;
+            let (state, permille) = match (act, asked) {
+                (Inspect::Start, 1) => (InspectState::Running, 0),
+                (Inspect::Status, 2) => (InspectState::Running, 400),
+                (Inspect::Status, 3) => (InspectState::Clean, 0),
+                _ => return error(&h, crate::abi::err::EBUSY),
+            };
+            reply(
+                &h,
+                &Reply::Inspected(Inspection { state, unclosed: asked < 3, permille, findings: 0, first: 0 }),
+                None,
+            )
+        });
+        let mut fs = Fs::connect(&os).unwrap();
+        assert_eq!(fs.inspect(Inspect::Start).unwrap().state, InspectState::Running);
+        assert_eq!(fs.inspect(Inspect::Status).unwrap().permille, 400);
+        let end = fs.inspect(Inspect::Status).unwrap();
+        assert_eq!((end.state, end.unclosed), (InspectState::Clean, false));
+        assert_eq!(fs.inspect(Inspect::Start), Err(Error::BUSY));
     }
 
     #[test]

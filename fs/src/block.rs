@@ -26,6 +26,15 @@ impl core::fmt::Display for BlockError {
 
 impl core::error::Error for BlockError {}
 
+/// Which medium a device is on and how often it was written, to tell whether anything happened to it in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// Changes when a card comes up, the same one or another.
+    pub generation: u32,
+    /// Sector writes through any handle on the device, tried ones included (wrapping).
+    pub writes: u32,
+}
+
 /// A device of 512-byte sectors. Buffers are a whole number of sectors; the driver decides how to DMA them (the
 /// kernel's internal-RAM bounce buffer, never straight into PSRAM, #121).
 pub trait BlockDevice {
@@ -42,6 +51,11 @@ pub trait BlockDevice {
     /// False for a write-protected card: the volume then mounts read-only.
     fn writable(&self) -> bool {
         true
+    }
+    /// The medium as it is now; `None` when the device cannot tell, or the card is not up. Whoever must know that the
+    /// medium is still the one it looked at treats `None` as "no" (#960).
+    fn stamp(&self) -> Option<Stamp> {
+        None
     }
 }
 
@@ -80,5 +94,8 @@ impl<D: BlockDevice> BlockDevice for Window<D> {
     }
     fn writable(&self) -> bool {
         self.dev.writable()
+    }
+    fn stamp(&self) -> Option<Stamp> {
+        self.dev.stamp()
     }
 }
