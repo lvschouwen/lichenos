@@ -725,6 +725,29 @@ mod refunds {
     }
 
     #[test]
+    fn a_long_life_that_ends_while_a_service_is_pending_gives_the_restarts_back_too() {
+        let (mut s, home) = (up(true), core_key(0));
+        // Home uses up its restarts in quick ends
+        let mut now = 0;
+        for _ in 0..BACKOFF_MS.len() {
+            assert_eq!(s.ended(0, now), Ended::Restarting(home));
+            now = s.due_of(home).unwrap();
+            assert!(s.next(now).is_some());
+            s.started(home);
+        }
+        // then it runs well, and ends while a service waits for its restart
+        assert_eq!(s.ended(index_of(1), now), Ended::Restarting(FS));
+        now += WELL_MS;
+        assert_eq!(s.ended(0, now), Ended::Restarting(home), "a wait for the service");
+        now += DEP_WAIT_MS;
+        while let Some(st) = s.next(now) {
+            s.started(st.service);
+        }
+        assert!(s.running(home) && s.running(FS));
+        assert_eq!(s.ended(0, now + 1), Ended::Restarting(home), "one quick end is not the last");
+    }
+
+    #[test]
     fn a_service_that_never_restarts_still_does_not() {
         let b = table(&[entry("echo", 1, ECHO, 1, 0, 0)]);
         let mut s = Supervisor::new(&SysTable::parse(&b).unwrap());

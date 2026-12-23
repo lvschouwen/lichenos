@@ -76,6 +76,11 @@ impl Restarter {
         self.refunds = true;
     }
 
+    /// A life that ran well ends without a restart being counted (`wait_until`): the restarts come back here.
+    pub fn refund(&mut self) {
+        self.restarts = 0;
+    }
+
     /// Whether the process runs, and has for `WELL_MS` at `now`. Always false before `allow_refunds`.
     pub const fn ran_well(&self, now: u64) -> bool {
         self.refunds && matches!(self.state, State::Running) && now.saturating_sub(self.since) >= WELL_MS

@@ -224,8 +224,9 @@ impl Supervisor {
         let found = self.ents.iter().flatten().find(|e| e.index as usize == index).map(|e| e.service);
         let Some(s) = found else { return Ended::Unknown };
         if let Some(e) = self.by_service(s).filter(|e| e.r.ran_well(now)) {
-            // its waits are for one spell of trouble, as its restarts are
+            // its waits are for one spell of trouble, as its restarts are; both now, as a wait below counts no restart
             e.dep_waits = 0;
+            e.r.refund();
         }
         if is_core_key(s)
             && self.service_pending()
