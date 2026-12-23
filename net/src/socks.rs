@@ -7,7 +7,8 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::dev::Link;
 use crate::icmperr::{Inner, Msg};
-use crate::stack::{NetStack, Phase};
+use crate::stack::{NetStack, Phase, SERVICE_OWNER};
+use crate::storage::UDP_PER_APP;
 use crate::types::*;
 
 #[derive(Clone, Copy)]
@@ -376,11 +377,25 @@ impl<'a, L: Link> NetStack<'a, L> {
     pub fn udp_open(&mut self, owner: OwnerId, family: Family) -> Result<Sock, Error> {
         self.need(owner, Caps::UDP)?;
         let i = self.udp.iter().take(self.class.udp).position(|s| s.owner.is_none()).ok_or(Error::NoSlot)?;
+        if owner != SERVICE_OWNER {
+            self.admit_app_udp(owner)?;
+        }
         self.charge(owner, self.udp_cost())?;
         let slot = &mut self.udp[i];
         let gen_no = slot.gen_no;
         *slot = UdpSlot { owner: Some(owner), gen_no, family, ..UdpSlot::FREE };
         Ok(Sock { udp: true, idx: i as u8, gen_no })
+    }
+
+    /// One app's share of the UDP sockets, and the apps' together: never the last one (#968).
+    fn admit_app_udp(&self, owner: OwnerId) -> Result<(), Error> {
+        let slots = self.udp.iter().take(self.class.udp);
+        let mine = slots.clone().filter(|s| s.owner == Some(owner)).count();
+        let apps = slots.filter(|s| s.owner.is_some_and(|o| o != SERVICE_OWNER)).count();
+        if mine >= UDP_PER_APP || apps + 1 >= self.class.udp {
+            return Err(Error::Quota);
+        }
+        Ok(())
     }
 
     /// Binds to `port`; 0 picks an ephemeral port. A chosen port needs `LISTEN`. Rebinding after a link loss

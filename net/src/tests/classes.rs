@@ -30,19 +30,23 @@ fn a_small_class_holds_exactly_its_sockets() {
     let o = APP;
     let tcp: std::vec::Vec<_> = (0..4).map(|_| l.net.tcp_open(o, Family::Any).unwrap()).collect();
     assert_eq!(l.net.tcp_open(o, Family::Any), Err(Error::NoSlot), "5th tcp socket of a 4-socket class");
-    let udp: std::vec::Vec<_> = (0..2).map(|_| l.net.udp_open(o, Family::Any).unwrap()).collect();
-    assert_eq!(l.net.udp_open(o, Family::Any), Err(Error::NoSlot));
+    // of the two UDP sockets the last is the time sync's (#968)
+    let u = l.net.udp_open(o, Family::Any).unwrap();
+    assert_eq!(l.net.udp_open(o, Family::Any), Err(Error::Quota));
+    TimeSync::register(&mut l.net).unwrap();
+    l.net.udp_open(SERVICE_OWNER, Family::Any).unwrap();
+    assert_eq!(l.net.udp_open(SERVICE_OWNER, Family::Any), Err(Error::NoSlot));
     // all of them are usable, not just allocated
     for t in &tcp {
         assert_eq!(l.net.tcp_status(o, *t).unwrap().phase, TcpPhase::Idle);
     }
-    let (s, u) = (tcp[3], udp[1]);
+    let s = tcp[3];
     l.net.tcp_connect(o, s, IpAddr::V4(REMOTE4), 7).unwrap();
     l.established(s);
     l.echo_tcp_as(o, s);
     l.net.udp_send_to(o, u, IpAddr::V4(ROUTER4), 7, b"ping").unwrap();
     assert!(l.until(2000, |l| l.net.udp_recv_from(o, u, &mut [0u8; 8]).is_ok()));
-    assert_eq!(l.net.owner_usage(o).map(|x| x.1), Some((4 * 2 * 2048 + 2 * 2 * 1536) as u32));
+    assert_eq!(l.net.owner_usage(o).map(|x| x.1), Some((4 * 2 * 2048 + 2 * 1536) as u32));
 }
 
 #[test]

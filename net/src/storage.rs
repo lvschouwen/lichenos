@@ -11,8 +11,17 @@ use crate::types::Error;
 /// Most TCP and UDP sockets any class holds (array bounds of the tables).
 pub const MAX_TCP: usize = 16;
 pub const MAX_UDP: usize = 8;
-/// DNS queries in flight, all classes.
-pub const DNS_SLOTS: usize = 4;
+/// What the apps may have together of the lookups: as many as two lookups of both families take (#968). The rest of the
+/// slots are the time sync's, so that the clock can always be synchronised.
+pub const APP_LOOKUPS: usize = 4;
+pub const APP_QUERIES: usize = 4;
+/// Lookups in flight, all classes: the apps' and the time sync's one.
+pub const DNS_SLOTS: usize = APP_LOOKUPS + 1;
+/// Queries in flight: one of each family per lookup, so the time sync's takes two.
+pub const DNS_QUERIES: usize = APP_QUERIES + 2;
+/// UDP sockets one app may hold (#968). The apps together hold at most all of the class but one, which is the time
+/// sync's. Known use: one socket at a time (the SDK's SNTP, nettool).
+pub const UDP_PER_APP: usize = 2;
 /// Bytes of a DHCP reply kept (a reply with a long option list is cut: smoltcp then keeps only what it parsed).
 pub const DHCP_RX: usize = 640;
 /// Datagrams queued per UDP socket and direction.
@@ -71,7 +80,7 @@ pub const SERVICE_OVERHEAD: usize = 64 << 10;
 pub struct Aux {
     pub(crate) udp_rx_meta: [[udp::PacketMetadata; UDP_PKTS]; MAX_UDP],
     pub(crate) udp_tx_meta: [[udp::PacketMetadata; UDP_PKTS]; MAX_UDP],
-    pub(crate) dns_q: [Option<dns::DnsQuery>; DNS_SLOTS],
+    pub(crate) dns_q: [Option<dns::DnsQuery>; DNS_QUERIES],
     /// The last DHCP reply, kept so its options beyond smoltcp's own (NTP servers) can be read.
     pub(crate) dhcp_rx: [u8; DHCP_RX],
 }
@@ -83,7 +92,7 @@ impl Aux {
         Aux {
             udp_rx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; MAX_UDP],
             udp_tx_meta: [[udp::PacketMetadata::EMPTY; UDP_PKTS]; MAX_UDP],
-            dns_q: [NONE; DNS_SLOTS],
+            dns_q: [NONE; DNS_QUERIES],
             dhcp_rx: [0; DHCP_RX],
         }
     }

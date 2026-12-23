@@ -301,3 +301,38 @@ fn errnos_and_caps_are_total() {
     assert_eq!(caps_of(NET_LISTEN), Caps::ALL);
     assert_eq!(caps_of(cap::NET_LISTEN), Caps::LISTEN, "listen alone does not give outgoing sockets");
 }
+
+fn open_udp(c: &mut Client, l: &mut Lab, s: &mut Server) -> Result<(), isize> {
+    let mut b = [0u8; MSG_MAX];
+    c.call(l, s, &Request::Open { kind: wire::SockKind::Udp, family: wire::Family::Any }, &mut b).map(|_| ())
+}
+
+#[test]
+fn apps_never_get_the_last_udp_socket_and_one_app_gets_two() {
+    let (mut l, mut srv) = dual();
+    TimeSync::register(&mut l.net).unwrap();
+    let (mut a, mut b) = (Client::new(7, NET), Client::new(8, NET));
+    assert_eq!(open_udp(&mut a, &mut l, &mut srv), Ok(()));
+    assert_eq!(open_udp(&mut a, &mut l, &mut srv), Ok(()));
+    assert_eq!(open_udp(&mut a, &mut l, &mut srv), Err(err::ENOMEM), "a third for one app");
+    assert_eq!(open_udp(&mut b, &mut l, &mut srv), Ok(()), "another app still gets one");
+    assert_eq!(open_udp(&mut b, &mut l, &mut srv), Err(err::ENOMEM), "the last one is the clock's");
+    assert!(l.net.udp_open(SERVICE_OWNER, Family::Any).is_ok());
+}
+
+#[test]
+fn apps_together_cannot_use_up_the_lookups_the_clock_needs() {
+    let (mut l, mut srv) = dual();
+    TimeSync::register(&mut l.net).unwrap();
+    let start = |c: &mut Client, l: &mut Lab, s: &mut Server| {
+        let mut buf = [0u8; MSG_MAX];
+        let req = Request::DnsStart { family: wire::Family::Any, host: "dual.test" };
+        c.call(l, s, &req, &mut buf).map(|_| ())
+    };
+    let (mut a, mut b) = (Client::new(7, NET), Client::new(8, NET));
+    // two lookups of both families at once, as before
+    assert_eq!(start(&mut a, &mut l, &mut srv), Ok(()));
+    assert_eq!(start(&mut a, &mut l, &mut srv), Ok(()));
+    assert_eq!(start(&mut b, &mut l, &mut srv), Err(err::ENOMEM));
+    assert!(l.net.dns_query(SERVICE_OWNER, "dual.test", Family::Any).is_ok());
+}

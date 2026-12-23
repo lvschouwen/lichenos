@@ -8,8 +8,8 @@ use smoltcp::wire::DnsQueryType;
 
 use crate::dev::Link;
 use crate::socks::HostJob;
-use crate::stack::{NetStack, Phase};
-use crate::storage::DNS_SLOTS;
+use crate::stack::{NetStack, Phase, SERVICE_OWNER};
+use crate::storage::{APP_LOOKUPS, APP_QUERIES, DNS_SLOTS};
 use crate::types::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,9 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(Error::Quota);
         }
         let i = self.dnsq.iter().position(|j| j.owner.is_none()).ok_or(Error::NoSlot)?;
+        if owner != SERVICE_OWNER {
+            self.admit_app_lookup(family)?;
+        }
         if self.phase != Phase::Running {
             return Err(Error::NoRoute);
         }
@@ -78,6 +81,18 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.owner(owner)?.dns += 1;
         self.dnsq[i] = job;
         Ok(DnsId { idx: i as u8, gen_no: job.gen_no })
+    }
+
+    /// The apps together leave the time sync its lookup and that lookup's queries (#968).
+    fn admit_app_lookup(&self, family: Family) -> Result<(), Error> {
+        let apps = self.dnsq.iter().filter(|j| j.owner.is_some_and(|o| o != SERVICE_OWNER));
+        let pending = |j: &DnsJob| usize::from(j.a.0 == Q::Pending) + usize::from(j.aaaa.0 == Q::Pending);
+        let queries: usize = apps.clone().map(pending).sum();
+        let needed = if family == Family::Any { 2 } else { 1 };
+        if apps.count() >= APP_LOOKUPS || queries + needed > APP_QUERIES {
+            return Err(Error::NoSlot);
+        }
+        Ok(())
     }
 
     fn dns_applied_empty(&self) -> bool {
