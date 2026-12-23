@@ -45,6 +45,34 @@ fn a_refused_connect_never_gives_back_what_another_has() {
     assert_eq!(s.obj(1, one).badge, 3);
 }
 
+/// An app that had its part: its connects are refused, its connection goes on, another app connects as before, and so does
+/// the next app in its place. Refused connects before that did not count.
+#[test]
+fn an_app_past_its_part_connects_no_more_until_its_next_life() {
+    use crate::objects::APP_BADGES;
+    let mut s = world();
+    (0..10).for_each(|_| assert_eq!(connect(&mut s, 1, id::FS), err::ENOENT));
+    let conn = connect(&mut s, 1, id::ECHO);
+    for n in 1..APP_BADGES {
+        let e = s.o.ep_create(1, &mut s.h);
+        assert!(e > 0, "{n}: {e}");
+        s.o.close(1, e as usize, &mut s.h);
+        while let Some(n) = s.o.peek_notice() {
+            s.o.ack_notice(n);
+        }
+    }
+    assert_eq!(connect(&mut s, 1, id::ECHO), err::ENOSPC);
+    s.call_on(1, conn, &[op::ECHO, 1], 8, (0, 0)).unwrap();
+    s.settle();
+    assert_eq!(s.a0(1), Some(0));
+    assert!(connect(&mut s, 2, id::ECHO) > 0);
+    s.kill(1);
+    s.settle_notices();
+    s.alive[1] = true;
+    s.h.set_limit(1, PER_APP);
+    assert!(connect(&mut s, 1, id::ECHO) > 0);
+}
+
 /// At the end a connect is refused with nothing held, and what is connected goes on.
 #[test]
 fn the_connect_after_the_last_badge_is_refused() {

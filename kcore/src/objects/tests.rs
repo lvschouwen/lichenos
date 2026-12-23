@@ -471,6 +471,60 @@ fn a_refused_handle_takes_no_badge() {
     assert_eq!(w.obj(0, d).badge, last + 1);
 }
 
+/// An app has a part of the badges for each life: past it its own endpoints, dups and connects are refused, and nobody
+/// else's. A new life starts at zero. A system process has no such limit.
+#[test]
+fn an_app_has_its_part_of_the_badges_and_no_more() {
+    let mut w = World::new();
+    w.o.set_system(2, true); // Home, or a service
+    let ends: Vec<Obj> = (0..3)
+        .map(|p| {
+            let e = w.o.ep_create(p, &mut w.h);
+            w.obj(p, e)
+        })
+        .collect();
+    let round = |w: &mut World, p: usize| {
+        let d = w.o.dup(p, ends[p], SEND, &mut w.h);
+        if d > 0 {
+            w.o.close(p, d as usize, &mut w.h)
+        } else {
+            d
+        }
+    };
+    for p in [0, 2] {
+        (1..APP_BADGES).for_each(|n| assert_eq!(round(&mut w, p), 0, "place {p}, {n}"));
+    }
+    let (last, live) = (w.o.badges(), w.o.live());
+    assert_eq!(round(&mut w, 0), err::ENOSPC);
+    assert_eq!(w.o.ep_create(0, &mut w.h), err::ENOSPC);
+    assert_eq!(w.o.connect_badge(0), Err(err::ENOSPC));
+    assert!(!w.o.badges_left(0), "nor is a receive promised a handle");
+    assert_eq!((w.o.badges(), w.o.live()), (last, live), "nothing taken, nothing made");
+    assert!(w.o.notify_create(0, &mut w.h) > 0, "what carries no badge goes on");
+    assert_eq!(round(&mut w, 1), 0, "another app");
+    assert_eq!(round(&mut w, 2), 0, "a system process past the same number");
+
+    w.o.release_proc(0, &mut w.h);
+    w.h.set_limit(0, PER_APP);
+    assert!(w.o.ep_create(0, &mut w.h) > 0, "a new life");
+    assert_eq!(w.o.drawn[0], 1, "which started at zero");
+}
+
+/// A second handle to a connection is the same connection: it has its badge and takes none, also when there is none left.
+#[test]
+fn a_dup_of_a_connection_keeps_its_badge() {
+    let mut w = World::new();
+    let badge = w.o.connect_badge(0).unwrap();
+    let held = w.o.conn_hold(0, None).unwrap();
+    w.o.conn_bind(held, 0, 0x4000_0101, None);
+    let v = w.h.create_badged(0, Kind::Endpoint, rights::CONNECT, held, badge);
+    let conn = w.obj(0, v);
+    w.o.drawn[0] = APP_BADGES;
+    let d = w.o.dup(0, conn, SEND, &mut w.h);
+    assert_eq!((w.obj(0, d).badge, w.o.badges()), (badge, badge));
+    assert_eq!(w.o.refs(Kind::Endpoint, held), 2);
+}
+
 /// At the end of the range an endpoint handle is refused and nothing is made; the count does not start over. What has
 /// no badge goes on.
 #[test]
@@ -486,7 +540,7 @@ fn at_the_last_badge_handles_are_refused() {
     for _ in 0..3 {
         assert_eq!(w.o.ep_create(1, &mut w.h), err::ENOSPC);
         assert_eq!(w.o.dup(0, eo, SEND, &mut w.h), err::ENOSPC);
-        assert_eq!(w.o.connect_badge(), Err(err::ENOSPC));
+        assert_eq!(w.o.connect_badge(1), Err(err::ENOSPC));
     }
     assert_eq!((w.o.live(), w.o.badges(), w.o.refs(Kind::Endpoint, eo.object)), (live, end, 1));
     let n = w.o.notify_create(0, &mut w.h);

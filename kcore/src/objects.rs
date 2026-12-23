@@ -52,6 +52,11 @@ pub const ENDPOINT_QUOTA: Quota = Quota { proc: 4, apps: 8 };
 /// input, lora, fs, system, notices) and for a moment a seventh, when it looks up a password. The SDK reaches ten
 /// services, but no app needs them all at once.
 pub const CONN_QUOTA: Quota = Quota { proc: 9, apps: 16 };
+/// The badges an app from the card may take in one life; past them its own calls answer ENOSPC. The system's own
+/// processes have no such limit. Badges are never given again within a boot and all processes take them from one range
+/// of 2^32. This part is far more than an app needs (one badge a minute lasts two years), and the range holds 4096 of
+/// them. A new life starts at zero, and only Home starts an app, when a person asks.
+pub const APP_BADGES: u32 = 1 << 20;
 const _: () = {
     assert!(NOTIFY_QUOTA.apps < NOTIFY_MAX && TIMER_QUOTA.apps < TIMER_MAX);
     assert!(ENDPOINT_QUOTA.apps < ENDPOINT_MAX && CONN_QUOTA.apps < CONN_MAX);
@@ -212,6 +217,8 @@ pub struct Objects<const P: usize> {
     seq: u32,
     /// The last badge taken (`free_badge`); a badge a handle had is never given again within a boot.
     badge: u32,
+    /// How many of them each place's process took in this life (`APP_BADGES`).
+    drawn: [u32; P],
 }
 
 impl<const P: usize> Default for Objects<P> {
@@ -241,6 +248,7 @@ impl<const P: usize> Objects<P> {
             shm: Shm::new(),
             seq: 0,
             badge: 0,
+            drawn: [0; P],
         }
     }
 
@@ -269,6 +277,7 @@ impl<const P: usize> Objects<P> {
             Shm::init_at(at!((*p).shm));
             at!((*p).seq).write(0);
             at!((*p).badge).write(0);
+            at!((*p).drawn).write([0; P]);
         }
     }
 
@@ -323,17 +332,21 @@ impl<const P: usize> Objects<P> {
     /// flight may still bring, at most one per process (`badges_left`, `arrival_badge`).
     const BADGE_LAST: u32 = u32::MAX - P as u32;
 
-    /// The badge a new handle of `kind` would have, not taken yet (`take_badge`, once the handle is there): 0 for what
-    /// carries none, ENOSPC at the end of the range, because a badge names one connection for the whole boot.
-    fn free_badge(&self, kind: Kind) -> Result<u32, isize> {
+    /// The badge a new handle of `kind` for `owner` would have, not taken yet (`take_badge`, once the handle is there): 0
+    /// for what carries none, ENOSPC when `owner` has had its part or the range ends, because a badge names one
+    /// connection for the whole boot.
+    fn free_badge(&self, owner: usize, kind: Kind) -> Result<u32, isize> {
         match kind {
-            Kind::Endpoint if !self.badges_left() => Err(err::ENOSPC),
+            Kind::Endpoint if !self.badges_left(owner) => Err(err::ENOSPC),
             Kind::Endpoint => Ok(self.badge + 1),
             _ => Ok(0),
         }
     }
-    fn take_badge(&mut self, badge: u32) {
-        self.badge = self.badge.max(badge);
+    fn take_badge(&mut self, owner: usize, badge: u32) {
+        if badge != 0 {
+            self.badge = badge;
+            self.drawn[owner] = self.drawn[owner].saturating_add(1);
+        }
     }
     fn block(&mut self, p: usize, wait: Wait, deadline: Option<u64>) -> Step {
         self.waits[p].wait = wait;
@@ -480,7 +493,7 @@ impl<const P: usize> Objects<P> {
             Kind::Legacy | Kind::Shm => None,
         };
         let Some(i) = i else { return err::ENOSPC };
-        let badge = match self.free_badge(kind) {
+        let badge = match self.free_badge(owner, kind) {
             Ok(b) => b,
             Err(e) => return e,
         };
@@ -488,7 +501,7 @@ impl<const P: usize> Objects<P> {
         if v < 0 {
             return v;
         }
-        self.take_badge(badge);
+        self.take_badge(owner, badge);
         let (c, app) = (owner as u8, !self.system[owner]);
         let u = &mut self.usage[owner];
         match kind {
@@ -509,13 +522,18 @@ impl<const P: usize> Objects<P> {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let badge = match self.free_badge(o.kind) {
+        // a second handle to a connection is the same connection: the router knows it by the badge of the first
+        let conn = o.kind == Kind::Endpoint && o.object as usize >= ENDPOINT_MAX;
+        let badge = match self.free_badge(owner, o.kind) {
+            _ if conn => o.badge,
             Ok(b) => b,
             Err(e) => return e,
         };
         let v = h.create_badged(owner, o.kind, r, o.object, badge);
         if v > 0 {
-            self.take_badge(badge);
+            if !conn {
+                self.take_badge(owner, badge);
+            }
             self.acquire(Obj { rights: r, badge, ..o });
         }
         v
@@ -808,26 +826,31 @@ impl<const P: usize> Objects<P> {
     pub fn drop_ref(&mut self, o: Obj) {
         self.release(o);
     }
-    /// The badge of a connection that is asked for; ENOSPC at the end of the range.
-    pub fn connect_badge(&mut self) -> Result<u32, isize> {
-        let badge = self.free_badge(Kind::Endpoint)?;
-        self.take_badge(badge);
+    /// The badge of a connection `owner` asks for; ENOSPC when it has had its part or the range ends.
+    pub fn connect_badge(&mut self, owner: usize) -> Result<u32, isize> {
+        let badge = self.free_badge(owner, Kind::Endpoint)?;
+        self.take_badge(owner, badge);
         Ok(badge)
     }
-    /// The router refused the connect: no connection ever had `badge`, so the next one may, unless a later one is out.
-    pub fn return_badge(&mut self, badge: u32) {
+    /// The router refused `owner`'s connect: no connection ever had `badge`, so the next one may, unless a later one is
+    /// out. (When `owner` ended meanwhile its count is 0 already.)
+    pub fn return_badge(&mut self, owner: usize, badge: u32) {
         if badge != 0 && self.badge == badge {
             self.badge -= 1;
+            self.drawn[owner] = self.drawn[owner].saturating_sub(1);
         }
     }
-    /// Whether a receive may be promised a handle: at the end of the badges none is, as with a full handle table.
-    pub fn badges_left(&self) -> bool {
-        self.badge < Self::BADGE_LAST
+    /// Whether `owner` may take another badge. Its receive is promised a handle only then: without one it is as with a
+    /// full handle table.
+    pub fn badges_left(&self, owner: usize) -> bool {
+        let app = !self.system.get(owner).copied().unwrap_or(false);
+        let part = self.drawn.get(owner).is_some_and(|&n| !app || n < APP_BADGES);
+        part && self.badge < Self::BADGE_LAST
     }
     /// The badge of an endpoint handle that arrives in a message. Never past the end: the receive was promised it while
     /// `badges_left`, and each process has one receive in flight at most.
-    pub fn arrival_badge(&mut self) -> u32 {
-        self.badge = self.badge.saturating_add(1);
+    pub fn arrival_badge(&mut self, owner: usize) -> u32 {
+        self.take_badge(owner, self.badge.saturating_add(1));
         self.badge
     }
 
@@ -856,6 +879,7 @@ impl<const P: usize> Objects<P> {
         h.release_owner_with(p, |o| self.release(o));
         self.usage[p] = USAGE0;
         self.system[p] = false;
+        self.drawn[p] = 0;
         self.shm.release_proc(p);
         let me = p as u8;
         self.notify.iter_mut().filter(|n| n.creator == me).for_each(|n| n.creator = NOBODY);
