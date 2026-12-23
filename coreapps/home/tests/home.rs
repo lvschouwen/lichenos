@@ -1410,3 +1410,24 @@ fn home_asks_only_after_notices_and_stays_when_nothing_was_chosen() {
     h.sync_focus(&mut f);
     assert_eq!(f.asked, 0);
 }
+
+/// #964's watch holds for an app Home opens because of a notice as well, raised or started.
+#[test]
+fn an_app_chosen_in_notices_that_shows_nothing_gives_the_keys_back() {
+    for (name, said) in [
+        ("app0", "app0 has no screen. It keeps running behind Home."),
+        ("other", "other has no screen. Press Back to stop it."),
+    ] {
+        let mut h = in_notices();
+        let mut f = Chosen { open: Some(name), ..Default::default() };
+        end_notices(&mut h);
+        h.on_focus(true);
+        h.sync_focus(&mut f);
+        h.finish_launch();
+        h.sync_focus(&mut f);
+        assert!(!h.visible() && f.raised.len() == 1);
+        h.poll_unseen(1_000_000);
+        h.poll_unseen(LATE);
+        assert_eq!((h.visible(), h.notice()), (true, said));
+    }
+}
