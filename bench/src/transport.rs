@@ -101,8 +101,34 @@ pub struct Ssh {
 /// The ssh session of `remote::job_hold`; its stdin is the job's lifeline.
 struct JobSession {
     child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
+    /// Dropping it closes the lifeline ([`lifeline`]).
+    alive: Option<std::sync::mpsc::Sender<()>>,
     relay: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A line into `pipe` every `every`, the job's sign of life (`remote::job_hold`), from a thread of its own so that a
+/// long port command does not stop it. The pipe is closed as soon as the returned sender is dropped.
+fn lifeline(mut pipe: impl Write + Send + 'static, every: std::time::Duration) -> std::sync::mpsc::Sender<()> {
+    let (alive, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while ended.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if pipe.write_all(b"\n").and_then(|()| pipe.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    alive
+}
+
+/// The command word of this run, for the flash host's record of who holds it.
+fn command_name() -> String {
+    let word = std::env::args().nth(1).unwrap_or_default();
+    let ok = (1..=24).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    if ok {
+        word
+    } else {
+        "?".into()
+    }
 }
 
 /// A token no other run shares: the pid and the clock, in hex.
@@ -135,7 +161,7 @@ impl Ssh {
 
     fn command(&self, script: &str) -> Command {
         let mut c = Command::new("ssh");
-        let script = format!("J={}; {script}", self.token);
+        let script = format!("J={}; W='{}'; {script}", self.token, command_name());
         c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]);
         c.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "--", &self.host, &script]);
         c
@@ -181,7 +207,9 @@ impl Ssh {
             }
         };
         if line == "held\n" {
-            self.job = Some(JobSession { child, stdin, relay });
+            let every = std::time::Duration::from_secs(crate::remote::ALIVE_SECS);
+            let alive = stdin.map(|s| lifeline(s, every));
+            self.job = Some(JobSession { child, alive, relay });
             return Ok(());
         }
         // anything else ends the session (a refusal prints nothing on stdout, so its stdout reached EOF)
@@ -374,7 +402,7 @@ impl Transport for Ssh {
 
     fn end_job(&mut self) {
         let Some(mut j) = self.job.take() else { return };
-        drop(j.stdin.take()); // EOF: the session waits for the port lock, ends the pause and exits
+        drop(j.alive.take()); // EOF: the session waits for the port lock, ends the pause and exits
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             match j.child.try_wait() {
@@ -486,6 +514,20 @@ mod tests {
         assert_eq!(got, b"MAC: xx:xx:xx:xx:xx:xx\nCHECK x FAIL peer xx-xx-xx-xx-xx-xx\nCHECK hmac PASS 12:34\n");
         let r = crate::logparse::parse(&String::from_utf8_lossy(&got));
         assert_eq!(r.checks[0].verdict, "FAIL", "a masked line keeps its verdict");
+    }
+
+    #[test]
+    fn the_lifeline_writes_lines_until_it_is_dropped_and_then_closes() {
+        use std::io::Read;
+        let (mut read, write) = std::io::pipe().unwrap();
+        let alive = lifeline(write, std::time::Duration::from_millis(5));
+        let mut two = [0u8; 2];
+        read.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"\n\n");
+        drop(alive);
+        let mut rest = Vec::new();
+        read.read_to_end(&mut rest).unwrap(); // returns: the pipe was closed
+        assert!(rest.iter().all(|&b| b == b'\n'));
     }
 
     #[test]

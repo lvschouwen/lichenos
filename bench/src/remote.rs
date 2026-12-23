@@ -21,8 +21,11 @@ pub const DIR: &str = "\"$HOME\"/badge/v3";
 ///   ours means another tool (v2's badge.sh) is mid-use: refused. `.pause` is created even when no logger runs, so a
 ///   logger started mid-job stays off the port; a refresher keeps it fresh (`touch -c`) while the job lives. Only
 ///   existence is tested, never `-nt` (whole-second mtimes on some shells);
-/// - the session prints `held`, then reads its stdin until EOF: lichen-bench closes it at the end of the job, and
-///   when lichen-bench dies (Ctrl-C, a lost link) ssh's channel closes, which is the same EOF;
+/// - the session prints `held`, then reads a line from its stdin every [`ALIVE_SECS`], the job's sign of life. EOF
+///   ends it (lichen-bench closes the pipe at the end of the job, and ssh closes it when lichen-bench dies), and so
+///   does [`SILENT_SECS`] without a line (#971): when the network drops the flash host is told nothing, and the
+///   session would hold the badge until TCP gives up, hours later;
+/// - `v3-job.info` says which command holds it and since when, for the refusal of the next job;
 /// - at the end it first waits (bounded by [`PORT_CMD_MAX_SECS`]) for `v3-port.lock`, so a port command orphaned by
 ///   a lost link finishes before the logger may reopen the port; only then is the pause removed. Its notes go to
 ///   `~/badge-logs/v3-job.log`, never to the (maybe closed) ssh channel.
@@ -30,6 +33,15 @@ pub const DIR: &str = "\"$HOME\"/badge/v3";
 /// `pause` is false for jobs that talk to the badge through the logger's own console socket (diag commands, app
 /// lifecycle loops): those need the logger on the port and run no port command.
 pub fn job_hold(pause: bool) -> String {
+    job_hold_for(pause, SILENT_SECS)
+}
+
+/// How often lichen-bench writes a line to its job session.
+pub const ALIVE_SECS: u64 = 15;
+/// How long the job session waits for one before it takes its lichen-bench for gone.
+pub const SILENT_SECS: u32 = 60;
+
+fn job_hold_for(pause: bool, silent: u32) -> String {
     let pause_part = if pause {
         "if [ -e \"$P.pause\" ] && [ -z \"$(find \"$P.pause\" -mmin +10 2>/dev/null)\" ]; then \
 echo 'refusing: another tool has the serial logger paused (v2 badge.sh mid-use?)' >&2; exit 75; fi; \
@@ -46,13 +58,18 @@ if [ $L = 1 ]; then i=0; while [ ! -e \"$P.paused\" ] && [ $i -lt 50 ]; do sleep
     format!(
         "{LOGGER_RE_SET}B=\"$HOME\"/badge-logs; P=\"$B\"/badge-serial.log; MINE=0; R=; mkdir -p \"$B\" {DIR} || exit 1; \
 exec 9>\"$B\"/v3-job.lock; \
-flock -n 9 || {{ echo 'refusing: another job holds the badge on the flash host' >&2; exit 75; }}; \
+flock -n 9 || {{ I=$(cat \"$B\"/v3-job.info 2>/dev/null); O=$(cat \"$B\"/v3-job.owner 2>/dev/null); \
+case \"$I\" in *\"job $O,\"*) ;; *) I='no record of it';; esac; \
+echo \"refusing: another job holds the badge on the flash host ($I)\" >&2; exit 75; }}; \
 job_end() {{ exec >>\"$B\"/v3-job.log 2>&1 7>\"$B\"/v3-port.lock; \
 flock -w {wait} 7 || {{ echo 'warning: a port command still runs; the logger pause is left to go stale' >&2; MINE=0; }}; \
-[ -n \"$R\" ] && kill \"$R\" 2>/dev/null; [ \"$MINE\" = 1 ] && rm -f \"$P.pause\"; rm -f \"$B\"/v3-job.owner; }}; \
+[ -n \"$R\" ] && kill \"$R\" 2>/dev/null; [ \"$MINE\" = 1 ] && rm -f \"$P.pause\"; rm -f \"$B\"/v3-job.owner \"$B\"/v3-job.info; }}; \
 trap job_end EXIT; trap 'exit 1' HUP INT TERM; \
 printf '%s\\n' \"$J\" > \"$B\"/v3-job.owner || exit 1; \
-{pause_part}echo held; cat >/dev/null",
+printf 'lichen-bench %s, job %s, since %s\\n' \"${{W:-?}}\" \"$J\" \"$(date '+%F %T %z')\" > \"$B\"/v3-job.info; \
+{pause_part}echo held; while :; do timeout {silent} sh -c 'read x'; rc=$?; [ $rc = 0 ] || break; done; \
+if [ $rc = 124 ]; then echo \"$(date '+%F %T %z') job $J: no sign of life for {silent} s, giving the badge up\" \
+>>\"$B\"/v3-job.log; fi; exit 0",
         wait = PORT_CMD_MAX_SECS + 30
     )
 }
@@ -831,6 +848,59 @@ mod tests {
             let job = hold(shell, &d, "aaaa1111", false).expect("held");
             assert!(!pause.exists(), "{shell}: a console job does not pause the logger");
             end(job);
+        }
+    }
+
+    /// A job session with a 3 s limit under a `HOME` of its own; its first line.
+    fn start_job(shell: &str, home: &Path, j: &str) -> (std::process::Child, String) {
+        let mut c = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!("J={j}; W=soak; {}", job_hold_for(true, 3)))
+            .env("HOME", home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(c.stdout.take().unwrap()), &mut line).unwrap();
+        (c, line)
+    }
+
+    /// #971: the other side of a dropped network says nothing at all, not even EOF.
+    #[test]
+    fn silence_ends_a_job_session_and_a_slow_living_job_keeps_it() {
+        use std::io::Write;
+        if !shell_tests_run() || !has("timeout") {
+            return;
+        }
+        for shell in shells() {
+            let d = crate::lock::tests::tmpdir(&format!("silent-{shell}"));
+            let (mut job, line) = start_job(shell, &d, "aaaa1111");
+            assert_eq!(line, "held\n", "{shell}");
+            assert!(d.join("badge-logs/v3-job.info").exists(), "{shell}: the script ran under the test's HOME");
+            let mut life = job.stdin.take().unwrap();
+            // well past the limit, a line at a time
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                life.write_all(b"\n").unwrap();
+            }
+            assert!(job.try_wait().unwrap().is_none(), "{shell}: a living job lost the badge");
+            let (refused, _) = start_job(shell, &d, "bbbb2222");
+            let why = String::from_utf8_lossy(&refused.wait_with_output().unwrap().stderr).into_owned();
+            assert!(why.contains("lichen-bench soak, job aaaa1111, since 2"), "{shell}: {why}");
+            // silence, the pipe still open: the session gives up, and only after the port command it waits for
+            let port = std::fs::File::create(d.join("badge-logs/v3-port.lock")).unwrap();
+            port.lock().unwrap();
+            let log = d.join("badge-logs/v3-job.log");
+            await_file(&log, "the silent job ends", || job.try_wait().unwrap().is_none());
+            let pause = d.join("badge-logs/badge-serial.log.pause");
+            assert!(job.try_wait().unwrap().is_none() && pause.exists(), "{shell}: the port command comes first");
+            drop(port);
+            assert!(job.wait().unwrap().success(), "{shell}");
+            assert!(!pause.exists() && !d.join("badge-logs/v3-job.info").exists(), "{shell}");
+            assert!(std::fs::read_to_string(&log).unwrap().contains("no sign of life for 3 s"), "{shell}");
+            drop(life);
         }
     }
 
