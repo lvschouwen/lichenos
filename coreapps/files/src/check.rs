@@ -176,7 +176,7 @@ fn over(o: Outcome) -> Words {
         Outcome::Failed => say(
             Hue::Coral,
             "Check not finished",
-            "The card could not be read to the end. Take it out, put it back, try again.",
+            "The card was not read to the end, or memory ran out. Close other apps, put the card in again, retry.",
         ),
         Outcome::Refused(e) => say(Hue::Coral, "Check not finished", refused(e)),
     }

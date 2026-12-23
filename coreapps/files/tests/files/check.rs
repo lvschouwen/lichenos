@@ -115,8 +115,9 @@ fn the_words_fit_their_card() {
     steps.extend((0..=21).map(|first| Step::Over(Outcome::Found { findings: 9999, first })));
     let fits = |title: &str, text: &str| {
         assert!(Surface::text_width(title, TextSize::Heading) <= 580, "{title}");
-        let (one, two) = lichen_gfx::two_lines(text, 58);
-        assert!(one.len() + two.len() + 1 >= text.len() && !two.ends_with("..."), "{text:?} is cut: {one:?} {two:?}");
+        // the card shows two lines of 58 characters, the first broken at its last space
+        let one = if text.len() <= 58 { text.len() } else { text[..59].rfind(' ').unwrap() };
+        assert!(text.is_ascii() && text[one..].trim_start().len() <= 58, "{text:?} is cut");
     };
     for s in steps {
         let w = words(s);

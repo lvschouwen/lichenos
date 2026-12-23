@@ -79,7 +79,6 @@ dependencies = [
 name = "lichen-files"
 version = "0.1.0"
 dependencies = [
- "lichen-gfx",
  "lichen-home",
  "lichen-sdk",
  "lichen-ui",
