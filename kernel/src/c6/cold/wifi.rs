@@ -141,6 +141,13 @@ fn obey() -> Act {
     policy().block(!radios::get().wifi())
 }
 
+/// Before the session is polled: the LEAVE takes the place of a JOIN still waiting there, which then never leaves.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn before_poll(s: &mut Session) {
+    let act = obey();
+    apply(s, act);
+}
+
 /// The radio switched off refuses in the words of a radio that is not there.
 fn allowed() -> Result<(), Errno> {
     if radios::get().wifi() {
@@ -178,7 +185,6 @@ pub fn link_up(s: &mut Session) {
 /// Every serve pass: a radio that could not start is asked again when its backoff is over.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn tick(s: &mut Session, now_ms: u32) {
-    apply(s, obey());
     let act = policy().tick(now_ms);
     apply(s, act);
 }

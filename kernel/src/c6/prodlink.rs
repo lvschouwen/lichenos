@@ -120,6 +120,7 @@ fn step(want: Levels) {
     let entropy = (now as u32).wrapping_mul(2_654_435_761).rotate_left(11) ^ (now >> 7) as u32;
     #[cfg(feature = "c6-mgr")]
     super::cold::lora::before_poll(&mut n.session);
+    super::cold::wifi::before_poll(&mut n.session);
     n.session.poll(&mut Essl { h, card: &mut n.card, bufs }, (now / 1000) as u32, entropy);
     while let Some(e) = n.session.pop_event() {
         on_event(n, e);
