@@ -77,6 +77,26 @@ fn an_append_handle_has_the_same_limit() {
     });
 }
 
+/// A second handle empties the file the first is far into: on FAT they share the size, on LittleFS each handle has its own
+/// until it closes.
+#[test]
+fn a_file_emptied_through_another_handle_counts_as_a_gap() {
+    on_both(|v, cap, disk, path| {
+        let far = v.open(cap, path, OpenMode::Create).unwrap();
+        let n = 4 * GAP_MAX;
+        for _ in 0..n / 1024 {
+            v.write(cap, far, &[7; 1024]).unwrap();
+        }
+        let other = v.open(cap, path, OpenMode::Create).unwrap();
+        // LittleFS: the handle still has its 256 KiB, so there is no gap and nothing to fill
+        let want = if path == "/x" { Err(FsError::TooFar) } else { Ok(1) };
+        let before = disk.writes();
+        assert_eq!(v.write(cap, far, b"d"), want, "{path}");
+        assert_eq!(disk.writes(), before, "{path}: the byte waits in a buffer, no zeros went out");
+        v.close(cap, other).unwrap();
+    });
+}
+
 #[test]
 fn a_file_cut_short_behind_the_position_counts_as_a_gap() {
     on_both(|v, cap, _, path| {
