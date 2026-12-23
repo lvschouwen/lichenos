@@ -50,16 +50,8 @@ const TRACKED: usize = 8;
 /// charged); MeshCore keeps its node identity once and a password or channel key when the user adds one.
 pub struct WriteBudget {
     all: Bucket,
-    /// Per card app: who (0 free) and what it owes.
-    apps: [(u32, Bucket); TRACKED],
-}
-
-/// A card app's place in the table: its name and publisher, never 0.
-#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn mark(who: &AppId) -> u32 {
-    let publisher = who.publisher();
-    let bytes = who.name().iter().chain(publisher.iter());
-    bytes.fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | 1
+    /// Per card app: who (None free), by its whole name and publisher, and what it owes.
+    apps: [(Option<AppId>, Bucket); TRACKED],
 }
 
 impl WriteBudget {
@@ -71,7 +63,7 @@ impl WriteBudget {
     pub const APP_REFILL_MS: u32 = 2 * Self::REFILL_MS;
 
     pub const fn new() -> Self {
-        WriteBudget { all: Bucket::FULL, apps: [(0, Bucket::FULL); TRACKED] }
+        WriteBudget { all: Bucket::FULL, apps: [(None, Bucket::FULL); TRACKED] }
     }
 
     /// Spends one of `who`'s writes at `now_ms`; false when none is left for it.
@@ -83,7 +75,7 @@ impl WriteBudget {
             return false;
         }
         if !system {
-            let own = self.app(mark(who), now_ms);
+            let own = self.app(who, now_ms);
             if own.spent >= Self::APP_BURST {
                 return false;
             }
@@ -94,15 +86,15 @@ impl WriteBudget {
     }
 
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    fn app(&mut self, who: u32, now_ms: u32) -> &mut Bucket {
+    fn app(&mut self, who: &AppId, now_ms: u32) -> &mut Bucket {
         for (_, b) in &mut self.apps {
             b.settle(now_ms, Self::APP_REFILL_MS);
         }
-        let known = self.apps.iter().position(|a| a.0 == who);
+        let known = self.apps.iter().position(|a| a.0.as_ref() == Some(who));
         let least = || (0..TRACKED).min_by_key(|&i| self.apps[i].1.spent).unwrap_or(0);
         let i = known.unwrap_or_else(least);
         if known.is_none() {
-            self.apps[i] = (who, Bucket { spent: 0, at_ms: now_ms });
+            self.apps[i] = (Some(*who), Bucket { spent: 0, at_ms: now_ms });
         }
         &mut self.apps[i].1
     }

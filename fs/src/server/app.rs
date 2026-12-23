@@ -27,14 +27,18 @@ pub(super) struct App {
 impl App {
     pub(super) const NONE: App = App { id: [0; APP_MAX], len: 0 };
 
-    /// The app of `ask`, which writes the id and returns its length. None for no app, or an id that is not one plain
-    /// path component (the kernel's ids are; this does not rely on it).
-    pub(super) fn of(ask: impl FnOnce(&mut [u8; APP_MAX]) -> usize) -> Option<App> {
+    /// The app of `ask`, which writes the id and returns its length. EACCES for no app, an id that is not one plain
+    /// path component (the kernel's ids are; this does not rely on it) or a kernel that cannot say; EAGAIN stays, so
+    /// that an app whose start is not booked yet asks again.
+    pub(super) fn of(ask: impl FnOnce(&mut [u8; APP_MAX]) -> Result<usize, isize>) -> Result<App, isize> {
         let mut id = [0u8; APP_MAX];
-        let len = ask(&mut id).min(APP_MAX);
+        let len = match ask(&mut id) {
+            Err(err::EAGAIN) => return Err(err::EAGAIN),
+            n => n.unwrap_or(0).min(APP_MAX),
+        };
         let plain = |s: &str| !matches!(s, "" | "." | "..") && !s.contains('/');
         let ok = core::str::from_utf8(&id[..len]).is_ok_and(plain);
-        ok.then_some(App { id, len: len as u8 })
+        ok.then_some(App { id, len: len as u8 }).ok_or(err::EACCES)
     }
 
     pub(super) const fn is_some(&self) -> bool {

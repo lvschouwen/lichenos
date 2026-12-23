@@ -165,6 +165,28 @@ fn apps_from_the_card_leave_writes_for_the_system_and_the_flash_gets_no_more_tha
     assert_eq!(drain(&mut d, &system), WriteBudget::BURST - cards);
 }
 
+#[test]
+fn each_app_has_its_own_allowance_whatever_its_name_hashes_to() {
+    let mut d = Disk::new();
+    // the same 32-bit FNV-1a over name and publisher
+    let (one, other) = (card("a93904"), card("a100346"));
+    assert_eq!(drain(&mut d, &one), WriteBudget::APP_BURST);
+    assert_eq!(d.with(|v| v.put(&other, "k", b"x")), Ok(()));
+}
+
+#[test]
+fn a_ninth_app_takes_the_place_of_the_one_that_owes_least() {
+    let mut b = WriteBudget::new();
+    let apps: [AppId; TRACKED + 1] = core::array::from_fn(|i| card(["a", "b", "c", "d", "e", "f", "g", "h", "i"][i]));
+    for (i, who) in apps[..TRACKED].iter().enumerate() {
+        b.app(who, 0).spent = if i == 3 { 1 } else { 2 };
+    }
+    assert_eq!(b.app(&apps[TRACKED], 0).spent, 0);
+    for (i, who) in apps[..TRACKED].iter().enumerate().filter(|(i, _)| *i != 3) {
+        assert_eq!(b.app(who, 0).spent, 2, "app {i} keeps what it owes");
+    }
+}
+
 /// A key place whose reads of one sector fail.
 struct Flaky<'a> {
     nor: Nor<'a>,

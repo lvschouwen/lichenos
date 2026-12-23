@@ -85,11 +85,15 @@ impl Host for Fake {
     fn jobs(&mut self) -> Option<(&mut Ingress, &mut [u8])> {
         self.2.as_mut().map(|(q, s)| (q, s.as_mut_slice()))
     }
-    fn whois(&mut self, pid: u32, out: &mut [u8; 32]) -> usize {
+    fn whois(&mut self, pid: u32, out: &mut [u8; 32]) -> Result<usize, isize> {
         let apps = &self.0.borrow().apps;
-        let Some((_, name)) = apps.iter().find(|(p, _)| *p == pid) else { return 0 };
+        let Some((_, name)) = apps.iter().find(|(p, _)| *p == pid) else { return Ok(0) };
+        // the fake's name for an app whose start is not booked yet
+        if *name == "starting" {
+            return Err(err::EAGAIN);
+        }
         out[..name.len()].copy_from_slice(name.as_bytes());
-        name.len()
+        Ok(name.len())
     }
     fn job_report(&mut self, job: Job, status: i32, text: &str) {
         self.0.borrow_mut().reports.push((job, status, text.into()));
@@ -541,6 +545,17 @@ fn an_installed_app_sees_its_own_data_directory_and_nothing_else() {
     let (_, report) = j.srv.check(false).unwrap();
     assert_eq!(report.unwrap().files, 1);
     assert_eq!(j.srv.sum("/data/alpha/s").unwrap().len, 7);
+}
+
+#[test]
+fn an_app_whose_start_is_not_booked_yet_is_asked_to_try_again() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    let stat = || FsRequest::Stat { path: "/sd/data" };
+    j.card.borrow_mut().apps = std::vec![(21, "starting")];
+    assert_eq!(app_call(&mut j, 21, stat()), Err(err::EAGAIN), "not the final EACCES");
+    j.card.borrow_mut().apps = std::vec![(21, "alpha")];
+    assert!(app_call(&mut j, 21, stat()).is_ok());
 }
 
 /// An installer's put of `data` at `path` (any volume path), as the kernel's jobs do it.

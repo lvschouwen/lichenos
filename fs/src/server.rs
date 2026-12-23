@@ -101,9 +101,10 @@ pub trait Medium<'m> {
     fn erase_claim(&mut self, _on: bool) -> Result<(), isize> {
         Ok(())
     }
-    /// The installed app behind `pid` as the kernel knows it, its id written into `out`: the length, 0 for none.
-    fn app_of(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> usize {
-        0
+    /// The installed app behind `pid` as the kernel knows it, its id written into `out`: the length, 0 for none,
+    /// EAGAIN when it cannot say yet.
+    fn app_of(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> Result<usize, isize> {
+        Ok(0)
     }
 }
 
@@ -538,7 +539,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         // who it is before anything else: a refused peer never takes one of the server's connection slots (rev-630d L5)
         let app = match policy {
             Some(_) => App::NONE,
-            None => App::of(|out| self.medium.app_of(c.pid, out)).ok_or(err::EACCES)?,
+            None => App::of(|out| self.medium.app_of(c.pid, out))?,
         };
         let i = self.slot_of(c)?;
         let v = self.volume()?;

@@ -55,7 +55,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
         let i = self.dnsq.iter().position(|j| j.owner.is_none()).ok_or(Error::NoSlot)?;
         if owner != SERVICE_OWNER {
-            self.admit_app_lookup(family)?;
+            self.admit_app_lookup(owner, family)?;
         }
         if self.phase != Phase::Running {
             return Err(Error::NoRoute);
@@ -83,13 +83,18 @@ impl<'a, L: Link> NetStack<'a, L> {
         Ok(DnsId { idx: i as u8, gen_no: job.gen_no })
     }
 
-    /// The apps together leave the time sync its lookup and that lookup's queries (#968).
-    fn admit_app_lookup(&self, family: Family) -> Result<(), Error> {
+    /// The apps together leave the time sync its lookup and that lookup's queries, and one app has at most half of
+    /// theirs while another app is there (#968).
+    fn admit_app_lookup(&self, owner: OwnerId, family: Family) -> Result<(), Error> {
         let apps = self.dnsq.iter().filter(|j| j.owner.is_some_and(|o| o != SERVICE_OWNER));
         let pending = |j: &DnsJob| usize::from(j.a.0 == Q::Pending) + usize::from(j.aaaa.0 == Q::Pending);
         let queries: usize = apps.clone().map(pending).sum();
         let needed = if family == Family::Any { 2 } else { 1 };
-        if apps.count() >= APP_LOOKUPS || queries + needed > APP_QUERIES {
+        let mine: usize = apps.clone().filter(|j| j.owner == Some(owner)).map(pending).sum();
+        let mut ids = (0..).map(OwnerId).zip(&self.owners);
+        let others = ids.any(|(id, o)| o.is_some() && id != owner && id != SERVICE_OWNER);
+        let over_half = others && mine + needed > APP_QUERIES / 2;
+        if apps.count() >= APP_LOOKUPS || queries + needed > APP_QUERIES || over_half {
             return Err(Error::NoSlot);
         }
         Ok(())

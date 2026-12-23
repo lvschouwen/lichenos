@@ -695,9 +695,13 @@ impl LoraSvc {
     }
 
     /// Remembers a frame. When all are taken, one that has ended goes before one that waits, and of those the oldest of
-    /// the process that has the most, so that one that sends much forgets its own before another's (#968).
+    /// the process that has the most, so that one that sends much forgets its own before another's (#968). An id is 16
+    /// bits and comes round again: an older entry under it goes first.
     fn remember(&mut self, entry: Status) {
         let pid = entry.pid;
+        if let Some(s) = self.statuses.iter_mut().find(|s| s.used && s.id == entry.id) {
+            *s = NO_STATUS;
+        }
         let held = |p: u32| self.statuses.iter().filter(|s| s.used && s.pid == p).count() + usize::from(p == pid);
         let slot = self.statuses.iter().position(|s| !s.used).or_else(|| {
             let ended = |s: &Status| s.state() != TxState::Pending;

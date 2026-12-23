@@ -328,9 +328,8 @@ impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
     fn faults(&self) -> u32 {
         self.blk.borrow().faults()
     }
-    fn app_of(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> usize {
-        // a kernel that cannot say is a kernel that vouches for nobody
-        self.blk.borrow_mut().whois(pid, out).unwrap_or(0)
+    fn app_of(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> Result<usize, isize> {
+        self.blk.borrow_mut().whois(pid, out)
     }
 }
 

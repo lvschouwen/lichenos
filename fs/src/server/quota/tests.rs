@@ -34,15 +34,16 @@ impl Medium<'static> for Card {
         0
     }
     /// Pids 10 to 19 are one app, 20 to 29 the next.
-    fn app_of(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> usize {
+    fn app_of(&mut self, pid: u32, out: &mut [u8; APP_MAX]) -> Result<usize, isize> {
         let id = match pid / 10 {
             1 => "one",
             2 => "two",
             3 => "six",
-            _ => return 0,
+            9 => return Err(err::EAGAIN),
+            _ => return Ok(0),
         };
         out[..3].copy_from_slice(id.as_bytes());
-        3
+        Ok(3)
     }
 }
 type Srv<P = CoreRoles> = Server<'static, Card, P, FILES, HybridBackend<'static, Disk, FILES>>;

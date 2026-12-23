@@ -11,7 +11,8 @@ use crate::types::Error;
 /// Most TCP and UDP sockets any class holds (array bounds of the tables).
 pub const MAX_TCP: usize = 16;
 pub const MAX_UDP: usize = 8;
-/// What the apps may have together of the lookups: as many as two lookups of both families take (#968). The rest of the
+/// What the apps may have together of the lookups: as many as two lookups of both families take (#968); one app has at
+/// most half while another is there. The rest of the
 /// slots are the time sync's, so that the clock can always be synchronised.
 pub const APP_LOOKUPS: usize = 4;
 pub const APP_QUERIES: usize = 4;

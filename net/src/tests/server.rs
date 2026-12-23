@@ -336,3 +336,18 @@ fn apps_together_cannot_use_up_the_lookups_the_clock_needs() {
     assert_eq!(start(&mut b, &mut l, &mut srv), Err(err::ENOMEM));
     assert!(l.net.dns_query(SERVICE_OWNER, "dual.test", Family::Any).is_ok());
 }
+
+#[test]
+fn one_app_has_half_of_the_queries_while_another_app_is_there() {
+    let (mut l, mut srv) = dual();
+    let start = |c: &mut Client, l: &mut Lab, s: &mut Server, family| {
+        let mut buf = [0u8; MSG_MAX];
+        let req = Request::DnsStart { family, host: "dual.test" };
+        c.call(l, s, &req, &mut buf).map(|_| ())
+    };
+    let (mut a, mut b) = (Client::new(7, NET), Client::new(8, NET));
+    assert_eq!(start(&mut b, &mut l, &mut srv, wire::Family::V4), Ok(()));
+    assert_eq!(start(&mut a, &mut l, &mut srv, wire::Family::Any), Ok(()));
+    assert_eq!(start(&mut a, &mut l, &mut srv, wire::Family::V4), Err(err::ENOMEM));
+    assert_eq!(start(&mut b, &mut l, &mut srv, wire::Family::V6), Ok(()));
+}

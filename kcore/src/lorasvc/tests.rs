@@ -1136,3 +1136,20 @@ fn info_says_what_an_app_that_may_send_has_left_and_others_the_badges() {
     assert_eq!(left(&mut a, 10, TX), 27_000);
     assert_eq!(left(&mut a, 10, 0), 36_000);
 }
+
+#[test]
+fn an_id_that_comes_round_again_means_the_new_frame() {
+    let mut s = ready();
+    let old = send(&mut s, 10, Prio::Message, &[1]).unwrap();
+    s.took_tx(old);
+    s.on_done(old, 30_000);
+    s.next_id = old;
+    let new = send(&mut s, 10, Prio::Message, &[2]).unwrap();
+    assert_eq!(new, old);
+    let pending = Ok(Reply::TxStatus(TxState::Pending));
+    assert_eq!(s.handle(10, 0, &Request::TxStatus { id: new }), pending);
+    s.took_tx(new);
+    s.on_done(new, 40_000);
+    let sent = Ok(Reply::TxStatus(TxState::Sent { airtime_us: 40_000 }));
+    assert_eq!(s.handle(10, 0, &Request::TxStatus { id: new }), sent);
+}

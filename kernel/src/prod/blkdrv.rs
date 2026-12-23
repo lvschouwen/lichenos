@@ -296,9 +296,9 @@ impl Host for Board {
         super::jobs::lost(job);
     }
     /// The installed app behind `pid`, a process of core 1 (#634): the launch book's word, never the process's.
-    fn whois(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::blk::APP_MAX]) -> usize {
-        // an app still starting is nobody yet: fs refuses it then
-        super::plaunch::identity_of(pid, out).unwrap_or(0)
+    fn whois(&mut self, pid: u32, out: &mut [u8; lichen_abi::svc::blk::APP_MAX]) -> Result<usize, isize> {
+        // EAGAIN while an app starts there: fs passes it on, and the app asks again
+        super::plaunch::identity_of(pid, out)
     }
 }
 

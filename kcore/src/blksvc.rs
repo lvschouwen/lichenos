@@ -86,9 +86,10 @@ pub trait Host {
     fn jobs(&mut self) -> Option<(&mut Ingress, &mut [u8])> {
         None
     }
-    /// The installed id of the app behind `pid`, written into `out`: its length, 0 for none.
-    fn whois(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> usize {
-        0
+    /// The installed id of the app behind `pid`, written into `out`: its length, 0 for none, EAGAIN while the app's
+    /// start is not booked yet.
+    fn whois(&mut self, _pid: u32, _out: &mut [u8; APP_MAX]) -> Result<usize, isize> {
+        Ok(0)
     }
     /// fs finished `job` (status 0 or an errno, and its report line): the kernel tells whoever asked.
     fn job_report(&mut self, _job: Job, _status: i32, _text: &str) {}
@@ -242,9 +243,10 @@ impl<H: Host> BlkSvc<H> {
                 }),
                 Request::Whois { pid } => {
                     let mut app = [0u8; APP_MAX];
-                    let n = self.host.whois(pid, &mut app).min(APP_MAX);
-                    let app = core::str::from_utf8(&app[..n]).unwrap_or("");
-                    Ok(reply(&Reply::Who { app }, h, buf))
+                    self.host.whois(pid, &mut app).map(|n| {
+                        let app = core::str::from_utf8(&app[..n.min(APP_MAX)]).unwrap_or("");
+                        reply(&Reply::Who { app }, h, buf)
+                    })
                 }
                 Request::JobRead { offset } => self.host.jobs().ok_or(err::ENOTSUP).and_then(|(q, staging)| {
                     q.read(staging, offset).map(|data| reply(&Reply::JobData { data }, h, buf))
