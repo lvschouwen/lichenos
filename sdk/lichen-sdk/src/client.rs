@@ -157,7 +157,8 @@ impl<O: Os> Client<O> {
 
     /// Sends `req`, waits for the reply (at most the connection's deadline) and decodes it into `buf`'s borrow. An
     /// error reply is `Err`; a deadline that passes first is `Error::TIMEDOUT`; a reply that is not for this request
-    /// (wrong transaction or op) or does not decode is EPROTO.
+    /// (wrong transaction or op) or does not decode is EPROTO. A request of another service than the connection's is
+    /// EINVAL and is not sent.
     #[inline(always)]
     pub fn call<'q, 'b, Rq: Payload<'q>, Rp: Payload<'b>>(
         &mut self,
@@ -183,7 +184,7 @@ impl<O: Os> Client<O> {
     ) -> Result<(Rp, Received)> {
         let mut out = [0u8; MSG_MAX];
         let n = self.put_request::<Rq, Rp>(req, &mut out)?;
-        let r = self.transact(&mut out, n, req.op(), buf, timeout)?;
+        let r = self.transact(&mut out, n, (Rq::SERVICE, req.op()), buf, timeout)?;
         match get_reply(buf, r.len, req.op()) {
             Ok(p) => Ok((p, r)),
             Err(e) => {
@@ -205,7 +206,6 @@ impl<O: Os> Client<O> {
             assert!(matches!((Rq::KIND, Rp::KIND), (Kind::Request, Kind::Reply)));
             assert!(Rq::SERVICE == Rp::SERVICE && Rq::VERSION_MIN == Rp::VERSION_MIN && Rq::VERSION == Rp::VERSION);
         }
-        debug_assert_eq!(Rq::SERVICE, self.service, "a request of another service");
         let mut w = Writer::new(&mut out[HEADER_LEN..]);
         req.put(self.version, &mut w)?;
         Ok(w.len())
@@ -213,17 +213,21 @@ impl<O: Os> Client<O> {
 
     /// The whole call but the bodies: the header before the `n` body bytes in `out`, the exchange, and the checks of the
     /// reply. After an Ok the reply is this request's, without an error, and only its body is still to be decoded.
+    /// `service` is the one the request belongs to: on a connection to another one it is EINVAL and nothing is sent.
     #[inline(never)]
     fn transact(
         &mut self,
         out: &mut [u8; MSG_MAX],
         n: usize,
-        op: u16,
+        (service, op): (u16, u16),
         buf: &mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<Received> {
+        if service != self.service {
+            return Err(Error::INVAL);
+        }
         let txn = self.next_txn();
-        let (service, version) = (self.service, self.version);
+        let version = self.version;
         let h = msg::Header { service, version, kind: Kind::Request, op, len: n as u16, txn, status: 0 };
         h.put(&mut Writer::new(out))?;
         let r = self.exchange(&out[..HEADER_LEN + n], buf, timeout)?;
@@ -237,11 +241,11 @@ impl<O: Os> Client<O> {
         &mut self,
         out: &mut [u8; MSG_MAX],
         n: usize,
-        op: u16,
+        to: (u16, u16),
         buf: &mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<usize> {
-        let r = self.transact(out, n, op, buf, timeout)?;
+        let r = self.transact(out, n, to, buf, timeout)?;
         self.close_received(&r);
         Ok(r.len)
     }
@@ -314,7 +318,7 @@ impl<O: Os> Client<O> {
     ) -> Result<Rp> {
         let mut out = [0u8; MSG_MAX];
         let n = self.put_request::<Rq, Rp>(req, &mut out)?;
-        let len = self.transact_plain(&mut out, n, req.op(), buf, timeout)?;
+        let len = self.transact_plain(&mut out, n, (Rq::SERVICE, req.op()), buf, timeout)?;
         Ok(get_reply(buf, len, req.op())?)
     }
 }
@@ -495,7 +499,8 @@ mod tests {
                 2 => rep = reply(&h, &proc::Reply::KillSent, None),
                 3 => rep.bytes[0] ^= 1,         // service
                 4 => rep.bytes[VERSION_AT] = 9, // a version nobody speaks
-                _ => drop(rep.bytes.pop()),     // shorter than its header says
+                5 => drop(rep.bytes.pop()),     // shorter than its header says
+                _ => rep.bytes.push(0),         // longer
             }
             rep
         });
@@ -503,8 +508,53 @@ mod tests {
         let mut buf = [0u8; MSG_MAX];
         let req = proc::Request::Spawn { name: "clock", arg: 5 };
         assert_eq!(c.call_plain::<_, proc::Reply>(&req, &mut buf), Ok(proc::Reply::Spawned { pid: 7 }));
-        for e in [Error::PROTO, Error::PROTO, Error::from(WireError::Version), Error::PROTO] {
+        for e in [Error::PROTO, Error::PROTO, Error::from(WireError::Version), Error::PROTO, Error::PROTO] {
             assert_eq!(c.call_plain::<_, proc::Reply>(&req, &mut buf), Err(e));
         }
+    }
+
+    #[test]
+    fn call_closes_the_handle_of_a_refused_reply_and_hands_over_that_of_a_good_one() {
+        let os = MockOs::new();
+        os.serve(id::PROC, |os, bytes| {
+            let (h, _) = msg::decode::<proc::Request>(bytes).unwrap();
+            let shm = Some(os.new_shm(8));
+            let mut rep = reply(&h, &proc::Reply::Spawned { pid: 7 }, shm);
+            match h.txn {
+                1 => rep = reply(&h, &proc::Reply::KillSent, shm), // another op
+                2 => rep = crate::mock::Answer { handle: shm, ..error(&h, crate::abi::err::EPERM) },
+                3 => {
+                    // the right header, but a body of three bytes: refused by the decoder
+                    rep.bytes.pop();
+                    let len = (rep.bytes.len() - HEADER_LEN) as u16;
+                    let short = msg::Header { kind: Kind::Reply, len, ..h };
+                    short.put(&mut Writer::new(&mut rep.bytes[..HEADER_LEN])).unwrap();
+                }
+                _ => {}
+            }
+            rep
+        });
+        let mut c = Client::connect(&os, id::PROC, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let base = os.open_count();
+        let req = proc::Request::Spawn { name: "clock", arg: 5 };
+        for _ in 0..3 {
+            assert!(c.call::<_, proc::Reply>(&req, &mut buf).is_err());
+            assert_eq!(os.open_count(), base);
+        }
+        let (rep, r) = c.call::<_, proc::Reply>(&req, &mut buf).unwrap();
+        assert_eq!(rep, proc::Reply::Spawned { pid: 7 });
+        assert!(r.handle != 0 && os.open_count() == base + 1, "the caller owns it");
+    }
+
+    #[test]
+    fn a_request_on_the_connection_of_another_service_is_refused_before_it_is_sent() {
+        let os = MockOs::new();
+        os.serve(id::INPUT, |_, _| panic!("nothing is sent"));
+        let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+        let mut buf = [0u8; MSG_MAX];
+        let req = proc::Request::Kill { pid: 1 };
+        assert_eq!(c.call_plain::<_, proc::Reply>(&req, &mut buf), Err(Error::INVAL));
+        assert_eq!(c.call::<_, proc::Reply>(&req, &mut buf).unwrap_err(), Error::INVAL);
     }
 }
