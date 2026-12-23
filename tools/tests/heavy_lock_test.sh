@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Host test (#887): tools/heavy-lock.sh. The lock (wait message, timeout, re-entrance, no takeover, shared holders) and the preflight,
-# on a private lock dir and fake meminfo / df readings.
+# on a private lock dir and fake meminfo / df readings. A holder sleeps far longer than any check takes on a busy host and
+# is killed here; it is waited for, not given a fixed second.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 L=$here/../heavy-lock.sh
@@ -12,6 +13,7 @@ bad() { echo "FAIL: $1: $out" >&2; fail=1; }
 mem() { printf 'MemAvailable: %s kB\n' "$(($1 * 1024))" >"$LICHEN_MEMINFO"; }
 # run a snippet in a fresh shell that sources the library
 sh_() { out=$(bash -c ". '$L'; $1" 2>&1); rc=$?; }
+held() { for _ in $(seq 300); do flock -n "$LICHEN_LOCK_DIR/heavy.lock" true || return 0; sleep 0.1; done; echo "FAIL: the test's holder never took the lock" >&2; fail=1; }
 mem 100000
 
 # preflight
@@ -24,9 +26,9 @@ sh_ 'LICHEN_DF_MB=1 heavy_guard test; echo reached'; [ $rc = 1 ] && [[ $out != *
 export LICHEN_DF_MB=99999
 
 # a free lock is taken; a second taker gives up with the holder's facts; the lock frees at the holder's exit
-bash -c ". '$L'; heavy_guard 'build.sh holder'; sleep 30" &
+bash -c ". '$L'; heavy_guard 'build.sh holder'; sleep 600" &
 holder=$!
-for _ in 1 2 3 4 5; do grep -q "build.sh holder" "$LICHEN_LOCK_DIR/heavy.info" 2>/dev/null && break; sleep 1; done
+for _ in $(seq 60); do grep -q "build.sh holder" "$LICHEN_LOCK_DIR/heavy.info" 2>/dev/null && break; sleep 1; done
 sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard second'
 [ $rc = 1 ] && [[ $out == *"pid $holder,"* ]] && [[ $out == *"build.sh holder"* ]] && [[ $out == *"gave up"* ]] || bad "no holder report on timeout"
 sh_ 'LICHEN_LOCK_WAIT_S=1 heavy_guard second'; [ $rc = 1 ] || bad "second taker got the held lock"
@@ -47,7 +49,7 @@ sh_ "LICHEN_HEAVY_TOKEN=bogus LICHEN_LOCK_WAIT_S=0 heavy_guard solo; echo got"; 
 # orphan of a dead holder still holds the lock: no takeover, the orphan is named, the lock is ours once it ends
 bash -c ". '$L'; heavy_guard 'build.sh doomed'; sleep 60 & echo \$! >'$tmp/orphan'; exec sleep 60" &
 dead=$!
-for _ in 1 2 3 4 5; do [ -s "$tmp/orphan" ] && break; sleep 1; done
+for _ in $(seq 60); do [ -s "$tmp/orphan" ] && break; sleep 1; done
 kill -9 "$dead"; wait "$dead" 2>/dev/null
 orphan=$(cat "$tmp/orphan")
 sh_ 'LICHEN_LOCK_WAIT_S=2 heavy_guard rescuer; echo got'
@@ -59,16 +61,16 @@ wait
 
 # heavy.info that describes nothing: the opener is still named, nothing is taken over
 : >"$LICHEN_LOCK_DIR/heavy.info"
-bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 30' _ "$LICHEN_LOCK_DIR/heavy.lock" & hold=$!
-sleep 1
+bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & hold=$!
+held
 sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard x'; [ $rc = 1 ] && [[ $out == *"$hold sleep"* ]] || bad "unnamed holder not reported"
 kill "$hold"; wait "$hold" 2>/dev/null
 rm -f "$LICHEN_LOCK_DIR/heavy.info"
 
 # shared holder (a build coordinator): exclusive takers wait, shared holders coexist, an exclusive holder blocks shared
 coord() { # a shared holder with a live pid in heavy.info
-  bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 30' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
-  sleep 1
+  bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
+  held
   printf 'pid=%s\nstart=%s\ntree=/x\ncmd=switchyard coordinator\nepoch=%s\ntoken=t\n' "$cpid" \
     "$(bash -c ". '$L'; _hl_start $cpid")" "$(date +%s)" >"$LICHEN_LOCK_DIR/heavy.info"
 }
@@ -78,8 +80,8 @@ sh_ 'LICHEN_LOCK_WAIT_S=1 heavy_guard hand'
 kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
 sh_ 'LICHEN_LOCK_WAIT_S=5 heavy_guard hand; echo got'; [ $rc = 0 ] && [[ $out == *got* ]] || bad "exclusive taker blocked after the shared holder ended"
 # the hint comes from the cmd line only: a tree path naming the coordinator is no coordinator
-bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 30' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
-sleep 1
+bash -c 'exec 9>>"$1"; flock -s 9; exec sleep 600' _ "$LICHEN_LOCK_DIR/heavy.lock" & cpid=$!
+held
 printf 'pid=%s\nstart=%s\ntree=/x/switchyard\ncmd=build.sh plain\nepoch=%s\ntoken=t\n' "$cpid" \
   "$(bash -c ". '$L'; _hl_start $cpid")" "$(date +%s)" >"$LICHEN_LOCK_DIR/heavy.info"
 sh_ 'LICHEN_LOCK_WAIT_S=0 heavy_guard hand'
@@ -107,8 +109,8 @@ kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
 
 # the previous script version (fixture) took over while heavy.info named a live process: the current one must not,
 # and the fixture's takeover of an orphan-held file must not hit a live holder either
-bash -c ". '$L'; heavy_guard 'build.sh alive'; sleep 30" & alive=$!
-for _ in 1 2 3 4 5; do grep -q "build.sh alive" "$LICHEN_LOCK_DIR/heavy.info" 2>/dev/null && break; sleep 1; done
+bash -c ". '$L'; heavy_guard 'build.sh alive'; sleep 600" & alive=$!
+for _ in $(seq 60); do grep -q "build.sh alive" "$LICHEN_LOCK_DIR/heavy.info" 2>/dev/null && break; sleep 1; done
 out=$(bash -c ". '$here/fixtures/heavy-lock-15a06311.sh'; LICHEN_LOCK_WAIT_S=2 heavy_guard old" 2>&1); rc=$?
 [ $rc = 1 ] && [[ $out != *"taking over"* ]] || bad "previous version took over a live holder"
 kill "$alive"; wait "$alive" 2>/dev/null

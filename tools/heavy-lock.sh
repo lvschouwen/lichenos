@@ -65,15 +65,14 @@ heavy_preflight() {
 
 # "pid name" of the processes (other than this one) that have the lock file open, at most five; "unknown" when none is readable
 _hl_openers() { # lockfile
-  local key p n=0 out=""
+  local key p pids out=""
   key=$(stat -Lc '%d:%i' "$1" 2>/dev/null) || { printf unknown; return 0; }
-  for p in /proc/[0-9]*; do
-    p=${p#/proc/}
-    [ "$p" = "$$" ] && continue
-    if grep -qxF "$key" <<<"$(stat -Lc '%d:%i' /proc/"$p"/fd/* 2>/dev/null)"; then # no pipe: a descriptor that closes meanwhile fails stat, not the search
-      out+="${out:+, }$p $(cat /proc/"$p"/comm 2>/dev/null || echo '?')"
-      n=$((n + 1)); [ "$n" -ge 5 ] && break
-    fi
+  # one stat for all descriptors: a stat and a grep per process took minutes on a busy host (#887). A descriptor that
+  # closes meanwhile fails stat, not the search.
+  pids=$(printf '%s\0' /proc/[0-9]*/fd/* | xargs -0 stat -Lc '%d:%i %n' 2>/dev/null |
+    awk -F'[ /]' -v key="$key" -v me="$$" '$1 == key && $4 != me && !seen[$4]++ && ++n <= 5 { print $4 }') || true
+  for p in $pids; do
+    out+="${out:+, }$p $(cat /proc/"$p"/comm 2>/dev/null || echo '?')"
   done
   printf '%s' "${out:-unknown}"
 }
