@@ -81,16 +81,26 @@ fn is_host4(a: &Ipv4Addr) -> bool {
 }
 
 /// The gateway of a lease. smoltcp keeps the routes of both families in one small table: when advertisements (from any
-/// number of routers, true or not) have filled it, one of theirs makes room.
+/// number of routers, true or not) have filled it, the first of theirs makes room: smoltcp uses the last of equal routes, so
+/// the first is not in use, and it puts a router that is still valid back itself when another one goes.
 fn set_gateway4(iface: &mut Interface, gateway: Option<Ipv4Addr>) {
     iface.routes_mut().remove_default_ipv4_route();
     let Some(g) = gateway else { return };
     iface.routes_mut().update(|t| {
         if t.is_full() {
-            t.pop();
+            t.remove(0);
         }
         let _ = t.push(Route::new_ipv4_gateway(g));
     });
+}
+
+/// Lets smoltcp bring its table up to date with the advertised routers, with the IPv4 gateway out of it for that moment:
+/// smoltcp 0.14 adds no IPv6 router to a table that holds an IPv4 route (`sync_slaac_state`), so a lease that came before
+/// the first advertisement would leave IPv6 without a way out. `poll` does this first of all, and then finds it done.
+fn sync_routers(iface: &mut Interface, ts: Instant, gateway: Option<Ipv4Addr>) {
+    iface.routes_mut().remove_default_ipv4_route();
+    iface.poll_maintenance(ts);
+    set_gateway4(iface, gateway);
 }
 
 /// The NTP servers of a DHCP reply (option 42: a list of IPv4 addresses). Whole addresses only, and only ones a client
@@ -362,6 +372,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let ts = Instant::from_millis(self.now_ms as i64);
         if let Some(iface) = self.iface.as_mut() {
             for _ in 0..POLL_ROUNDS {
+                sync_routers(iface, ts, self.gateway4);
                 if iface.poll(ts, &mut self.dev, &mut self.sockets) == PollResult::None {
                     break;
                 }

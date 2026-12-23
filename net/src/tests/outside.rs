@@ -100,6 +100,102 @@ fn routers_heard_before_the_lease_leave_room_for_the_ipv4_gateway() {
     l.echo_udp(IpAddr::V4(REMOTE4));
 }
 
+/// A stranger's advertisement as a router for `life_s` seconds; 0 withdraws it.
+fn router_ra(i: u16, life_s: u16) -> Vec<u8> {
+    let mut f = ra_frame(&[], 255, Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xbad, i), true);
+    f[60..62].copy_from_slice(&life_s.to_be_bytes());
+    fix_sums(&mut f);
+    f
+}
+
+/// A network with IPv6 where the DHCP server is late and the router speaks only when told to.
+fn late_lease_lab() -> Lab {
+    let mut l = lab(PeerCfg { dhcp: false, dns: names(), ..PeerCfg::default() }, V4Mode::Dhcp, true);
+    let solicit = |f: &[u8]| f.get(12..14) == Some(&[0x86, 0xdd]) && f.get(20) == Some(&58) && f.get(54) == Some(&133);
+    l.wire.borrow_mut().drop_to_peer = Some(Box::new(solicit));
+    l.run(2000);
+    assert_eq!(l.net.status().global6, None, "control: not a word from the router yet");
+    l
+}
+
+fn lease(l: &mut Lab) {
+    l.peer.set_dhcp(true);
+    assert!(l.until(60_000, |l| l.net.status().ipv4.is_some()));
+}
+
+/// Of several default routes smoltcp uses the last one.
+#[test]
+fn the_ipv4_gateway_does_not_take_the_place_of_the_router_in_use() {
+    let mut l = late_lease_lab();
+    for i in 0..3 {
+        hear(&mut l, router_ra(i, 1800));
+    }
+    l.peer.send_ra_soon();
+    l.run(100);
+    l.echo_udp(IpAddr::V6(REMOTE6));
+    lease(&mut l);
+    l.echo_udp(IpAddr::V4(REMOTE4));
+    l.echo_udp(IpAddr::V6(REMOTE6));
+}
+
+#[test]
+fn a_router_that_made_room_for_the_ipv4_gateway_comes_back() {
+    let mut l = late_lease_lab();
+    l.peer.send_ra_soon();
+    l.run(100);
+    for i in 0..3 {
+        hear(&mut l, router_ra(i, 1800));
+    }
+    lease(&mut l);
+    for i in 0..3 {
+        hear(&mut l, router_ra(i, 0));
+    }
+    l.echo_udp(IpAddr::V6(REMOTE6));
+    l.echo_udp(IpAddr::V4(REMOTE4));
+}
+
+/// An ordinary network, with the lease before the router's first advertisement.
+#[test]
+fn a_router_that_speaks_after_the_lease_is_used() {
+    let mut l = late_lease_lab();
+    lease(&mut l);
+    l.peer.send_ra_soon();
+    l.run(100);
+    l.echo_udp(IpAddr::V6(REMOTE6));
+    l.echo_udp(IpAddr::V4(REMOTE4));
+}
+
+/// smoltcp takes one prefix from an advertisement, the last.
+#[test]
+fn two_good_prefixes_in_one_advertisement_give_one_address() {
+    let (a, b) = (prefix_opt("2001:db8:1::", 64, 600), prefix_opt("2001:db8:2::", 64, 600));
+    let second = v6_eui("2001:db8:2::".parse().unwrap());
+    assert_eq!(global_after(&[&a[..], &b].concat()), Some(second));
+    assert_eq!(global_after(&[&b[..], &a].concat()), Some(v6_eui(PREFIX6)));
+}
+
+#[test]
+fn a_renewed_prefix_lives_on_and_a_withdrawn_one_is_gone() {
+    let mut l = quiet_lab();
+    let say = |l: &mut Lab, valid| hear(l, ra_frame(&prefix_opt("2001:db8:1::", 64, valid), 255, stranger(), true));
+    let has = |l: &Lab| l.net.status().global6.map(|g| g.0) == Some(v6_eui(PREFIX6));
+    say(&mut l, 20);
+    l.run(15_000);
+    say(&mut l, 20);
+    l.run(15_000);
+    assert!(has(&l), "30 s on, renewed after 15");
+    l.run(10_000);
+    assert!(!has(&l), "control: not renewed again");
+    say(&mut l, 600);
+    assert!(has(&l));
+    say(&mut l, 0);
+    assert!(!has(&l), "withdrawn");
+    say(&mut l, 0);
+    say(&mut l, 600);
+    assert!(has(&l), "and announced again");
+    l.echo_udp(IpAddr::V4(REMOTE4));
+}
+
 #[test]
 fn cut_off_options_are_harmless() {
     let whole = [prefix_opt("ff02::", 64, 600), prefix_opt("2001:db8:1::", 64, 600)].concat();
