@@ -366,6 +366,10 @@ impl Link {
     pub fn in_flight(&self) -> u32 {
         self.s.tx_next.wrapping_sub(self.s.tx_acked)
     }
+    /// The sequence number up to which the peer has acked our frames, and how many are out beyond it.
+    pub fn acks(&self) -> (u32, u32) {
+        (self.s.tx_acked, self.s.tx_next.wrapping_sub(self.s.tx_acked))
+    }
     /// Frames this end may still send on `ch`.
     pub fn tx_credit(&self, ch: Channel) -> u16 {
         self.chan(ch).tx_credit

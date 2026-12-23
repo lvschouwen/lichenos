@@ -58,6 +58,8 @@ struct Slave {
     legacy: bool,
     /// Host frames to damage on their way into the buffer.
     lose_frames: u32,
+    /// The same for frames to the host.
+    lose_reads: u32,
 }
 
 impl Slave {
@@ -81,6 +83,7 @@ impl Slave {
             inline_service: false,
             legacy: false,
             lose_frames: 0,
+            lose_reads: 0,
         }
     }
 
@@ -206,6 +209,10 @@ impl Wire for Slave {
         let (b, len) = self.inflight.take().expect("the host read with no frame queued");
         assert_eq!(out.len(), usize::from(len), "the host reads exactly the frame");
         out.copy_from_slice(&self.bufs.tx[usize::from(b)][..out.len()]);
+        if self.lose_reads > 0 && out.len() > lichen_link::HEADER_LEN {
+            self.lose_reads -= 1;
+            out[lichen_link::HEADER_LEN] ^= 0xFF;
+        }
         self.eng.tx_done();
         Ok(())
     }

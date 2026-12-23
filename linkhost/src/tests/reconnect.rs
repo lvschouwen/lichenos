@@ -114,6 +114,45 @@ fn after_a_restart_of_both_ends_the_join_is_there_as_soon_as_the_link() {
     assert!(h.on);
 }
 
+/// A frame that crosses the bus and arrives damaged leaves a hole in the sequence, which nothing fills. The host starts
+/// over while the C6 still holds the station.
+#[test]
+fn a_frame_damaged_on_its_way_to_the_c6_costs_two_seconds_and_no_connection() {
+    let mut h = Home::joined();
+    h.r.s.lose_frames = 1;
+    h.r.h.request_wifi(&Request::StatusReq).unwrap();
+    h.until("the frame gone", 100, |h| h.r.s.lose_frames == 0);
+    let took = h.asked_again(1);
+    assert!((STUCK_MS..STUCK_MS + 100).contains(&took), "{took} ms");
+    h.run(2 * LOSS_MS);
+    assert_eq!((h.on, h.leaves), (true, 0));
+}
+
+#[test]
+fn a_frame_damaged_on_its_way_to_the_host_costs_no_connection() {
+    let mut h = Home::joined();
+    h.r.s.lose_reads = 1;
+    h.r.h.request_wifi(&Request::StatusReq).unwrap();
+    h.r.s.eng.set_wifi_status(Status { state: StaState::Up, ..Status::OFF });
+    h.until("the frame gone", 100, |h| h.r.s.lose_reads == 0);
+    // the hole shows with the next frame, a heartbeat at the latest
+    let took = h.asked_again(1);
+    assert!(took < 1100, "{took} ms");
+    h.run(2 * LOSS_MS);
+    assert_eq!((h.on, h.leaves), (true, 0));
+}
+
+#[test]
+fn an_idle_link_and_a_busy_one_are_not_taken_for_a_stuck_one() {
+    let mut h = Home::joined();
+    h.run(3 * STUCK_MS);
+    for _ in 0..3 * STUCK_MS / 10 {
+        let _ = h.r.h.request_wifi(&Request::StatusReq);
+        h.run(10);
+    }
+    assert_eq!((h.joins, h.r.s.eng.stats.up), (1, 1));
+}
+
 #[test]
 fn a_host_that_goes_away_ends_the_station_and_comes_back_to_it() {
     let mut h = Home::joined();
@@ -123,17 +162,4 @@ fn a_host_that_goes_away_ends_the_station_and_comes_back_to_it() {
     h.r.s.fail_ops = 0;
     h.asked_again(1);
     assert!(h.on);
-}
-
-/// A frame that arrives whole on the bus but damaged leaves a hole in the sequence, which nothing fills: the C6 hears
-/// nothing it can take, gives the host up after its limit, and the host notices the silence after its own.
-#[test]
-fn a_frame_lost_after_the_bus_costs_the_connection_for_two_silence_limits() {
-    let mut h = Home::joined();
-    h.r.h.request_wifi(&Request::StatusReq).unwrap();
-    h.r.s.lose_frames = 1;
-    h.until("the frame gone", 100, |h| h.r.s.lose_frames == 0);
-    let took = h.asked_again(1);
-    assert!((2 * LOSS_MS - 1500..=2 * LOSS_MS + 200).contains(&took), "{took} ms");
-    assert_eq!((h.on, h.leaves), (true, 1));
 }

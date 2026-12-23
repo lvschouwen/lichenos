@@ -22,7 +22,7 @@ use lichen_link::net::{decode as net_decode, NetMsg, MAX_ETH};
 use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX as WIFI_MAX, W_STATUS};
 #[cfg(feature = "wifi-scan")]
 use lichen_link::wifi::{ScanEntry, ScanPage, ScanStatus, SCAN_MAX_APS, W_SCAN_RESULT};
-use lichen_link::{Channel, Config, Event, Link, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
+use lichen_link::{Channel, Config, Event, Link, Refusal, Role, SendError, State, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD};
 #[cfg(feature = "lora")]
 pub use lora::{Heard, Slots, Sweep};
 
@@ -35,7 +35,7 @@ pub const BUS_POLL_MS: u32 = 2;
 pub const HELLO_MS: u32 = 1000;
 /// Unanswered HELLOs before the HELLO form alternates (#899).
 pub const COMPAT_AFTER: u8 = 2;
-/// A host with a committed frame and no slave buffer for this long starts over.
+/// A host with a committed frame and no slave buffer, or with frames out and no ack, for this long starts over.
 pub const STUCK_MS: u32 = 2000;
 /// After a bus error: this long before step 1 again.
 pub const ERR_BACKOFF_MS: u32 = 10;
@@ -387,6 +387,9 @@ pub struct Session {
     tx: [u8; MAX_FRAME],
     out_len: usize,
     out_since: u32,
+    /// Our last frame the peer has acked, and since when that has not moved with later ones out.
+    acked: u32,
+    acked_since: u32,
     /// Length of the last SESSION frame written (never HELLO), for the burst; 0 until one was sent in this session.
     last_len: usize,
     rx: [u8; MAX_FRAME],
@@ -522,6 +525,8 @@ impl Session {
             f!((*dst).tx).write_bytes(0, 1);
             f!((*dst).out_len).write(0);
             f!((*dst).out_since).write(0);
+            f!((*dst).acked).write(0);
+            f!((*dst).acked_since).write(0);
             f!((*dst).last_len).write(0);
             f!((*dst).rx).write_bytes(0, 1);
             f!((*dst).diag).write_bytes(0, 1);
@@ -566,6 +571,8 @@ impl Session {
             tx: [0; MAX_FRAME],
             out_len: 0,
             out_since: 0,
+            acked: 0,
+            acked_since: 0,
             last_len: 0,
             rx: [0; MAX_FRAME],
             diag: [0; DIAG_MAX],
@@ -966,10 +973,22 @@ impl Session {
             return Ok(());
         }
         self.receive(w, now)?;
+        self.watch_acks(now);
         if self.phase != Phase::Up || self.out_len != 0 {
             return Ok(());
         }
         self.transmit(w, now)
+    }
+
+    /// A frame that did not reach the peer whole is never acked, nor is any after it: start over while the peer still holds
+    /// what the last session asked for (the C6 keeps the station for its silence limit).
+    fn watch_acks(&mut self, now: u32) {
+        let (acked, out) = self.link.acks();
+        if out == 0 || acked != self.acked {
+            (self.acked, self.acked_since) = (acked, now);
+        } else if self.phase == Phase::Up && now.wrapping_sub(self.acked_since) >= STUCK_MS {
+            self.fail(now, DownWhy::Stuck, None);
+        }
     }
 
     /// The link's timers: a heartbeat to send, or the peer lost. True when a frame is committed.
@@ -1041,8 +1060,12 @@ impl Session {
         let Some(bytes) = self.rx.get(..n) else { return };
         let rx = match self.link.on_frame(bytes, &mut self.tx) {
             Ok(rx) => rx,
-            Err(_) => {
+            Err(r) => {
                 self.stats.rx_refused = self.stats.rx_refused.saturating_add(1);
+                // nothing fills a hole in the sequence: every later frame would be refused too
+                if r == Refusal::Gap {
+                    self.fail(now, DownWhy::BadFrame, None);
+                }
                 return;
             }
         };
