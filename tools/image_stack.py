@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Worst-case stack of the system services and the core apps against the room each really has (#970).
+"""Worst-case stack of the system services and the core apps against the size each was built with (#970, #978).
 
-A process's stack starts at the top of its data place and grows towards its static data. Nothing lies between the two, so
-a stack that grows too far overwrites the process's own state without a trap. This tool takes every image of the bundle
-that ships (apps/sys-prod.json), computes the deepest stack from `_start` with `stack_depth.py`, and compares it with what
-is left of the data place above the static data.
+A process's stack is the lowest block of its data place, of a fixed size: `stack!(bytes)` in a service, `entry!(main, stack
+= bytes)` in an app. Below it nothing is granted to the process, so a stack that grows too far ends the process with a
+fault. This tool finds that before the badge does: it takes every image of the bundle that ships (apps/sys-prod.json),
+computes the deepest stack from `_start` with `stack_depth.py`, and compares it with the size of the image's stack.
 
     image_stack.py bundle [NAME...]     every image of the bundle (or the named ones), as built by build.sh
     image_stack.py examples             the SDK's example apps, as built by sdk/check.sh
     image_stack.py app ELF...           somebody else's apps built with the SDK: what cannot be judged is a warning; fails
-                                        on an image it cannot read or one that cannot fit whatever its heap does
+                                        on an image it cannot read or one whose stack is too small
 
 What `stack_depth.py` only counts must be accounted for here, by tools/image_stack.toml, each entry with its reason:
 
 - A call through a pointer (`dyn`, a function pointer; a tail call through one too): a `[[call]]` entry names who calls and
   whom it may reach, and how many such calls each function has (one, unless its `calls` says another number). A call no
   entry names fails, and so does another number: a new call in a function that is on the list already. So does a
-  function whose address is taken and that no entry's `to` names: a new target of an old call. What stays unseen: a call
-  that is replaced by another in the same function, with the same number and to a target some entry names.
+  function whose address is taken and that no entry's `to` names: a new target of an old call. What stays unseen, twice:
+  a call that is replaced by another in the same function, with the same number and to a target some entry names; and a
+  new function that a wide `from` (one with a `*`) matches and that has exactly one such call: the entry's targets are
+  trusted to be right for it too.
 - Recursion: a `[[recursion]]` entry says how often a function can be on the stack at once. A cycle without one fails.
 - A stack the process moves itself (net-svc): a `[[switch]]` entry names the function that moves it, the one that then
   runs, and the constant in the source that holds the new stack's size. Each part is judged against its own room.
@@ -26,11 +28,13 @@ Everything else it cannot follow fails: a missing image, tool or symbol, an imag
 with the symbols, a frame of unknown size, a jump into the middle of another function.
 
 The need is an upper bound: every function counts with its whole frame, also under a tail call, and every pointer may
-reach every target its entry names. The room is not the whole truth for an app: its heap grows in the same place, from the
-static data up, and the kernel keeps only STACK_RESERVE bytes free of it. The line says how much heap still fits.
+reach every target its entry names. The line of an image also says what its stack and static data leave for a heap in the
+same place, of which the kernel keeps STACK_RESERVE bytes at the top. Named as well, as information: every frame over
+BIG_FRAME bytes. The target has no stack probes, so one such frame can step over the ground right below the place.
 
-Exit 0: all fit (a WARNING under an eighth of the room). 1: one does not fit or cannot be judged. 2: usage.
+Exit 0: all fit (a WARNING under an eighth of the stack). 1: one does not fit or cannot be judged. 2: usage.
 """
+import collections
 import json
 import pathlib
 import re
@@ -53,6 +57,10 @@ ENTRY = "_start"
 # abi manifest.rs: a grant up to SD_LIMITS.heap_max (a service: under SVC_HEAP_BLOCK_MIN) stays in the data place
 HEAP_IN_PLACE_MAX = 1 << 20
 SVC_HEAP_BLOCK_MIN = 64 << 10
+BIG_FRAME = 4096
+
+# One stack of an image: whose, bytes needed, bytes it has, the deepest path, the functions with a BIG_FRAME it can reach
+Part = collections.namedtuple("Part", "what need room path big")
 
 
 class Refused(Exception):
@@ -98,6 +106,7 @@ class Image:
     """The functions of one ELF, by symbol, with readable names."""
 
     def __init__(self, lines, words, names):
+        lines, self.stack_top = own_stack(lines)
         self.funcs = sd.parse(lines)
         self.names = names
         at = sd.addresses(lines)
@@ -119,6 +128,30 @@ class Image:
         own = sum(1 for op, off, popped, table in fn.jumps
                   if op == "jalr" or popped or off != 0 or not table or f not in self.tables)
         return own + sum(self.pointer_calls(p) for p in fn.pieces if p in self.funcs)
+
+
+def own_stack(lines):
+    """(the lines without the two instructions of `la sp, _stack_top` in `_start`, the address those put in sp): a new
+    stack, not a frame. (lines, None) without them: an image from before #978. Anywhere else such a pair stays what it
+    is, a stack pointer that moves to an unknown place."""
+    inside = False
+    for i, line in enumerate(lines[:-1]):
+        head = sd.FUNC.match(line)
+        if head:
+            inside = head.group(2) == ENTRY
+        m = sd.INSN.match(line) if inside else None
+        if not m or m.group(1) != "auipc" or not m.group(2).startswith("sp,"):
+            continue
+        # the assembler's label of the pair may stand between the two
+        j = next(k for k in range(i + 1, len(lines)) if sd.INSN.match(lines[k]))
+        op, args = sd.INSN.match(lines[j]).groups()
+        low = re.match(r"sp,\s*sp(?:,\s*(-?\w+))?\s*(?:<.*>)?$", args)
+        if not low or op != ("addi" if low.group(1) else "mv"):
+            return lines, None
+        high = int(m.group(2).split(",")[1].split("<")[0], 0) << 12
+        top = int(line.split(":")[0], 16) + high + int(low.group(1) or "0", 0)
+        return [x for k, x in enumerate(lines) if k not in (i, j)], top & 0xFFFFFFFF
+    return lines, None
 
 
 def functions_with_tables(at, words):
@@ -277,7 +310,7 @@ def constant(where):
 
 
 def judge(img, rules, room):
-    """[(what, need, room, path)] of an image whose stack has `room` bytes; Refused when it cannot be judged."""
+    """The `Part`s of an image whose stack has `room` bytes; Refused when it cannot be judged."""
     if ENTRY not in img.funcs:
         raise Refused(f"no `{ENTRY}` in the image")
     for f in sorted(img.taken):
@@ -300,7 +333,8 @@ def judge(img, rules, room):
     for root, what, size in parts:
         g = graph(img, root, rules, cut)
         need, path = deepest(img, g, root, bounds(img, g, rules))
-        out.append((what, need, size, path))
+        big = sorted((f for f in g if img.funcs[f].frame > BIG_FRAME), key=lambda f: -img.funcs[f].frame)
+        out.append(Part(what, need, size, path, big))
     return out
 
 
@@ -349,88 +383,103 @@ def same_code(shipped, built):
             raise Refused(f"the image that ships and the ELF with its symbols differ in {s.decode()}")
 
 
-def heap_start(elf):
+def header(elf):
+    """The words of the image header (kcore image.rs)."""
     h = sysbundle.section(elf, b".header")
     if h is None or len(h[1]) < 24:
-        raise Refused("no image header")
-    return struct.unpack_from("<I", h[1], 12)[0]
+        raise Refused("no image header: not an image of this SDK")
+    return struct.unpack_from("<6I", h[1])
 
 
-def data_end(entry):
-    """The top of the data place an entry of the bundle is linked for."""
+def place_of(entry):
+    """(address, length) of the data place an entry of the bundle is linked for."""
     if entry["window"] == "app":
         row = sysbundle.core_place(entry["place"])
     else:
         row = sysbundle.SYS_TABLE[entry["place"]]
-    return sysbundle.CACHED_BASE + row[2] + row[3]
+    return sysbundle.CACHED_BASE + row[2], row[3]
 
 
-def report(name, img, results, left):
-    """Prints the lines of one image; whether all of it fits. `left`: what an in-place heap leaves for the stack."""
-    ok = True
-    for what, need, room, path in results:
-        free = room - need
-        meets = not what and left < need <= room
-        verdict = "FAIL: does not fit" if free < 0 else "fits without its heap" if meets else "ok"
-        print(f"{name}{what}: needs {need} of {room} bytes, {free} free ({verdict})")
-        if meets:
-            print(f"WARNING: {name}: its heap may grow until {left} bytes are left, its stack needs {need} (#978)")
-        if 0 <= free < room // 8:
-            print(f"WARNING: {name}{what}: under an eighth of its stack is free")
-        ok &= free >= 0
-        steps = [f"{img.funcs[f].frame} {img.name(f)}" for f in path if img.funcs[f].frame] or ["no frame"]
-        print("  deepest: " + "\n           ".join(steps))
-    return ok
+def app_place(elf):
+    """(address, length) of the data place an SDK app is linked for: its header has the length, and its stack is the
+    first thing in it."""
+    at = stack_of(elf)[0]
+    if (at - sysbundle.CACHED_BASE - sysbundle.DATA_LINK) % sysbundle.LINK_STRIDE:
+        raise Refused(f"its stack is at {at:#x}, not at the start of a data place")
+    return at, header(elf)[5]
 
 
-def heap_in_place(elf, service):
-    """Whether the process has a heap in its data place, below its stack: a grant that earns no block of its own (kcore
-    heap.rs `block_len_for`)."""
+def stack_of(elf):
+    """(address, size) of the image's stack."""
+    found = sysbundle.section_range(elf, b".stack")
+    if found is None:
+        raise Refused("it has no stack of its own: built with an SDK from before that; build it again")
+    return found
+
+
+def stack_room(elf, img, place):
+    """The size of the image's stack; Refused when it is not the lowest block of the place or not what `_start` uses."""
+    at, size = stack_of(elf)
+    if at != place[0]:
+        raise Refused(f"its stack is at {at:#x}, not at the bottom of the data place {place[0]:#x}: no fault below it")
+    if img.stack_top != at + size:
+        raise Refused(f"`{ENTRY}` does not start at the top of its stack")
+    if header(elf)[3] < at + size:
+        raise Refused("its heap starts inside its stack")
+    return size
+
+
+def heap_words(elf, place, service):
+    """What the line of an image says about its heap. A grant that earns no block of its own (kcore heap.rs
+    `block_len_for`) grows in the data place, up to STACK_RESERVE below its top."""
     m = sysbundle.section(elf, b".lichen.manifest")
     if m is None:
         raise Refused("no manifest in the image")
     heap = sysbundle.decode_manifest(m[1])["heap_max"]
-    return 0 < heap and (heap < SVC_HEAP_BLOCK_MIN if service else heap <= HEAP_IN_PLACE_MAX)
+    if heap == 0:
+        return "no heap"
+    if heap >= SVC_HEAP_BLOCK_MIN if service else heap > HEAP_IN_PLACE_MAX:
+        return "its heap has a block of its own"
+    return f"{sum(place) - header(elf)[3] - constant('kcore/src/image.rs:STACK_RESERVE')} bytes left for its heap"
 
 
-def beside_heap(elf, room, service):
-    """What is left of `room` for the stack when the heap has all its manifest asks for. The kernel stops an in-place heap
-    STACK_RESERVE bytes below the top, so never less than that."""
-    if not heap_in_place(elf, service):
-        return room
-    heap = sysbundle.decode_manifest(sysbundle.section(elf, b".lichen.manifest")[1])["heap_max"]
-    return max(room - heap, constant("kcore/src/image.rs:STACK_RESERVE"))
+def advice(need):
+    """The stack to ask for: an eighth more than the need, in whole KiB."""
+    return -(-need * 8 // (7 * 1024))
 
 
-def app_room(elf):
-    """(bytes above the static data, bytes of them that are left beside the heap) of an SDK app."""
-    h, m = sysbundle.section(elf, b".header"), sysbundle.section(elf, b".lichen.manifest")
-    if h is None or len(h[1]) < 24 or m is None:
-        raise Refused("no image header or no manifest: not an app of this SDK")
-    start, _, place = struct.unpack_from("<III", h[1], 12)
-    room = sysbundle.section_addr(elf, b".data") + place - start
-    return room, beside_heap(elf, room, False)
+def report(name, img, parts, heap, path_too):
+    """Prints one line for each stack of an image and what is worth knowing about it; whether all of it fits."""
+    ok = True
+    for p in parts:
+        free = p.room - p.need
+        tight = free < p.room // 8
+        tail = "" if p.what else f"; {heap}"
+        print(f"{name}{p.what}: needs {p.need} of {p.room} bytes, {free} free{tail} ({'FAIL: does not fit' if free < 0 else 'ok'})")
+        if tight:
+            print(f"{'  ' if free < 0 else 'WARNING: '}{name}{p.what}: under an eighth of its stack is free; "
+                  f"{advice(p.need)} KiB would do")
+        ok &= free >= 0
+        if p.big:
+            print(f"  frames over {BIG_FRAME}: " + ", ".join(f"{img.funcs[f].frame} {img.name(f)}" for f in p.big))
+        if tight or path_too:
+            steps = [f"{img.funcs[f].frame} {img.name(f)}" for f in p.path if img.funcs[f].frame] or ["no frame"]
+            print("  deepest: " + "\n           ".join(steps))
+    return ok
 
 
 def app(objdump, path, rules, ours):
-    """One card app: False when it cannot fit. Another author has no entry on our list, so what the list lacks is only a
-    warning there; one of `ours` that cannot be judged fails."""
+    """One card app: False when its stack is too small. Another author has no entry on our list, so what the list lacks is
+    only a warning there; one of `ours` that cannot be judged fails."""
     elf = path.read_bytes()
-    room, left = app_room(elf)
+    header(elf)
     try:
-        (_, need, _, steps), = judge(read_image(objdump, path), rules, room)
+        img, place = read_image(objdump, path), app_place(elf)
+        parts = judge(img, rules, stack_room(elf, img, place))
+        return report(path.name, img, parts, heap_words(elf, place, False), False)
     except Refused as err:
         print(f"{path.name}: FAIL: {err}" if ours else f"WARNING: {path.name}: its stack cannot be computed: {err}")
         return not ours
-    if need > room:
-        print(f"{path.name}: FAIL: needs {need} bytes of stack, and the data place has {room} above its static data")
-        return False
-    if need > left:
-        print(f"WARNING: {path.name}: needs {need} bytes of stack; with the heap its manifest asks for {left} are left. "
-              f"It overwrites its own heap once that is over {room - need} bytes")
-    else:
-        print(f"{path.name}: needs {need} bytes of stack, {left} are left beside its heap (ok)")
-    return True
 
 
 def bundle(objdump, only, rules):
@@ -450,9 +499,9 @@ def bundle(objdump, only, rules):
             built = built_elf(name, ROOT / "target" / f"app-sys-{name}-esp32p4" / TARGET / "release")
             same_code(shipped, built.read_bytes())
             img = read_image(objdump, built)
-            room = data_end(e) - heap_start(shipped)
-            results = judge(img, rules, room)
-            ok &= report(name, img, results, beside_heap(shipped, room, e["role"] == "service"))
+            place = place_of(e)
+            parts = judge(img, rules, stack_room(shipped, img, place))
+            ok &= report(name, img, parts, heap_words(shipped, place, e["role"] == "service"), bool(only))
         except (Refused, sysbundle.PackError) as err:
             print(f"{name}: FAIL: {err}")
             ok = False

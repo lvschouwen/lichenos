@@ -204,4 +204,4 @@ fn present(
     }
     Ok(back)
 }
-entry!(main);
+entry!(main, stack = 26 * 1024);

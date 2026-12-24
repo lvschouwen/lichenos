@@ -12,6 +12,9 @@ const DEFAULTS: [(&str, &str, u64); 3] = [
     ("@LEN@", "LICHEN_APP_LEN", 0x1_0000),
 ];
 
+/// What the kernel keeps free at the top of the data place (kcore image.rs `STACK_RESERVE`; tests/link_script.rs compares).
+const RESERVE: &str = "4096";
+
 fn number(var: &str, default: u64) -> u64 {
     match env::var(var) {
         Err(_) => default,
@@ -29,6 +32,7 @@ fn number(var: &str, default: u64) -> u64 {
 fn main() {
     let mut ld = fs::read_to_string("link/app.ld.in").expect("link/app.ld.in");
     ld = ld.replace("@ABI@", &lichen_abi::ABI_VERSION.to_string());
+    ld = ld.replace("@RESERVE@", RESERVE);
     for (key, var, default) in DEFAULTS {
         ld = ld.replace(key, &format!("{:#x}", number(var, default)));
         println!("cargo:rerun-if-env-changed={var}");

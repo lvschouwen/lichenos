@@ -54,7 +54,7 @@ def rules(call=(RULE,), **more):
 
 class Judge(unittest.TestCase):
     def need(self, img, r=None, room=1 << 20):
-        return im.judge(img, r or rules(), room)[0][1]
+        return im.judge(img, r or rules(), room)[0].need
 
     def refused(self, text, img, r=None):
         with self.assertRaises(im.Refused) as e:
@@ -62,9 +62,9 @@ class Judge(unittest.TestCase):
         self.assertIn(text, str(e.exception))
 
     def test_the_path_goes_through_an_assembler_label_and_a_pointer(self):
-        (_, need, room, path), = im.judge(image(), rules(), 4096)
-        self.assertEqual((need, room), (0x100 + 0x40 + 0x200, 4096))
-        self.assertEqual(path, ("_start", "app_main", "work", "target"))
+        part, = im.judge(image(), rules(), 4096)
+        self.assertEqual((part.need, part.room), (0x100 + 0x40 + 0x200, 4096))
+        self.assertEqual(part.path, ("_start", "app_main", "work", "target"))
 
     def test_a_call_through_a_pointer_that_is_not_listed_fails(self):
         self.refused("call through a pointer in `work`", image(), rules([dict(RULE, **{"from": ["other"]})]))
@@ -165,7 +165,7 @@ class Judge(unittest.TestCase):
     def test_a_stack_switch_is_judged_in_two_parts(self):
         dis = DIS.replace("48000012:      \tjal", "48000011:      \tmv\tsp, a2\n48000012:      \tjal")
         switch = {"from": "app_main", "to": "work", "room": "kcore/src/image.rs:STACK_RESERVE", "reason": "a test"}
-        self.assertEqual([(w, n, r) for w, n, r, _ in im.judge(image(dis), rules(switch=[switch]), 8192)],
+        self.assertEqual([p[:3] for p in im.judge(image(dis), rules(switch=[switch]), 8192)],
                          [("", 0x100, 8192), (" on its own stack", 0x240, 4096)])
         self.refused("unknown frame", image(dis))
         wrong = dict(switch, to="target")
@@ -177,12 +177,13 @@ class Judge(unittest.TestCase):
 
 
 def elf(sections):
-    """A small ELF32 with the given (name, flags, address, bytes) sections."""
+    """A small ELF32 with the given (name, flags, address, bytes) sections; a number for bytes: that many, not in the file."""
     names = b"\0" + b"".join(n + b"\0" for n, *_ in sections) + b".shstrtab\0"
     body, heads, off = b"", [b"\0" * 40], 52
     for n, flags, addr, data in [*sections, (b".shstrtab", 0, 0, names)]:
-        heads.append(struct.pack("<10I", names.index(n + b"\0"), 1, flags, addr, off + len(body), len(data), 0, 0, 4, 0))
-        body += data
+        heads.append(struct.pack("<10I", names.index(n + b"\0"), 1 if type(data) is bytes else 8, flags, addr,
+                                 off + len(body), len(data) if type(data) is bytes else data, 0, 0, 4, 0))
+        body += data if type(data) is bytes else b""
     top = b"\x7fELF\x01\x01\x01" + b"\0" * 9 + struct.pack("<HHIIIIIHHHHHH", 2, 243, 1, 0, 0, off + len(body), 0, 52, 32,
                                                           0, 40, len(heads), len(heads) - 1)
     return top + body + b"".join(heads)
@@ -192,29 +193,112 @@ def manifest(heap):
     return struct.pack("<IHIIIIIHH", 0x4E414D4C, 1, 1, 0, 0, heap, 0, 4, 50) + b"\x01\x00a" + b"\x01\x001"
 
 
-def app_elf(heap, start=0x48600100, text=b"code"):
-    header = struct.pack("<6I", 0x5050414C, 1, 0, start, 0, 0x10000)
+BASE = 0x48600000
+NEED = 0x100 + 0x40 + 0x200
+
+
+def app_elf(heap=0, stack=4096, at=BASE, text=b"code", start=None):
+    """An image with `stack` bytes of stack at `at` (None: from before #978), 256 bytes of static data and its heap above."""
+    end = at + (stack or 0)
+    header = struct.pack("<6I", 0x5050414C, 1, 0, start or end + 256, 0, 0x10000)
+    own = [] if stack is None else [(b".stack", 3, at, stack)]
     return elf([(b".header", 2, 0x48300000, header), (b".text", 6, 0x48300018, text), (b".rodata", 2, 0x48300020, b"ro"),
-                (b".data", 3, 0x48600000, b"data"), (b".lichen.manifest", 0, 0, manifest(heap))])
+                *own, (b".data", 3, end, b"data"), (b".lichen.manifest", 0, 0, manifest(heap))])
+
+
+def own(top):
+    """DIS with `la sp, <top>` at the head of `_start`, as the linker makes it."""
+    off = top - 0x47FFFFF0
+    high = (off + 0x800) >> 12
+    la = f"47fffff0:      \tauipc\tsp, {high:#x}\n\n47fffff4 <.Lpcrel_hi0>:\n47fffff4:      \taddi\tsp, sp, {off - (high << 12):#x}\n"
+    return DIS.replace("48000000 <_start>:\n", "47fffff0 <_start>:\n" + la)
+
+
+class OwnStack(unittest.TestCase):
+    def test_the_stack_pointer_start_loads_is_no_frame(self):
+        for top in (BASE + 0x1000, BASE + 0x17F0, BASE + 0x1810):
+            img = image(own(top))
+            self.assertEqual(img.stack_top, top)
+            self.assertEqual(im.judge(img, rules(), 4096)[0].need, NEED, hex(top))
+
+    def test_an_offset_of_nothing_is_a_move(self):
+        dis = own(BASE + 0x17F0)
+        whole = re.sub(r"addi\tsp, sp, \S+\n", "mv\tsp, sp\n", dis, count=1)
+        self.assertNotEqual(whole, dis)
+        img = image(whole)
+        self.assertEqual((img.stack_top - 0x47FFFFF0) % 4096, 0)
+        self.assertEqual(im.judge(img, rules(), 4096)[0].need, NEED)
+
+    def test_any_other_new_stack_pointer_is_unknown(self):
+        self.assertIsNone(image().stack_top)
+        # half a pair, and a pair in another function
+        half = re.sub(r"addi\tsp, sp, \S+\n", "nop\n", own(BASE + 0x1000), count=1)
+        other = DIS.replace("48000010:      \taddi", "4800000e:      \tauipc\tsp, 0x1\n4800000f:      \taddi\tsp, sp, -0x8\n48000010:      \taddi")
+        for dis in (half, other):
+            img = image(dis)
+            self.assertIsNone(img.stack_top)
+            with self.assertRaisesRegex(im.Refused, "unknown frame"):
+                im.judge(img, rules(), 4096)
+
+    def test_a_big_frame_is_named_where_the_stack_can_reach_it(self):
+        big = own(BASE + 0x4000).replace("addi\tsp, sp, -0x200", "lui\ta4, 0x1\n48000061:      \taddi\ta4, a4, {}\n48000061:      \tsub\tsp, sp, a4")
+        for more, names in (("0x10", ["target"]), ("0x0", [])):
+            part, = im.judge(image(big.format(more)), rules(), 1 << 14)
+            self.assertEqual(part.big, names)
 
 
 class Rooms(unittest.TestCase):
-    def test_the_room_of_a_card_app_is_what_its_heap_leaves(self):
-        self.assertEqual(im.app_room(app_elf(0)), (0xFF00, 0xFF00))
-        self.assertEqual(im.app_room(app_elf(16 << 10)), (0xFF00, 0xFF00 - (16 << 10)))
-        self.assertEqual(im.app_room(app_elf(128 << 10)), (0xFF00, 4096))  # the kernel keeps STACK_RESERVE free
-        self.assertEqual(im.app_room(app_elf(2 << 20)), (0xFF00, 0xFF00))  # a heap block of its own
+    def room(self, data, top=BASE + 4096, place=(BASE, 0x10000)):
+        return im.stack_room(data, image(own(top)), place)
+
+    def test_the_room_is_the_images_own_stack(self):
+        self.assertEqual(self.room(app_elf()), 4096)
+        self.assertEqual(im.app_place(app_elf()), (BASE, 0x10000))
+
+    def test_a_stack_that_would_not_fault_below_is_refused(self):
+        for text, data, more in (("not at the bottom", app_elf(at=BASE + 16), {"top": BASE + 16 + 4096}),
+                                 ("does not start at the top", app_elf(), {"top": BASE + 4080}),
+                                 ("no stack of its own", app_elf(stack=None), {}),
+                                 ("heap starts inside", app_elf(start=BASE + 4080), {})):
+            with self.assertRaisesRegex(im.Refused, text):
+                self.room(data, **more)
+        with self.assertRaisesRegex(im.Refused, "does not start at the top"):
+            im.stack_room(app_elf(), image(), (BASE, 0x10000))
+        with self.assertRaisesRegex(im.Refused, "not at the start of a data place"):
+            im.app_place(app_elf(at=BASE + 16))
+
+    def test_the_heap_has_what_stack_and_static_data_leave(self):
+        place = (BASE, 0x10000)
+        for heap, service, text in ((0, False, "no heap"), (1 << 20, False, f"{0x10000 - 4096 - 256 - 4096} bytes left"),
+                                    ((1 << 20) + 1, False, "block of its own"), (64 << 10, True, "block of its own"),
+                                    ((64 << 10) - 1, True, "bytes left")):
+            self.assertIn(text, im.heap_words(app_elf(heap), place, service))
+
+    def test_the_advice_leaves_an_eighth_free(self):
+        for need in (1, 896, 897, 7360, 19504, 43808):
+            size = im.advice(need) * 1024
+            self.assertGreaterEqual(size - need, size // 8, need)
+            self.assertLess(size - 1024 - need, max(1, size // 8), need)
+
+    def run_app(self, data, listed=True, ours=True):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(im, "read_image", lambda *_: image(own(BASE + 4096))):
+            path = pathlib.Path(d) / "one"
+            path.write_bytes(data)
+            return im.app("objdump", path, rules([RULE] if listed else []), ours), out.getvalue()
 
     def test_what_cannot_be_judged_fails_for_our_examples_and_warns_for_others(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(im, "read_image", lambda *_: image()):
-            path = pathlib.Path(d) / "one"
-            path.write_bytes(app_elf(0))
-            for listed, ours, want, text in ((True, True, True, "(ok)"), (True, False, True, "(ok)"),
-                                             (False, False, True, "WARNING: one: its stack cannot"),
-                                             (False, True, False, "one: FAIL: ")):
-                with contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(im.app("objdump", path, rules([RULE] if listed else []), ours), want)
-                self.assertIn(text, out.getvalue())
+        for listed, ours, want, text in ((True, True, True, "(ok)"), (True, False, True, "(ok)"),
+                                         (False, False, True, "WARNING: one: its stack cannot"),
+                                         (False, True, False, "one: FAIL: ")):
+            ok, out = self.run_app(app_elf(), listed, ours)
+            self.assertEqual(ok, want)
+            self.assertIn(text, out)
+
+    def test_an_app_from_before_is_told_to_build_again(self):
+        ok, out = self.run_app(app_elf(stack=None), ours=False)
+        self.assertTrue(ok)
+        self.assertIn("build it again", out)
 
     def test_examples_are_ours(self):
         for what, ours in (("examples", True), ("app", False)):
@@ -253,48 +337,46 @@ class Bundle(unittest.TestCase):
             p = mock.patch.object(im, name, value)
             p.start()
             self.addCleanup(p.stop)
-        p = mock.patch.object(im, "read_image", lambda *_: image())
+        self.at = im.sysbundle.CACHED_BASE + im.sysbundle.SYS_TABLE[2][2]
+        self.top = 0
+        p = mock.patch.object(im, "read_image", lambda *_: image(own(self.top)))
         p.start()
         self.addCleanup(p.stop)
-        row = im.sysbundle.SYS_TABLE[2]
-        self.end = im.sysbundle.CACHED_BASE + row[2] + row[3]
 
     def run_bundle(self, room, only=(), built=None, heap=0):
-        self.shipped.write_bytes(app_elf(heap, self.end - room))
+        self.top = self.at + room
+        self.shipped.write_bytes(app_elf(heap, room, self.at))
         self.built.write_bytes(built or self.shipped.read_bytes())
         return self.again(only)
 
     def again(self, only=()):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.object(im, "constant", return_value=4096), contextlib.redirect_stdout(out):
             ok = im.bundle("objdump", only, rules())
         return ok, out.getvalue()
 
     def test_it_fits_to_the_byte_and_one_less_fails(self):
-        need = 0x100 + 0x40 + 0x200
-        ok, out = self.run_bundle(need)
+        ok, out = self.run_bundle(NEED)
         self.assertTrue(ok, out)
-        self.assertIn(f"one-svc: needs {need} of {need} bytes", out)
+        self.assertIn(f"one-svc: needs {NEED} of {NEED} bytes, 0 free; no heap (ok)", out)
         self.assertIn("WARNING", out)
+        self.assertIn("1 KiB would do", out)
         self.assertIn("512 target", out)
-        ok, out = self.run_bundle(need - 1)
+        ok, out = self.run_bundle(NEED - 1)
         self.assertFalse(ok)
         self.assertIn("does not fit", out)
 
-    def test_a_heap_that_may_reach_the_stack_warns_and_does_not_fail(self):
-        need = 0x100 + 0x40 + 0x200
-        with mock.patch.object(im, "constant", return_value=need):
-            ok, out = self.run_bundle(8192, heap=8192)
-        self.assertTrue(ok)
-        self.assertNotIn("WARNING", out)  # what is left is just enough
-        with mock.patch.object(im, "constant", return_value=need - 1):
-            ok, out = self.run_bundle(8192, heap=8192)
-        self.assertTrue(ok, out)
-        self.assertIn(f"its heap may grow until {need - 1} bytes are left, its stack needs {need} (#978)", out)
-        self.assertNotIn("(ok)", out)
+    def test_one_line_for_an_image_with_an_eighth_free(self):
+        self.assertEqual(self.run_bundle(1024)[1], f"one-svc: needs {NEED} of 1024 bytes, {1024 - NEED} free; no heap (ok)\n")
+        self.assertIn("512 target", self.run_bundle(1024, ["one-svc"])[1])
 
-    def test_an_eighth_free_does_not_warn(self):
-        self.assertNotIn("WARNING", self.run_bundle(1024)[1])
+    def test_a_stack_at_another_place_than_the_bundles_fails(self):
+        self.assertTrue(self.run_bundle(4096)[0])
+        for p in (self.shipped, self.built):
+            p.write_bytes(app_elf(0, 4096, BASE))
+        ok, out = self.again()
+        self.assertFalse(ok)
+        self.assertIn("not at the bottom of the data place", out)
 
     def test_a_missing_image_or_build_fails(self):
         self.assertFalse(self.again()[0])
@@ -303,7 +385,7 @@ class Bundle(unittest.TestCase):
         self.assertFalse(self.again()[0])
 
     def test_other_code_than_the_image_that_ships_fails(self):
-        ok, out = self.run_bundle(4096, built=app_elf(0, self.end - 4096, b"else"))
+        ok, out = self.run_bundle(4096, built=app_elf(0, 4096, self.at, b"else"))
         self.assertFalse(ok)
         self.assertIn("differ in .text", out)
 

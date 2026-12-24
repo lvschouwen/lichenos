@@ -92,4 +92,4 @@ fn show(
     }
     Ok(exit)
 }
-entry!(main);
+entry!(main, stack = 28 * 1024);

@@ -97,4 +97,4 @@ fn show(
     }
     Ok(back)
 }
-entry!(main);
+entry!(main, stack = 15 * 1024);

@@ -19,6 +19,7 @@ pub mod kobj;
 pub mod manifest;
 pub mod msg;
 pub mod rights;
+pub mod stack;
 pub mod svc;
 #[cfg(test)]
 mod testkit;
@@ -307,12 +308,14 @@ impl core::fmt::Write for Line {
 
 #[cfg(all(feature = "rt", target_arch = "riscv32"))]
 mod rt {
-    // The kernel enters with a0..a3 = arguments and sp = top of the app's data region. _start copies .data from its
+    // The kernel enters with a0..a3 = arguments and sp = top of the app's data region. _start moves sp to the image's
+    // own stack (`stack.rs`; the top of the region for the kernel's check apps, apps/app.ld.in), copies .data from its
     // load address in the image, zeroes .bss (t registers only, so a0..a3 survive) and calls app_main.
     core::arch::global_asm!(
         ".section .text.start, \"ax\"",
         ".global _start",
         "_start:",
+        "  la sp, _stack_top",
         "  la t0, _sidata",
         "  la t1, _sdata",
         "  la t2, _edata",

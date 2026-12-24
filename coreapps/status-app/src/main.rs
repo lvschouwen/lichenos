@@ -148,4 +148,4 @@ fn draw(
     }
     Ok(back)
 }
-entry!(main);
+entry!(main, stack = 23 * 1024);

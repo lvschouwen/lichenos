@@ -164,4 +164,4 @@ fn redraw_log(damage: Option<lichen_sdk::gfx::Rect>, keyed: bool, (w, h): (u16, 
     );
     lichen_sdk::Os::write(Sys, l.as_str().as_bytes());
 }
-entry!(main);
+entry!(main, stack = 24 * 1024);

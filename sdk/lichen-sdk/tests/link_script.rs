@@ -1,11 +1,9 @@
-//! The SDK's linker script and the one the in-tree apps use (v3/apps/app.ld.in) must lay an image out the same way: the
-//! kernel loads both. A change to one that the other lacks fails here, so the SDK cannot drift from what the kernel's
-//! loader expects. (Decision 1 of #624 moves the ABI word of apps/app.ld.in to a generated value; this test then wants
-//! `@ABI@` there too, which it already accepts.)
+//! The SDK's linker script and the one of the services and core apps (apps/sys.ld.in) must lay an image out the same way:
+//! the kernel loads both. A change to one that the other lacks fails here, so the SDK cannot drift from what the kernel's
+//! loader expects. The kernel's own check apps (apps/app.ld.in) differ in one thing, where their stack is (#978).
 use std::fs;
 
-/// The layout statements only: comments, window ASSERTs (the in-tree builder's slot checks) and the manifest section
-/// (the SDK's, non-alloc) removed, whitespace collapsed.
+/// The layout statements only: comments, ASSERTs and the manifest section (non-alloc) removed, whitespace collapsed.
 fn layout(src: &str) -> String {
     let mut out = String::new();
     let mut rest = src;
@@ -14,23 +12,46 @@ fn layout(src: &str) -> String {
         rest = &rest[i + rest[i..].find("*/").expect("closed comment") + 2..];
     }
     out.push_str(rest);
-    let kept: Vec<&str> = out
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("ASSERT(ORIGIN(") && !l.contains(".lichen.manifest"))
-        .collect();
+    let kept: Vec<&str> =
+        out.lines().filter(|l| !l.trim_start().starts_with("ASSERT(") && !l.contains(".lichen.manifest")).collect();
     kept.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn abi(s: &str) -> String {
-    s.replace("@ABI@", &lichen_abi::ABI_VERSION.to_string())
+fn read(rel: &str) -> String {
+    fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// `src` without its lines that contain `what`; there must be exactly one.
+fn without(src: &str, what: &str) -> String {
+    assert_eq!(src.lines().filter(|l| l.contains(what)).count(), 1, "{what}");
+    src.lines().filter(|l| !l.contains(what)).collect::<Vec<_>>().join("\n")
 }
 
 #[test]
-fn the_sdk_script_lays_out_an_image_like_the_in_tree_apps_script() {
-    let root = env!("CARGO_MANIFEST_DIR");
-    let ours = fs::read_to_string(format!("{root}/link/app.ld.in")).unwrap();
-    let theirs = fs::read_to_string(format!("{root}/../../apps/app.ld.in")).unwrap();
-    assert_eq!(layout(&abi(&ours)), layout(&abi(&theirs)));
+fn the_sdk_script_lays_out_an_image_like_a_system_image() {
+    let (ours, theirs) = (read("link/app.ld.in"), read("../../apps/sys.ld.in"));
+    assert_eq!(layout(&ours), layout(&theirs).replace("@DLEN@", "@LEN@"));
+    let checks = read("../../apps/app.ld.in");
+    assert_eq!(layout(&without(&checks, "_stack_top = ")), layout(&without(&ours, ".stack (NOLOAD)")));
+}
+
+#[test]
+fn the_stack_is_first_in_the_data_place_and_takes_no_room_in_the_file() {
+    for f in ["link/app.ld.in", "../../apps/sys.ld.in"] {
+        let ld = read(f);
+        let data: Vec<&str> = ld.lines().filter(|l| l.contains("> DATA")).collect();
+        assert!(data[0].starts_with("  .stack (NOLOAD) : ALIGN(16) { _stack_bottom = .; KEEP(*(.stack))"), "{f}");
+        assert!(ld.contains("ASSERT(SIZEOF(.stack) >= 1024"), "{f}: an image without a stack is refused");
+        assert_eq!(lichen_abi::stack::STACK_MIN, 1024);
+    }
+}
+
+#[test]
+fn the_reserve_is_the_kernels() {
+    let kernel = read("../../kcore/src/image.rs");
+    assert!(kernel.contains("pub const STACK_RESERVE: usize = 4096;"));
+    let ld = fs::read_to_string(format!("{}/lichen-app.ld", env!("OUT_DIR"))).unwrap();
+    assert!(ld.contains("ASSERT(_heap_start <= ORIGIN(DATA) + LENGTH(DATA) - 4096,"));
 }
 
 #[test]

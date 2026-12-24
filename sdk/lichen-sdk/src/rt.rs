@@ -1,8 +1,8 @@
 //! The app runtime: entry, exit and panic.
 //!
 //! The kernel enters at `_start` with a0..a3 reserved (zero for every app: docs/abi.md, #627) and sp = the top of its data
-//! region. `_start` (target
-//! only) copies `.data` from the image, zeroes `.bss`, calls `app_main` (defined by `entry!`) and exits with its result.
+//! region. `_start` (target only) moves sp to the app's own stack at the bottom of that region (`lichen_abi::stack`, #978),
+//! copies `.data` from the image, zeroes `.bss`, calls `app_main` (defined by `entry!`) and exits with its result.
 //! `entry!(main)` takes `fn main(Args) -> T` where `T: Termination`: `()` exits 0, an `isize` is the exit code, and a
 //! `Result<(), Error>` prints the error to the console and exits with its code.
 use crate::os::Error;
@@ -74,10 +74,21 @@ pub fn exit(code: isize) -> ! {
     crate::abi::exit(code)
 }
 
-/// Declares the app's entry point: `lichen_sdk::entry!(main);` with `fn main(args: Args) -> impl Termination`.
+/// The stack of an app that does not say how much it wants: twice what the deepest of the SDK's examples needs, and in the
+/// smallest data place (64 KiB) it leaves 44 KiB for static data and heap.
+pub const STACK_DEFAULT: usize = 16 * 1024;
+
+/// Declares the app's entry point: `lichen_sdk::entry!(main);` with `fn main(args: Args) -> impl Termination`. The app gets a
+/// stack of `STACK_DEFAULT` bytes, or of its own size with `entry!(main, stack = 24 * 1024);` (a multiple of 16). One
+/// that is too small ends the app with a fault; `tools/image_stack.py app <elf>` computes what the app needs.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
+        $crate::entry!($main, stack = $crate::rt::STACK_DEFAULT);
+    };
+    ($main:path, stack = $stack:expr) => {
+        $crate::abi::stack!($stack);
+
         // Names `_start` so the linker takes the SDK's runtime object (and its panic handler) even when nothing else in
         // the app refers to it.
         #[cfg(all(target_arch = "riscv32", target_os = "none"))]
@@ -103,6 +114,7 @@ mod target {
         ".section .text.start, \"ax\"",
         ".global _start",
         "_start:",
+        "  la sp, _stack_top",
         "  la t0, _sidata",
         "  la t1, _sdata",
         "  la t2, _edata",

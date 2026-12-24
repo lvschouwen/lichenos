@@ -1,11 +1,13 @@
 //! #634: the ELF reader against the SDK's real output (two fixtures) and synthetic files, and a fuzz of mutated files:
 //! whatever the bytes, `parse` and `load` never panic, and an accepted file writes only inside its image.
 //!
-//! Fixtures, made by `regen.sh` (host paths remapped, debug info stripped, then `-O binary` for the .bin), both linked
+//! Fixtures, made by `regen.sh` (host paths remapped, debug info stripped, then `-O binary` for the .bin), all linked
 //! for place 8, the first SD place (`LICHEN_APP_TEXT=0x48400000 LICHEN_APP_DATA=0x48700000 LICHEN_APP_LEN=0x10000`):
 //! - `hello-place8`: `sdk/examples` `hello`, three PT_LOADs (header, text, rodata), no data.
 //! - `data-place8`: `fixture_data.rs`, initialised and zeroed statics: a `.data` PT_LOAD whose load address is in text
 //!   and its address in data, and a `.bss` PT_LOAD with no file bytes.
+//! - `stack-place8`: `fixture_data.rs` again, with the SDK since #978: a `.stack` PT_LOAD with no file bytes comes first
+//!   in data. The other two are from before it and stay so: packages like them are on people's cards.
 //!
 //! The gate also checks the live `hello` against `objcopy` (`kcore/examples/elfcheck.rs` in sdk/check.sh).
 extern crate std;
@@ -22,6 +24,8 @@ const HELLO: &[u8] = include_bytes!("hello-place8.elf");
 const HELLO_BIN: &[u8] = include_bytes!("hello-place8.bin");
 const DATA: &[u8] = include_bytes!("data-place8.elf");
 const DATA_BIN: &[u8] = include_bytes!("data-place8.bin");
+const STACK: &[u8] = include_bytes!("stack-place8.elf");
+const STACK_BIN: &[u8] = include_bytes!("stack-place8.bin");
 
 fn slot8() -> Slot {
     link_slot(8).unwrap()
@@ -47,6 +51,25 @@ fn the_sdk_fixtures_flatten_to_what_objcopy_makes() {
     assert_eq!((data.vaddr, data.paddr, data.filesz), (0x4870_0000, 0x4840_107C, 36), ".data: in data, loaded in text");
     let bss = e.segments()[4];
     assert_eq!((bss.vaddr, bss.filesz, bss.memsz), (0x4870_0024, 0, 256), ".bss: no file bytes");
+}
+
+/// #978: the stack lies below the static data. It costs an address range, no bytes in the file or in the text place.
+#[test]
+fn an_image_with_its_stack_at_the_bottom_of_the_data_place_loads() {
+    let s = slot8();
+    assert_eq!(flat(STACK, &s).unwrap(), STACK_BIN);
+    let e = parse(STACK, &s).unwrap();
+    assert_eq!(e.segments().len(), 6, "header, text, rodata, stack, data, bss");
+    let [stack, data, bss] = [e.segments()[3], e.segments()[4], e.segments()[5]];
+    assert_eq!((stack.vaddr, stack.filesz, stack.memsz), (0x4870_0000, 0, 16 * 1024));
+    assert_eq!((data.vaddr, data.filesz), (0x4870_4000, 36));
+    assert_eq!((bss.vaddr, bss.filesz, bss.memsz), (0x4870_4024, 0, 256));
+    let mut out = std::vec![0u8; s.len];
+    let a = load(STACK, &s, Origin::Sd, &mut out).unwrap();
+    assert_eq!(a.image_len, STACK_BIN.len());
+    // the kernel starts the heap above the static data, wherever the stack is
+    let heap = u32::from_le_bytes(out[12..16].try_into().unwrap());
+    assert_eq!(heap, 0x4870_4130, "stack, 36 bytes of .data and 256 of .bss, rounded up to 16");
 }
 
 #[test]

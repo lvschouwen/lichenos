@@ -12,6 +12,9 @@ use lichen_abi as abi;
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
+// it crashes at once (tools/image_stack.py)
+lichen_abi::stack!(1024);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(_a0: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("rogue-svc: up, crashing\n");

@@ -157,7 +157,7 @@ before #917 starts clean. A RAM-only load bypasses the stage: load such an older
 | 0x500000-0x540000 | the exec tail past the app windows (the last 1 MB group block ends at 0x500000): **S5, net's 128 KB text, at 0x520000-0x540000** (`palloc::SYS_TAIL`, #789, owner decision 2026-12-08), GUARD clear of the group block and abutting the hole; 0x501000-0x51F000 (120 KB) is what first-fit exec has left (largest block 32 KB, 15 one-page blocks); the rest of the tail stays unassigned (a 256 KB net place would need 0x500000, which has no guard below it) | palloc const asserts, host (palloc: `the_first_fit_exec_tail_after_the_system_places`) |
 | 0x540000-0x5C0000 | hole (#620), MMU pages unmapped | mem.rs (`kernel/src/psram.rs`: palloc's hole = `map::EXCLUDED_*`), host (`psram::map`, palloc) |
 | 0x5C0000-0x1C00000 | data arena (`palloc::DATA_ARENA`) | mem.rs (`psram.rs`: `PSRAM_BYTES` = `MAPPED_BYTES`), host (palloc) |
-| 0x5C0000-0x600000 | in the data arena: `palloc::SYS_DATA`, the data of the six system places (#782, #789, re-laid out by #840): S0 fs 128 KB at 0x5C0000 (both engines' state, about 45 KB of statics, and its stack, about 32 KB at worst; 64 KB until #960), 32 KB for S1 gfx at 0x5E8000, 8 KB regions for S2 rng at 0x5E2000, S3 at 0x5F2000, S4 at 0x5F6000 and S5 net at 0x5FA000; the range is full (S5's was 32 KB until S0 needed the room; net can take a data-arena grant or ask for a larger place; `.data` and `.bss` only: a process's stack is the free room above its statics; the gate computes the deepest stack of every service and core app from the image and compares it with that room, `tools/image_stack.py`, #970). Reserved from first-fit | palloc const asserts, host (as the exec rows), the ELF reader refuses a segment past its place's data size |
+| 0x5C0000-0x600000 | in the data arena: `palloc::SYS_DATA`, the data of the six system places (#782, #789, re-laid out by #840): S0 fs 128 KB at 0x5C0000 (both engines' state, about 45 KB of statics, and a stack of 64 KB, about 32 KB used at worst; 64 KB in all until #960), 32 KB for S1 gfx at 0x5E8000, 8 KB regions for S2 rng at 0x5E2000, S3 at 0x5F2000, S4 at 0x5F6000 and S5 net at 0x5FA000; the range is full (S5's was 32 KB until S0 needed the room; net can take a data-arena grant or ask for a larger place; stack, `.data` and `.bss` only, in that order: see "The stack of a process"). Reserved from first-fit | palloc const asserts, host (as the exec rows), the ELF reader refuses a segment past its place's data size |
 | 0x600000-0x7F0000 | in the data arena: `palloc::DATA_LINK`, the 16 data link places (same stride and size), 1 MB-aligned, ending with its last place so its guard stays clear of 0x800000; only `alloc_at` places a block here | palloc const asserts, `v3/build.sh` (`PDATA0`, `PDEND`, `v3/tools/test_link_places.py`), host (`life::link_slot`, `image::psram_place`) |
 | 0x800000-0x1C00000 | in the data arena: first-fit heaps and stacks (8 MB NAPOT slots at 0x800000 and 0x1000000, a 4 MB one at 0x1800000); heap blocks by origin (#755, #917): system 0x800000-0xFFF000 (at most `SYS_HEAP_MAX` = 4 MB), SD 0x1000000-0x1C00000 (at most `SD_HEAP_MAX` = 8 MB) | host (palloc: `the_p4_arenas_configure_and_first_fit_keeps_off_the_link_windows`) |
 
@@ -218,3 +218,21 @@ traps (row `map.nc-store`). For L2MEM it is a code rule only.
   before the first PSRAM map. That map comes after core 0's PMA is programmed in prod (`prod/boot.rs`: `pma()`,
   then `psram::up()`) and in check-a (the shared preamble, then the PSRAM rows). check-b does not bring PSRAM up.
 - **Remaps.** A remap writes back and invalidates the old pages, then invalidates the new ones (`psram::map::map_pages`).
+
+## The stack of a process (#970, #978)
+
+A data place holds, from the bottom up: the stack, the static data, the heap if it is small enough to live there, and
+4 KiB that the kernel keeps free (`kcore` `STACK_RESERVE`). Below the place nothing is granted to the process, so a stack
+that runs over ends it with a fault; a heap that is full ends in a failed allocation. The size of the stack is fixed when
+the image is linked: `lichen_abi::stack!(bytes)` in a service, `entry!(main, stack = bytes)` in an app (16 KiB when it does
+not say). The kernel still enters with `sp` at the top of the place, and `_start` moves it: an image from before keeps its
+stack up there and runs as it did. The kernel's own check apps (`apps/app.ld.in`) keep it there too.
+
+`tools/image_stack.py` computes the deepest stack of every service and core app from the image and compares it with that
+size, in the gate. Two limits:
+
+- **One large frame can step over the fault.** The target has no stack probes: a function takes its whole frame at once
+  and may write to the far end of it first. The tool names every frame over 4 KiB. For an app whatever lies below its place
+  is not its own, however far it steps (its text, its heap block and shared windows are elsewhere), so this matters only
+  when a frame is larger than the distance to such a grant.
+- **net-svc** moves to a stack of its own in its heap block.

@@ -377,6 +377,9 @@ fn serve(svc: &mut Service<Shm, Disp>, kept: &mut Notices<Sys>, d: &IpcDesc, buf
     }
 }
 
+// about 8 KiB at worst (tools/image_stack.py)
+lichen_abi::stack!(24 * 1024);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("gfx-svc: up\n");

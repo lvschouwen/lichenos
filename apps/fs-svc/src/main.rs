@@ -50,7 +50,7 @@ const REPLY_TRIES: usize = 8;
 /// Files open at once: four over all clients and one for the kernel's jobs (`server::quota`, #968). Each costs about 4 KB of
 /// the data place, where this process's stack is too.
 const FILES: usize = 5;
-/// What the stack probe paints below the stack's first bytes (the data region above `_heap_start` is free: no heap).
+/// What the stack probe paints below the stack's first bytes.
 const PAINT: u32 = 0xA5A5_A5A5;
 
 /// IPC syscalls take the descriptor by pointer in a1 (a0 for REPLY).
@@ -129,12 +129,12 @@ fn token() -> &'static mut Tok {
     unsafe { &mut *TOKEN.0.get() }
 }
 
-/// Free room between the data region's static part and the stack: painted at start, so its use shows later.
+/// The free room of the stack, which lies at the bottom of the data region: painted at start, so its use shows later.
 mod stack {
     use super::PAINT;
     unsafe extern "C" {
-        /// The linker's end of .bss (16-aligned), where the free part of the data region starts.
-        static _heap_start: u8;
+        /// The linker's lowest address of the stack (16-aligned).
+        static _stack_bottom: u8;
     }
     fn sp() -> usize {
         let sp: usize;
@@ -144,14 +144,14 @@ mod stack {
     }
     fn floor() -> usize {
         // SAFETY: only the symbol's address is used.
-        (core::ptr::addr_of!(_heap_start) as usize + 15) & !15
+        core::ptr::addr_of!(_stack_bottom) as usize
     }
-    /// Paint everything between the static part and 256 bytes below the current stack pointer.
+    /// Paint everything between the bottom and 256 bytes below the current stack pointer.
     pub fn paint() {
         let (lo, hi) = (floor(), sp().saturating_sub(256) & !3);
         let mut a = lo;
         while a < hi {
-            // SAFETY: the range is this process's own data region between its statics and its live stack.
+            // SAFETY: the range is this process's own stack below what is live of it.
             unsafe { (a as *mut u32).write_volatile(PAINT) };
             a += 4;
         }
@@ -245,14 +245,17 @@ fn say(args: core::fmt::Arguments<'_>) {
     abi::write(l.as_str());
 }
 
+// about 32 KiB at worst, the card check (tools/image_stack.py)
+lichen_abi::stack!(64 * 1024);
+
 // Everything the loop below calls keeps a frame of its own (`inline(never)`): inlined, the buffers of a job or a card
-// check would lie under every request too, and nothing guards the bottom of this stack.
+// check would lie under every request too.
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     stack::paint();
     abi::write("fs-svc: up\n");
     // SAFETY: the static is valid for writes and nothing refers into it yet; `init_at` builds the server (several KB) in
-    // place, never on the 4 KB stack.
+    // place, never on the stack.
     let srv: &mut Srv = unsafe {
         let p = (*SERVER.0.get()).as_mut_ptr();
         Srv::init_at(p, BlkMedium::new(&CLIENT.0, token), Roles);

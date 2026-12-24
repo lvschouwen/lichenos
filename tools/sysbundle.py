@@ -85,8 +85,8 @@ class PackError(Exception):
     pass
 
 
-def section(elf: bytes, name: bytes):
-    """(flags, bytes) of the named ELF32 section, or None."""
+def _find(elf: bytes, name: bytes):
+    """The header words of the named ELF32 section, or None."""
     if len(elf) < 52 or elf[:4] != b"\x7fELF" or elf[4] != 1 or elf[5] != 1:
         raise PackError("not a little-endian ELF32")
     shoff, = struct.unpack_from("<I", elf, 0x20)
@@ -99,25 +99,27 @@ def section(elf: bytes, name: bytes):
 
     stroff = hdr(shstrndx)[4]
     for i in range(shnum):
-        n, _t, flags, _a, off, size = hdr(i)[:6]
-        end = elf.index(b"\0", stroff + n)
-        if elf[stroff + n:end] == name:
-            if off + size > len(elf):
-                raise PackError("section runs past the file")
-            return flags, elf[off:off + size]
+        n = hdr(i)[0]
+        if elf[stroff + n:elf.index(b"\0", stroff + n)] == name:
+            return hdr(i)
     return None
 
 
-def section_addr(elf: bytes, name: bytes) -> int:
-    """The address of a section `section` found."""
-    shoff, = struct.unpack_from("<I", elf, 0x20)
-    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x2E)
-    stroff = struct.unpack_from("<10I", elf, shoff + shstrndx * shentsize)[4]
-    for i in range(shnum):
-        n, _t, _f, addr = struct.unpack_from("<4I", elf, shoff + i * shentsize)
-        if elf[stroff + n:elf.index(b"\0", stroff + n)] == name:
-            return addr
-    raise PackError(f"no section {name!r}")
+def section(elf: bytes, name: bytes):
+    """(flags, bytes) of the named ELF32 section, or None."""
+    h = _find(elf, name)
+    if h is None:
+        return None
+    flags, off, size = h[2], h[4], h[5]
+    if off + size > len(elf):
+        raise PackError("section runs past the file")
+    return flags, elf[off:off + size]
+
+
+def section_range(elf: bytes, name: bytes):
+    """(address, size) of the named section, or None. Also for one without bytes in the file (.stack, .bss)."""
+    h = _find(elf, name)
+    return h and (h[3], h[5])
 
 
 def decode_manifest(blob: bytes) -> dict:
@@ -190,7 +192,7 @@ def text_room(elf: bytes) -> tuple:
     if h is None or len(h[1]) < 24:
         raise PackError("no image header")
     end, place = struct.unpack_from("<II", h[1], 16)
-    used = end - section_addr(elf, b".header")
+    used = end - section_range(elf, b".header")[0]
     if not 0 < used <= place:
         raise PackError("the image header's end and place length do not match its address")
     return place - used, place

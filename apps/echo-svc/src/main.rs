@@ -24,6 +24,9 @@ fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
     r
 }
 
+// a message buffer and little else; its place is 8 KiB (tools/image_stack.py)
+lichen_abi::stack!(2 * 1024);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("echo-svc: up\n");

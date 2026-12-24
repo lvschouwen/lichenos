@@ -180,6 +180,9 @@ fn reply(r: &mut IpcDesc) {
     }
 }
 
+// about 2 KiB at worst; its place is 8 KiB (tools/image_stack.py)
+lichen_abi::stack!(3 * 1024);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("rng-svc: up\n");

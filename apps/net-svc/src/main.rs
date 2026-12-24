@@ -209,6 +209,9 @@ fn reply(r: &mut IpcDesc) {
     }
 }
 
+// only until `app_main` moves to the stack in the heap block (tools/image_stack.py)
+lichen_abi::stack!(1024);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usize) -> isize {
     abi::write("net-svc: up\n");

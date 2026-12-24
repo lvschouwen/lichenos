@@ -79,7 +79,8 @@ class Plan(unittest.TestCase):
         c = ca.plan(["apps/fs-svc/src/main.rs"], pkgs)["commands"]
         self.assertLess(c.index(["./build.sh", "esp32p4"]), c.index(stack))
         for f in ("coreapps/files/src/a.rs", "tools/image_stack.toml", "tools/stack_depth.py", "apps/sys.ld.in",
-                  "coreapps/Cargo.toml", "coreapps/Cargo.lock", "coreapps/.cargo/config.toml", "tools/app_ld_flags.sh"):
+                  "coreapps/Cargo.toml", "coreapps/Cargo.lock", "coreapps/.cargo/config.toml", "tools/app_ld_flags.sh",
+                  "sdk/Cargo.toml", "sdk/Cargo.lock"):
             c = ca.plan([f], pkgs)["commands"]
             self.assertLess(c.index(links), c.index(stack), f)
             self.assertEqual(["./boot/check.sh"] in c, f == "tools/stack_depth.py", f)  # the stage's check uses the parser
@@ -87,7 +88,8 @@ class Plan(unittest.TestCase):
 
     def test_the_stack_of_the_examples_is_checked_with_the_sdk_and_with_the_tool(self):
         examples = ["python3", "-I", "tools/image_stack.py", "examples"]
-        for f in ("sdk/examples/src/bin/hello.rs", "sdk/examples/Cargo.lock", "sdk/examples/.cargo/config.toml"):
+        for f in ("sdk/examples/src/bin/hello.rs", "sdk/examples/Cargo.lock", "sdk/examples/.cargo/config.toml", "sdk/Cargo.toml",
+                  "sdk/Cargo.lock"):
             c = ca.plan([f], PKGS)["commands"]
             self.assertLess(c.index(["./sdk/check.sh"]), c.index(examples), f)
         for f in ("tools/image_stack.py", "tools/image_stack.toml", "tools/stack_depth.py"):
