@@ -32,6 +32,7 @@ const REG_CTRL_GAS_0: u8 = 0x70; // heat_off: bit 3
 const REG_CTRL_GAS_1: u8 = 0x71; // run_gas: off at 0
 const REG_CTRL_HUM: u8 = 0x72;
 const REG_CTRL_MEAS: u8 = 0x74; // osrs_t [7:5], osrs_p [4:2], mode [1:0]
+const REG_CONFIG: u8 = 0x75; // filter [4:2], spi_3w_en [0]
 const REG_PAR_T2: u8 = 0x8A; // par_t2 (2, little endian), par_t3 (1)
 const REG_CHIP_ID: u8 = 0xD0;
 const REG_PAR_T1: u8 = 0xE9; // par_t1 (2, little endian)
@@ -116,6 +117,8 @@ fn set_up(bus: &mut impl Bus) -> Option<Calib> {
     write(bus, REG_CTRL_GAS_0, 0x08)?;
     write(bus, REG_CTRL_GAS_1, 0)?;
     write(bus, REG_CTRL_HUM, HUMIDITY)?;
+    // No filter, as after a power-on: it would hold a rising temperature back.
+    write(bus, REG_CONFIG, 0)?;
     write(bus, REG_CTRL_MEAS, MEASURE)?;
     Some(c)
 }

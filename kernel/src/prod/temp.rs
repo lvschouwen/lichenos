@@ -131,9 +131,11 @@ mod thermal {
         }
         act("board", mc, w.board.update(&BOARD, mc));
         // Last: pressure and humidity for the apps (#771), once the protection has what it needs. A bus that was not
-        // free leaves this measurement for the next poll.
+        // free leaves this measurement for the next poll, and the service counts a poll without a reading.
         if board {
             crate::prod::sensors::polled(started_us, mc, &mut w.sensor, &mut I2c0);
+        } else {
+            crate::prod::sensors::missed(started_us);
         }
     });
 

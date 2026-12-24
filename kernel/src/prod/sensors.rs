@@ -82,12 +82,22 @@ pub(super) fn closed(c: &ConnInfo) {
     let _ = with(|s| s.release(c.pid));
 }
 
-/// The saved offset, once at boot, before the watch's first poll takes the service's block. `stored` reads a
-/// kernel-owned key.
+/// The watch's poll was due and the bus was not free: no reading, as one that failed.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn missed(at_us: u64) {
+    let _ = with(|s| s.env_polled(at_us, None));
+}
+
+/// The saved offset, once at boot: for the block when it is taken, and for the one the watch's first poll may have taken
+/// already. `stored` reads a kernel-owned key.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn restore(stored: impl FnOnce(&str, &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize>) {
     let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
     if stored(OFFSET_KEY, &mut v) == Some(4) {
-        OFFSET.store(i32::from_le_bytes([v[0], v[1], v[2], v[3]]), Relaxed);
+        let offset = i32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+        OFFSET.store(offset, Relaxed);
+        if PTR.load(Relaxed) != 0 {
+            let _ = with(|s| s.restore_offset(offset));
+        }
     }
 }

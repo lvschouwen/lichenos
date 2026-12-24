@@ -1,8 +1,9 @@
 //! The BME690's air pressure and relative humidity (#771): the calibration registers and the compensation.
 //!
-//! Written from Bosch Sensortec's datasheet BST-BME690-DS001-04 alone: the registers of tables 14 and 15, and the
-//! floating-point formulas of section 3.6. The fixed point is our own (the datasheet's integer listing is not used),
-//! and so is every line of code: nothing here comes from Bosch's SensorAPI or another driver.
+//! Written from Bosch Sensortec's datasheet BST-BME690-DS001-04: the registers of tables 14 and 15, and the floating-point
+//! formulas of section 3.6. Which calibration values are signed it does not say: see `Calib` for where that comes from. The
+//! fixed point is our own, and so is every line of code: nothing here comes from Bosch's SensorAPI or another driver. Of the
+//! datasheet's integer listing one fact is used, the place of h3 in the humidity's formula (`humidity_q16`).
 //!
 //! **Number ranges.** The temperature `t` is in degrees C times 2^16 and at most `T_MAX` away from 0 (`super::take`
 //! refuses a reading outside the sensor's range first); a raw value is 24 or 16 bits by its registers. Each comment
@@ -22,6 +23,8 @@ const REG_P_HIGH: u8 = 0x9C; // par_p9 (2), p10, p11
 const REG_H: u8 = 0xE1; // par_h5 [11:4], h5 [3:0] | h1 [3:0], h1 [11:4], h2, h4, h3, h6
 const REG_HUM: u8 = 0x25; // the humidity's raw value, high byte first
 
+/// The raw humidity when none was measured (section 5.3.3.1).
+const SKIPPED: u16 = 0x8000;
 /// The full accuracy range of the pressure (table 9), in Pa. Outside it is no reading.
 const RANGE_PA: core::ops::RangeInclusive<i64> = 30_000..=110_000;
 const FULL_PM: i64 = 1000;
@@ -38,18 +41,16 @@ fn step(x: i64, t: i64, c: i64, up: u32, down: u32) -> i64 {
 
 /// The calibration of pressure (`p[0]` is par_p1) and humidity (`h[0]` is par_h1).
 ///
-/// The datasheet names the registers and does not say which values are signed. The arithmetic below holds for both
-/// readings of every value; the choice is made in `parse`, and stands on this:
-/// - **p4 and p11 signed: likely.** Theirs are the only top bits set on the development badge (2026-12-24). All four
-///   readings of the two give a possible air pressure, but only as signed values are the highest powers no larger than the
-///   ones below them: at 65 C p4's cube of the temperature is about the size of p3's square, unsigned some forty times it,
-///   and p11's cube of the raw value is an eighth of p9's square, unsigned nearly three times it. An argument, no proof.
-/// - **p1, h1 and h5 unsigned: by what they are.** 8 p1 is the pressure at a raw value of 0, from which the slope goes down:
-///   a negative one leaves no pressure. h5 is the gain of the humidity and 64 h1 its zero on a 16-bit scale: neither is
-///   negative in a sensor that works.
-/// - **Undecided: p2, p3, p5 to p10, h2 to h4 and h6.** Their top bit is clear on that badge, where both readings are the
-///   same number. Taken as p4 and p11 are, signed, except p2: the slope of the offset p1, unsigned as that is. On a badge
-///   where one of these is wrong the result is off, and not valid once it leaves the sensor's range.
+/// The BME690's datasheet names the registers and does not say which values are signed. The types here were looked up in the
+/// documentation of public drivers for two older sensors of the same maker, whose formulas have the same terms and scales;
+/// it cites the sections of their datasheets named below. Only the types are from there, no code:
+/// - **Pressure: the BMP390** (BST-BMP390-DS002, sections 8.4 and 8.6). p1 to p4 are its P5 to P8 (u16, u16, s8, s8), p5 to p8
+///   its P1 to P4 (s16, s16, s8, s8), and p9 to p11 its P9 to P11 (s16, s8, s8).
+/// - **Humidity: the BME280** (BST-BME280-DS001, table 16). h2 is its H5 (s16), h3 its H3 (u8), h4 its H6 (s8) and h6 its H1
+///   (u8); h2 has 8 bits here. h1 and h5 are its H4 and H2, both s16 there. Here they have 12 bits and are read as
+///   positive: the humidity's zero and its gain, neither of them negative in a sensor that works.
+///
+/// The arithmetic below holds for both readings of every value all the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Calib {
     pub p: [i32; 11],
@@ -82,12 +83,20 @@ impl Calib {
                 i8_at(b[2]),
                 i8_at(b[3]),
             ],
-            h: [u12_at(h[1], h[2]), i8_at(h[3]), i8_at(h[5]), i8_at(h[4]), u12_at(h[1] >> 4, h[0]), i8_at(h[6])],
+            h: [u12_at(h[1], h[2]), i8_at(h[3]), h[5].into(), i8_at(h[4]), u12_at(h[1] >> 4, h[0]), h[6].into()],
         })
     }
 
+    /// Read twice, None when the two differ: the calibration is kept for as long as the sensor works, and nothing else would
+    /// show a bit that fell over on the bus.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub(super) fn read(bus: &mut impl Bus) -> Option<Calib> {
+        let c = Calib::read_once(bus)?;
+        (Calib::read_once(bus)? == c).then_some(c)
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn read_once(bus: &mut impl Bus) -> Option<Calib> {
         let (mut a, mut b, mut h) = ([0u8; 12], [0u8; 4], [0u8; 7]);
         read(bus, REG_P_LOW, &mut a)?;
         read(bus, REG_P_HIGH, &mut b)?;
@@ -129,8 +138,13 @@ impl Calib {
     /// The relative humidity in percent times 2^16, before it is cut to 0..=100 %.
     ///
     /// With D = T - 15 the datasheet's formula is
-    /// `d = (N - 64 h1 - h2 D 5/2^4) h5/2^16 (1 + h4 D 5/2^16) (1 + h3 D 5/2^16)` and then `d (1 - h6 d/2^19)`
+    /// `d = (N - 64 h1 - h2 D 5/2^4) h5/2^16 (1 + h4 D 5/2^16 (1 + h3 D 5/2^16))` and then `d (1 - h6 d/2^19)`
     /// (its first line, `5120 T - 76800`, is 5120 D).
+    ///
+    /// The datasheet's two listings differ in the place of h3: the integer one has it inside the term of h4, as above, the
+    /// floating-point one has two factors, `(1 + h4 D 5/2^16) (1 + h3 D 5/2^16)`. The first is followed: the BME280's
+    /// floating-point listing, with the same terms, has it inside too. They are the same where h3 is 0, as on the
+    /// development badge, which so cannot tell them apart.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub(super) fn humidity_q16(&self, t: i64, adc: u16) -> i64 {
         let h = |i: usize| i64::from(self.h[i]);
@@ -139,8 +153,9 @@ impl Calib {
         // N - 64 h1 - h2 D 5/2^4 at 2^20, < 2^39; by h5/2^16: 2^36 to 2^16, < 2^51 to < 2^31
         let raw = step(-h(1), d5, i64::from(adc) - 64 * h(0), 20, 0);
         let gain = step(raw, h(4), 0, 0, 20);
-        // the two temperature factors: 2^32 to 2^24, < 2^34 to < 2^26 each; their product: 2^48 to 2^24, < 2^51 to < 2^27
-        let warmth = step(step(h(3), d5, 1, 32, 8), step(h(2), d5, 1, 32, 8), 0, 0, 24);
+        // the temperature's factor: h3's part 2^32 to 2^24, < 2^34 to < 2^26; h4 D 5 (< 2^33) times that: 2^56 to 2^24,
+        // < 2^59 to < 2^27
+        let warmth = step(h(3) * d5, step(h(2), d5, 1, 32, 8), 1, 56, 32);
         // d: 2^40 to 2^16, < 2^58 to < 2^33; its square's part from d at 2^8 (< 2^25): 2^16 times 2^19, < 2^58
         let d = step(gain, warmth, 0, 0, 24);
         let d8 = d >> 8;
@@ -158,6 +173,9 @@ impl Calib {
     /// near it, so that a calibration read wrongly shows nothing instead of 0 or 100 %.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub(super) fn permille(&self, t: i64, adc: u16) -> Option<u16> {
+        if adc == SKIPPED {
+            return None;
+        }
         let pm = (self.humidity_q16(t, adc) * 10 + (1 << 15)) >> 16;
         (-OVER_PM..=FULL_PM + OVER_PM).contains(&pm).then(|| pm.clamp(0, FULL_PM) as u16)
     }

@@ -10,6 +10,8 @@ struct Chip {
     dead: bool,
     /// Registers that no longer answer.
     mute: fn(u8) -> bool,
+    /// The register whose next read has one bit wrong.
+    glitch: Option<u8>,
     writes: Vec<(u8, u8)>,
     /// The first register of each transaction, in order.
     log: Vec<u8>,
@@ -31,7 +33,7 @@ impl Chip {
         regs[0xE1..0xE4].copy_from_slice(&[0x40, 0, 0]); // par_h5 1024 (the gain is 1/64), par_h1 0
         regs[0x25..0x27].copy_from_slice(&2560u16.to_be_bytes());
         regs[REG_FIELD as usize] = NEW_DATA;
-        let mut c = Chip { regs, dead: false, mute: |_| false, writes: Vec::new(), log: Vec::new() };
+        let mut c = Chip { regs, dead: false, mute: |_| false, glitch: None, writes: Vec::new(), log: Vec::new() };
         c.adc(adc);
         c
     }
@@ -49,7 +51,12 @@ impl Bus for Chip {
             return false;
         }
         match *t.write() {
-            [reg] => rx.copy_from_slice(&self.regs[reg as usize..reg as usize + rx.len()]),
+            [reg] => {
+                rx.copy_from_slice(&self.regs[reg as usize..reg as usize + rx.len()]);
+                if self.glitch.take_if(|g| *g == reg).is_some() {
+                    rx[0] ^= 0x10;
+                }
+            }
             [reg, v] => self.writes.push((reg, v)),
             _ => panic!("transaction {:?}", t.write()),
         }
@@ -68,7 +75,7 @@ fn the_first_call_sets_the_chip_up_with_the_heater_off_and_the_next_one_reads() 
     let mut chip = Chip::new(9_171_308);
     let mut s = Bme690::new();
     assert_eq!(s.poll(&mut chip), 0);
-    assert_eq!(chip.writes, [(0x70, 0x08), (0x71, 0), (0x72, 1), (0x74, 0x4D)]);
+    assert_eq!(chip.writes, [(0x70, 0x08), (0x71, 0), (0x72, 1), (0x75, 0), (0x74, 0x4D)]);
     assert_eq!(s.poll(&mut chip), 24_970);
     assert_eq!(chip.writes.last(), Some(&(0x74, 0x4D)), "the next measurement is started");
 }
@@ -133,11 +140,11 @@ fn pressure_and_humidity_come_from_the_measurement_the_temperature_came_from() {
 }
 
 #[test]
-fn the_thermal_watchs_reading_takes_the_same_transactions_as_before_and_none_for_the_air() {
+fn the_thermal_watchs_reading_takes_two_transactions_and_none_for_the_air() {
     let mut chip = Chip::new(9_171_308);
     let mut s = Bme690::new();
     s.poll(&mut chip);
-    assert_eq!(chip.log, [0xD0, 0x8A, 0xE9, 0x70, 0x71, 0x72, 0x74]);
+    assert_eq!(chip.log, [0xD0, 0x8A, 0xE9, 0x70, 0x71, 0x72, 0x75, 0x74]);
     chip.log.clear();
     assert_eq!(s.poll(&mut chip), 24_970);
     assert_eq!(chip.log, [0x1D, 0x74]);
@@ -159,6 +166,65 @@ fn what_fails_for_the_air_never_reaches_the_temperature() {
         chip.mute = |_| false;
         assert_eq!(s.poll(&mut chip), 24_970);
         assert_eq!(s.air(&mut chip), Some(Air { pressure_pa: Some(100_000), humidity_pm: Some(400) }), "mute {i}");
+    }
+}
+
+#[test]
+fn a_calibration_with_a_wrong_bit_is_not_kept() {
+    let good = Some(Air { pressure_pa: Some(100_000), humidity_pm: Some(400) });
+    for block in [0x8E, 0x9C, 0xE1] {
+        let mut chip = Chip::new(9_171_308);
+        chip.glitch = Some(block);
+        let mut s = Bme690::new();
+        s.poll(&mut chip);
+        assert_eq!(s.poll(&mut chip), 24_970);
+        assert_eq!(s.air(&mut chip), Some(Air::default()), "block {block:#x}");
+        assert_eq!(s.poll(&mut chip), 24_970);
+        assert_eq!(s.air(&mut chip), good, "block {block:#x}: read again with the next measurement");
+    }
+}
+
+#[test]
+fn a_humidity_that_was_skipped_is_none() {
+    let mut chip = Chip::new(9_171_308);
+    // a gain at which 0x8000 would be 50 %
+    chip.regs[0xE1..0xE4].copy_from_slice(&[0x06, 0x40, 0]);
+    let mut s = Bme690::new();
+    s.poll(&mut chip);
+    for (raw, want) in [(0x7FFFu16, Some(500)), (0x8000, None), (0x8001, Some(500))] {
+        chip.regs[0x25..0x27].copy_from_slice(&raw.to_be_bytes());
+        s.poll(&mut chip);
+        assert_eq!(s.air(&mut chip), Some(Air { pressure_pa: Some(100_000), humidity_pm: want }), "{raw:#x}");
+    }
+}
+
+/// The development badge's own bytes and what it made of them (check-a rows `air.calib` and `air.read`, 2026-12-24).
+#[test]
+fn the_badges_own_bytes_give_the_values_the_badge_showed() {
+    const READ: [([u8; 8], i32, u32, u16); 10] = [
+        ([0x6A, 0x66, 0x80, 0x70, 0x27, 0x00, 0x55, 0xE2], 32_370, 101_453, 236),
+        ([0x6A, 0x67, 0x00, 0x70, 0x28, 0x00, 0x55, 0xE3], 32_370, 101_453, 236),
+        ([0x6A, 0x67, 0x40, 0x70, 0x29, 0x00, 0x55, 0xDF], 32_380, 101_454, 236),
+        ([0x6A, 0x68, 0x00, 0x70, 0x29, 0x80, 0x55, 0xE1], 32_380, 101_452, 236),
+        ([0x6A, 0x68, 0x80, 0x70, 0x29, 0x80, 0x55, 0xE1], 32_380, 101_451, 236),
+        ([0x6A, 0x68, 0x00, 0x70, 0x29, 0x00, 0x55, 0xE0], 32_380, 101_452, 236),
+        ([0x6A, 0x69, 0x00, 0x70, 0x29, 0x80, 0x55, 0xDF], 32_380, 101_450, 236),
+        ([0x6A, 0x67, 0x80, 0x70, 0x2A, 0x80, 0x55, 0xDF], 32_380, 101_455, 235),
+        ([0x6A, 0x66, 0xC0, 0x70, 0x2A, 0x80, 0x55, 0xDE], 32_380, 101_457, 235),
+        ([0x6A, 0x68, 0x80, 0x70, 0x2B, 0x00, 0x55, 0xE1], 32_390, 101_453, 236),
+    ];
+    let mut chip = Chip::new(0);
+    chip.regs[0x8A..0x8D].copy_from_slice(&[0x27, 0x56, 0xF9]);
+    chip.regs[0x8E..0x9A].copy_from_slice(&[0x5D, 0x17, 0xB5, 0x0F, 0x06, 0x01, 0x38, 0x4F, 0xE7, 0x62, 0x03, 0xFA]);
+    chip.regs[0x9C..0xA0].copy_from_slice(&[0xE0, 0x12, 0x06, 0xF5]);
+    chip.regs[0xE1..0xE8].copy_from_slice(&[0x17, 0xC6, 0x11, 0x32, 0x1E, 0x00, 0x4B]);
+    chip.regs[0xE9..0xEB].copy_from_slice(&[0x0F, 0x58]);
+    let mut s = Bme690::new();
+    s.poll(&mut chip);
+    for (i, (raw, mc, pa, pm)) in READ.into_iter().enumerate() {
+        chip.regs[0x1F..0x27].copy_from_slice(&raw);
+        assert_eq!(s.poll(&mut chip), mc, "reading {i}");
+        assert_eq!(s.air(&mut chip), Some(Air { pressure_pa: Some(pa), humidity_pm: Some(pm) }), "reading {i}");
     }
 }
 

@@ -70,6 +70,8 @@ mod sensors {
     #[cfg(feature = "kcold")]
     pub(super) fn polled(_: u64, _: i32, _: &mut lichen_kcore::bme690::Bme690, _: &mut impl lichen_kcore::bme690::Bus) {
     }
+    #[cfg(feature = "kcold")]
+    pub(super) fn missed(_: u64) {}
     #[cfg(feature = "blk")]
     pub(super) fn restore(_: impl FnOnce(&str, &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize>) {}
 }

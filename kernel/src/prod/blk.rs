@@ -58,6 +58,7 @@ const OP_NETLINK_CLOSED: u32 = 5;
 const OP_LORA: u32 = 6;
 #[cfg(feature = "c6-mgr")]
 const OP_LORA_CLOSED: u32 = 7;
+
 /// The sound output (#874): a call, a closed connection, and the end of the audio process (its index in `len`).
 const OP_SND: u32 = 8;
 const OP_SND_CLOSED: u32 = 9;

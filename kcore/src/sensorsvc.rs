@@ -64,6 +64,22 @@ pub struct RawEnv {
     pub gas_ohm: Option<u32>,
 }
 
+/// A value that may be missing, and is all zeros when it is: how Rust lays an `Option` out is its own affair.
+#[derive(Clone, Copy)]
+struct Maybe<T> {
+    set: bool,
+    value: T,
+}
+
+impl<T: Copy> Maybe<T> {
+    fn some(value: T) -> Self {
+        Maybe { set: true, value }
+    }
+    fn get(&self) -> Option<T> {
+        self.set.then_some(self.value)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SensorState {
     state: State,
@@ -73,23 +89,23 @@ struct SensorState {
 pub struct SensorSvc {
     env: SensorState,
     motion: SensorState,
-    /// The latest sample, while `last_env_us` is set (no `Option`: its empty value would not be zeros).
+    /// The latest sample, while `last_env_us` is set.
     env_last: EnvReading,
     hist: [EnvReading; HIST],
     hist_count: usize,
     env_seq: u32,
-    last_env_us: Option<u64>,
+    last_env_us: Maybe<u64>,
     env_misses: u8,
-    motion_last: Option<MotionReading>,
+    motion_last: Maybe<MotionReading>,
     motion_seq: u32,
-    last_motion_us: Option<u64>,
+    last_motion_us: Maybe<u64>,
     events: [Queued; EVENTQ],
     ev_count: usize,
     ev_head: usize,
     ev_seq: u32,
-    armers: [Option<u32>; ARMERS],
+    armers: [Maybe<u32>; ARMERS],
     offset_mc: i32,
-    last_cal_us: Option<u64>,
+    last_cal_us: Maybe<u64>,
 }
 
 const BLANK_ENV: EnvReading = EnvReading {
@@ -102,6 +118,8 @@ const BLANK_ENV: EnvReading = EnvReading {
     gas_ohm: 0,
     gas_trend: GasTrend::Unknown,
 };
+const BLANK_MOTION: MotionReading = MotionReading { seq: 0, mono_us: 0, accel_mg: [0; 3], gyro_dps10: [0; 3] };
+const NEVER: Maybe<u64> = Maybe { set: false, value: 0 };
 const ABSENT: SensorState = SensorState { state: State::Absent, error: 0 };
 
 impl Default for SensorSvc {
@@ -119,18 +137,18 @@ impl SensorSvc {
             hist: [BLANK_ENV; HIST],
             hist_count: 0,
             env_seq: 0,
-            last_env_us: None,
+            last_env_us: NEVER,
             env_misses: 0,
-            motion_last: None,
+            motion_last: Maybe { set: false, value: BLANK_MOTION },
             motion_seq: 0,
-            last_motion_us: None,
+            last_motion_us: NEVER,
             events: [Queued { seq: 0, mono_us: 0, kind: 0, arg: 0 }; EVENTQ],
             ev_count: 0,
             ev_head: 0,
             ev_seq: 0,
-            armers: [None; ARMERS],
+            armers: [Maybe { set: false, value: 0 }; ARMERS],
             offset_mc: 0,
-            last_cal_us: None,
+            last_cal_us: NEVER,
         }
     }
 
@@ -141,12 +159,12 @@ impl SensorSvc {
         if motion {
             self.motion = SensorState { state, error };
             if state != State::Ready {
-                self.motion_last = None;
+                self.motion_last.set = false;
             }
         } else {
             self.env = SensorState { state, error };
             if state != State::Ready {
-                self.last_env_us = None;
+                self.last_env_us.set = false;
             }
         }
     }
@@ -162,13 +180,13 @@ impl SensorSvc {
 
     /// Whether the motion engine should run: some connection armed it.
     pub fn armed(&self) -> bool {
-        self.armers.iter().any(Option::is_some)
+        self.armers.iter().any(|a| a.set)
     }
 
     /// A connection ended: its arming ends with it.
     pub fn release(&mut self, pid: u32) {
-        for a in self.armers.iter_mut().filter(|a| **a == Some(pid)) {
-            *a = None;
+        for a in self.armers.iter_mut().filter(|a| a.get() == Some(pid)) {
+            a.set = false;
         }
     }
 
@@ -196,10 +214,10 @@ impl SensorSvc {
     /// A BME690 sample at `now_us`. Refused (false) while the sensor is not ready or when it comes sooner than the
     /// minimum interval after the last.
     pub fn push_env(&mut self, now_us: u64, raw: RawEnv) -> bool {
-        if self.env.state != State::Ready || too_soon(self.last_env_us, now_us, ENV_MIN_MS) {
+        if self.env.state != State::Ready || too_soon(self.last_env_us.get(), now_us, ENV_MIN_MS) {
             return false;
         }
-        self.last_env_us = Some(now_us);
+        self.last_env_us = Maybe::some(now_us);
         self.env_seq = self.env_seq.wrapping_add(1);
         let mut v = 0;
         let mut r = EnvReading { seq: self.env_seq, mono_us: now_us, ..BLANK_ENV };
@@ -271,12 +289,12 @@ impl SensorSvc {
     }
 
     pub fn push_motion(&mut self, now_us: u64, accel_mg: [i16; 3], gyro_dps10: [i16; 3]) -> bool {
-        if self.motion.state != State::Ready || too_soon(self.last_motion_us, now_us, MOTION_MIN_MS) {
+        if self.motion.state != State::Ready || too_soon(self.last_motion_us.get(), now_us, MOTION_MIN_MS) {
             return false;
         }
-        self.last_motion_us = Some(now_us);
+        self.last_motion_us = Maybe::some(now_us);
         self.motion_seq = self.motion_seq.wrapping_add(1);
-        self.motion_last = Some(MotionReading { seq: self.motion_seq, mono_us: now_us, accel_mg, gyro_dps10 });
+        self.motion_last = Maybe::some(MotionReading { seq: self.motion_seq, mono_us: now_us, accel_mg, gyro_dps10 });
         true
     }
 
@@ -354,10 +372,10 @@ impl SensorSvc {
     ) -> Result<Reply, isize> {
         permits(c.caps, lichen_abi::svc::id::SENSOR, op::CALIBRATE, None)?;
         if offset_mc != self.offset_mc {
-            if too_soon(self.last_cal_us, now_us, CAL_MIN_MS) {
+            if too_soon(self.last_cal_us.get(), now_us, CAL_MIN_MS) {
                 return Err(err::EAGAIN);
             }
-            self.last_cal_us = Some(now_us);
+            self.last_cal_us = Maybe::some(now_us);
             if !save(offset_mc) {
                 return Err(err::EIO);
             }
@@ -386,12 +404,12 @@ impl SensorSvc {
             }),
             Request::ReadEnv => {
                 Self::ready(&self.env)?;
-                self.last_env_us.ok_or(err::EAGAIN)?;
+                self.last_env_us.get().ok_or(err::EAGAIN)?;
                 Ok(Reply::Env(self.served(&self.env_last)))
             }
             Request::ReadMotion => {
                 Self::ready(&self.motion)?;
-                self.motion_last.map(Reply::Motion).ok_or(err::EAGAIN)
+                self.motion_last.get().map(Reply::Motion).ok_or(err::EAGAIN)
             }
             Request::History { after } => {
                 Self::ready(&self.env)?;
@@ -430,9 +448,9 @@ impl SensorSvc {
             return Ok(Reply::Armed);
         }
         Self::ready(&self.motion)?;
-        if !self.armers.contains(&Some(pid)) {
-            let slot = self.armers.iter_mut().find(|a| a.is_none()).ok_or(err::ENOMEM)?;
-            *slot = Some(pid);
+        if !self.armers.iter().any(|a| a.get() == Some(pid)) {
+            let slot = self.armers.iter_mut().find(|a| !a.set).ok_or(err::ENOMEM)?;
+            *slot = Maybe::some(pid);
         }
         Ok(Reply::Armed)
     }

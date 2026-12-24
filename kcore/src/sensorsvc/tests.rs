@@ -317,8 +317,8 @@ fn an_offset_is_in_force_once_it_is_saved_and_flash_is_written_only_for_a_new_on
 #[test]
 #[allow(unsafe_code)]
 fn an_all_zero_service_is_a_fresh_one() {
-    // SAFETY: what this test is for: no field has an invalid zero pattern (integers, arrays of them, `Option`s of plain
-    // data, and enums whose first value is 0).
+    // SAFETY: what this test is for: every field is an integer, a bool, a `repr(u8)` enum with a value 0, or an array or a
+    // struct of those, for all of which zeros are a value.
     let mut zeroed: SensorSvc = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
     let mut fresh = SensorSvc::new();
     for s in [&mut zeroed, &mut fresh] {

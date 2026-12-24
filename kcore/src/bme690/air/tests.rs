@@ -22,12 +22,12 @@ fn reference_pa(c: &Calib, t: f64, adc: u32) -> f64 {
     offset + n * slope + n * n * square + n * n * n * p[10] / two(65)
 }
 
-/// The same for the humidity, in percent, before the cut to 0..=100.
+/// The same for the humidity, in percent, before the cut to 0..=100; h3 stands inside h4's term (see `humidity_q16`).
 fn reference_rh(c: &Calib, t: f64, adc: u16) -> f64 {
     let h = c.h.map(f64::from);
     let v1 = t * 5120.0 - 76_800.0;
     let v2 = f64::from(adc) - (h[0] * 64.0 + h[1] / 16_384.0 * v1);
-    let v3 = v2 * h[4] / 65_536.0 * (1.0 + h[3] / 67_108_864.0 * v1) * (1.0 + h[2] / 67_108_864.0 * v1);
+    let v3 = v2 * h[4] / 65_536.0 * (1.0 + h[3] / 67_108_864.0 * v1 * (1.0 + h[2] / 67_108_864.0 * v1));
     v3 * (1.0 - h[5] / 524_288.0 * v3)
 }
 
@@ -119,6 +119,18 @@ fn values_a_badge_reads_come_out_to_the_pascal_and_the_tenth_of_a_percent() {
 }
 
 #[test]
+fn h3_corrects_the_term_of_h4_and_not_the_whole_humidity() {
+    // 65 C is 50 above the 15 of the formula: x = 5120 * 50 / 2^26 = 0.003814697265625
+    // h3 x = 64 x = 0.244140625 and h4 x = 32 x = 0.1220703125
+    // the raw value 2560 at a gain of 1024 / 2^16 is 40 %, and 40 * (1 + 0.1220703125 * 1.244140625) = 46.0749 %
+    // (as two factors it would be 40 * 1.1220703125 * 1.244140625 = 55.8405 %)
+    let c = Calib { p: [0; 11], h: [0, 0, 64, 32, 1024, 0] };
+    let got = c.humidity_q16(65 << 16, 2560) as f64 / 65_536.0;
+    assert!((got - 46.0749).abs() < 0.0002, "{got}");
+    assert_eq!(c.permille(65 << 16, 2560), Some(461));
+}
+
+#[test]
 fn every_calibration_value_is_read_from_the_datasheets_register() {
     let mut regs = [0u8; 256];
     for (at, r) in regs.iter_mut().enumerate() {
@@ -145,7 +157,7 @@ fn every_calibration_value_is_read_from_the_datasheets_register() {
     assert_eq!(c.p[8], i32::from(two(0x9C, 0x9D) as i16));
     assert_eq!((c.p[9], c.p[10]), (signed(0x9E), signed(0x9F)));
     assert_eq!(c.h[0], i32::from(regs[0xE3]) * 16 + i32::from(regs[0xE2] % 16));
-    assert_eq!((c.h[1], c.h[2], c.h[3]), (signed(0xE4), signed(0xE6), signed(0xE5)));
+    assert_eq!((c.h[1], c.h[2], c.h[3]), (signed(0xE4), regs[0xE6].into(), signed(0xE5)));
     assert_eq!(c.h[4], i32::from(regs[0xE1]) * 16 + i32::from(regs[0xE2] / 16));
-    assert_eq!(c.h[5], signed(0xE7));
+    assert_eq!(c.h[5], regs[0xE7].into());
 }
