@@ -10,6 +10,7 @@ computes the deepest stack from `_start` with `stack_depth.py`, and compares it 
     image_stack.py examples             the SDK's example apps, as built by sdk/check.sh
     image_stack.py app ELF...           somebody else's apps built with the SDK: what cannot be judged is a warning; fails
                                         on an image it cannot read or one whose stack is too small
+    image_stack.py app --strict ELF...  the same, and what cannot be judged fails too: for the build script of an app
 
 What `stack_depth.py` only counts must be accounted for here, by tools/image_stack.toml, each entry with its reason:
 
@@ -465,9 +466,9 @@ def report(name, img, parts, heap, path_too):
     return ok
 
 
-def app(objdump, path, rules, ours):
+def app(objdump, path, rules, strict):
     """One card app: False when its stack is too small. Another author has no entry on our list, so what the list lacks is
-    only a warning there; one of `ours` that cannot be judged fails."""
+    only a warning there, unless `strict`: our own examples, and an app whose build asks for it."""
     elf = path.read_bytes()
     header(elf)
     try:
@@ -475,8 +476,8 @@ def app(objdump, path, rules, ours):
         parts = judge(img, rules, stack_room(elf, img, place))
         return report(path.name, img, parts, heap_words(elf, place, False), False)
     except Refused as err:
-        print(f"{path.name}: FAIL: {err}" if ours else f"WARNING: {path.name}: its stack cannot be computed: {err}")
-        return not ours
+        print(f"{path.name}: FAIL: {err}" if strict else f"WARNING: {path.name}: its stack cannot be computed: {err}")
+        return not strict
 
 
 def bundle(objdump, only, rules):
@@ -511,7 +512,9 @@ def bundle(objdump, only, rules):
 
 def main(argv):
     what, names = argv[1] if len(argv) > 1 else "", argv[2:]
-    if what not in ("bundle", "examples", "app") or (what == "app" and not names) \
+    strict = what == "app" and names[:1] == ["--strict"]
+    names = names[strict:]
+    if any(n.startswith("-") for n in names) or what not in ("bundle", "examples", "app") or (what == "app" and not names) \
             or (what == "examples" and names):
         print(__doc__, file=sys.stderr)
         return 2
@@ -524,7 +527,7 @@ def main(argv):
             names = [EXAMPLES / "target" / TARGET / "release" / p.stem for p in sorted(EXAMPLES.glob("src/bin/*.rs"))]
             if not names:
                 raise Refused(f"no examples in {EXAMPLES}")
-        return 0 if all([app(objdump, pathlib.Path(p), rules, what == "examples") for p in names]) else 1
+        return 0 if all([app(objdump, pathlib.Path(p), rules, strict or what == "examples") for p in names]) else 1
     except (Refused, sysbundle.PackError, OSError, subprocess.CalledProcessError) as err:
         print(f"image_stack: FAIL: {err}")
         return 1

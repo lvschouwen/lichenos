@@ -312,6 +312,22 @@ class Rooms(unittest.TestCase):
                 self.assertEqual(im.main(["image_stack.py", what] + ([] if ours else ["x"])), 0)
             self.assertEqual({c.args[3] for c in app.call_args_list}, {ours})
 
+    def test_strict_fails_on_an_app_that_cannot_be_judged(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(im, "find_objdump", return_value="objdump"), \
+                mock.patch.object(im, "read_image", side_effect=im.Refused("a call nobody listed")):
+            path = pathlib.Path(d) / "one"
+            path.write_bytes(app_elf())
+            for flags, code, text in (([], 0, "WARNING: one: its stack cannot"), (["--strict"], 1, "one: FAIL: a call nobody")):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(im.main(["image_stack.py", "app", *flags, str(path)]), code)
+                self.assertIn(text, out.getvalue())
+
+    def test_strict_is_for_apps_and_no_other_flag_exists(self):
+        for args in (["app", "--strict"], ["bundle", "--strict"], ["examples", "--strict"], ["app", "--strickt", "x"],
+                     ["app", "x", "--strict"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(im.main(["image_stack.py", *args]), 2, args)
+
     def test_a_constant_that_is_gone_fails(self):
         self.assertEqual(im.constant("apps/net-svc/src/main.rs:STACK"), 32 * 1024)
         with self.assertRaises(im.Refused):
