@@ -185,6 +185,9 @@ mod bringup_shapes;
 mod bringup_sound;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_u;
+// #976: words at odd addresses, in every memory and mode (check-a).
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_words;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod mtrap;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

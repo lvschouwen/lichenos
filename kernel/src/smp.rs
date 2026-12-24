@@ -104,6 +104,9 @@ pub const OP_PMA: u32 = 17;
 /// a = [cfg, addr word, function (0: none), argument, 0, 0]; reply a = [entry read back, result, 0, 0, 0, 0].
 #[cfg(feature = "check")]
 pub const OP_KCOLD: u32 = 21;
+/// check (#976): core 1 copies words at odd addresses. a = [source, destination, words, halves, 0, 0]; reply a = [1, 0, 0, 0, 0, 0].
+#[cfg(feature = "check")]
+pub const OP_WORDS: u32 = 23;
 /// Lock KCOLD R+X in core 1's own PMA (#793, slot-boot images with the `kcold` feature): a = [cfg, addr], reply [read back ok].
 #[cfg(feature = "kcold")]
 pub const OP_KLOCK: u32 = 22;
@@ -810,6 +813,8 @@ extern "C" fn kmain1() -> ! {
             OP_KLOCK => crate::kcold::core1_lock(m.a),
             #[cfg(feature = "check")]
             OP_KCOLD => crate::bringup_kcold::core1(m.a),
+            #[cfg(feature = "check")]
+            OP_WORDS => crate::bringup_words::core1(m.a),
             #[cfg(feature = "check")]
             OP_PMA => {
                 use lichen_kcore::pma as ka;

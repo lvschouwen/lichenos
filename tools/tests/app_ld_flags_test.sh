@@ -4,6 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tools/app_ld_flags.sh
 . "$here/../app_ld_flags.sh"
+WORDS='' # the test builds for this computer, and that feature is the P4's
 tmp=$(mktemp -d); trap 'rm -r "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir -p "$tmp/c/src"

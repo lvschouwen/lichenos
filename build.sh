@@ -151,7 +151,7 @@ link_one() { # crate output text data len text-window-start text-window-end data
   sed -e "s/@TEXT@/$(printf 0x%x "$3")/" -e "s/@DATA@/$(printf 0x%x "$4")/" -e "s/@LEN@/$(printf 0x%x "$5")/" \
       -e "s/@TWIN0@/$(printf 0x%x "$6")/" -e "s/@TWIN1@/$(printf 0x%x "$7")/" \
       -e "s/@DWIN0@/$(printf 0x%x "$8")/" -e "s/@DWIN1@/$(printf 0x%x "$9")/" -e "s/@ABI@/$ABI/" apps/app.ld.in > "$ld.new"; keep_same "$ld" "$ld.new"
-  LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$2-$PLAT"
+  RUSTFLAGS=$WORDS LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" --target $TARGET --target-dir "target/app-$2-$PLAT"
   "$OBJCOPY" -O binary "target/app-$2-$PLAT/$TARGET/release/$1" "$OUT/$2.bin"
   # The loader refuses an image whose header end differs from its length (an app with no rodata or data once ended on
   # a 2-byte boundary, #618): fail here, not at load.
@@ -282,7 +282,7 @@ slink_one() { # crate index [bin [name]]: the system image of crate at system pl
     RUSTFLAGS="$(app_ld_flags "$ld")" cargo build --locked -q --release --manifest-path coreapps/Cargo.toml -p "$1" --target $TARGET \
       "${small[@]}" "${feat[@]}" --target-dir "target/app-sys-$n-$PLAT"
   else
-    LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
+    RUSTFLAGS=$WORDS LICHEN_APP_LD=$ld cargo build --locked -q --release -p "$1" ${SLINK_FEATURES:+--features $SLINK_FEATURES} \
       --target $TARGET \
       --target-dir "target/app-sys-$n-$PLAT"
   fi
@@ -296,7 +296,7 @@ if [ "$PLAT" = qemu-virt ]; then
   app attacker 2 attacker2
   pool_end
   LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
-  LICHEN_APP_ATTACKER2=$PWD/$OUT/attacker2.bin \
+  LICHEN_APP_ATTACKER2=$PWD/$OUT/attacker2.bin RUSTFLAGS=$WORDS \
     cargo build --locked -q --release -p lichen-kernel --target $TARGET --no-default-features --features qemu-virt \
       --target-dir target/kernel-qemu-virt
   KELF=target/kernel-qemu-virt/$TARGET/release/lichen-kernel
@@ -329,7 +329,7 @@ else
   SYSTABLE=$PWD/$OUT/sysimg-empty.bin
   stable "$SYSTABLE" python3 -I tools/sysbundle.py empty
   # The kernel hashes system images (#782): the compact soft SHA-256, about a quarter of the default's code size (the
-  # stage uses the same cfg, boot/.cargo/config.toml). RUSTFLAGS reaches only the kernel build, never the apps.
+  # stage uses the same cfg, boot/.cargo/config.toml). That cfg reaches only the kernel build, never the apps.
   # The two c6 bench kernels are RAM images and sit at the load-ram bound (#827): their cold or non-timing code (the
   # boot-time display text and shapes, platform init, the SHA-256 of the image table) is built for size. c6-link-bench
   # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. The dev images with the prod bundle size some crates too (sys_dev_prod,
@@ -342,7 +342,7 @@ else
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
-    RUSTFLAGS="--cfg=sha2_backend_soft=\"compact\"${KERNEL_RUSTFLAGS:+ $KERNEL_RUSTFLAGS}" \
+    RUSTFLAGS="$WORDS --cfg=sha2_backend_soft=\"compact\"${KERNEL_RUSTFLAGS:+ $KERNEL_RUSTFLAGS}" \
     cargo build --locked -q --release ${KERNEL_CARGO_CFG:-} -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}"
     cp "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
