@@ -292,6 +292,10 @@ fn idle_until_poll(recv_handle: usize, server: &mut Server) {
         if d.out_flags & recv::PEER_CLOSED != 0 {
             return server.forget(d.out_badge);
         }
+        if d.out_handle != 0 {
+            // as in `serve_forever`: a request carries no handle
+            abi::handle_close(d.out_handle as usize);
+        }
         server.heard(d.out_badge, d.out_pid);
         refuse(&d, &mut buf, abi::err::ENETDOWN);
     }
