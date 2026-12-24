@@ -100,6 +100,10 @@ for sym in lichen_ble_isr r_ble_controller_enable; do
   grep -q " $sym\$" <<<"$ble_nm" || { echo "the ble test image has no $sym: this check is blind" >&2; exit 1; }
   ! grep -q " $sym\$" <<<"$prod_nm" || { echo "the production C6 image has $sym" >&2; exit 1; }
 done
+# #770: esp-radio's callback for sent frames goes through the one that counts the frames that nobody acknowledged (acks.rs). Should
+# esp-radio no longer set one, the linker drops the wrapper, and the transmit power would never hear of those frames
+grep -q ' T __wrap_esp_wifi_set_tx_done_cb$' <<<"$prod_nm" ||
+  { echo "nothing in the production C6 image sets the callback for sent frames: the unacknowledged ones are not counted (#770)" >&2; exit 1; }
 "$SYSROOT_BIN/llvm-size" "$VARIANTS/$TARGET/release/lichen-c6-kernel"
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir "$VARIANTS"

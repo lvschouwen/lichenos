@@ -9,7 +9,7 @@
 //! country NL set and read back. The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
 //! issue): channel, RSSI, counters and the driver's reason code only.
 use crate::radio::{LINE, now_us, say};
-use crate::{sdio, threads};
+use crate::{acks, sdio, threads};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
     AuthenticationMethodConfig, Config, ConnectionError, ControllerConfig, DisconnectReason, Password, Ssid,
@@ -87,6 +87,9 @@ pub fn run() -> ! {
                         ifc = esp_radio::wifi::Interface::try_station();
                     }
                     watch(&mut st, c, &mut ifc);
+                    if acks::more_power() {
+                        st.tx_unheard(ms());
+                    }
                     if ms().wrapping_sub(rssi_at) >= RSSI_EVERY_MS {
                         rssi_at = ms();
                         if let Ok(r) = c.rssi() {
@@ -94,9 +97,9 @@ pub fn run() -> ! {
                             st.set_rssi(r);
                             st.tx_tick(r, ms());
                         }
-                        if st.take_tx_change() {
-                            apply_tx_power(st.tx().level());
-                        }
+                    }
+                    if st.state() == StaState::Up && st.take_tx_change() {
+                        apply_tx_power(st.tx().level());
                     }
                 }
                 #[cfg(feature = "ble")]
@@ -270,6 +273,7 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
     match within(w.connect_async(), JOIN_LIMIT_MS, sdio::leave_waits) {
         Ok(Ok(info)) => {
             let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
+            acks::forget();
             st.joined(info.channel, rssi);
         }
         Ok(Err(ConnectionError::Failed(d))) => {

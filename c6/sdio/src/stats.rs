@@ -83,7 +83,8 @@ impl Stats {
 }
 
 /// The Ethernet channel's counters as the C6 log line says them, from the air's side: `tx` frames the radio was given to send,
-/// `rx` frames it received and passed to the host.
+/// `rx` frames it received and passed to the host, `lost` those of `tx` that the access point never acknowledged (the radio
+/// thread knows them, [`NetCounters::with_lost`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetCounters {
     pub tx: u32,
@@ -92,6 +93,13 @@ pub struct NetCounters {
     pub drop_full: u32,
     pub drop_grp: u32,
     pub notup: u32,
+    pub lost: u32,
+}
+
+impl NetCounters {
+    pub const fn with_lost(self, lost: u32) -> Self {
+        NetCounters { lost, ..self }
+    }
 }
 
 impl Stats {
@@ -103,6 +111,7 @@ impl Stats {
             drop_full: self.net_drop_full,
             drop_grp: self.net_drop_grp,
             notup: self.net_notup,
+            lost: 0,
         }
     }
 }
@@ -121,7 +130,7 @@ impl NetLog {
 
     pub const fn new() -> Self {
         NetLog {
-            last: NetCounters { tx: 0, rx: 0, drop_down: 0, drop_full: 0, drop_grp: 0, notup: 0 },
+            last: NetCounters { tx: 0, rx: 0, drop_down: 0, drop_full: 0, drop_grp: 0, notup: 0, lost: 0 },
             next_ms: 0,
             started: false,
         }
@@ -164,6 +173,11 @@ mod tests {
     #[test]
     fn the_counters_are_the_airs_view_of_the_links() {
         let s = Stats { net_rx: 7, net_tx: 9, net_notup: 2, net_drop_down: 3, net_drop_full: 4, ..Stats::default() };
-        assert_eq!(s.net(), NetCounters { tx: 7, rx: 9, drop_down: 3, drop_full: 4, drop_grp: 0, notup: 2 });
+        let want = NetCounters { tx: 7, rx: 9, drop_down: 3, drop_full: 4, drop_grp: 0, notup: 2, lost: 0 };
+        assert_eq!(s.net(), want);
+        // a frame that nobody acknowledged is news of its own
+        let mut l = NetLog::new();
+        assert!(l.due(0, want).is_some());
+        assert_eq!(l.due(NetLog::PERIOD_MS, want.with_lost(1)), Some(NetCounters { lost: 1, ..want }));
     }
 }

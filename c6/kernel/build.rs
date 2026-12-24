@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed=radio.ld");
     if std::env::var("CARGO_FEATURE_RADIO").is_ok() {
         println!("cargo:rustc-link-arg=-Tkernel/radio.ld");
+        // what became of each frame, for the transmit power (acks.rs)
+        println!("cargo:rustc-link-arg=--wrap=esp_wifi_set_tx_done_cb");
     }
     println!("cargo:rerun-if-changed=ble.ld");
     if std::env::var("CARGO_FEATURE_BLE").is_ok() {

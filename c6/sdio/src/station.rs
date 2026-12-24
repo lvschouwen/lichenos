@@ -111,6 +111,14 @@ impl Station {
         self.note_tx();
     }
 
+    /// The access point does not acknowledge what this station sends.
+    pub fn tx_unheard(&mut self, now: u32) {
+        if self.state == StaState::Up {
+            self.tx.unheard(now);
+            self.note_tx();
+        }
+    }
+
     fn note_tx(&mut self) {
         // a level change is worth a status line (the host gets the same status again: no ABI change)
         if self.tx.changed() {
@@ -407,6 +415,23 @@ mod tests {
         s.failed(200, 20_000);
         assert_eq!(s.tx().level(), 52, "a link drop while up climbs once");
         assert_eq!(s.take_status().map(|t| t.state), Some(StaState::Retry));
+    }
+
+    #[test]
+    fn unheard_frames_count_only_while_the_link_is_up_and_an_attempt_without_a_reason_never_climbs() {
+        let mut s = Station::new();
+        s.request(Request::Join(net(b"a")), 0);
+        s.joining(&net(b"a"));
+        s.tx_unheard(10);
+        // the attempt's own limit: it may be a wrong passphrase that several access points refuse one after the other
+        s.failed(0, 15_000);
+        assert_eq!((s.tx().level(), s.tx().ups(), s.take_tx_change()), (34, 0, false));
+        s.joining(&net(b"a"));
+        s.joined(6, -72);
+        let _ = s.take_status();
+        s.tx_unheard(20_000);
+        assert_eq!(s.tx().level(), 44);
+        assert!(s.take_tx_change() && s.take_status().is_some(), "the driver and the host hear of it at once");
     }
 
     #[test]

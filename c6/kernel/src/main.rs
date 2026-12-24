@@ -18,6 +18,8 @@
 #[cfg(feature = "radio")]
 extern crate alloc;
 
+#[cfg(feature = "radio")]
+mod acks;
 mod backlight;
 #[cfg(feature = "ble")]
 mod ble;
@@ -602,8 +604,11 @@ fn heartbeat() -> ! {
             l.put(b'\n');
             threads::print(l.bytes());
         }
-        if let Some(c) = netlog.due(now_ms, sdio::net_counters()) {
-            let mut l = lichen_c6_diag::Line::<128>::default();
+        let net = sdio::net_counters();
+        #[cfg(feature = "radio")]
+        let net = net.with_lost(acks::lost());
+        if let Some(c) = netlog.due(now_ms, net) {
+            let mut l = lichen_c6_diag::Line::<144>::default();
             l.puts("c6 net: tx=");
             l.dec(c.tx);
             l.puts(" rx=");
@@ -616,6 +621,8 @@ fn heartbeat() -> ! {
             l.dec(c.drop_grp);
             l.puts(" notup=");
             l.dec(c.notup);
+            l.puts(" lost=");
+            l.dec(c.lost);
             l.put(b'\n');
             threads::print(l.bytes());
         }

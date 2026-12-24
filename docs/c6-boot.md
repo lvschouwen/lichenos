@@ -386,5 +386,5 @@ reconnect costs with the P4's own session code).
 - **Backlight** is the first channel in use: the wanted levels are sent when they change and again after every link
   start, and `kernel: backlight: applied screen=<n> keyboard=<n>` is the C6's PWM read back. A key that wakes a screen the
   C6 reported off is dropped. Radio channels and the C6 manager (#734) take the same session: the Wi-Fi station's
-  reports print as `c6 wifi: <state> ch=<n> rssi=<dBm> joins=<n> fails=<n> reason=<code> tx=<0.25 dBm> up=<n> dn=<n> why=<start/join-timeout/link-drop/round/calm>` (#770, adaptive TX power; the `tx-fixed-20` bench feature holds 20 dBm) and answer SYSTEM's
+  reports print as `c6 wifi: <state> ch=<n> rssi=<dBm> joins=<n> fails=<n> reason=<code> tx=<0.25 dBm> up=<n> dn=<n> why=<start/join-timeout/link-drop/round/calm/unheard>` (#770, adaptive TX power; the `tx-fixed-20` bench feature holds 20 dBm) and answer SYSTEM's
   NET_STATUS (`has_ip` is reserved and always false: addresses are the net service's, `svc::net` INFO; Status asks it).
