@@ -178,10 +178,10 @@ reason = "present() draws the screen its caller gives it"
 [[call]]
 from = ["<lichen_appmgr::browse::Browse>::*", "<<lichen_appmgr::browse::Browse>::draw_list::{closure#0} as *"]
 to = ["<* as lichen_appmgr::browse::Items>::*"]
-reason = "the lists of the Apps app: menu, installed apps, packages, publishers"
+reason = "the lists of the Apps app: menu, installed apps, packages, publishers; `opened` is called where a page opens and again after an act that failed"
 [call.calls]
-"<lichen_appmgr::browse::Browse>::draw_list" = 4
-"<lichen_appmgr::browse::Browse>::draw_detail" = 3
+"<lichen_appmgr::browse::Browse>::draw_list" = 5
+"<lichen_appmgr::browse::Browse>::draw_detail" = 4
 
 [[call]]
 from = ["lichen_appmgr::view::list::{closure#0}"]
