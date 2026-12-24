@@ -15,7 +15,7 @@ use crate::fat::{FatBackend, MountToken};
 use crate::fatcheck::{Inspected, Watch};
 use crate::lfs::{LfsBackend, LfsFile, LfsToken};
 use crate::mbr::{claims_fat, find_fat_partition, find_lfs_partition, lfs_overlaps, LFS_TYPE};
-use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
+use crate::service::{DirEntry, FileKind, OpenMode, Place, ReadDir, SeekFrom, Stat};
 
 /// Top-level directories that live on the LittleFS volume.
 pub const SYS_ROOTS: [&str; 3] = ["sys", "apps", "data"];
@@ -276,9 +276,19 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
     }
 
     fn readdir(&mut self, path: &str, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError> {
+        self.readdir_from(path, cursor, &mut Place::none(), out)
+    }
+
+    fn readdir_from(
+        &mut self,
+        path: &str,
+        cursor: u64,
+        place: &mut Place,
+        out: &mut [DirEntry],
+    ) -> Result<ReadDir, FsError> {
         match route(path) {
             Route::Root => self.list_root(cursor, out),
-            Route::Sys => self.sys()?.readdir(path, cursor, out),
+            Route::Sys => self.sys()?.readdir_from(path, cursor, place, out),
             Route::Bulk => self.bulk()?.readdir(path, cursor, out),
         }
     }

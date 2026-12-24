@@ -15,7 +15,7 @@ use crate::block::{BlockDevice, BlockError, SECTOR};
 use crate::error::FsError;
 use crate::path::components;
 use crate::room::{Room, DRIFT, NAMES};
-use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
+use crate::service::{DirEntry, FileKind, OpenMode, Place, ReadDir, SeekFrom, Stat};
 use core::mem::MaybeUninit;
 use littlefs::{DiskVersion, Error, FileId, Filesystem, Info, OpenFlags, Storage, Volume};
 
@@ -392,11 +392,21 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
     }
 
     fn readdir(&mut self, path: &str, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError> {
+        self.readdir_from(path, cursor, &mut Place::none(), out)
+    }
+
+    fn readdir_from(
+        &mut self,
+        path: &str,
+        cursor: u64,
+        place: &mut Place,
+        out: &mut [DirEntry],
+    ) -> Result<ReadDir, FsError> {
         let path = if path == "/" { b"/".as_slice() } else { lfs_path(path)? };
         let from = u32::try_from(cursor).map_err(|_| FsError::Invalid)?;
         let mut count = 0;
         let next = self.run(|v| {
-            v.read_dir(path, from, &mut |info| {
+            v.read_dir(path, from, &mut place.0, &mut |info| {
                 if count == out.len() {
                     return false;
                 }

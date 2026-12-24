@@ -19,6 +19,16 @@ use crate::dir::Bit;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId(u8);
 
+/// Where a listing of one directory stopped (`Volume::read_dir`), to go on there without a walk from its start. It holds
+/// only while nothing has changed in any directory of the volume; `read_dir` checks that. One place belongs to one path of
+/// one volume.
+#[derive(Clone, Copy)]
+pub struct DirPlace(Option<(Slot, u32)>);
+
+impl DirPlace {
+    pub const fn none() -> Self { Self(None) }
+}
+
 /// What a count of the blocks in use found so far (`Volume::count_step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockCount {
@@ -205,22 +215,34 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
     }
 
     /// Lists the entries of `path` after position `from` (0 = start; `.` and `..` are skipped) into `f`, which
-    /// returns `false` to stop. Returns the position to resume from, `None` when the listing ended. Stateless: no
+    /// returns `false` to stop. Returns the position to resume from, `None` when the listing ended. No
     /// handle stays open between calls, and the cursor is a local, not an entry of the engine's table, so a listing
     /// works with every file slot in use (nothing is written between its steps, so nothing needs to fix it up).
-    pub fn read_dir(&mut self, path: &[u8], from: u32, f: &mut dyn FnMut(&Info) -> bool) -> Result<Option<u32>> {
-        let mut cursor = Slot::FREE;
-        self.fs.dir_open(&mut cursor, path)?;
+    ///
+    /// `place` is where the listing stopped. While the volume has not changed since it is the cursor of the walk from the
+    /// start, the pair's log included; otherwise this call walks from the start, and leaves a place that holds again.
+    pub fn read_dir(
+        &mut self, path: &[u8], from: u32, place: &mut DirPlace, f: &mut dyn FnMut(&Info) -> bool,
+    ) -> Result<Option<u32>> {
+        let mut cursor = match place.0.take() {
+            Some((cursor, changes)) if changes == self.fs.changes => cursor,
+            _ => {
+                let mut cursor = Slot::FREE;
+                self.fs.dir_open(&mut cursor, path)?;
+                cursor
+            }
+        };
         // Positions 0 and 1 are `.` and `..`; the first real entry is position 2.
         self.fs.dir_seek(&mut cursor, from.max(2))?;
         let mut info = Info::empty_directory();
         loop {
-            let at = cursor.write_size_or_dir_pos;
+            let at = cursor;
             match self.fs.dir_read(&mut cursor, &mut info)? {
                 Bit::No => return Ok(None),
                 Bit::Yes => {
                     if !f(&info) {
-                        return Ok(Some(at));
+                        place.0 = Some((at, self.fs.changes));
+                        return Ok(Some(at.write_size_or_dir_pos));
                     }
                 }
             }
@@ -337,5 +359,122 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             }
         }
         self.fs.dev.inner.sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ram::RamStorage, Filesystem};
+    use std::{format, string::String, vec::Vec};
+
+    /// Blocks of 512 bytes, so a folder has many pairs, and a pair moves to other blocks after a few writes.
+    type Ram<'a> = RamStorage<'a, 512, 16, 16, 512, 32, 4>;
+    type Vol<'a> = Volume<'a, Ram<'a>, 2>;
+
+    /// One entry of `path` from `from`, as a listing gets it: its name, and where the next one is.
+    fn one(v: &mut Vol<'_>, path: &str, from: u32, place: &mut DirPlace) -> Result<(Option<String>, Option<u32>)> {
+        let mut name = None;
+        let next = v.read_dir(path.as_bytes(), from, place, &mut |info| {
+            if name.is_some() { return false; }
+            name = Some(String::from_utf8(info.name_bytes().to_vec()).unwrap());
+            true
+        })?;
+        Ok((name, next))
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as usize % n
+        }
+    }
+
+    /// Entries come, go and change their names in two folders. True: a file got data, too.
+    fn change(v: &mut Vol<'_>, n: usize, dice: &mut Dice, files: &mut Vec<String>) {
+        let new = format!("/d{}/file_{n}", dice.next(2));
+        match dice.next(4) {
+            0 if files.len() > 30 => v.remove(files.swap_remove(dice.next(files.len())).as_bytes()).unwrap(),
+            1 if !files.is_empty() => {
+                let i = dice.next(files.len());
+                v.rename(files[i].as_bytes(), new.as_bytes()).unwrap();
+                files[i] = new;
+            }
+            _ => {
+                let f = v.open(new.as_bytes(), OpenFlags::WRITE | OpenFlags::CREATE).unwrap();
+                v.write(f, &[1; 200][..dice.next(200)]).unwrap();
+                v.close(f).unwrap();
+                files.push(new);
+            }
+        }
+    }
+
+    /// Three listings with a place of their own, two of them of one folder, and any change between any two requests: each
+    /// answer is the one of a walk from the start, errors too. The folders split, shrink again, and their pairs move.
+    #[test]
+    fn a_listing_with_a_place_is_the_walk_from_the_start() {
+        let mut moved = 0;
+        for seed in 1..=6 {
+            let mut image = std::vec![0u8; 512 * 2048];
+            let mut ram = Ram::new(&mut image);
+            Filesystem::<_>::format(&mut ram).unwrap();
+            let mut v = Vol::mount(ram).unwrap();
+            let mut dice = Dice(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
+            (0..2).for_each(|d| v.mkdir(format!("/d{d}").as_bytes()).unwrap());
+            let mut files = Vec::new();
+            (0..60).for_each(|n| change(&mut v, n, &mut dice, &mut files));
+            let mut lists = [("/d0", 0, DirPlace::none()), ("/d0", 0, DirPlace::none()), ("/d1", 0, DirPlace::none())];
+            let (mut kept, mut ended, mut first) = (0, 0, Vec::new());
+            for n in 100..3000 {
+                if dice.next(5) == 0 {
+                    change(&mut v, n, &mut dice, &mut files);
+                }
+                if dice.next(200) == 0 {
+                    v.remount().unwrap();
+                }
+                let (path, from, place) = &mut lists[dice.next(3)];
+                kept += u32::from(place.0.is_some_and(|(_, c)| c == v.fs.changes));
+                let walk = one(&mut v, path, *from, &mut DirPlace::none());
+                assert_eq!(one(&mut v, path, *from, place), walk, "seed {seed}, step {n}: {path} from {from}");
+                match walk {
+                    Ok((Some(_), Some(next))) => *from = next,
+                    _ => (*from, *place, ended) = (0, DirPlace::none(), ended + 1),
+                }
+                let mut head = Slot::FREE;
+                v.fs.dir_open(&mut head, b"/d0").unwrap();
+                head.pair.sort();
+                if !first.contains(&head.pair) { first.push(head.pair); }
+            }
+            assert!(kept > 500 && ended > 10, "seed {seed}: {kept} {ended}");
+            moved += first.len() - 1;
+        }
+        assert!(moved > 2, "{moved}");
+    }
+
+    /// Another card in the same volume: a place on the first one says nothing about it.
+    #[test]
+    fn a_place_ends_with_the_mount() {
+        let image = |names: &[&str]| {
+            let mut image = std::vec![0u8; 512 * 64];
+            let mut ram = Ram::new(&mut image);
+            Filesystem::<_>::format(&mut ram).unwrap();
+            let mut v = Vol::mount(ram).unwrap();
+            for name in names {
+                let f = v.open(name.as_bytes(), OpenFlags::WRITE | OpenFlags::CREATE).unwrap();
+                v.close(f).unwrap();
+            }
+            drop(v);
+            image
+        };
+        let (mut a, mut b) = (image(&["/a", "/b", "/c"]), image(&["/long_name_1", "/long_name_2", "/long_name_3"]));
+        let mut v = Vol::mount(Ram::from_image(&mut a)).unwrap();
+        let mut place = DirPlace::none();
+        let next = one(&mut v, "/", 0, &mut place).unwrap().1.unwrap();
+        *v.storage_mut() = Ram::from_image(&mut b);
+        v.remount().unwrap();
+        assert_eq!(one(&mut v, "/", next, &mut place).unwrap().0.as_deref(), Some("long_name_2"));
     }
 }

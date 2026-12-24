@@ -94,7 +94,7 @@ fn only_a_name_that_fits_nowhere_is_too_long() {
     let mut flash = RamStorage::<128>::new(&mut image);
     Filesystem::<_>::format(&mut flash).unwrap();
     let fs = Filesystem::<_>::mount(&mut flash).unwrap();
-    let mut new = |len: usize| fs.open(std::string::String::from_utf8(std::vec![b'n'; len]).unwrap().as_str(), OpenFlags::WRITE | OpenFlags::CREATE).map(drop);
+    let new = |len: usize| fs.open(std::string::String::from_utf8(std::vec![b'n'; len]).unwrap().as_str(), OpenFlags::WRITE | OpenFlags::CREATE).map(drop);
     assert_eq!(new(120), Err(Error::NameTooLong));
     assert_eq!(new(10), Ok(()));
 }

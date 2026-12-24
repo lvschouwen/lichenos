@@ -1639,6 +1639,9 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         // An unsuccessful append can still have programmed an erase unit.
         // A cached descriptor must not authorize another append at that offset.
         self.forget_parent();
+        // Every commit to a pair of the thread comes through here, a repair, a split and a relocation too. First, because a
+        // failure below may have changed the pair or the pending move all the same.
+        self.changed();
         let empty_after_delete = Self::apply_metadata_edits(dir, attrs);
         if let (true, Some(pdir)) = (empty_after_delete, pdir) {
             if self.find_reference(&dir.pair, pdir, Reference::Predecessor)?.is_some() && pdir.split {

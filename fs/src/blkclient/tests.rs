@@ -855,4 +855,5 @@ fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
 mod cache;
 mod exchanged;
 mod inspect;
+mod listing;
 mod runs;

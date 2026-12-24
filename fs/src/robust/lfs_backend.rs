@@ -4,7 +4,8 @@
 use super::disk::Disk;
 use super::suite::SECTORS;
 use crate::{
-    Backend, BlockDevice, BlockError, DirEntry, FileKind, FsError, LfsBackend, LfsToken, MountError, OpenMode, SeekFrom,
+    Backend, BlockDevice, BlockError, DirEntry, FileKind, FsError, LfsBackend, LfsToken, MountError, OpenMode, Place,
+    SeekFrom,
 };
 use std::format;
 use std::string::ToString;
@@ -257,10 +258,52 @@ fn a_new_file_on_a_full_volume_finds_no_space() {
     while b.write(&h, &[2; 4096]).is_ok() {
         b.sync_file(&h).unwrap();
     }
-    drop(b.close(h));
+    let _ = b.close(h);
     let first = (0..2000).find_map(|i| {
         let h = b.open(&format!("/{i:0100}"), OpenMode::Create);
         h.and_then(|h| b.close(h)).err()
     });
     assert_eq!(first, Some(FsError::NoSpace));
+}
+
+/// The badge's geometry: two listings of one folder, each with its place, while entries come, go and get other names.
+/// Every answer is the one of a walk from the start. (Pairs that move: the engine's own test, with tiny blocks.)
+#[test]
+fn listings_that_go_on_say_what_a_walk_from_the_start_says() {
+    for seed in 1..=8u64 {
+        let mut token = LfsToken::new();
+        let mut b = B::mount(volume(), &mut token).unwrap();
+        b.mkdir("/d").unwrap();
+        let mut names: Vec<_> = (0..300).map(|i| format!("/d/file-{:04}", i * 7 % 1000)).collect();
+        names.iter().for_each(|n| put(&mut b, n, b"x"));
+        let mut dice = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut roll = move |n: usize| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice >> 20) as usize % n
+        };
+        let mut lists = [(0, Place::none()); 2];
+        for step in 1000..4000 {
+            let (i, new) = (roll(names.len()), format!("/d/file-{step}"));
+            match roll(30) {
+                0 => b.remove(&names.swap_remove(i)).unwrap(),
+                1 => {
+                    b.rename(&names[i], &new).unwrap();
+                    names[i] = new;
+                }
+                2 | 3 => {
+                    put(&mut b, &new, b"xy");
+                    names.push(new);
+                }
+                _ => {}
+            }
+            let (cursor, place) = &mut lists[roll(2)];
+            let (mut walk, mut on) = ([DirEntry::EMPTY; 1], [DirEntry::EMPTY; 1]);
+            let want = b.readdir("/d", *cursor, &mut walk).unwrap();
+            let got = b.readdir_from("/d", *cursor, place, &mut on).unwrap();
+            assert_eq!((got.count, got.next, on[0].name()), (want.count, want.next, walk[0].name()), "{seed} {step}");
+            (*cursor, *place) = want.next.map_or((0, Place::none()), |n| (n, *place));
+        }
+    }
 }

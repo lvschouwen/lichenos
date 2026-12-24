@@ -151,6 +151,17 @@ pub struct ReadDir {
     pub next: Option<u64>,
 }
 
+/// Where a listing stopped, for the engine to go on there (`readdir_from`): one for each listing of one directory. It is
+/// only a shortcut. The cursor says what comes next, and an engine that cannot use the place any more walks to it.
+#[derive(Clone, Copy)]
+pub struct Place(pub(crate) littlefs::DirPlace);
+
+impl Place {
+    pub const fn none() -> Self {
+        Self(littlefs::DirPlace::none())
+    }
+}
+
 struct Slot<F> {
     file: Option<F>,
     generation: u16,
@@ -345,11 +356,23 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         cursor: u64,
         out: &mut [DirEntry],
     ) -> Result<ReadDir, FsError> {
+        self.readdir_from(cap, path, cursor, &mut Place::none(), out)
+    }
+
+    /// `readdir` of a listing that goes on: `place` is the one of its last call, `Place::none()` for the first.
+    pub fn readdir_from(
+        &mut self,
+        cap: &Capability,
+        path: &str,
+        cursor: u64,
+        place: &mut Place,
+        out: &mut [DirEntry],
+    ) -> Result<ReadDir, FsError> {
         check::<B, FILES>(cap, path, false, false)?;
         if out.is_empty() {
             return Err(FsError::Invalid);
         }
-        self.vol.readdir(path, cursor, out)
+        self.vol.readdir_from(path, cursor, place, out)
     }
 
     pub fn mkdir(&mut self, cap: &Capability, path: &str) -> Result<(), FsError> {

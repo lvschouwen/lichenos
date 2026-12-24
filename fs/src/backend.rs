@@ -8,7 +8,7 @@
 use crate::block::BlockDevice;
 use crate::error::FsError;
 use crate::fatcheck::{Inspected, Watch};
-use crate::service::{DirEntry, OpenMode, ReadDir, SeekFrom, Stat};
+use crate::service::{DirEntry, OpenMode, Place, ReadDir, SeekFrom, Stat};
 
 /// Why a volume did not mount. Never a reason to write: a mount only reads (#836). Preparing a blank medium is an
 /// explicit, owner-run act; a foreign or corrupt volume is never formatted or repaired as a side effect.
@@ -118,6 +118,16 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     fn stat(&mut self, path: &str) -> Result<Stat, FsError>;
     /// Lists from `cursor` (0 = start) into `out`; `next` is the cursor to continue with when `out` filled.
     fn readdir(&mut self, path: &str, cursor: u64, out: &mut [DirEntry]) -> Result<ReadDir, FsError>;
+    /// `readdir` with the place where the listing stopped. FAT needs none: its cursor says where the entry is.
+    fn readdir_from(
+        &mut self,
+        path: &str,
+        cursor: u64,
+        _place: &mut Place,
+        out: &mut [DirEntry],
+    ) -> Result<ReadDir, FsError> {
+        self.readdir(path, cursor, out)
+    }
     fn mkdir(&mut self, path: &str) -> Result<(), FsError>;
     /// Removes a file or an empty directory.
     fn remove(&mut self, path: &str) -> Result<(), FsError>;

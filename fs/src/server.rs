@@ -30,7 +30,7 @@
 use crate::path::MAX_PATH;
 use crate::{
     Backend, BlockDevice, Capability, FatBackend, FileHandle, FsError, FsService, Inspected, MountError, OpenMode,
-    SeekFrom,
+    Place, SeekFrom,
 };
 pub use crate::{MountToken, Rights};
 use app::App;
@@ -314,6 +314,8 @@ struct DirSlot {
     path: [u8; PATH_MAX],
     len: u8,
     cursor: Option<u64>,
+    /// The same for the engine, so the next request does not walk there again (#983).
+    place: Place,
 }
 
 /// Request-local buffers the reply borrows (the request buffer itself is the reply's destination). On the process's
@@ -720,7 +722,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let path = core::str::from_utf8(&slot.path[..slot.len as usize]).map_err(|_| Fail::Errno(err::EIO))?;
                 // a listing of the assets directory was opened with the assets capability
                 let ro = app.is_some() && path.starts_with("/apps/");
-                let got = v.readdir(pick(ro, cap, assets)?, path, cursor, &mut s.entry)?;
+                let got = v.readdir_from(pick(ro, cap, assets)?, path, cursor, &mut slot.place, &mut s.entry)?;
                 slot.cursor = got.next;
                 if got.count == 0 {
                     slot.cursor = None;
@@ -882,7 +884,14 @@ fn handle(file: u32) -> Result<FileHandle, Fail> {
 fn dir_open(dirs: &mut [Option<DirSlot>; DIRS], gen_no: &mut u8, conn: u8, path: &str) -> Result<u32, Fail> {
     let d = dirs.iter().position(|s| s.is_none()).ok_or(Fail::Errno(err::EMFILE))?;
     *gen_no = gen_no.wrapping_add(1);
-    let mut slot = DirSlot { conn, gen_no: *gen_no, path: [0; PATH_MAX], len: path.len() as u8, cursor: Some(0) };
+    let mut slot = DirSlot {
+        conn,
+        gen_no: *gen_no,
+        path: [0; PATH_MAX],
+        len: path.len() as u8,
+        cursor: Some(0),
+        place: Place::none(),
+    };
     slot.path.get_mut(..path.len()).ok_or(Fail::Errno(err::ENAMETOOLONG))?.copy_from_slice(path.as_bytes());
     dirs[d] = Some(slot);
     Ok(DIR_BIT | (*gen_no as u32) << 8 | d as u32)
