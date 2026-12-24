@@ -75,6 +75,19 @@ fn what_a_file_of_one_megabyte_costs() {
     }
 }
 
+/// The kernel's own put gathers a block before it writes: on the bulk volume every small piece would be a write of its own.
+#[test]
+fn a_put_on_the_bulk_volume_writes_whole_runs() {
+    let mut j = jobs_rig(true);
+    j.run(|q, _| q.request(Job::Format, 1, "").unwrap());
+    // not a whole number of blocks
+    let data = bytes(60_000);
+    let c = cost(&mut j, |j| put(j, "/c6/fw.c6img", &data));
+    // 15 runs of data, the folders and the table: 69, and 422 with the pieces as they come
+    assert!(c.writes <= 80, "{c:?}");
+    assert!(read_file(&mut j, "/sd/c6/fw.c6img") == data);
+}
+
 #[test]
 fn a_long_transfer_goes_in_runs_and_an_old_kernel_gets_the_parts() {
     for (old, messages) in [(false, 3 + 3), (true, 1 + 70 * 4 + 70 * 4)] {

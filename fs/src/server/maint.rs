@@ -78,8 +78,11 @@ pub fn crc32(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// Bytes moved per step of a put or a sum (on the process's 4 KB stack).
+/// Bytes read per step of a sum or a load: what one message to the kernel carries.
 const CHUNK: usize = 224;
+/// Bytes a put gathers before it writes them (#830): FAT writes what it is given at once, so this is a run of eight sectors, where
+/// the source's own pieces of a few hundred bytes wrote each sector three times.
+const GATHER: usize = 4096;
 /// The suffix of a put in progress; a leftover one after a power cut is overwritten by the next put.
 const PART: &str = ".new";
 
@@ -290,24 +293,31 @@ fn stream_mode<'m, B: Backend<'m, FILES>, const FILES: usize>(
     source: &mut Source<'_>,
 ) -> Result<u32, isize> {
     let h = v.open(cap, path, mode).map_err(errno)?;
-    let mut buf = [0u8; CHUNK];
+    let mut buf = [0u8; GATHER];
     let (mut at, mut crc) = (0u64, 0u32);
     let mut done = Ok(());
     while at < len && done.is_ok() {
-        let want = CHUNK.min(usize::try_from(len - at).unwrap_or(CHUNK));
-        done = match source(at, &mut buf[..want]) {
-            Ok(0) => Err(err::EIO),
-            Ok(n) => {
-                let part = &buf[..n.min(want)];
-                crc = crc32(crc, part);
-                at += part.len() as u64;
-                write_all(v, cap, h, part)
-            }
-            Err(e) => Err(e),
-        };
+        let want = GATHER.min(usize::try_from(len - at).unwrap_or(GATHER));
+        done = gather(at, &mut buf[..want], source).and_then(|()| {
+            crc = crc32(crc, &buf[..want]);
+            at += want as u64;
+            write_all(v, cap, h, &buf[..want])
+        });
     }
     let closed = v.close(cap, h).map_err(errno);
     done.and(closed).map(|()| crc)
+}
+
+/// Fills `buf` with what `source` has from `at` on; one that ends before is an error.
+fn gather(at: u64, buf: &mut [u8], source: &mut Source<'_>) -> Result<(), isize> {
+    let mut have = 0;
+    while have < buf.len() {
+        match source(at + have as u64, &mut buf[have..])? {
+            0 => return Err(err::EIO),
+            n => have = (have + n).min(buf.len()),
+        }
+    }
+    Ok(())
 }
 
 fn write_all<'m, B: Backend<'m, FILES>, const FILES: usize>(
