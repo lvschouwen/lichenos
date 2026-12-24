@@ -204,6 +204,16 @@ pub fn install_failure(reason: &str, asked: Option<Question>) -> &'static str {
     FAILURES.iter().find(|f| f.0 == reason).map_or("That did not work. Try again.", |f| f.1)
 }
 
+/// The app is installed, but the badge could not note that it may read what is kept for it (`secret_pin`, the one reason
+/// an install that is done can have).
+pub const fn installed_but(update: bool) -> &'static str {
+    if update {
+        "Installed, but it cannot read what the old version kept: install it again."
+    } else {
+        "Installed, but it cannot keep passwords: install it again."
+    }
+}
+
 /// Why starting an install did not work.
 pub fn install_start(e: Error) -> &'static str {
     match e {

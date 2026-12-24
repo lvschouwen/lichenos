@@ -484,7 +484,18 @@ impl InstallJob {
             (self.phase, self.reason) = if ok { (Phase::Done, "") } else { (Phase::Failed, "write_failed") };
         }
     }
+
+    /// The app is installed, but the kernel could not write that it vouches for it: it cannot read what the app kept. The
+    /// person is told, because installing it again is what helps (`appinstall::unfinished`).
+    pub fn unstamped(&mut self) {
+        if self.phase == Phase::Done {
+            self.reason = NO_STAMP;
+        }
+    }
 }
+
+/// The reason of a `Done` whose app the kernel does not vouch for.
+pub const NO_STAMP: &str = "secret_pin";
 
 fn plan_reason(e: PlanError) -> &'static str {
     e.name()

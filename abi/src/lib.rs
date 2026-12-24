@@ -143,6 +143,9 @@ pub mod err {
     /// The object behind a handle was revoked by its owner (an SHM grant): the handle stays until closed. Linux's
     /// EKEYREVOKED number.
     pub const EREVOKED: isize = -128;
+    /// The secret service holds something under this app's name, but the kernel does not vouch for the running copy, so it
+    /// may not see it (#896): installing the app again from its package helps. Linux's EKEYREJECTED number.
+    pub const ENOTVOUCHED: isize = -129;
 
     /// Whether `r` is in the error range [-4095, -1].
     pub const fn is_code(r: isize) -> bool {

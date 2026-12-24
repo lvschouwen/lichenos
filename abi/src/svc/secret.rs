@@ -7,7 +7,9 @@
 //! gets `ENOTSUP` and keeps secrets for the session only; `Info` says which. A plaintext copy on the card is never an
 //! option. Errors are errnos on the call: `EPERM` (no capability), `EINVAL` (a key or value size), `ENOENT` (no such
 //! secret; another app's is the same answer), `ENOSPC` (the app's quota or the store is full), `ENOTSUP` (no persistence
-//! for this app), `EAGAIN` (too many flash writes: later), `EIO` (the store).
+//! for this app), `EAGAIN` (too many flash writes: later), `EIO` (the store could not be read or written, now or when the
+//! app started: whether the secret is there is not known), `ENOTVOUCHED` (`Get`, `Delete`: no such secret for this copy of
+//! the app, but something is kept under the app's name; install the app again from its package).
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};

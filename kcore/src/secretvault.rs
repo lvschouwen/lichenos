@@ -5,10 +5,11 @@
 //! installed a signed package (`apppkg` verified the publisher): the app's name, the publisher id and the SHA-256 of the
 //! ELF. At a launch the running image must hash to the pinned value; the record on the card is never asked, so a swapped
 //! file or a forged record gets a session-only identity and none of the publisher's secrets. An update by the same
-//! publisher moves the pin and keeps the secrets; a pin under another publisher purges them first.
-use crate::secrets::{AppId, SYSTEM_PUBLISHER};
+//! publisher moves the pin and keeps the secrets; an install of another publisher's app of that name takes them, and
+//! before that the access of a copy that still runs (`installed`).
+use crate::secrets::{AppId, Owners, Store, SYSTEM_PUBLISHER};
 use crate::secretstore::{SecretStore, PINS_DOMAIN, SECRETS_DOMAIN};
-use crate::secretsvc::Persisted;
+use crate::secretsvc::{Persisted, Vouch};
 use crate::settings::{Flash, SECTOR};
 use crate::wifistore::{load_key, make_key, DeviceKey, Error};
 use lichen_abi::{err, Errno};
@@ -112,8 +113,8 @@ pub struct Attested {
     /// The pinned publisher, or for an image nothing vouches for the first bytes of its hash (so that another file under
     /// the same name is another namespace).
     pub publisher: [u8; 8],
-    /// Whether it may persist.
-    pub attested: bool,
+    /// Whether it may persist: only with `Vouch::Yes`.
+    pub vouch: Vouch,
 }
 
 /// Who the card app at each process index is for the secret service. None: no secret service for it (it asked for no
@@ -136,14 +137,50 @@ impl<const N: usize> Instances<N> {
         self.0.get(place).copied().flatten()
     }
 
-    /// The places `gone` names lose their identity: a removed app that still runs cannot keep anything again.
-    pub fn revoke(&mut self, gone: impl Fn(usize) -> bool) {
+    /// The places where `runs` says the app runs lose their identity, except under the publisher `keep`: a copy that still
+    /// runs reads and keeps nothing from here on.
+    pub fn revoke(&mut self, keep: Option<[u8; 8]>, runs: impl Fn(usize) -> bool) {
         for (i, w) in self.0.iter_mut().enumerate() {
-            if gone(i) {
+            if w.is_some_and(|a| Some(a.publisher) != keep) && runs(i) {
                 *w = None;
             }
         }
     }
+}
+
+/// `app` was installed from `publisher`'s package: vouch for the image `pin`, or for none (its grants hold no
+/// `APP_SECRETS`). What other publishers' copies kept goes with their access. The access goes first (`runs`: the places
+/// where the app runs), whatever the flash does after it: a copy that still runs cannot write in between. The flash gets a
+/// second try; an error after that one leaves an app the kernel does not vouch for.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn installed<const N: usize, F: Flash>(
+    who: &mut Instances<N>,
+    runs: impl Fn(usize) -> bool,
+    session: Option<&mut Store>,
+    vault: &mut Vault<'_, F>,
+    (app, publisher): (&str, [u8; 8]),
+    pin: Option<&[u8; 32]>,
+) -> Result<(), Errno> {
+    let others = Owners { app, keep: Some(publisher) };
+    who.revoke(others.keep, runs);
+    if let Some(s) = session {
+        s.purge_where(&others);
+    }
+    vault.stamp(&others, publisher, pin).or_else(|_| vault.stamp(&others, publisher, pin))
+}
+
+/// `app` was removed: its access goes first, as in `installed`, then all it kept and its pin.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn removed<const N: usize, F: Flash>(
+    who: &mut Instances<N>,
+    runs: impl Fn(usize) -> bool,
+    session: Option<&mut Store>,
+    vault: &mut Vault<'_, F>,
+    app: &str,
+) -> Result<usize, Errno> {
+    who.revoke(None, runs);
+    let n = session.map_or(0, |s| s.purge_where(&Owners::all(app)));
+    Ok(n + vault.purge(app)?)
 }
 
 impl<const N: usize> Default for Instances<N> {
@@ -209,28 +246,51 @@ impl<F: Flash> Vault<'_, F> {
         Ok(pins.get(key, owner, PIN_KEY, out).map_err(errno)? == Some(PIN_LEN))
     }
 
-    /// Who the card image `app` with hash `sha` is. Any doubt (no key, no pin, a flash error) is "nobody vouches".
+    /// The pin of `app`, when there is one.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn pin_for(&mut self, app: &str, pin: &mut [u8; PIN_LEN]) -> Result<bool, Errno> {
+        let Some(k) = self.key()? else { return Ok(false) };
+        // a name no pin can carry has none
+        pin_owner(app).map_or(Ok(false), |owner| self.pin_of(&k, &owner, pin))
+    }
+
+    /// Who the card image `app` with hash `sha` is. Any doubt gives it no access; that the flash could not be read is
+    /// told apart, because then nobody knows whether the app kept something.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn attest(&mut self, app: &str, sha: &[u8; 32]) -> Attested {
         let mut pin = [0u8; PIN_LEN];
-        let found = match (self.key(), pin_owner(app)) {
-            (Ok(Some(k)), Ok(owner)) => self.pin_of(&k, &owner, &mut pin) == Ok(true),
-            _ => false,
+        let vouch = match self.pin_for(app, &mut pin) {
+            Ok(true) if pin[8..] == sha[..] => Vouch::Yes,
+            Ok(_) => Vouch::No,
+            Err(_) => Vouch::Unread,
         };
-        let attested = found && pin[8..] == sha[..];
         let mut publisher = [0u8; 8];
-        publisher.copy_from_slice(if attested { &pin[..8] } else { &sha[..8] });
-        Attested { publisher, attested }
+        publisher.copy_from_slice(if vouch == Vouch::Yes { &pin[..8] } else { &sha[..8] });
+        Attested { publisher, vouch }
+    }
+
+    /// One try at what an install changes here (`installed`): what `others` kept goes, then the pin is moved or taken away.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    #[inline(never)]
+    fn stamp(&mut self, others: &Owners<'_>, publisher: [u8; 8], pin: Option<&[u8; 32]>) -> Result<(), Errno> {
+        if let Some(k) = self.key()? {
+            self.store()?.purge_where(&k, others).map_err(errno)?;
+        }
+        match pin {
+            Some(sha) => self.pin(others.app, publisher, sha),
+            None => self.unpin(others.app),
+        }
     }
 
     /// Vouches for the image of `app` that `publisher` signed, just installed.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    pub fn pin(&mut self, app: &str, publisher: [u8; 8], sha: &[u8; 32]) -> Result<(), Errno> {
+    fn pin(&mut self, app: &str, publisher: [u8; 8], sha: &[u8; 32]) -> Result<(), Errno> {
         let owner = pin_owner(app)?;
         let key = self.key_or_make()?;
         let mut old = [0u8; PIN_LEN];
         if self.pin_of(&key, &owner, &mut old)? && old[..8] != publisher {
-            self.purge(app)?;
+            // the other publisher's image is vouched for no longer, also when the new pin is not written
+            self.unpin(app)?;
         }
         let mut pin = [0u8; PIN_LEN];
         pin[..8].copy_from_slice(&publisher);
@@ -312,10 +372,16 @@ impl<F: Flash> Persisted for Vault<'_, F> {
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn purge(&mut self, app: &str) -> Result<usize, Errno> {
         let Some(k) = self.key()? else { return Ok(0) };
-        let card = |o: &AppId| o.name() == app.as_bytes() && o.publisher() != SYSTEM_PUBLISHER;
-        let n = self.store()?.purge_where(&k, card).map_err(errno)?;
+        let n = self.store()?.purge_where(&k, &Owners::all(app)).map_err(errno)?;
         self.unpin(app)?;
         Ok(n)
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn kept(&mut self, app: &AppId) -> Result<bool, Errno> {
+        let Some(k) = self.key()? else { return Ok(false) };
+        let Ok(name) = core::str::from_utf8(app.name()) else { return Ok(false) };
+        Ok(self.store()?.count_where(&k, &Owners::all(name)).map_err(errno)? != 0)
     }
 }
 

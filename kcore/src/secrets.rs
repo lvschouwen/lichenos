@@ -60,6 +60,23 @@ impl AppId {
     }
 }
 
+/// Every publisher the card app `app` was kept under, except `keep`. Never a system app's own secrets of the same name.
+#[derive(Clone, Copy)]
+pub struct Owners<'a> {
+    pub app: &'a str,
+    pub keep: Option<[u8; 8]>,
+}
+
+impl<'a> Owners<'a> {
+    pub const fn all(app: &'a str) -> Self {
+        Owners { app, keep: None }
+    }
+    pub fn has(&self, o: &AppId) -> bool {
+        let p = o.publisher();
+        o.name() == self.app.as_bytes() && p != SYSTEM_PUBLISHER && Some(p) != self.keep
+    }
+}
+
 impl core::fmt::Debug for AppId {
     // an app's name is no secret, but it is never printed from here: the listings are counts
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -168,11 +185,11 @@ impl Store {
         }
     }
 
-    /// Everything whose owner `gone` names is wiped; how many.
-    pub fn purge_where(&mut self, gone: impl Fn(&AppId) -> bool) -> usize {
+    /// Everything of the owners `of` is wiped; how many.
+    pub fn purge_where(&mut self, of: &Owners<'_>) -> usize {
         let mut n = 0;
         for e in &mut self.entries {
-            if e.used && gone(&e.owner) {
+            if e.used && of.has(&e.owner) {
                 e.wipe();
                 n += 1;
             }

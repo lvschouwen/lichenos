@@ -216,6 +216,27 @@ fn an_install_over_an_installed_app_ends_as_an_update() {
 }
 
 #[test]
+fn an_install_that_cannot_read_what_was_kept_says_so_and_what_helps() {
+    for (installed, told) in [
+        (vec!["tetris"], "Installed, but it cannot read what the old version kept: install it again."),
+        (vec![], "Installed, but it cannot keep passwords: install it again."),
+    ] {
+        let w = world(|w| {
+            w.packages = vec!["tetris"];
+            w.installed = installed;
+            w.script = vec![status(Phase::Writing, ""), status(Phase::Done, "secret_pin")];
+        });
+        let mut px = buf();
+        let mut s = InstallScreen::new(w);
+        inst(&mut s, &mut px, None);
+        inst(&mut s, &mut px, Some(Key::Enter));
+        s.refresh();
+        s.refresh();
+        assert_eq!(s.notice(), told);
+    }
+}
+
+#[test]
 fn the_question_is_shown_and_the_page_never_answers_it() {
     let w = world(|w| {
         w.packages = vec!["tetris"];

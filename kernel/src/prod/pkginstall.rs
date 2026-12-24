@@ -19,7 +19,7 @@ use lichen_kcore::appinstall::{self, Flow, Next, Put};
 use lichen_kcore::apppkg::TrustStore;
 use lichen_kcore::ingress::Stager;
 use lichen_kcore::input::{KeyEvent, Origin as Src};
-use lichen_kcore::instjob::{InstallJob, Prepared, Step};
+use lichen_kcore::instjob::{self, InstallJob, Prepared, Step};
 use lichen_kcore::pubtrust::{Key, Origin};
 
 /// Where the install is between its jobs (the zero value is idle, so the statics stay in .bss).
@@ -264,7 +264,10 @@ fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
 #[inline(never)]
 fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
     let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);
-    let Ok(old) = old_record(run) else { return fail(job, run, "pkg_rec_bad") };
+    let Ok(mut old) = old_record(run) else { return fail(job, run, "pkg_rec_bad") };
+    if let Some(r) = &mut old {
+        appinstall::unfinished(r, |sha| super::appsecrets::vouched(job.id(), sha));
+    }
     let pkg = held.and_then(|n| staging().get(..n));
     // SAFETY: core 0's serve pass only, as every user of these statics.
     let prep = unsafe { PREP.get() };
@@ -386,7 +389,8 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
             run.stage = Stage::Idle;
             job.finished(true);
             if !super::appsecrets::installed(id, run.publisher, &run.sha, run.secrets) && run.secrets {
-                log("warn", "secret_pin", id);
+                job.unstamped();
+                log("warn", instjob::NO_STAMP, id);
             }
             log("ok", "", id);
         }

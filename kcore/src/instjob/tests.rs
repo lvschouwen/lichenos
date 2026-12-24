@@ -95,8 +95,14 @@ fn confirm_writes_and_the_store_then_trusts() {
     assert_eq!(press(&mut j, 100, &p), Step::Reread);
     assert_eq!(j.phase(), Phase::Writing);
     assert_eq!(j.store().count(), 1);
+    j.unstamped();
+    assert_eq!(j.reason(), "", "nothing is installed yet");
     j.finished(true);
-    assert_eq!(j.phase(), Phase::Done);
+    assert_eq!((j.phase(), j.reason()), (Phase::Done, ""));
+    j.unstamped();
+    let mut val = [0; 160];
+    let told = j.status(&mut val);
+    assert_eq!((told.phase, told.reason), (lichen_abi::svc::pkginstall::Phase::Done, "secret_pin"));
     // a known publisher's app that is installed, asking no more than before, goes straight to the writes
     let rec = installed(&p, j.store(), |_| {});
     j.begin("hello").unwrap();

@@ -68,6 +68,8 @@ impl<O: Os> Secret<O> {
     }
 
     /// Copies the secret into `out`; its length. `out` shorter than the value is `TOO_BIG` and gets nothing.
+    /// `NOENT`: never kept (or deleted). `NOT_VOUCHED`: something is kept under this app's name, but the kernel does not
+    /// vouch for this copy of the app; tell the user to install it again. `IO`: the badge could not find out which.
     pub fn get(&mut self, key: &str, out: &mut [u8]) -> Result<usize> {
         let mut b = [0; MSG_MAX];
         let r = match self.c.call_plain::<_, Reply>(&Request::Get { key }, &mut b) {

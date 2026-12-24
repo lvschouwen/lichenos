@@ -16,7 +16,7 @@
 //!   highest in the new header, and first marks it in the sector it keeps when only the sector it erases shows it.
 //! - **Threat.** As the Wi-Fi store: a copied SD card holds none of it; a flash dump holds the key and the entries.
 use crate::c6rom::crc32;
-use crate::secrets::{AppId, KEY_MAX, NAME_MAX, PER_APP_MAX, VALUE_MAX};
+use crate::secrets::{AppId, Owners, KEY_MAX, NAME_MAX, PER_APP_MAX, VALUE_MAX};
 use crate::settings::Flash;
 use crate::wifistore::{DeviceKey, Error};
 use chacha20poly1305::aead::inout::InOutBuf;
@@ -221,7 +221,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
             None => self.free_slot(a)?.ok_or(Error::Full)?,
         };
         let counter = self.next_counter(a)?;
-        self.rewrite(a, counter, |_, i| i == slot, Some((slot, key, owner, k, value)))
+        self.rewrite(a, counter, 1 << slot, Some((slot, key, owner, k, value)))
     }
 
     /// Forgets `owner`'s `k`; false when there was none.
@@ -230,25 +230,41 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         key.cipher()?;
         let Some(a) = self.active()? else { return Ok(false) };
         let (Some(at), _) = self.find(key, a, owner, k)? else { return Ok(false) };
-        self.rewrite(Some(a), a.counter, |_, i| i == at, None)?;
+        self.rewrite(Some(a), a.counter, 1 << at, None)?;
         Ok(true)
     }
 
-    /// Everything whose owner `gone` names goes (an app is removed or cleared); how many.
+    /// The slots (a bit each) whose owner `of` names.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    pub fn purge_where(&mut self, key: &DeviceKey, gone: impl Fn(&AppId) -> bool) -> Result<usize, Error> {
-        key.cipher()?;
-        let Some(a) = self.active()? else { return Ok(0) };
+    #[inline(never)]
+    fn slots_of(&mut self, key: &DeviceKey, a: Active, of: &Owners<'_>) -> Result<u32, Error> {
         let mut mask = 0u32;
         for i in 0..SLOTS {
-            if self.read_slot(a.sector, i)? && self.open(key)? && self.owner().is_some_and(|o| gone(&o)) {
+            if self.read_slot(a.sector, i)? && self.open(key)? && self.owner().is_some_and(|o| of.has(&o)) {
                 mask |= 1 << i;
             }
         }
-        if mask != 0 {
-            self.rewrite(Some(a), a.counter, |_, i| mask & (1 << i) != 0, None)?;
-        }
         wipe(&mut self.buf[..SLOT]);
+        Ok(mask)
+    }
+
+    /// How many entries the owners `of` hold together.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn count_where(&mut self, key: &DeviceKey, of: &Owners<'_>) -> Result<usize, Error> {
+        key.cipher()?;
+        let Some(a) = self.active()? else { return Ok(0) };
+        Ok(self.slots_of(key, a, of)?.count_ones() as usize)
+    }
+
+    /// Everything of the owners `of` goes (an app is removed or cleared, or has another publisher); how many.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn purge_where(&mut self, key: &DeviceKey, of: &Owners<'_>) -> Result<usize, Error> {
+        key.cipher()?;
+        let Some(a) = self.active()? else { return Ok(0) };
+        let mask = self.slots_of(key, a, of)?;
+        if mask != 0 {
+            self.rewrite(Some(a), a.counter, mask, None)?;
+        }
         Ok(mask.count_ones() as usize)
     }
 
@@ -303,16 +319,10 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         Ok(None)
     }
 
-    /// Writes the other sector: every whole slot of the old one except those `skip` names, the new entry, the header last;
-    /// then the old sector goes.
+    /// Writes the other sector: every whole slot of the old one except those of `skip` (a bit each, so that this is one
+    /// function and not one per caller), the new entry, the header last; then the old sector goes.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    fn rewrite(
-        &mut self,
-        a: Option<Active>,
-        counter: u32,
-        skip: impl Fn(&Active, usize) -> bool,
-        add: Option<Added<'_>>,
-    ) -> Result<(), Error> {
+    fn rewrite(&mut self, a: Option<Active>, counter: u32, skip: u32, add: Option<Added<'_>>) -> Result<(), Error> {
         let target = a.map_or(0, |a| 1 - a.sector);
         // the erase below may drop the only trace of a counter a cut write used: keep it first
         let high = self.next_counter(a)?.wrapping_sub(1);
@@ -323,7 +333,7 @@ impl<'a, F: Flash> SecretStore<'a, F> {
         self.flash.erase(target * SECTOR)?;
         if let Some(a) = a {
             for i in 0..SLOTS {
-                if !skip(&a, i) && self.read_slot(a.sector, i)? {
+                if skip & (1 << i) == 0 && self.read_slot(a.sector, i)? {
                     self.flash.program(slot_at(target, i), &self.buf[..SLOT])?;
                 }
             }

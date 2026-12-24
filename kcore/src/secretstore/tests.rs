@@ -71,8 +71,8 @@ fn replace_delete_and_purge_leave_no_earlier_copy() {
         assert_eq!(s.delete(&k, &a, b"ch"), Ok(true));
         assert_eq!(s.delete(&k, &a, b"ch"), Ok(false));
         assert_eq!(s.delete(&k, &b, b"id"), Ok(false), "another app cannot delete it");
-        assert_eq!(s.purge_where(&k, |o| *o == a), Ok(1));
-        assert_eq!(s.purge_where(&k, |o| *o == a), Ok(0));
+        assert_eq!(s.purge_where(&k, &Owners::all("mesh")), Ok(1));
+        assert_eq!(s.purge_where(&k, &Owners::all("mesh")), Ok(0));
         assert_eq!(get(s, &k, &a, "id"), None);
         assert_eq!(get(s, &k, &b, "tok").unwrap(), b"keep me");
     });

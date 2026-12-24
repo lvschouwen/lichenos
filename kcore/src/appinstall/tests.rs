@@ -179,6 +179,30 @@ fn only_the_expected_job_counts_as_the_installs_step() {
     assert!(!is_step("/apps/hello/app.pkg", "hello", Part::Rec));
 }
 
+/// The page says "install it again" when the kernel could not note that it vouches for the app (#896): that must work.
+#[test]
+fn an_app_the_kernel_does_not_vouch_for_can_be_installed_again_at_its_own_version() {
+    let kp = pair(1);
+    let (p1, p0) = (pkg(&kp, "1.0"), pkg(&kp, "0.9"));
+    let mut old = run(&p1, &kp, None).unwrap().committed();
+    old.grants.caps |= lichen_abi::manifest::cap::APP_SECRETS;
+    let sha = old.elf_sha256;
+    unfinished(&mut old, |s| *s == sha);
+    assert_eq!(run(&p1, &kp, Some(&old)), Err(PlanError::Refused(Refusal::SameVersion)));
+    let mut not = old;
+    unfinished(&mut not, |_| false);
+    assert_eq!(run(&p1, &kp, Some(&not)).unwrap().action, Action::Repair);
+    assert_eq!(run(&p1, &kp, Some(&not)).unwrap().installing.floor, "1.0");
+    assert_eq!(run(&p0, &kp, Some(&not)), Err(PlanError::Refused(Refusal::Downgrade)));
+    // nothing to vouch for: an app without the right, and one that was removed
+    let mut tomb = AppRecord { phase: Phase::Removed, ..old };
+    unfinished(&mut tomb, |_| panic!());
+    assert_eq!(tomb.phase, Phase::Removed);
+    old.grants.caps = 0;
+    unfinished(&mut old, |_| panic!());
+    assert_eq!(old.phase, Phase::Installed);
+}
+
 #[test]
 fn remove_keeps_the_floor_in_a_tombstone_and_a_reinstall_obeys_it() {
     let kp = pair(1);

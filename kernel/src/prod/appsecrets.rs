@@ -32,6 +32,11 @@ pub(crate) enum Cmd<'a> {
         wanted: bool,
         ok: &'a mut bool,
     },
+    Vouched {
+        app: &'a str,
+        sha: &'a [u8; 32],
+        yes: &'a mut bool,
+    },
     #[cfg(feature = "dev-pkgapp")]
     Removed {
         app: &'a str,
@@ -56,11 +61,18 @@ pub(super) fn launched(place: usize, app: &str, image: Option<&[u8]>) {
     run(Cmd::Launched { place, app, image });
 }
 
-/// A signed package's ELF is installed: vouch for it (`wanted`: its grants hold `APP_SECRETS`), or stop vouching.
-/// False when that did not work: the app keeps secrets for the session only until it is installed again.
+/// A signed package's ELF is installed: vouch for it (`wanted`: its grants hold `APP_SECRETS`), or stop vouching. What
+/// another publisher's copy kept goes, and its access before that. False when that did not work, twice: the app keeps
+/// secrets for the session only until it is installed again.
 pub(super) fn installed(app: &str, publisher: [u8; 8], sha: &[u8; 32], wanted: bool) -> bool {
     let mut ok = false;
     run(Cmd::Installed { app, publisher, sha, wanted, ok: &mut ok }) && ok
+}
+
+/// Whether the kernel vouches for the ELF with the hash `sha` as the installed app `app`.
+pub(super) fn vouched(app: &str, sha: &[u8; 32]) -> bool {
+    let mut yes = false;
+    run(Cmd::Vouched { app, sha, yes: &mut yes }) && yes
 }
 
 /// The card app was removed: what it kept goes with it.

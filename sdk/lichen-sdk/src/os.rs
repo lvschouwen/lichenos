@@ -30,6 +30,8 @@ impl Error {
     /// A part of a long request is done; `Client` asks again by itself, so an app does not see it.
     pub const INPROGRESS: Error = Error(err::EINPROGRESS);
     pub const REVOKED: Error = Error(err::EREVOKED);
+    /// The kernel does not vouch for this copy of the app, and something is kept under its name (`secret`).
+    pub const NOT_VOUCHED: Error = Error(err::ENOTVOUCHED);
     pub const TOO_BIG: Error = Error(err::E2BIG);
     pub const NOSPC: Error = Error(err::ENOSPC);
     pub const EXIST: Error = Error(err::EEXIST);
@@ -74,6 +76,7 @@ impl Error {
             err::ETIMEDOUT => "ETIMEDOUT",
             err::EINPROGRESS => "EINPROGRESS",
             err::EREVOKED => "EREVOKED",
+            err::ENOTVOUCHED => "ENOTVOUCHED",
             err::EAFNOSUPPORT => "EAFNOSUPPORT",
             err::EADDRINUSE => "EADDRINUSE",
             err::ENETDOWN => "ENETDOWN",
@@ -323,6 +326,7 @@ mod tests {
     fn errors_print_their_name() {
         assert_eq!(std::format!("{}", Error::NOENT), "ENOENT (-2)");
         assert_eq!(Error(err::EREVOKED).name(), "EREVOKED");
+        assert_eq!(Error::NOT_VOUCHED.name(), "ENOTVOUCHED");
         assert_eq!(ret(-4096), Ok((-4096isize) as usize));
         assert_eq!(ret(-4095), Err(Error(-4095)));
     }

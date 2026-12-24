@@ -114,6 +114,17 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// The record an install is judged against. An installed app that keeps secrets and that the kernel does not vouch for
+/// (its stamp could not be written, or the card comes from another badge) counts as an install that was not finished: the
+/// same version may be installed again, an older one still may not.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn unfinished(old: &mut AppRecord<'_>, vouched: impl FnOnce(&[u8; 32]) -> bool) {
+    let secrets = old.grants.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
+    if old.phase == Phase::Installed && secrets && !vouched(&old.elf_sha256) {
+        old.phase = Phase::Installing;
+    }
+}
+
 /// What the owner has not allowed yet (#968): `question` and what its page shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unapproved {

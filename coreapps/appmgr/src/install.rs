@@ -169,9 +169,13 @@ impl<I: Installer> InstallScreen<I> {
         };
         match st.phase {
             Phase::Done => {
-                let mut l = Line::new();
-                let _ = write!(l, "{} {}.", if run.update { "Updated" } else { "Installed" }, run.id.as_str());
-                self.finish(l.as_str());
+                if st.reason.as_str().is_empty() {
+                    let mut l = Line::new();
+                    let _ = write!(l, "{} {}.", if run.update { "Updated" } else { "Installed" }, run.id.as_str());
+                    self.finish(l.as_str());
+                } else {
+                    self.finish(text::installed_but(run.update));
+                }
                 self.page.reload(&mut self.items);
             }
             Phase::Failed => self.finish(text::install_failure(st.reason.as_str(), run.asked)),

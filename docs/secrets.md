@@ -15,8 +15,16 @@ pure and host-tested: `kcore::secretsvc` (the request), `secrets` (session), `se
   is never asked. Anything else (put on the card by hand, or changed there) has its own session-only namespace under a
   publisher made of its hash, and `Persist::Persistent` is `ENOTSUP`.
 - **Lifecycle.** An update by the same publisher moves the pin and keeps the secrets. `pkg app remove` and `forget`, and a
-  system app's `Purge`, wipe what the app kept and its pin; an instance still running gets `EPERM` from then on. A pin
-  under another publisher purges first.
+  system app's `Purge`, wipe what the app kept and its pin; an instance still running gets `EPERM` from then on. An install
+  of an app of that name from another publisher does the same to what the old one kept and to a copy of it that still
+  runs. The access always ends first, then the stores change, and it stays ended when the flash fails (#896).
+- **A pin that cannot be written** is tried a second time. If that fails too the app is installed but not vouched for: the
+  Apps page says so (`PKG_STATUS`: `Done` with the reason `secret_pin`), and the same version may be installed again, as
+  for any installed app with `APP_SECRETS` whose ELF no pin names (a card from another badge).
+- **"Never kept" is only said when it is true (#896).** A copy the kernel does not vouch for gets `ENOTVOUCHED` from `Get`
+  and `Delete` for a secret it has not when something is kept under its name, by any publisher: a name on the card is no
+  secret, and nothing else is told. When the pin could not be read at the launch, `Get`, `Delete`, `Info` and a persistent
+  put answer `EIO` until the next launch. Session secrets work in both cases.
 - **Session secrets** live in a kernel PSRAM block until reboot; 8 per app, 32 in all.
 - **Persisted secrets:** 8 per app, 12 in all; 12 pinned apps. Keys up to 32 bytes, values up to 192. A write erases both
   sectors of the pair once, so all apps together get 8 writes and then one every 10 minutes (`EAGAIN`): at most 144

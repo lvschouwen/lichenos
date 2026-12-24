@@ -20,6 +20,8 @@ wire_enum! {
         /// An unknown publisher: the owner is asked at the badge (a key press there is the only answer).
         Asking = 2,
         Writing = 3,
+        /// The app is installed. A `reason` that is not empty names what did not work all the same: `secret_pin`, the app
+        /// cannot read what it kept before until it is installed again (#896).
         Done = 4,
         /// Ended with `reason`.
         Failed = 5,
