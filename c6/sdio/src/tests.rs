@@ -885,6 +885,99 @@ fn the_radio_asks_for_room_before_it_takes_a_frame_from_the_air() {
     assert_eq!(s.eng.stats.net().drop_full, 0);
 }
 
+/// Frames wait for the radio side to take them: what the pump of the C6 kernel does with `n` of them, one after the other.
+/// How many it left in the driver.
+fn air(s: &mut Sim, n: usize) -> usize {
+    let mut left = 0;
+    for i in 0..n {
+        if s.eng.net_room() {
+            s.eng.put_net(&eth(60, i as u8));
+        } else {
+            left += 1;
+        }
+    }
+    left
+}
+
+#[test]
+fn a_host_that_stopped_reading_leaves_no_frames_in_the_driver() {
+    use crate::engine::{LOSS_MS, NET_STALL_MS};
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    // the P4 was reset: its session still counts, but nobody reads
+    s.host_ack_off();
+    while s.eng.net_room() {
+        s.eng.put_net(&eth(60, 1));
+        s.pump();
+    }
+    s.now += NET_STALL_MS - 1;
+    s.pump();
+    assert_eq!(air(&mut s, 8), 8, "a host that is only slow loses nothing: the frames wait in the driver");
+    s.now += 1;
+    s.pump();
+    assert_eq!(s.eng.link().state(), State::Up, "long before the host counts as lost");
+    assert_eq!(air(&mut s, 40), 0, "the driver keeps none of them");
+    let c = s.eng.stats.net();
+    assert_eq!(c.drop_full + c.drop_grp, 40, "each one is counted");
+    s.now += LOSS_MS;
+    s.pump();
+    assert_eq!(s.eng.link().state(), State::Down);
+    assert_eq!(air(&mut s, 40), 0, "nor when the host is lost");
+    assert_eq!(s.eng.stats.net().drop_down, 40);
+    s.assert_books();
+    // the next session gets the frames of its own time only
+    s.ack = true;
+    s.host = Link::new(Role::Host, host_cfg());
+    s.hello();
+    s.take();
+    let f = eth(300, 77);
+    assert!(s.eng.net_room() && s.eng.put_net(&f));
+    s.pump();
+    let got: Vec<_> = s.take().into_iter().filter(|g| matches!(g, Got::Data(Channel::Net, _))).collect();
+    assert_eq!(got, vec![Got::Data(Channel::Net, f)]);
+}
+
+#[test]
+fn frames_between_a_resync_and_the_next_hello_are_thrown_away() {
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    s.eng.resync();
+    s.armed.clear();
+    assert_eq!(air(&mut s, 40), 0);
+    assert_eq!(s.eng.stats.net().drop_down, 40);
+}
+
+#[test]
+fn a_slow_host_that_reads_now_and_then_keeps_its_frames_waiting() {
+    use crate::engine::NET_STALL_MS;
+    let mut s = Sim::up();
+    s.eng.set_net_up(true);
+    for _ in 0..4 {
+        s.host_ack_off();
+        while s.eng.net_room() {
+            s.eng.put_net(&eth(60, 2));
+            s.pump();
+        }
+        s.now += NET_STALL_MS - 1;
+        s.pump();
+        assert!(!s.eng.net_room(), "the time runs from the last frame the host took");
+        // the host reads again: its next frame acknowledges what it got and returns the credits
+        s.ack = true;
+        let mut out = [0u8; 64];
+        for ch in Channel::ALL {
+            if let Ok(n) = s.host.carrier(ch, &mut out) {
+                let f = out[..n].to_vec();
+                s.deliver(&f);
+            }
+        }
+        s.pump();
+        assert!(s.eng.net_room());
+    }
+    let c = s.eng.stats.net();
+    assert_eq!((c.drop_full, c.drop_grp, c.drop_down), (0, 0, 0));
+    s.assert_books();
+}
+
 #[test]
 fn a_net_body_that_is_not_a_frame_is_refused_and_its_credit_returned() {
     let mut s = Sim::up();

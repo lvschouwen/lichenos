@@ -34,7 +34,7 @@ pub struct Stats {
     pub wifi_bad: u32,
     /// The Ethernet channel (#870), not in the diag line (its field set is pinned; `NetLog` prints them): frames accepted from
     /// the host for the radio, bodies refused, frames sent to the host, NOT_UP signals sent, and frames dropped because the
-    /// station was down (either direction) or a queue was full (either direction, tail drop).
+    /// station was down (either direction), no session was up, or a queue was full (either direction, tail drop).
     pub net_rx: u32,
     pub net_bad: u32,
     pub net_tx: u32,

@@ -482,7 +482,8 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
     const PASS: usize = 8;
     let mut moved = false;
     for _ in 0..PASS {
-        // a full queue toward the P4: leave the rest in the driver until the SDIO thread has drained one (#770)
+        // a full queue toward the P4: leave the rest in the driver until the SDIO thread has drained one (#770). Only for a P4
+        // that reads: without one the frames are taken and thrown away, or 32 of them would hold 59 KB of the radio heap
         if !sdio::net_room() {
             break;
         }

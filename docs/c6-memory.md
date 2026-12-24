@@ -155,6 +155,10 @@ controller nor its interrupt entry. When the controller runs: `docs/c6-boot.md`,
 
 - **Radio blob heap:** 112 KB since #770 (72 KB held a scan-only image; a WPA2 station adds the supplicant and the dynamic
   RX/TX buffers); size it from the low-water mark of a joined Wi-Fi run, then Wi-Fi + BLE.
+- **Received frames that wait** hold 1,850 B of that heap each, up to 32 (esp-radio's `rx_queue_size` and `dynamic_rx_buf_num`):
+  59,216 B, measured when the P4 was reset while joined (78,150 B free at rest, 18,952 B at the lowest). The engine therefore
+  takes and drops them when no session is up, or when the P4 has read none for `NET_STALL_MS` (500 ms); a P4 that reads keeps
+  them waiting.
 - **SDIO receive buffers:** 11 since #770 (one for the Wi-Fi channel's credit), +1,536 B of `.bss`.
 - **Runtime thread stacks:** the pool above; its slot size follows the measured requests and high-water marks.
 - **SDIO slave (#736, measured at its first increment):** static SRAM 60,160 B of the 452,112 B window (`_stack_top` - 0x40800000), about

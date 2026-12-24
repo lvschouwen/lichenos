@@ -45,6 +45,9 @@ pub const WINDOW: u16 = 4;
 pub const HEARTBEAT_MS: u32 = 1000;
 /// Silence from the P4 for this long (at least twice the heartbeat interval) declares it lost.
 pub const LOSS_MS: u32 = 5000;
+/// The queue of Ethernet frames toward the P4 is full and the P4 took none for this long: it is not reading (a P4 that was reset
+/// counts as present for [`LOSS_MS`]), and frames from the air are thrown away instead of left waiting in the driver.
+pub const NET_STALL_MS: u32 = 500;
 /// The least time between the end of a scan and the start of the next (a scan sends probe requests on every channel). A scan
 /// asked earlier waits.
 pub const SCAN_PAUSE_MS: u32 = 3000;
@@ -276,6 +279,8 @@ pub struct Engine<B: Backlight> {
     /// radio waiting for the host, whether the station is up, and a NOT_UP signal owed to the host.
     net_in: Fifo<Ready, NET_Q>,
     net_out: Fifo<NetSlot, NET_Q>,
+    /// Since when `net_out` is full without the host taking a frame.
+    net_full_ms: Option<u32>,
     net_up: bool,
     net_notup: bool,
     /// NOT_UP was sent in this down period (one signal per transition, not per frame).
@@ -328,6 +333,7 @@ impl<B: Backlight> Engine<B> {
             quiesce_hold: None,
             net_in: Fifo::new(),
             net_out: Fifo::new(),
+            net_full_ms: None,
             net_up: false,
             net_notup: false,
             net_notup_sent: false,
@@ -492,6 +498,7 @@ impl<B: Backlight> Engine<B> {
             let _ = self.rx.release(h.buf);
         }
         self.net_out.clear();
+        self.net_full_ms = None;
         self.net_notup = false;
         self.net_notup_sent = false;
         self.lora.session_reset();
@@ -699,6 +706,7 @@ impl<B: Backlight> Engine<B> {
                 let _ = self.link.grant(Channel::Net, 1);
             }
             self.net_out.clear();
+            self.net_full_ms = None;
         }
         self.net_notup = false;
     }
@@ -719,16 +727,19 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
-    /// Whether `put_net` has a slot: the radio side takes the next frame from the air only then, so a burst waits in the
-    /// driver (TCP retransmits what the driver itself drops) instead of being tail-dropped here (#770).
+    /// Whether the radio side takes the next frame from the air and hands it to `put_net`. While the host reads, only when there
+    /// is a slot: a burst waits in the driver (TCP retransmits what the driver itself drops) instead of being tail-dropped here
+    /// (#770). Without a host that reads, always, for `put_net` to throw away: nobody will ever want those frames (a new host
+    /// starts with a new lease), and each one left in the driver holds 1,850 B of the radio heap, up to 59 KB for its 32.
     pub fn net_room(&self) -> bool {
-        !self.net_out.is_full()
+        let stalled = self.net_full_ms.is_some_and(|at| self.now_ms.wrapping_sub(at) >= NET_STALL_MS);
+        !self.net_out.is_full() || stalled
     }
 
-    /// The radio side: a frame received on the station, to go to the host. False: dropped (the station is down, the frame has a
-    /// bad length, or the queue is full: tail drop).
+    /// The radio side: a frame received on the station, to go to the host. False: dropped (the station is down, there is no
+    /// session, the frame has a bad length, or the queue is full: tail drop).
     pub fn put_net(&mut self, frame: &[u8]) -> bool {
-        if !self.net_up {
+        if !self.net_up || self.link.state() != lichen_link::State::Up {
             Stats::bump(&mut self.stats.net_drop_down);
             return false;
         }
@@ -744,6 +755,9 @@ impl<B: Backlight> Engine<B> {
                 d.copy_from_slice(frame);
             }
         });
+        if ok && self.net_out.is_full() {
+            self.net_full_ms = Some(self.now_ms);
+        }
         if !ok {
             // a group-addressed frame (I/G bit of the destination) is LAN chatter the P4 mostly ignores: counted apart, so
             // `drop_full` stays the unicast loss a bench can demand to be 0
@@ -1050,6 +1064,7 @@ impl<B: Backlight> Engine<B> {
                 let slot = self.net_out.peek_ref()?;
                 let n = self.link.send(Channel::Net, slot.data.get(..usize::from(slot.len))?, out).ok()?;
                 self.net_out.pop();
+                self.net_full_ms = None;
                 Stats::bump(&mut self.stats.net_tx);
                 Some(n)
             }
