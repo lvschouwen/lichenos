@@ -16,7 +16,10 @@
 //!   (double buffering): screen damage is booked to both, and `compose` repaints, into the buffer it is given, all
 //!   damage that buffer has not seen yet. So a buffer that was shown while the other was drawn catches up by
 //!   repainting, never by copying from a buffer that may be on the glass. It catches up when there is something new to
-//!   show (`unshown`), not before: damage it only missed is on the glass already (#876).
+//!   show (`unshown`), not before: damage it only missed is on the glass already (#876). The price: the first change
+//!   after a whole new screen, however small, paints that screen once more (about 23 ms at 44 ns a pixel); the ones after
+//!   it cost their own size. The known next step, if that is ever felt: paint what is missing into the back buffer once
+//!   nothing has changed for a while, without a flip.
 //! - `Flip`: which buffer is shown and which may be drawn. A queued flip lands when the kernel sees the engine reading
 //!   the new buffer; until then neither buffer may be drawn into.
 //!
