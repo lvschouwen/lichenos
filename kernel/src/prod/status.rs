@@ -127,7 +127,7 @@ pub(super) fn init(cpu_mhz: Option<u32>, psram_bytes: Option<usize>, started: us
 }
 
 /// The boot splash found step `name` failed (#846): the diagnostics frame follows at once, with the name on it.
-#[cfg(feature = "blk")]
+#[cfg(all(feature = "blk", not(feature = "dev-bt")))]
 pub(super) fn splash_failed(name: &str) {
     let s = state();
     let n = name.len().min(s.fail.len());

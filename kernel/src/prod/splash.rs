@@ -6,7 +6,7 @@
 //! A step that failed for good, or a boot past `lichen_gfx::LIMIT_MS`, hands the screen to the diagnostics frame with the
 //! step named (`status::splash_failed`): the splash never hangs. Everything past the three one-word entry points is cold
 //! code (KCOLD, entry 8): without the install the splash never starts and the old screens show, as before.
-#[cfg(feature = "blk")]
+#[cfg(all(feature = "blk", not(feature = "dev-bt")))]
 #[allow(clippy::redundant_closure)] // the closure keeps the call (and its cold code) inside the cold entry
 mod on {
     use crate::global::Global;
@@ -93,11 +93,12 @@ mod on {
         }
     }
 }
-#[cfg(feature = "blk")]
+#[cfg(all(feature = "blk", not(feature = "dev-bt")))]
 pub(super) use on::{active, begin, poll};
 
-/// The images without the block service (benches, check) keep the bring-up pattern and the status screen.
-#[cfg(not(feature = "blk"))]
+/// The images without the block service (benches, check) keep the bring-up pattern and the status screen. So does the
+/// Bluetooth test image (sys-dev-bt, #873), which needs the splash's cold room.
+#[cfg(any(not(feature = "blk"), feature = "dev-bt"))]
 mod off {
     pub(in crate::prod) fn active() -> bool {
         false
@@ -107,6 +108,6 @@ mod off {
     pub(in crate::prod) fn begin() {}
     pub(in crate::prod) fn poll() {}
 }
-#[cfg(not(feature = "blk"))]
+#[cfg(any(not(feature = "blk"), feature = "dev-bt"))]
 #[allow(unused_imports)]
 pub(super) use off::{active, begin, poll};

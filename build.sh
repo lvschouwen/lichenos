@@ -425,7 +425,10 @@ else
     shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
+    local small="lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore"
+    [ "$1" != sys-dev-bt ] || small="$small lichen-platform-esp32p4 boot-core lichen-bt bt-hci"
+    # shellcheck disable=SC2086 # a word list
+    KERNEL_CARGO_CFG=$(zsize $small) \
       kernel "$1" "esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,$2" "kernel-$1" kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-$1.bin" "$OUT/kernel-$1.slot.bin" "$OUT/kernel-$1.kcold.blob"
     echo "slot image: $OUT/kernel-$1.slot.bin ($(stat -c %s "$OUT/kernel-$1.slot.bin") bytes)"
