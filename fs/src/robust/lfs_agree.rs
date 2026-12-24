@@ -266,16 +266,35 @@ fn mix<D: BlockDevice + 'static>(dev: D, seed: u64, changes: usize) -> (u32, u32
     (exact, refused)
 }
 
-#[test]
-fn any_mix_of_changes_never_promises_too_much() {
-    for seed in 1..=8 {
-        let dev = Sparse::default();
+/// `mix` with 1000 changes for each seed. `full`: on the volume that is often full.
+fn never_promises_too_much(full: bool, seeds: [u64; 2]) {
+    for seed in seeds {
+        let dev = if full { Sparse::small(12 * 1024) } else { Sparse::default() };
         crate::format_lfs(dev.clone()).unwrap();
         let (exact, refused) = mix(dev, seed, 1000);
-        assert!(exact > 0 && refused == 0, "seed {seed}: {exact}, {refused}");
-        let dev = Sparse::small(12 * 1024);
-        crate::format_lfs(dev.clone()).unwrap();
-        let (exact, refused) = mix(dev, seed, 1000);
-        assert!(exact > 0 && refused > 0, "seed {seed}: {exact}, {refused}");
+        assert!(exact > 0 && (refused > 0) == full, "seed {seed}: {exact}, {refused}");
     }
+}
+
+/// A test for every two seeds, so that they run side by side: one takes seconds.
+macro_rules! any_mix_of_changes_never_promises_too_much {
+    ($($name:ident: $full:expr, $seeds:expr;)*) => {
+        mod any_mix_of_changes_never_promises_too_much {
+            $(#[test]
+            fn $name() {
+                super::never_promises_too_much($full, $seeds);
+            })*
+        }
+    };
+}
+
+any_mix_of_changes_never_promises_too_much! {
+    with_room_1: false, [1, 2];
+    with_room_2: false, [3, 4];
+    with_room_3: false, [5, 6];
+    with_room_4: false, [7, 8];
+    often_full_1: true, [1, 2];
+    often_full_2: true, [3, 4];
+    often_full_3: true, [5, 6];
+    often_full_4: true, [7, 8];
 }

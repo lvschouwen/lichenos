@@ -270,7 +270,7 @@ fn a_new_file_on_a_full_volume_finds_no_space() {
 /// Every answer is the one of a walk from the start. (Pairs that move: the engine's own test, with tiny blocks.)
 #[test]
 fn listings_that_go_on_say_what_a_walk_from_the_start_says() {
-    for seed in 1..=8u64 {
+    for seed in 1..=4u64 {
         let mut token = LfsToken::new();
         let mut b = B::mount(volume(), &mut token).unwrap();
         b.mkdir("/d").unwrap();

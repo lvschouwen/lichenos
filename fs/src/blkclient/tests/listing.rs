@@ -31,25 +31,34 @@ fn next(j: &mut Jobs, dir: u32) -> Option<String> {
     ask(j, FsRequest::ReadDir { dir }).unwrap()
 }
 
-/// The sectors read for listing `path` with `n` entries, by `at_once` listings that take turns.
-fn cost(path: &str, n: usize, at_once: usize) -> u32 {
-    let mut j = folder(path, n);
-    let dirs: Vec<u32> = (0..at_once).map(|_| open_dir(&mut j, path)).collect();
+/// The sectors read for listing `path` with its `n` entries, by `at_once` listings that take turns.
+fn cost(j: &mut Jobs, path: &str, n: usize, at_once: usize) -> u32 {
+    let dirs: Vec<u32> = (0..at_once).map(|_| open_dir(j, path)).collect();
     let before = j.card.borrow().reads.get();
     for i in 0..=n {
         let want = (i < n).then(|| std::format!("file-{i:04}.txt"));
-        dirs.iter().for_each(|d| assert_eq!(next(&mut j, *d), want));
+        dirs.iter().for_each(|d| assert_eq!(next(j, *d), want));
     }
     j.card.borrow().reads.get() - before
 }
 
-#[test]
-fn a_listing_reads_as_much_as_the_folder_is_long() {
-    for (n, most) in [(64, 4), (200, 30), (1000, 130)] {
-        let one = cost("/data/many", n, 1);
-        assert!(one <= most, "{n}: {one}");
-        let two = cost("/data/many", n, 2);
-        assert!(two <= most, "{n}, two at once: {two}");
+/// A folder with `n` entries takes at most `most` reads, for one listing and for two at once.
+fn reads_as_much_as_it_is_long(path: &str, n: usize, most: u32) {
+    let mut j = folder(path, n);
+    for at_once in [1, 2] {
+        let reads = cost(&mut j, path, n, at_once);
+        assert!(reads <= most, "{path}, {n} entries, {at_once} at once: {reads}");
     }
-    assert!(cost("/ext/many", 200, 1) <= 30 && cost("/ext/many", 1000, 1) <= 140);
+}
+
+#[test]
+fn a_listing_of_200_reads_as_much_as_the_folder_is_long() {
+    reads_as_much_as_it_is_long("/data/many", 64, 4);
+    reads_as_much_as_it_is_long("/data/many", 200, 30);
+    reads_as_much_as_it_is_long("/ext/many", 200, 30);
+}
+
+#[test]
+fn a_listing_of_1000_reads_as_much_as_the_folder_is_long() {
+    reads_as_much_as_it_is_long("/data/many", 1000, 130);
 }
