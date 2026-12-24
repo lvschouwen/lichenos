@@ -606,7 +606,14 @@ impl<P: Platform> Home<P> {
             None => {}
         }
         if self.question.is_some() {
-            return self.question_frame(s, key);
+            if let Some(out) = self.question_frame(s, key) {
+                return out;
+            }
+            // answered or dropped by this key: the grid comes back in the same frame, unless the screen is the app's
+            key = None;
+            if !self.visible {
+                return Output { activated: None, back: false, damage: None, overflow: false };
+            }
         }
         if key.is_some() {
             self.stopped = None;
@@ -667,8 +674,10 @@ impl<P: Platform> Home<P> {
         if let Some(name) = out.activated.and_then(|slot| self.apps.get(self.page * PER_PAGE + slot as usize)) {
             self.choose(AppName::new(name));
             // the question shows in the frame of the key that asked for it
-            if self.question.is_some() {
-                return self.question_frame(s, None);
+            if self.question.is_some()
+                && let Some(page) = self.question_frame(s, None)
+            {
+                return page;
             }
         }
         if out.back {
@@ -729,8 +738,8 @@ impl<P: Platform> Home<P> {
         Some(q.next)
     }
 
-    fn question_frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
-        let mut out = Output { activated: None, back: false, damage: None, overflow: false };
+    /// The question's frame for `key`; None when the question is over, and the grid is to be drawn instead.
+    fn question_frame(&mut self, s: &mut Surface, key: Option<Key>) -> Option<Output> {
         match key {
             Some(Key::Enter) => self.answer(),
             Some(Key::Back) => {
@@ -738,20 +747,15 @@ impl<P: Platform> Home<P> {
             }
             _ => {}
         }
-        let parked = self.parked;
-        let front = self.child;
-        match (&mut self.question, front) {
-            (Some(q), Some((_, running))) if !q.drawn => {
-                q.drawn = true;
-                let waiting = parked.as_ref().filter(|(_, n)| *n != q.next).map(|(_, n)| n.as_str());
-                let page = ask::Question { running: running.as_str(), next: q.next.as_str(), waiting };
-                out.damage = Some(ask::draw(s, &page));
-            }
-            (Some(_), _) => {}
-            // answered or dropped: the grid comes back in the same frame
-            (None, _) => return self.frame(s, None),
+        let (q, (_, running)) = (self.question.as_mut()?, self.child?);
+        let mut out = Output { activated: None, back: false, damage: None, overflow: false };
+        if !q.drawn {
+            q.drawn = true;
+            let waiting = self.parked.as_ref().filter(|(_, n)| *n != q.next).map(|(_, n)| n.as_str());
+            let page = ask::Question { running: running.as_str(), next: q.next.as_str(), waiting };
+            out.damage = Some(ask::draw(s, &page));
         }
-        out
+        Some(out)
     }
 
     /// Enter on the question: stop the app it named, then open the other as if it was chosen now.
