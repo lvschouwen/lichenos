@@ -91,6 +91,7 @@ pub mod sha;
 pub mod shm;
 pub mod sigdomain;
 pub mod slots;
+pub mod sndout;
 pub mod svckill;
 pub mod svcpair;
 pub mod svcsup;
