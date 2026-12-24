@@ -304,16 +304,42 @@ impl Palette {
     }
 }
 
-impl PanelPixels<'_> {
-    /// The destination range `[from, to)` of a source run of `n` pixels at offset `at` scaled by `scale`, clipped to
-    /// `0..limit`; None when nothing of it is inside.
-    fn span(at: i64, n: usize, scale: usize, limit: usize) -> Option<(usize, usize)> {
-        let len = n.saturating_mul(scale).min(u32::MAX as usize) as i64;
-        let (a, b) = (at, at + len);
-        let (a, b) = (a.max(0), b.min(limit as i64));
-        (a < b).then_some((a as usize, b as usize))
-    }
+/// One axis of a scaled picture on a surface, clipped to it: the part of the surface it covers and what lies at its start.
+struct Axis {
+    from: usize,
+    to: usize,
+    /// The source pixel at `from`, and how much of its block is inside.
+    src: usize,
+    first: usize,
+}
 
+impl Axis {
+    /// `n` source pixels as blocks of `scale`, the first at `at`, on `0..limit`; None when nothing of it is inside.
+    fn new(at: i32, n: usize, scale: usize, limit: usize) -> Option<Axis> {
+        let len = n.saturating_mul(scale).min(u32::MAX as usize) as i64;
+        let at = i64::from(at);
+        let (from, to) = (at.max(0), (at + len).min(limit as i64));
+        if from >= to {
+            return None;
+        }
+        let into = (from - at) as usize;
+        let first = scale - into % scale;
+        Some(Axis { from: from as usize, to: to as usize, src: into / scale, first })
+    }
+}
+
+/// Every pixel of `column` as `N` words of `run`; the last block may be cut.
+fn blocks<const N: usize>(run: &mut [u16], mut column: impl Iterator<Item = u16>) {
+    let (whole, cut) = run.as_chunks_mut::<N>();
+    for (block, c) in whole.iter_mut().zip(&mut column) {
+        *block = [c; N];
+    }
+    if let (false, Some(c)) = (cut.is_empty(), column.next()) {
+        cut.fill(c);
+    }
+}
+
+impl PanelPixels<'_> {
     /// Draws an 8-bit indexed picture `src` (`sw` x `sh`, rows of `sw` bytes) through `palette`, each source pixel an
     /// integer `scale` x `scale` block, its top-left corner at `(x, y)` (may be negative or past the edge: clipped).
     /// `key` is a transparent index (a sprite: the surface keeps what it had). A short `src`, a zero size or scale draws
@@ -330,26 +356,7 @@ impl PanelPixels<'_> {
         scale: usize,
         key: Option<u8>,
     ) {
-        if sw == 0 || sh == 0 || scale == 0 || sw.checked_mul(sh).is_none_or(|n| src.len() < n) {
-            return;
-        }
-        let (Some((dx0, dx1)), Some((dy0, dy1))) =
-            (Self::span(i64::from(x), sw, scale, self.w), Self::span(i64::from(y), sh, scale, self.h))
-        else {
-            return;
-        };
-        for dx in dx0..dx1 {
-            // the source column this destination column shows
-            let sx = ((dx as i64 - i64::from(x)) as usize) / scale;
-            let col = (self.w - 1 - dx) * self.h;
-            for dy in dy0..dy1 {
-                let sy = ((dy as i64 - i64::from(y)) as usize) / scale;
-                let idx = src[sy * sw + sx];
-                if key != Some(idx) {
-                    self.px[col + dy] = palette.0[usize::from(idx)];
-                }
-            }
-        }
+        self.blit_scaled(src, (sw, sh), (x, y), scale, key, |i| palette.0[usize::from(i)]);
     }
 
     /// The same for an RGB565 sprite: words equal to `key` are transparent (`None`: opaque), scaled by an integer `scale`.
@@ -364,23 +371,59 @@ impl PanelPixels<'_> {
         scale: usize,
         key: Option<u16>,
     ) {
+        self.blit_scaled(src, (sw, sh), (x, y), scale, key, |c| c);
+    }
+
+    /// Both scaled blits. A column of the surface is one run of memory, so a source column is drawn once, as one run, and
+    /// copied to the other columns of its blocks. With a key every column is drawn: each keeps its own background.
+    fn blit_scaled<T: Copy + PartialEq>(
+        &mut self,
+        src: &[T],
+        (sw, sh): (usize, usize),
+        (x, y): (i32, i32),
+        scale: usize,
+        key: Option<T>,
+        colour: impl Fn(T) -> u16,
+    ) {
         if sw == 0 || sh == 0 || scale == 0 || sw.checked_mul(sh).is_none_or(|n| src.len() < n) {
             return;
         }
-        let (Some((dx0, dx1)), Some((dy0, dy1))) =
-            (Self::span(i64::from(x), sw, scale, self.w), Self::span(i64::from(y), sh, scale, self.h))
-        else {
+        let (Some(cols), Some(rows)) = (Axis::new(x, sw, scale, self.w), Axis::new(y, sh, scale, self.h)) else {
             return;
         };
-        for dx in dx0..dx1 {
-            let sx = ((dx as i64 - i64::from(x)) as usize) / scale;
-            let col = (self.w - 1 - dx) * self.h;
-            for dy in dy0..dy1 {
-                let sy = ((dy as i64 - i64::from(y)) as usize) / scale;
-                let c = src[sy * sw + sx];
-                if key != Some(c) {
-                    self.px[col + dy] = c;
+        let height = rows.to - rows.from;
+        let first = rows.first.min(height);
+        let (mut dx, mut width) = (cols.from, cols.first);
+        for sx in cols.src..sw {
+            let end = dx.saturating_add(width).min(cols.to);
+            let run = |dx: usize| (self.w - 1 - dx) * self.h + rows.from;
+            let column = src[rows.src * sw + sx..].iter().step_by(sw).copied();
+            if let Some(key) = key {
+                for d in dx..end {
+                    let (head, rest) = self.px[run(d)..][..height].split_at_mut(first);
+                    let blocks = core::iter::once(head).chain(rest.chunks_mut(scale));
+                    blocks.zip(column.clone()).filter(|(_, v)| *v != key).for_each(|(b, v)| b.fill(colour(v)));
                 }
+            } else {
+                let made = run(dx);
+                let mut column = column.map(&colour);
+                let (head, rest) = self.px[made..][..height].split_at_mut(first);
+                if let Some(c) = column.next() {
+                    head.fill(c);
+                }
+                match scale {
+                    1 => blocks::<1>(rest, column),
+                    2 => blocks::<2>(rest, column),
+                    3 => blocks::<3>(rest, column),
+                    _ => rest.chunks_mut(scale).zip(column).for_each(|(b, c)| b.fill(c)),
+                }
+                for d in dx + 1..end {
+                    self.px.copy_within(made..made + height, run(d));
+                }
+            }
+            (dx, width) = (end, scale);
+            if dx == cols.to {
+                break;
             }
         }
     }
@@ -677,25 +720,57 @@ mod tests {
         assert_eq!(v.get(5, 3), Some(0xF81F), "no key: opaque");
     }
 
+    /// The loop the scaled blits had before #876, two divisions a pixel: what they must still draw.
+    fn plain_blit<T: Copy + PartialEq>(
+        (px, w, h): (&mut [u16], usize, usize),
+        (src, sw, sh): (&[T], usize, usize),
+        (x, y): (i32, i32),
+        scale: usize,
+        key: Option<T>,
+        colour: impl Fn(T) -> u16,
+    ) {
+        for dx in 0..w {
+            for dy in 0..h {
+                let (ox, oy) = (dx as i64 - i64::from(x), dy as i64 - i64::from(y));
+                if ox < 0 || oy < 0 || ox >= (sw * scale) as i64 || oy >= (sh * scale) as i64 {
+                    continue;
+                }
+                let v = src[oy as usize / scale * sw + ox as usize / scale];
+                if key != Some(v) {
+                    px[(w - 1 - dx) * h + dy] = colour(v);
+                }
+            }
+        }
+    }
+
     #[test]
-    fn the_scaled_blit_agrees_with_a_plain_pixel_by_pixel_reference() {
-        let (sw, sh, scale, w, h) = (7usize, 5usize, 2usize, 20u16, 14u16);
-        let src: Vec<u8> = (0..sw * sh).map(|i| (i * 11 % 251) as u8).collect();
-        let pal = Palette::grey();
-        for (ox, oy) in [(0i32, 0i32), (3, 2), (-5, -3), (10, 8)] {
-            let mut a = std::vec![0u16; w as usize * h as usize];
-            view(&mut a, w, h).blit_l8_scaled(&src, sw, sh, &pal, ox, oy, scale, None);
-            let mut b = std::vec![0u16; w as usize * h as usize];
-            let mut vb = view(&mut b, w, h);
-            for dy in 0..sh * scale {
-                for dx in 0..sw * scale {
-                    let (px, py) = (ox + dx as i32, oy + dy as i32);
-                    if px >= 0 && py >= 0 {
-                        vb.set(px as u16, py as u16, pal.0[usize::from(src[dy / scale * sw + dx / scale])]);
+    fn the_scaled_blits_draw_what_the_plain_loop_draws() {
+        let (w, h) = (23usize, 17usize);
+        let mut pal = Palette::grey();
+        pal.0.iter_mut().enumerate().for_each(|(i, c)| *c = c.wrapping_mul(7) ^ i as u16);
+        let before: Vec<u16> = (0..w * h).map(|i| 0x8000 | i as u16).collect();
+        for (sw, sh) in [(7usize, 5usize), (1, 1), (1, 9), (12, 1), (30, 20)] {
+            let l8: Vec<u8> = (0..sw * sh).map(|i| (i * 11 % 5) as u8).collect();
+            let rgb: Vec<u16> = l8.iter().map(|&v| 0x100 + u16::from(v)).collect();
+            for scale in 1..=5usize {
+                let (pw, ph) = ((sw * scale) as i32, (sh * scale) as i32);
+                for x in (-pw - 1..=w as i32 + 1).step_by(if pw > 40 { 7 } else { 1 }) {
+                    for y in (-ph - 1..=h as i32 + 1).step_by(if ph > 40 { 7 } else { 1 }) {
+                        for keyed in [false, true] {
+                            let (mut got, mut want) = (before.clone(), before.clone());
+                            let key = keyed.then_some(2u8);
+                            view(&mut got, w as u16, h as u16).blit_l8_scaled(&l8, sw, sh, &pal, x, y, scale, key);
+                            plain_blit((&mut want, w, h), (&l8, sw, sh), (x, y), scale, key, |i| pal.0[i as usize]);
+                            assert_eq!(got, want, "l8 {sw}x{sh} at ({x},{y}) scale {scale} keyed {keyed}");
+                            let (mut got, mut want) = (before.clone(), before.clone());
+                            let key = keyed.then_some(0x102u16);
+                            view(&mut got, w as u16, h as u16).blit_keyed_scaled(&rgb, sw, sh, x, y, scale, key);
+                            plain_blit((&mut want, w, h), (&rgb, sw, sh), (x, y), scale, key, |c| c);
+                            assert_eq!(got, want, "rgb {sw}x{sh} at ({x},{y}) scale {scale} keyed {keyed}");
+                        }
                     }
                 }
             }
-            assert_eq!(a, b, "at ({ox},{oy})");
         }
     }
 
