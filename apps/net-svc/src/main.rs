@@ -31,7 +31,7 @@ use lichen_net::sntp::schedule::Outcome;
 use lichen_net::sntp::Wall;
 use lichen_net::{
     empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, SyncEvent, TimeSync, Transport,
-    V4Mode, IDLE_MS, REST_MS,
+    V4Mode, IDLE_MS,
 };
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -310,7 +310,7 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         if link.mac() != [0; 6] {
             break link.mac();
         }
-        refuse_next(&mut inbox, &mut server);
+        refuse_next(&mut inbox, &mut server, link.again_ms().unwrap_or(IDLE_MS));
     };
     let net = lay_out(base, link, mac, seed);
     if TimeSync::register(net).is_err() {
@@ -371,10 +371,10 @@ unsafe fn put<T>(at: usize, make: impl FnOnce() -> T) -> &'static mut T {
 
 /// Waits for a request, or for the kernel to know the station's address. With no stack yet every request is answered
 /// ENETDOWN, and `server` remembers who asked: that client may wait for the signal that the network is there.
-fn refuse_next(inbox: &mut Inbox, server: &mut Server) {
+fn refuse_next(inbox: &mut Inbox, server: &mut Server, sleep_ms: u64) {
     let mut buf = [0u8; MSG_MAX];
     let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-    if inbox.next(&mut d, IDLE_MS) {
+    if inbox.next(&mut d, sleep_ms) {
         if d.out_flags & recv::PEER_CLOSED != 0 {
             return server.forget(d.out_badge);
         }
@@ -392,7 +392,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
     let (rng_wire, sys_wire) = (Wire::new(id::RNG), Wire::new(id::SYSTEM));
     let mut sync = TimeSync::new();
     loop {
-        let again = net.dev_link().refresh();
+        net.dev_link().refresh();
         net.poll(now_ms());
         // what the poll changed is told here, at one place in the loop: at most one call per client and pass (#766)
         server.signal(net, |badge| abi::syscall(abi::sys::EP_SIGNAL, inbox.recv, badge as usize, 0));
@@ -400,8 +400,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
             apply(&mut sync, &sys_wire, ev);
         }
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        // soon again: the link was down unseen, or the kernel had no room to signal a client
-        let sleep = if again || server.owes() { REST_MS } else { net.sleep_ms(now_ms()) };
+        let sleep = net.loop_sleep_ms(now_ms(), server.owes());
         if !inbox.next(&mut d, sleep) {
             continue;
         }

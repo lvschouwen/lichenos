@@ -30,6 +30,10 @@ pub trait Link {
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
     /// Queues one frame; false when the link is full or down (the frame is dropped, IP retransmits).
     fn send(&mut self, frame: &[u8]) -> bool;
+    /// Whether `send` is worth a try in this look. While it is not, the stack keeps what it has to send.
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -278,7 +282,7 @@ impl<L: Link> Device for Dev<L> {
     }
 
     fn transmit(&mut self, _ts: Instant) -> Option<Tx<'_, L>> {
-        Some(Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress))
+        self.link.ready().then(|| Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

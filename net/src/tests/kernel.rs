@@ -5,6 +5,7 @@ use super::*;
 use core::cell::RefCell;
 use lichen_abi::msg::{self, MSG_MAX};
 use lichen_abi::svc::net as wire_net;
+use lichen_abi::svc::netlink as wire_link;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
 use lichen_kcore::netlinksvc::{Host, NetLinkSvc, RX_FRAMES, TX_FRAMES};
 use std::rc::Rc;
@@ -18,9 +19,16 @@ impl Host for IsNet {
 type Svc = NetLinkSvc<IsNet, RX_FRAMES, TX_FRAMES>;
 type Shared = Rc<RefCell<Svc>>;
 
-struct Ipc(Shared, u32);
+/// The connection's pid, and what the next calls run into instead of an answer: `fail` says for which.
+struct Ipc(Shared, u32, Fail);
+type Fail = Rc<RefCell<Option<Box<dyn FnMut(&wire_link::Request<'_>) -> Option<isize>>>>>;
 impl Transport for Ipc {
     fn call(&mut self, req: &[u8], rep: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
+        if let Some(f) = self.2.borrow_mut().as_mut()
+            && let Some(e) = f(&msg::decode::<wire_link::Request>(req).unwrap().1.unwrap())
+        {
+            return Err(e);
+        }
         rep[..req.len()].copy_from_slice(req);
         let c = ConnInfo { conn: 1, client: 1, pid: self.1, badge: 0, caps: 0 };
         match self.0.borrow_mut().call(lichen_abi::svc::id::NETLINK, &c, rep, req.len(), Moved::NONE, false) {
@@ -37,19 +45,22 @@ struct Path {
     svc: Shared,
     net: NetStack<'static, KernelLink<Ipc>>,
     now: u64,
+    fail: Fail,
 }
 
 fn path(pc: PeerCfg) -> Path {
     let wire = new_wire();
     let svc: Shared = Rc::new(RefCell::new(Svc::new(IsNet)));
+    let fail = Fail::default();
     let class = Class::STANDARD;
     let arena: &'static mut [u8] = Box::leak(std::vec![0u8; class.arena_bytes()].into_boxed_slice());
     let aux: &'static mut Aux = Box::leak(Box::new(Aux::new()));
     let slots: &'static mut Slots<'static> = Box::leak(Box::new(empty_slots()));
     let mut cfg = Config::new(HOST_MAC, 3);
     cfg.ipv4 = V4Mode::Dhcp;
-    let net = NetStack::new(KernelLink::new(Ipc(svc.clone(), 7)), cfg, class, arena, aux, &mut slots[..]).unwrap();
-    Path { wire: wire.clone(), peer: Peer::new(pc, wire), svc, net, now: 0 }
+    let net = NetStack::new(KernelLink::new(Ipc(svc.clone(), 7, fail.clone())), cfg, class, arena, aux, &mut slots[..])
+        .unwrap();
+    Path { wire: wire.clone(), peer: Peer::new(pc, wire), svc, net, now: 0, fail }
 }
 
 impl Path {
@@ -115,9 +126,9 @@ impl Sleeper {
             p.svc.borrow_mut().poll(&mut |_, _| woken = true);
             if woken || p.now >= self.next {
                 self.looks += 1;
-                let again = p.net.dev_link().refresh();
+                p.net.dev_link().refresh();
                 p.net.poll(p.now);
-                self.next = p.now + if again { REST_MS } else { p.net.sleep_ms(p.now) };
+                self.next = p.now + p.net.loop_sleep_ms(p.now, false);
                 p.driver();
             }
         }
@@ -251,6 +262,60 @@ fn an_unseen_reset_is_over_at_the_next_look() {
     p.svc.borrow_mut().set_link(true);
     s.run(&mut p, 1 + REST_MS);
     assert_eq!((p.net.link_losses, p.net.status().link_up), (1, true), "down and up again");
+}
+
+/// The kernel's core is busy for a while now and then: a call it did not answer in time is no lost link, and what it left is
+/// done soon after, although nothing signals.
+#[test]
+fn a_call_without_an_answer_in_time_costs_no_connection() {
+    use lichen_abi::err::ETIMEDOUT;
+    let mut p = path(PeerCfg::default());
+    let mut s = Sleeper { next: 0, looks: 0 };
+    s.run(&mut p, 15_000);
+    p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
+    let t = connected(&mut p, &mut s);
+
+    // STATUS, some times in a row
+    let mut left = 4;
+    *p.fail.borrow_mut() = Some(Box::new(move |r| {
+        (matches!(r, wire_link::Request::Status) && left > 0).then(|| {
+            left -= 1;
+            ETIMEDOUT
+        })
+    }));
+    s.run(&mut p, 3000);
+    assert_eq!((p.net.link_losses, p.net.tcp_status(APP, t).unwrap().phase), (0, TcpPhase::Established));
+
+    // reading a frame: it is still read soon, once
+    let mut left = 1;
+    *p.fail.borrow_mut() = Some(Box::new(move |r| {
+        (matches!(r, wire_link::Request::RxRead { .. }) && left > 0).then(|| {
+            left -= 1;
+            ETIMEDOUT
+        })
+    }));
+    p.net.tcp_send(APP, t, b"hello").unwrap();
+    s.request(&mut p);
+    s.run(&mut p, 10 + ASK_AGAIN_MS);
+    assert_eq!(p.net.tcp_recv(APP, t, &mut [0; 32]), Ok(5));
+
+    // no answer at all: lost, and back soon after the kernel is
+    *p.fail.borrow_mut() = Some(Box::new(|_| Some(ETIMEDOUT)));
+    s.run(&mut p, 2000);
+    assert_eq!((p.net.link_losses, p.net.status().link_up), (1, false));
+    *p.fail.borrow_mut() = None;
+    s.run(&mut p, ASK_AGAIN_MS + 1);
+    assert!(p.net.status().link_up);
+}
+
+/// The kernel says that there is no such service: the link is down, and asking again waits for the idle look.
+#[test]
+fn without_the_frame_service_the_loop_sleeps() {
+    let mut p = path(PeerCfg::default());
+    *p.fail.borrow_mut() = Some(Box::new(|_| Some(lichen_abi::err::ENODEV)));
+    let mut s = Sleeper { next: 0, looks: 0 };
+    s.run(&mut p, 10_000);
+    assert!(!p.net.status().link_up && s.looks <= 11, "{} looks in 10 s", s.looks);
 }
 
 #[test]

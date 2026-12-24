@@ -33,7 +33,7 @@ mod types;
 mod tests;
 
 pub use dev::{Link, FRAME_MAX};
-pub use kernellink::{KernelLink, Transport};
+pub use kernellink::{KernelLink, Transport, ASK_AGAIN_MS};
 pub use ready::Owners;
 pub use server::{caps_of, errno, Server};
 pub use stack::{Config, NetStack, V4Mode, CLIENT_OWNERS, IDLE_MS, OWNERS, REST_MS, SERVICE_OWNER};
