@@ -23,6 +23,8 @@ Every screen (OS and apps) is checked against these rules. Panel 720x720, keyboa
    hint line at the bottom. A mode that changes what keys do (home's arrange mode, #189) says so in its hint, Enter
    never does the normal action meanwhile, and Esc leaves the mode before it goes back. In a list or text longer than
    the screen Left and Right turn a page and the focus keeps its row (Files); one row past an end comes in at the other.
+   A held key goes on where that only moves or types (arrows, letters, Backspace in a text), never where it asks or
+   decides: Backspace that deletes a thing, Space that starts and stops, a hidden password's characters.
 7. **Layout is calm.** Edges THEME_PAD, nothing under the status bar, one heading size (LARGE) and one body size
    (SMALL), dim for secondary, scroll only when it does not fit, no jumps when values update.
 8. **Colour has one meaning each.** Amber = focus/attention, teal = OK/live, red = failed/down. Never colour alone

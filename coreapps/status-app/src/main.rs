@@ -10,7 +10,7 @@ use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
-use lichen_sdk::input::{Event, Input, KeyAction};
+use lichen_sdk::input::{usage, Event, Input};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
@@ -68,7 +68,7 @@ fn main(_: Args) -> Result<()> {
         let mut keys = Presses::new();
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => keys.push(k.code),
+                Event::Key(k) if k.acts(&usage::UP_DOWN) => keys.push(k.code),
                 Event::FocusGained => match &mut power {
                     Open::Power(p) => p.invalidate(),
                     Open::Info(i) => i.invalidate(),

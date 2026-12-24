@@ -8,6 +8,8 @@
 //!
 //! Esc is the one key that comes late: held for two seconds it is the system's (back to Home), and no app sees anything
 //! of such a hold. A shorter press reaches the app when the key is let go, as press and release together (#880).
+//!
+//! A key that types, an arrow or Backspace comes again as REPEAT while it is held (#881, `Key::acts`); Enter never does.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};
@@ -56,10 +58,18 @@ pub struct Key {
     pub code: u16,
     pub mods: u16,
     pub action: KeyAction,
-    /// The Unicode scalar value the key types under the current layout, 0 for none.
+    /// The Unicode scalar value the key types under the current layout, 0 for none; a REPEAT types it again.
     pub text: u32,
-    /// TIME_MONO when the key changed.
+    /// TIME_MONO when the key changed, or repeated.
     pub time_us: u64,
+}
+
+impl Key {
+    /// Whether an app acts on it: a press, or the REPEAT of one of `held`, the keys that may act again while they are
+    /// held down. What asks or decides belongs to a press alone.
+    pub fn acts(&self, held: &[u16]) -> bool {
+        self.action == KeyAction::Down || self.action == KeyAction::Repeat && held.contains(&self.code)
+    }
 }
 
 fn key_ok(k: &Key) -> bool {
@@ -177,6 +187,14 @@ mod tests {
     use crate::testkit::check_payload;
 
     const KEY: Key = Key { code: 0x04, mods: mods::SHIFT, action: KeyAction::Down, text: 'A' as u32, time_us: 1 << 40 };
+
+    #[test]
+    fn an_app_names_the_keys_that_may_act_again() {
+        let (down, again, up) = (KEY, Key { action: KeyAction::Repeat, ..KEY }, Key { action: KeyAction::Up, ..KEY });
+        assert!(down.acts(&[]) && !again.acts(&[]) && !up.acts(&[]));
+        assert!(down.acts(&[0x51]) && !again.acts(&[0x51]));
+        assert!(again.acts(&[0x51, 0x04]) && !up.acts(&[0x51, 0x04]));
+    }
 
     #[test]
     fn fuzz_all() {

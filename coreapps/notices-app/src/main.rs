@@ -12,7 +12,7 @@ use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{Hub, Pace};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
-use lichen_sdk::input::{Event, Input, KeyAction};
+use lichen_sdk::input::{usage, Event, Input};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::time::Clock;
@@ -58,7 +58,7 @@ fn main(_: Args) -> Result<()> {
         let mut front = None;
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down && n < BATCH => {
+                Event::Key(k) if k.acts(&usage::UP_DOWN) && n < BATCH => {
                     codes[n] = k.code;
                     n += 1;
                 }

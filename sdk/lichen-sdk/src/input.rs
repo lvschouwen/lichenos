@@ -29,6 +29,10 @@ pub mod usage {
     pub const DOWN: u16 = 0x51;
     pub const UP: u16 = 0x52;
     pub const KEYPAD_ENTER: u16 = 0x58;
+    /// What moves through a list or a picture, for `Key::acts`.
+    pub const ARROWS: [u16; 4] = [RIGHT, LEFT, DOWN, UP];
+    /// What moves through a list whose Left and Right change something.
+    pub const UP_DOWN: [u16; 2] = [DOWN, UP];
     /// The badge's Fn key and its six shape keys (kcore `keymap::usage`).
     pub const FN: u16 = 0xF000;
     pub const SQUARE: u16 = 0xF001;

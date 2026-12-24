@@ -134,6 +134,12 @@ impl<S: Store> SettingsScreen<S> {
         }
     }
 
+    /// Whether Left and Right move the focused value along a range with two ends. Only there may a held key go on: a
+    /// switch would flip to and fro with every repeat.
+    pub fn slides(&self) -> bool {
+        matches!(DEFS.get(usize::from(self.ui.focus())).map(|d| d.kind), Some(Kind::Percent { .. } | Kind::Seconds(_)))
+    }
+
     /// Whether a value waits to be stored: the app then calls `settle` once the keys have been quiet.
     pub fn pending(&self) -> bool {
         self.settings.pending()

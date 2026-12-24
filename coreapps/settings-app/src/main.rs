@@ -11,7 +11,7 @@ use lichen_home::present::render_with;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
 use lichen_sdk::gfx::{Gfx, PixelFormat};
-use lichen_sdk::input::{Event, Input, KeyAction};
+use lichen_sdk::input::{usage, Event, Input};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
@@ -77,8 +77,14 @@ fn main(_: Args) -> Result<()> {
         let mut keys = [(0u16, 0u32); BATCH];
         let mut n = 0;
         if input.ready(bits) {
+            let held: &[u16] = match &page {
+                Page::List if !screen.slides() => &usage::UP_DOWN,
+                Page::List | Page::Time(_) => &usage::ARROWS,
+                // every step there is a press of its own: it can end in an erased card
+                Page::Storage(_) => &[],
+            };
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down && n < BATCH => {
+                Event::Key(k) if k.acts(held) && n < BATCH => {
                     keys[n] = (k.code, k.text);
                     n += 1;
                 }

@@ -432,3 +432,27 @@ fn the_storage_row_opens_its_page_and_has_no_setting_behind_it() {
     assert_eq!(screen.take_page(), Some("storage"));
     assert_eq!(screen.settings().store().sets, 0);
 }
+
+/// Left and Right go on while they are held only where the value has two ends (#881): a switch would flip to and fro.
+#[test]
+fn a_held_arrow_goes_to_the_end_of_a_range_and_moves_nothing_else() {
+    let mut s = SettingsScreen::new(Settings::new(MemStore::new()));
+    let mut buf = vec![0u16; N * N];
+    let mut frame =
+        |s: &mut SettingsScreen<MemStore>, key| render_with(&mut buf, N as u16, N as u16, |f| s.frame(f, key).damage);
+    frame(&mut s, None);
+    for i in 0..DEFS.len() {
+        if s.slides() {
+            for key in [Key::Right, Key::Left] {
+                for _ in 0..40 {
+                    frame(&mut s, Some(key));
+                }
+                let end = s.settings().value(i);
+                frame(&mut s, Some(key));
+                assert_eq!(s.settings().value(i), end, "{}", DEFS[i].key);
+            }
+        }
+        assert_eq!(s.slides(), [BRIGHTNESS, TIMEOUT, VOLUME].contains(&i), "{}", DEFS[i].key);
+        frame(&mut s, Some(Key::Down));
+    }
+}

@@ -18,6 +18,11 @@
 //!   within `ESC_QUIET_MS` of the app gaining focus is dropped;
 //! - the key's origin stays below this layer: the wire `Key` has none, so no app can tell (or forge) a hand.
 //!
+//! **A held key repeats** (#881): a key that types, an arrow or Backspace, after `REPEAT_AFTER_MS` and then every
+//! `REPEAT_EVERY_MS`, the newest one only. One REPEAT waits at a time: an app that is slower than that gets as many as
+//! it takes, and nothing runs on after the release. Never Enter, Esc, Tab, a modifier or a badge key: a key that decides
+//! something decides once. After `REPEAT_FOR_MS` it ends, so a key held down in a pocket does not keep an app busy.
+//!
 //! The key layout (matrix code to HID usage and text) is data the badge hardware defines; `Keymap` is its seam and
 //! `PassThrough` the placeholder that names keys `0xF000 + code` until that table exists.
 use crate::input::{KeyEvent, Raw};
@@ -27,8 +32,17 @@ use lichen_abi::svc::input::{mods, Event, Key, KeyAction, Reply, Request};
 pub const HOLD_ESC_MS: u32 = 2000;
 /// An Esc this soon after an app gained focus is dropped (the press that opened the app).
 pub const ESC_QUIET_MS: u32 = 700;
+/// A key held this long repeats...
+pub const REPEAT_AFTER_MS: u32 = 500;
+/// ...this often, when the app keeps up...
+pub const REPEAT_EVERY_MS: u32 = 50;
+/// ...for this long.
+pub const REPEAT_FOR_MS: u32 = 30_000;
 /// HID usage of Escape (page 7).
 pub const HID_ESC: u16 = 0x29;
+const HID_BACKSPACE: u16 = 0x2A;
+/// Right, Left, Down, Up.
+const HID_ARROWS: core::ops::RangeInclusive<u16> = 0x4F..=0x52;
 
 /// What a matrix key means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +55,20 @@ pub struct Mapped {
     pub shifted: u32,
     /// The `mods` bit this key holds while down, 0 for a plain key.
     pub modifier: u16,
+}
+
+impl Mapped {
+    /// What it types with `held` modifiers down.
+    fn typed(&self, held: u16) -> u32 {
+        if held & mods::SHIFT != 0 && self.shifted != 0 {
+            self.shifted
+        } else {
+            self.text
+        }
+    }
+    fn repeats(&self) -> bool {
+        self.text != 0 || self.code == HID_BACKSPACE || HID_ARROWS.contains(&self.code)
+    }
 }
 
 pub trait Keymap {
@@ -174,8 +202,17 @@ pub struct InputSvc<K: Keymap, const C: usize> {
     held: u128,
     esc_since: Option<u32>,
     esc_fired: bool,
+    again: Option<Again>,
     unfocused: u32,
     touch: u32,
+}
+
+/// The key that repeats while it is held: its chip code, when it was pressed and when the next REPEAT is due.
+#[derive(Clone, Copy)]
+struct Again {
+    code: u8,
+    since: u32,
+    due: u32,
 }
 
 impl<K: Keymap, const C: usize> InputSvc<K, C> {
@@ -186,6 +223,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             held: 0,
             esc_since: None,
             esc_fired: false,
+            again: None,
             unfocused: 0,
             touch: 0,
         }
@@ -240,6 +278,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         self.held = 0;
         self.esc_since = None;
         self.esc_fired = false;
+        self.again = None;
     }
 
     pub fn stats(&self) -> Stats {
@@ -291,9 +330,10 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         })
     }
 
-    /// Focus changes and the hold-Esc timer, from the serve pass.
+    /// Focus changes, the hold-Esc timer and a held key, from the serve pass.
     pub fn poll(&mut self, now_ms: u32, owner: Option<ClientId>) -> Outcome {
         self.sync(now_ms, owner);
+        self.repeat(now_ms);
         let held_long = self.esc_since.is_some_and(|t| now_ms.wrapping_sub(t) >= HOLD_ESC_MS);
         let reclaim = held_long && !self.esc_fired;
         self.esc_fired |= reclaim;
@@ -302,6 +342,26 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             self.clients.iter_mut().flatten().for_each(|c| c.esc = None);
         }
         Outcome { reclaim }
+    }
+
+    /// The next REPEAT of the held key when it is due and the app has taken everything before it.
+    fn repeat(&mut self, now_ms: u32) {
+        let Some(a) = self.again else { return };
+        if (now_ms.wrapping_sub(a.due) as i32) < 0 {
+            return;
+        }
+        let (m, mods, bit) = (self.keymap.map(a.code), self.mods(), 1u128 << (a.code - 1));
+        // only who saw it go down; after a change of focus that is nobody
+        let c = self.clients.iter_mut().flatten().find(|c| c.focused && c.announced && c.down & bit != 0);
+        let Some(c) = c.filter(|_| now_ms.wrapping_sub(a.since) < REPEAT_FOR_MS) else {
+            self.again = None;
+            return;
+        };
+        if c.len == 0 && !c.resync {
+            let time_us = now_ms as u64 * 1000;
+            c.push(Event::Key(Key { code: m.code, mods, action: KeyAction::Repeat, text: m.typed(mods), time_us }));
+            self.again = Some(Again { due: now_ms.wrapping_add(REPEAT_EVERY_MS), ..a });
+        }
     }
 
     /// One raw event from the keyboard driver.
@@ -353,6 +413,10 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         let was_down = self.held & bit != 0;
         self.held = if k.pressed { self.held | bit } else { self.held & !bit };
         let m = self.keymap.map(k.code);
+        // the newest key repeats, a modifier changes only what it types
+        if m.modifier == 0 && (k.pressed || self.again.is_some_and(|a| a.code == k.code)) {
+            self.again = None;
+        }
         if m.code == HID_ESC {
             self.esc_since = if k.pressed { self.esc_since.or(Some(k.t_ms)) } else { None };
             self.esc_fired &= k.pressed;
@@ -392,13 +456,16 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             (false, false) => return,
             (false, true) => KeyAction::Up,
         };
-        let typed = if mods & mods::SHIFT != 0 && m.shifted != 0 { m.shifted } else { m.text };
-        let text = if k.pressed && !was_down { typed } else { 0 };
+        let text = if k.pressed && !was_down { m.typed(mods) } else { 0 };
         let queued = c.push(Event::Key(Key { code: m.code, mods, action, text, time_us: k.t_ms as u64 * 1000 }));
         // A press the queue lost was never seen (its release is dropped too); a release it lost stays owed, and the
         // resync at the next drain pays it.
         if queued {
             c.down = if k.pressed { c.down | bit } else { c.down & !bit };
+            if k.pressed && m.repeats() {
+                let (code, since) = (k.code, k.t_ms);
+                self.again = Some(Again { code, since, due: since.wrapping_add(REPEAT_AFTER_MS) });
+            }
         }
     }
 }
@@ -451,7 +518,7 @@ mod tests {
     const A: ClientId = 1;
     const B: ClientId = 2;
 
-    /// Key 1 is Esc, key 2 is Shift, key 3 types 'a'.
+    /// Key 1 is Esc, key 2 is Shift, key 3 types 'a', key 4 is Left.
     struct Map;
     impl Keymap for Map {
         fn map(&self, code: u8) -> Mapped {
@@ -459,6 +526,7 @@ mod tests {
                 1 => Mapped { code: HID_ESC, text: 0, shifted: 0, modifier: 0 },
                 2 => Mapped { code: 0xE1, text: 0, shifted: 0, modifier: mods::SHIFT },
                 3 => Mapped { code: 0x04, text: 'a' as u32, shifted: 'A' as u32, modifier: 0 },
+                4 => Mapped { code: 0x50, text: 0, shifted: 0, modifier: 0 },
                 n => Mapped { code: 0xF000 + n as u16, text: 0, shifted: 0, modifier: 0 },
             }
         }
@@ -555,6 +623,131 @@ mod tests {
         let Event::Key(last) = v[1] else { panic!("{v:?}") };
         assert_eq!((last.mods, last.text), (mods::SHIFT, 'A' as u32));
         assert_eq!(last.time_us, 1_010_000);
+    }
+
+    /// The REPEATs and other keys that come while the clock runs from `from` to `to` in steps of 10 ms, as (key, action,
+    /// text, millisecond), with an app that takes its events every `every` ms.
+    fn run(s: &mut InputSvc<Map, 4>, from: u32, to: u32, every: u32) -> Vec<(u16, KeyAction, u32, u32)> {
+        let mut v = Vec::new();
+        for now in (from..=to).step_by(10) {
+            s.poll(now, Some(A));
+            if (now - from) % every == 0 {
+                for e in pull(s, A, Some(A)) {
+                    let Event::Key(k) = e else { continue };
+                    v.push((k.code, k.action, k.text, now));
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_held_key_repeats_what_it_types_until_it_is_let_go() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        assert_eq!(run(&mut s, 1000, 1490, 10), [(0x04, KeyAction::Down, 'a' as u32, 1000)]);
+        let v = run(&mut s, 1500, 1600, 10);
+        assert_eq!(v, [1500, 1550, 1600].map(|t| (0x04, KeyAction::Repeat, 'a' as u32, t)));
+        // Shift changes what it types, not that it repeats
+        s.feed(k(2, true, 1610), 1610, Some(A));
+        assert_eq!(run(&mut s, 1610, 1650, 10).last(), Some(&(0x04, KeyAction::Repeat, 'A' as u32, 1650)));
+        s.feed(k(3, false, 1660), 1660, Some(A));
+        assert_eq!(run(&mut s, 1660, 3000, 10), [(0x04, KeyAction::Up, 0, 1660)]);
+    }
+
+    #[test]
+    fn a_slow_app_gets_one_repeat_at_a_time_and_none_after_the_release() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        // it takes its events every 300 ms
+        let v = run(&mut s, 1000, 2500, 300);
+        assert_eq!(v.iter().map(|e| e.3).collect::<Vec<_>>(), [1000, 1600, 1900, 2200, 2500]);
+        s.poll(2560, Some(A));
+        s.feed(k(3, false, 2600), 2600, Some(A));
+        s.poll(4000, Some(A));
+        let v = keys(&pull(&mut s, A, Some(A)));
+        assert_eq!(v, [(0x04, KeyAction::Repeat), (0x04, KeyAction::Up)]);
+    }
+
+    #[test]
+    fn the_newest_key_repeats_and_an_older_one_does_not_come_back() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        let brief = |v: Vec<(u16, KeyAction, u32, u32)>| v.into_iter().map(|e| (e.0, e.1, e.3)).collect::<Vec<_>>();
+        use KeyAction::{Down, Repeat, Up};
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        run(&mut s, 1000, 1500, 10);
+        s.feed(k(4, true, 1510), 1510, Some(A));
+        assert_eq!(
+            brief(run(&mut s, 1510, 2060, 10)),
+            [(0x50, Down, 1510), (0x50, Repeat, 2010), (0x50, Repeat, 2060)]
+        );
+        s.feed(k(4, false, 2070), 2070, Some(A));
+        assert_eq!(brief(run(&mut s, 2070, 3000, 10)), [(0x50, Up, 2070)], "key 3 is still down");
+        // a key that does not repeat ends it as well, the release of another one does not
+        s.feed(k(4, true, 3010), 3010, Some(A));
+        run(&mut s, 3010, 3500, 10);
+        s.feed(k(5, true, 3510), 3510, Some(A));
+        assert_eq!(brief(run(&mut s, 3510, 5000, 10)), [(0xF005, Down, 3510)]);
+        s.feed(k(4, false, 5010), 5010, Some(A));
+        s.feed(k(4, true, 5020), 5020, Some(A));
+        s.feed(k(5, false, 5100), 5100, Some(A));
+        assert_eq!(brief(run(&mut s, 5110, 5520, 10)).last(), Some(&(0x50, Repeat, 5520)));
+    }
+
+    #[test]
+    fn a_change_of_focus_and_lost_releases_end_the_repeats() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        run(&mut s, 1000, 1500, 10);
+        for now in (1510..3000).step_by(10) {
+            s.poll(now, Some(B));
+        }
+        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained]);
+        assert_eq!(keys(&pull(&mut s, A, Some(B))), [(0x04, KeyAction::Up)]);
+        // back at A, the key still down: it was let go there, so nothing repeats
+        assert!(run(&mut s, 3000, 4000, 10).is_empty());
+        s.feed(k(3, false, 4000), 4000, Some(A));
+        s.feed(k(3, true, 4100), 4100, Some(A));
+        run(&mut s, 4100, 4200, 10);
+        s.reset_keys();
+        assert!(run(&mut s, 4210, 5000, 10).iter().all(|e| e.1 == KeyAction::Up));
+    }
+
+    #[test]
+    fn a_key_that_stays_down_for_ever_stops_repeating() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        let v = run(&mut s, 1000, 1000 + 2 * REPEAT_FOR_MS, 10);
+        assert_eq!(v.last().map(|e| e.3), Some(1000 + REPEAT_FOR_MS - REPEAT_EVERY_MS));
+        assert_eq!(v.len() as u32, 1 + (REPEAT_FOR_MS - REPEAT_AFTER_MS) / REPEAT_EVERY_MS);
+    }
+
+    #[test]
+    fn on_the_badge_letters_arrows_and_backspace_repeat_and_what_decides_does_not() {
+        use crate::keymap::Badge;
+        let yes = (1..=80u8).filter(|c| Badge.map(*c).repeats()).map(|c| Badge.map(c).code).collect::<Vec<_>>();
+        assert!([0x2A, 0x2C, 0x04, 0x1D, 0x27, 0x4F, 0x50, 0x51, 0x52].iter().all(|c| yes.contains(c)), "{yes:x?}");
+        // Enter, Esc, Tab, the modifiers, Fn and the shape keys, the positions without a key
+        assert!(yes.iter().all(|c| ![0x28, 0x29, 0x2B].contains(c) && !(0xE0..=0xE7).contains(c) && *c < 0xF000));
+        assert_eq!(
+            yes.len(),
+            26 + 10 + 11 + 3 + 4 + 1,
+            "letters, digits, signs, the space bar's three, arrows, Backspace"
+        );
+    }
+
+    #[test]
+    fn a_key_the_kernel_used_does_not_repeat() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed_used(k(3, true, 1000), 1000, Some(A));
+        assert!(run(&mut s, 1000, 3000, 10).is_empty());
     }
 
     #[test]

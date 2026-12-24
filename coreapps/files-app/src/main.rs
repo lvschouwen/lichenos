@@ -13,7 +13,7 @@ use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::Hub;
 use lichen_sdk::gfx::{Gfx, PixelFormat};
-use lichen_sdk::input::{Event, Input, KeyAction};
+use lichen_sdk::input::{usage, Event, Input};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
 use lichen_sdk::{entry, manifest, Result, Sys};
@@ -62,7 +62,7 @@ fn main(_: Args) -> Result<()> {
         };
         if input.ready(bits) {
             input.drain(|e| match e {
-                Event::Key(k) if k.action == KeyAction::Down => screen.key(k.code),
+                Event::Key(k) if k.acts(&usage::ARROWS) => screen.key(k.code),
                 Event::FocusGained => screen.refocus(),
                 Event::FocusLost => screen.leave(),
                 Event::Key(_) => {}
