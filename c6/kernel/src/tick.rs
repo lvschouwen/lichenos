@@ -161,6 +161,14 @@ pub fn swi_init() {
     route(INTMTX_MAP + 4 * SWI_SOURCE, SWI_LINE);
 }
 
+/// The CPU line that interrupt source `source` is mapped to now.
+#[cfg(feature = "ble")]
+#[inline(always)]
+pub fn line_of(source: u8) -> u32 {
+    // SAFETY: the map register of one source of the interrupt matrix, which has one for each number of esp-hal's `Interrupt`.
+    unsafe { rd(INTMTX_MAP + 4 * source as usize) }
+}
+
 pub fn swi_raise() {
     // SAFETY: INTPRI's CPU_INTR_FROM_CPU_0, the software interrupt only this kernel raises.
     unsafe { wr(INTPRI_FROM_CPU_0, 1) }

@@ -105,7 +105,9 @@ unsafe extern "C" {
 }
 
 /// The radio interrupt in this build, from `k_trap` with `IN_ISR` set. Wi-Fi and the controller share one CPU line, so each
-/// handler runs only when its own source is raised.
+/// handler runs only when its own source is raised and mapped to that line. A source can be raised without being mapped: the
+/// radio it belongs to was stopped, the state behind its handler is freed, and the other radio's interrupt came. ([`ON`] does
+/// not tell: it is false while the controller starts, which needs its interrupts.)
 ///
 /// The PLIC threshold is raised while they run, as esp-hal's own trap entry does: esp-radio asks the threshold whether it is in
 /// an interrupt, and the controller's glue blocks when it is told that it is not. No other interrupt can come in here (`mie` is
@@ -117,7 +119,7 @@ unsafe extern "C" {
 #[unsafe(link_section = ".rwtext.ble")]
 extern "C" fn lichen_ble_isr() {
     let raised = InterruptStatus::current();
-    let is = |s: Interrupt| raised.is_set(s as u8);
+    let is = |s: Interrupt| raised.is_set(s as u8) && tick::line_of(s as u8) == LINE;
     tick::threshold(tick::THRESHOLD_IN_ISR);
     if is(Interrupt::WIFI_MAC) || is(Interrupt::WIFI_PWR) {
         radio::isr();
