@@ -197,6 +197,10 @@ milestone 30, target 60): what one picture cost the app, and how long the app th
 present to its PresentDone for the first whole picture and for two small changes after a pause each; the first small one also paints what
 the compositor's other buffer missed. Any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
 
+`sdk/examples/src/bin/cardspeed.rs` measures the SD card as an app sees it (#830, no capability): a 4 MB file in the app's own directory,
+written, read back and compared three times, `PERF fs.app_file round=.. write_kbs=.. write_max_us=.. read_kbs=.. read_max_us=..` for each.
+The longest call is that of a 4 KB piece, or of the close.
+
 ## Sound (#874)
 
 Name `id::AUDIO` in the manifest's services; no capability is needed. The production image carries the audio service, but the kernel does not
