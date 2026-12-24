@@ -5,6 +5,7 @@
 use crate::input;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use lichen_kcore::input::{backing_off, Raw};
+use lichen_kcore::pocketlock::Goes;
 
 /// Who owns focus now, as a pid: the process gfx last named with the display service's FOCUS (#790), cleared when gfx
 /// goes. With no gfx there is no owner and no app gets a key.
@@ -67,11 +68,13 @@ pub(super) fn poll() {
         let Some(Raw::Key(edge)) = key else { return key.map(|k| (k, false)) };
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
-        if !super::light::activity(now_ms, &edge) {
-            return None;
-        }
-        // the install's trust question (#864): only this scan can answer it, and the press that refuses is no app's
-        Some((Raw::Key(edge), super::pkginstall::on_key(&edge, focus)))
+        let used = match super::light::activity(now_ms, &edge) {
+            // the install's trust question (#864): only this scan can answer it, and the press that refuses is no app's
+            Goes::On => super::pkginstall::on_key(&edge, focus),
+            Goes::ToService => false,
+            Goes::Nowhere => return None,
+        };
+        Some((Raw::Key(edge), used))
     };
     let owner = focus_owner();
     #[cfg(feature = "sys-dev")]

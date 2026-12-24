@@ -22,6 +22,7 @@
 //! `REPEAT_EVERY_MS`, the newest one only. One REPEAT waits at a time: an app that is slower than that gets as many as
 //! it takes, and nothing runs on after the release. Never Enter, Esc, Tab, a modifier or a badge key: a key that decides
 //! something decides once. After `REPEAT_FOR_MS` it ends, so a key held down in a pocket does not keep an app busy.
+//! While the kernel was held up nobody looked at the keyboard: that time does not count, or a tap would come twice.
 //!
 //! The key layout (matrix code to HID usage and text) is data the badge hardware defines; `Keymap` is its seam and
 //! `PassThrough` the placeholder that names keys `0xF000 + code` until that table exists.
@@ -36,8 +37,10 @@ pub const ESC_QUIET_MS: u32 = 700;
 pub const REPEAT_AFTER_MS: u32 = 500;
 /// ...this often, when the app keeps up...
 pub const REPEAT_EVERY_MS: u32 = 50;
-/// ...for this long.
-pub const REPEAT_FOR_MS: u32 = 30_000;
+/// ...for this long: less than the shortest screen timeout that Settings has (15 s), so nothing goes on in the dark.
+pub const REPEAT_FOR_MS: u32 = 14_000;
+/// Two polls further apart than this: the kernel was held up.
+const STALL_MS: u32 = 100;
 /// HID usage of Escape (page 7).
 pub const HID_ESC: u16 = 0x29;
 const HID_BACKSPACE: u16 = 0x2A;
@@ -203,6 +206,8 @@ pub struct InputSvc<K: Keymap, const C: usize> {
     esc_since: Option<u32>,
     esc_fired: bool,
     again: Option<Again>,
+    /// When somebody last looked at the keyboard for `again`.
+    polled: u32,
     unfocused: u32,
     touch: u32,
 }
@@ -224,6 +229,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             esc_since: None,
             esc_fired: false,
             again: None,
+            polled: 0,
             unfocused: 0,
             touch: 0,
         }
@@ -346,7 +352,12 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
 
     /// The next REPEAT of the held key when it is due and the app has taken everything before it.
     fn repeat(&mut self, now_ms: u32) {
-        let Some(a) = self.again else { return };
+        let gap = now_ms.wrapping_sub(core::mem::replace(&mut self.polled, now_ms));
+        let Some(a) = &mut self.again else { return };
+        if gap > STALL_MS {
+            a.due = a.due.wrapping_add(gap);
+        }
+        let a = *a;
         if (now_ms.wrapping_sub(a.due) as i32) < 0 {
             return;
         }
@@ -465,6 +476,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             if k.pressed && m.repeats() {
                 let (code, since) = (k.code, k.t_ms);
                 self.again = Some(Again { code, since, due: since.wrapping_add(REPEAT_AFTER_MS) });
+                self.polled = now_ms;
             }
         }
     }
@@ -631,7 +643,7 @@ mod tests {
         let mut v = Vec::new();
         for now in (from..=to).step_by(10) {
             s.poll(now, Some(A));
-            if (now - from) % every == 0 {
+            if (now - from).is_multiple_of(every) {
                 for e in pull(s, A, Some(A)) {
                     let Event::Key(k) = e else { continue };
                     v.push((k.code, k.action, k.text, now));
@@ -716,6 +728,23 @@ mod tests {
         run(&mut s, 4100, 4200, 10);
         s.reset_keys();
         assert!(run(&mut s, 4210, 5000, 10).iter().all(|e| e.1 == KeyAction::Up));
+    }
+
+    #[test]
+    fn a_tap_during_a_long_pass_of_the_kernel_counts_once() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.poll(990, Some(A));
+        s.feed(k(3, true, 1000), 1000, Some(A));
+        assert_eq!(run(&mut s, 1000, 1010, 10).len(), 1);
+        // the next pass comes after 700 ms, and the driver has the release two passes later
+        assert!(run(&mut s, 1710, 1730, 10).is_empty());
+        s.feed(k(3, false, 1740), 1740, Some(A));
+        assert_eq!(run(&mut s, 1740, 3000, 10), [(0x04, KeyAction::Up, 0, 1740)]);
+        // a key that is really held goes on, later by what was lost
+        s.feed(k(3, true, 4000), 4000, Some(A));
+        run(&mut s, 4000, 4100, 10);
+        assert_eq!(run(&mut s, 4800, 5300, 10).first().map(|e| (e.1, e.3)), Some((KeyAction::Repeat, 5200)));
     }
 
     #[test]

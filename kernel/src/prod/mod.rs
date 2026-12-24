@@ -160,8 +160,9 @@ mod light;
 #[cfg(not(feature = "blk"))]
 mod light {
     pub(super) fn changed(_: &str, _: &[u8]) {}
-    pub(super) fn activity(_: u32, _: &lichen_kcore::input::KeyEvent) -> bool {
-        true
+    use lichen_kcore::pocketlock::Goes;
+    pub(super) fn activity(_: u32, _: &lichen_kcore::input::KeyEvent) -> Goes {
+        Goes::On
     }
     pub(super) fn poll() {}
     pub(super) fn lock_state() -> (bool, u8) {

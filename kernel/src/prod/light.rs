@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use lichen_kcore::backlight::{Backlight, Levels, Swallow};
 use lichen_kcore::input::KeyEvent;
 use lichen_kcore::led::Led;
-use lichen_kcore::pocketlock::{goes_on, PocketLock};
+use lichen_kcore::pocketlock::{goes_on, Goes, PocketLock};
 
 /// The status LED (#949) on the badge: GPIO51, lit high.
 const LED_PIN: u32 = 51;
@@ -61,8 +61,8 @@ pub(super) fn changed(key: &str, value: &[u8]) {
     });
 }
 
-/// A key went down or up. False for an edge to drop: its press woke a screen that was off, so it was pressed blind.
-pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> bool {
+/// A key went down or up: how far that goes. A press that woke a screen that was off was pressed blind.
+pub(super) fn activity(now_ms: u32, key: &KeyEvent) -> Goes {
     with(|l| {
         // the key that ends the clock screensaver (#948) does nothing else
         let dismissed = key.pressed && l.model.dismiss();

@@ -124,10 +124,24 @@ impl Default for PocketLock {
     }
 }
 
+/// How far a key edge goes after the screen and the lock have seen it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goes {
+    On,
+    /// A release that is held back answers no question of the kernel's, but the input service hears of it: an app that
+    /// saw the key go down sees it come up (the key repeats until then, #881), and any other gets nothing.
+    ToService,
+    Nowhere,
+}
+
 /// Whether a swallowed waking press and the lock agree: an edge goes on only if neither drops it.
-pub fn goes_on(swallow: &mut Swallow, lock_passes: bool, code: u8, pressed: bool, blind: bool) -> bool {
+pub fn goes_on(swallow: &mut Swallow, lock_passes: bool, code: u8, pressed: bool, blind: bool) -> Goes {
     // `drop_edge` first and always: it keeps the press/release pairing of a waking key whatever the lock says
-    !swallow.drop_edge(code, pressed, blind) && lock_passes
+    match (!swallow.drop_edge(code, pressed, blind) && lock_passes, pressed) {
+        (true, _) => Goes::On,
+        (false, false) => Goes::ToService,
+        (false, true) => Goes::Nowhere,
+    }
 }
 
 #[cfg(test)]
@@ -242,8 +256,37 @@ mod tests {
         let mut l = PocketLock::new();
         l.engage();
         let up = l.key(0x20, true, 0);
-        assert!(!goes_on(&mut s, up, 0x20, true, true), "the waking press");
+        assert_eq!(goes_on(&mut s, up, 0x20, true, true), Goes::Nowhere, "the waking press");
         let up = l.key(0x20, false, 1);
-        assert!(!goes_on(&mut s, up, 0x20, false, false), "its release");
+        assert_eq!(goes_on(&mut s, up, 0x20, false, false), Goes::ToService, "its release");
+    }
+
+    #[test]
+    fn a_key_held_until_the_screen_is_dark_comes_up_in_the_app_that_saw_it_go_down() {
+        use crate::input::{KeyEvent, Origin, Raw};
+        use crate::inputsvc::InputSvc;
+        use crate::keymap::Badge;
+        use lichen_abi::svc::input::{Event, KeyAction, Reply, Request};
+        const DOWN_ARROW: u8 = 0x34;
+        // without the lock, and with it engaged by this very release
+        for lock_passes in [true, false] {
+            let mut s: InputSvc<Badge, 1> = InputSvc::new(Badge);
+            s.connect(7).unwrap();
+            s.request(7, Request::Focus, 0, Some(7)).unwrap();
+            let edge = |pressed, t_ms| KeyEvent { code: DOWN_ARROW, pressed, origin: Origin::Hand, t_ms };
+            s.feed(Raw::Key(edge(true, 1000)), 1000, Some(7));
+            // the release is the edge that wakes the screen
+            if goes_on(&mut Swallow::new(), lock_passes, DOWN_ARROW, false, true) != Goes::Nowhere {
+                s.feed(Raw::Key(edge(false, 1400)), 1400, Some(7));
+            }
+            let mut seen = [None; 3];
+            for (i, now) in [1500, 1600, 1700].into_iter().enumerate() {
+                s.poll(now, Some(7));
+                while let Ok(Reply::Next(Some(Event::Key(k)))) = s.request(7, Request::NextEvent, now, Some(7)) {
+                    seen[i] = Some(k.action);
+                }
+            }
+            assert_eq!(seen, [Some(KeyAction::Up), None, None]);
+        }
     }
 }
