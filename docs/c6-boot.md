@@ -305,7 +305,8 @@ clears status and notifies it.
   and the P4 has sent no frame for 10 s, the radio sleeps between beacons (modem sleep, `WIFI_PS_MIN_MODEM`: awake for every
   DTIM beacon). What arrives does not count. It is awake again at once when the P4 sends a frame (the frame goes out first) or
   the screen goes on. The setting and the TX power limit are read back after each change; a refusal leaves the radio awake
-  until the next start. The C6 knows the screen from its own backlight PWM, so the link did not change. A build with `ble`
+  until the next start, and a driver that does not take "awake" either is told again every second. A lost link ends the
+  sleep. The C6 knows the screen from its own backlight PWM, so the link did not change. A build with `ble`
   never sleeps: the driver has its own rules while the two radios share the antenna.
 
   Bench rows of #991 (screen off: leave the keys alone for more than `display.timeout`, 60 s by default; read the `c6log c6
@@ -318,6 +319,7 @@ clears status and notifies it.
   | the badge's first frame | screen off and `ps=sleep`, `run nettool` | `RESULT PASS`, no added delay; `ps_changes` rises |
   | a packet from outside | screen off and `ps=sleep`, one ping from the bench host | answered within about 300 ms; `ps=sleep` again 10 s later |
   | traffic keeps it awake | `run netlink`, wait until the screen is off | `ps=awake` while it echoes, `ps=sleep` about 10 s after it ends |
+  | ten minutes asleep | wait with the screen off, `ps=sleep` | `stack_free` and `wdt_miss` as before, the stacks of the wifi and timer threads no deeper, no SDIO errors: the radio now goes off and on around every beacon |
   | an hour, screen off | wait 1 h, then `wifi status` | still up, `joins=` unchanged, `why=` not `unheard`, `tx=` not higher |
   | update, screen off | a network update with the Updater app, `display.timeout` passed | full speed, `ps=awake` while it loads |
   | current | USB meter, screen off, before and after | lower with `ps=sleep`, if a meter is at hand |

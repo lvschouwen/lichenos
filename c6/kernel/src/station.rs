@@ -284,11 +284,8 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
     if !strongest_first() {
         say(format_args!("c6 wifi: the first access point heard is taken, not the strongest"));
     }
-    // a join begins awake, also one that follows a lost link while the radio slept; the limit is checked below
-    if MAY_SLEEP {
-        st.ps().join();
-        set_power_save(st, Mode::Awake);
-    }
+    // a join begins awake; the limit is checked below
+    stay_awake(st);
     // after set_config: it may have restarted the driver, so the country and the limit are set and read back again
     if !set_country() {
         leave(ctl);
@@ -396,16 +393,26 @@ fn set_ps_none(level: i8) -> (&'static str, i8) {
 }
 
 /// The radio's sleep as the policy wants it, set and read back (#991). The TX power limit is written and read back again
-/// after it, and a driver that then does not hold it counts as refusing. A refusal leaves the radio awake.
+/// after it, and a driver that then does not hold it counts as refusing. A refusal leaves the radio awake; until the driver
+/// takes that too, the policy asks again.
 fn set_power_save(st: &mut Station, mode: Mode) {
     let level = st.tx().level();
     if !(write_ps(mode) && apply_tx_power(level) == level) {
-        write_ps(Mode::Awake);
-        if st.ps().refused() {
-            say(format_args!("c6 wifi: power save {mode:?} refused, awake until the next start"));
+        let awake = write_ps(Mode::Awake);
+        if st.ps().refused(awake, ms()) {
+            let then = if awake { "awake until the next start" } else { "and awake too, asked again" };
+            say(format_args!("c6 wifi: power save {mode:?} refused, {then}"));
         }
     }
     note_power_save(st.ps());
+}
+
+/// For a join, and when the link is lost: there are no beacons of a network to sleep between.
+fn stay_awake(st: &mut Station) {
+    if MAY_SLEEP {
+        st.ps().join();
+        set_power_save(st, Mode::Awake);
+    }
 }
 
 /// False: the driver refused, or holds something else.
@@ -542,6 +549,7 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
     };
     if let Some(reason) = lost {
         st.failed(reason, ms());
+        stay_awake(st);
     }
 }
 
