@@ -31,7 +31,8 @@ pub struct PkgStatus {
 }
 
 impl<O: Os> System<O> {
-    /// Start installing app `id`'s package from `/apps/<id>/app.pkg` on the card. `Ok` only means it started.
+    /// Start installing app `id`'s package from the card: `packages/<id>.pkg`, where a computer puts it, else
+    /// `/apps/<id>/app.pkg`. `Ok` only means it started.
     pub fn pkg_install(&mut self, id: &str) -> Result<()> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
         match self.call_pkg(&PkgRequest::Install { id }, &mut b)? {

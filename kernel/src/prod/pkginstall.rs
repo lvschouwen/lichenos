@@ -247,12 +247,18 @@ fn record_read(job: &mut InstallJob, run: &mut Run, status: i32) {
         run.old[..b.len()].copy_from_slice(b);
         run.old_len = b.len() as u8;
     }
-    // between the two reads the slot is idle and an install of the kernel's own may have taken the card (#951)
+    read_package(job, run)
+}
+
+/// Read the package from where the job says it is (`InstallJob::pkg_path`).
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn read_package(job: &mut InstallJob, run: &mut Run) {
+    // between two reads the slot is idle and an install of the kernel's own may have taken the card (#951)
     if queue().card_held() {
         return fail(job, run, "busy");
     }
     let mut p = [0u8; lichen_abi::svc::blk::JOB_PATH_MAX];
-    let path = appinstall::pkg_path(job.id(), &mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
+    let path = job.pkg_path(&mut p).and_then(|n| core::str::from_utf8(&p[..n]).ok());
     match path.map(|path| super::jobs::read_file(path, Why::Pkg)) {
         Some(Ok(())) => run.stage = Stage::Package,
         _ => fail(job, run, "busy"),
@@ -270,6 +276,9 @@ fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
+    if status as isize == err::ENOENT && job.absent() {
+        return read_package(job, run);
+    }
     let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);
     let Ok(mut old) = old_record(run) else { return fail(job, run, "pkg_rec_bad") };
     if let Some(r) = &mut old {
@@ -520,9 +529,12 @@ const RETURN_USAGE: u16 = 0x0028;
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn begin_dev(id: &str) {
     // SAFETY: as `begin`.
-    let run = unsafe { RUN.get() };
+    let (job, run) = unsafe { (JOB.get(), RUN.get()) };
     match begin(0, id) {
-        Ok(()) => run.dev = true,
+        Ok(()) => {
+            run.dev = true;
+            job.take_uploaded();
+        }
         Err(_) => log("err", "start", id),
     }
 }

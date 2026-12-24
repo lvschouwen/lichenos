@@ -487,3 +487,6 @@ fn read_again(j: &mut InstallJob, p: &[u8], old: Option<&AppRecord<'_>>) {
 #[path = "rights_tests.rs"]
 mod rights;
 use rights::installed;
+
+#[path = "place_tests.rs"]
+mod place;

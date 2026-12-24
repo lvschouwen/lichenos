@@ -230,7 +230,7 @@ mod tests {
             assert_eq!(app_package(other), None, "{other}");
         }
         let mut b = [0u8; JOB_PATH_MAX];
-        let n = crate::appinstall::pkg_path("hello", &mut b).unwrap();
+        let n = crate::appinstall::pkg_path(crate::appinstall::Place::App, "hello", &mut b).unwrap();
         assert_eq!(app_package(core::str::from_utf8(&b[..n]).unwrap()), Some("hello"));
         assert_eq!(app_image("/apps/hello/app.elf"), Some("hello"));
         for other in ["/apps/app.elf", "/apps//app.elf", "/apps/a/b/app.elf", "/apps/a/app.elf.new", "/data/a/app.elf"]

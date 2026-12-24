@@ -135,11 +135,15 @@ package's own claim, not from the card. No publisher key is built into any image
   app or network path exists that confirms or adds a publisher (`tools/test_publisher_trust_paths.py` and the system
   service's test pin it). A key press from a dev image's injected keys (`sys-dev`) stands in for the finger on the bench;
   a production image ignores injected keys here.
+- **Where the package is** (#985): `/packages/<id>.pkg` on the FAT part of the card, which a computer can write, and only
+  when there is no such file `/apps/<id>/app.pkg` on the system volume (the dev console's place, and what its upload
+  installs). A file that is there and does not read ends the install; the other place is not tried for it. The name of the
+  file has to be the name in the package (`pkg_name`). The file is never changed or deleted.
 - **Same bytes**: the package's SHA-256 and the installed record are taken at the question. At the confirm the held
   bytes must still match (`staging_changed` otherwise, and a just-added key is taken back out; `staging_lost` when the
   hold is gone, `staging_unstable` when two reads of the held bytes differ). Before the first write the kernel reads the
   record and the package from the card again and both must be what was asked about (`record_changed`,
-  `package_changed`: a swapped card, a rewritten file).
+  `package_changed`: a swapped card, a rewritten file). That second read is of the same path as the first.
 - **Persistence**: the store is saved in the settings log under the kernel-only keys `kernel.pub.0`..`kernel.pub.7` (one
   key each). `SETTING_GET` answers ENOENT for them and `SETTING_SET` EROFS, whatever the caller holds. A save that fails
   at the confirm means no install and no trust (`save_failed`).

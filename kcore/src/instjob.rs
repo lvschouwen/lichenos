@@ -7,13 +7,14 @@
 //! to trust an unknown publisher, or (#968) whether an app of a trusted one may be installed or get more than it has.
 //! What was asked about is what is installed: the package's SHA-256 and the record are taken at the question, the held
 //! bytes are compared at the confirm, and both are read again before the first write.
-use crate::appinstall::{self, PlanError, Unapproved};
+use crate::appinstall::{self, Place, PlanError, Unapproved};
 use crate::apppkg::{self, Signed, ID_LEN, TITLE_MAX};
 use crate::pubtrust::{Judge, Key, Origin, Outcome, TrustGate};
 use crate::sha::sha256_parts;
 use crate::sigdomain::PublisherKey;
 use lichen_abi::apprec::{AppRecord, MAX_LEN};
 use lichen_abi::manifest::VERSION_MAX;
+use lichen_abi::svc::blk::JOB_PATH_MAX;
 use lichen_abi::svc::pkginstall::Question;
 use lichen_abi::svc::proc::NAME_MAX;
 use lichen_abi::words::{glyph, Glyph};
@@ -116,6 +117,8 @@ pub struct InstallJob {
     phase: Phase,
     id: [u8; NAME_MAX],
     id_len: u8,
+    /// Where the package is read from: both reads of one install, so what is installed is what was asked about.
+    place: Place,
     reason: &'static str,
     ask: Option<Ask>,
     judged: [u8; 32],
@@ -156,6 +159,7 @@ impl InstallJob {
             phase: Phase::Idle,
             id: [0; NAME_MAX],
             id_len: 0,
+            place: Place::Folder,
             reason: "",
             ask: None,
             judged: [0; 32],
@@ -268,7 +272,7 @@ impl InstallJob {
         Step::Ended
     }
 
-    /// Start a job for `id` (the package is `/apps/<id>/app.pkg`). Refused while another runs or for a bad name.
+    /// Start a job for `id` (its package is at `pkg_path`). Refused while another runs or for a bad name.
     pub fn begin(&mut self, id: &str) -> Result<(), &'static str> {
         if matches!(self.phase, Phase::Reading | Phase::Asking | Phase::Writing) {
             return Err("busy");
@@ -278,8 +282,29 @@ impl InstallJob {
         }
         self.id[..id.len()].copy_from_slice(id.as_bytes());
         (self.id_len, self.phase, self.reason, self.ask) = (id.len() as u8, Phase::Reading, "", None);
-        (self.orphan, self.announced, self.rereading) = (false, false, false);
+        (self.orphan, self.announced, self.rereading, self.place) = (false, false, false, Place::Folder);
         Ok(())
+    }
+
+    /// The package the dev console just wrote is the one to install, whatever lies in the owner's folder.
+    pub fn take_uploaded(&mut self) {
+        self.place = Place::App;
+    }
+
+    /// Where the package is to be read now.
+    pub fn pkg_path(&self, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+        appinstall::pkg_path(self.place, self.id(), out)
+    }
+
+    /// The card has no file at `pkg_path`: true when there is another place to read, which `pkg_path` then names. Never
+    /// for the read after the question: a file that is gone by then is not replaced by another one. Any other failure of
+    /// a read is the install's end (`arrived_with`), not a reason to take what lies elsewhere.
+    pub fn absent(&mut self) -> bool {
+        let more = self.phase == Phase::Reading && !self.orphan && self.place == Place::Folder;
+        if more {
+            self.place = Place::App;
+        }
+        more
     }
 
     /// The card read ended: `staged` is the package (None: the read failed).

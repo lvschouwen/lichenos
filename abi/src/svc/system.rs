@@ -113,8 +113,8 @@ pub mod op {
     pub const UPDATER_INSTALL: u16 = 24;
     /// End the install that is running (the other slot is left unbootable if anything was erased): needs `cap::UPDATE`.
     pub const UPDATER_ABORT: u16 = 25;
-    /// Install app `<id>`'s package from `/apps/<id>/app.pkg` on the card (#864): needs `cap::UPDATE`. An unknown
-    /// publisher is asked about at the badge; there is no op that answers.
+    /// Install app `<id>`'s package from the card (#864): `/packages/<id>.pkg`, else `/apps/<id>/app.pkg` (#985). Needs
+    /// `cap::UPDATE`. An unknown publisher is asked about at the badge; there is no op that answers.
     pub const PKG_INSTALL: u16 = 26;
     /// The install's state and, while it asks, the question (`svc::pkginstall::PkgStatus`): any caller.
     pub const PKG_STATUS: u16 = 27;

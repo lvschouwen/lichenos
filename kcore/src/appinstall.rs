@@ -231,25 +231,38 @@ pub fn tombstone(old: Option<&[u8]>, out: &mut [u8; MAX_LEN]) -> Tombstone {
     apprec::removed(&rec).encode(out).map_or(Tombstone::BadRecord, Tombstone::Write)
 }
 
-/// `/apps/<id>/<file>` into `out` (the install's paths; `fscmd` stays the dev console's): its length, None when it does not
-/// fit a job path.
-fn app_file(id: &str, file: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+/// The parts of a path into `out` (the install's paths; `fscmd` stays the dev console's): its length, None when it does
+/// not fit a job path.
+fn join(parts: [&str; 3], out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
     let mut n = 0;
-    for part in ["/apps/", id, file] {
+    for part in parts {
         out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
         n += part.len();
     }
     Some(n)
 }
 
-/// `/apps/<id>/app.pkg`: where the install job reads the package.
-pub fn pkg_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
-    app_file(id, "/app.pkg", out)
+/// Where a package lies on the card (#985).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// `/packages/<id>.pkg`, on the part of the card that a computer sees: the owner's place, looked at first.
+    Folder,
+    /// `/apps/<id>/app.pkg`, on the system volume: the dev console's.
+    App,
+}
+
+/// The path of `id`'s package at `place`.
+pub fn pkg_path(place: Place, id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
+    let parts = match place {
+        Place::Folder => ["/packages/", id, ".pkg"],
+        Place::App => ["/apps/", id, "/app.pkg"],
+    };
+    join(parts, out)
 }
 
 /// `/apps/<id>/app.elf`.
 pub fn elf_path(id: &str, out: &mut [u8; JOB_PATH_MAX]) -> Option<usize> {
-    app_file(id, "/app.elf", out)
+    join(["/apps/", id, "/app.elf"], out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
