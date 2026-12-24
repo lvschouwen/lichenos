@@ -229,10 +229,7 @@ fn a_refusal_says_why_and_the_system_trees_are_not_even_asked_about() {
     press(&mut f, key(Key::Enter), 0);
     assert_eq!(f.path(), "/sd/apps");
     f.press(Press::Delete);
-    assert_eq!(
-        (f.mode(), f.notice()),
-        (Mode::Browse, "This folder belongs to the system: it can be looked at, not changed.")
-    );
+    assert_eq!((f.mode(), f.notice()), (Mode::Browse, "This folder belongs to the system. You can only look at it."));
     assert!(protected("/sd/apps") && protected("/sd/apps/x") && protected("/sd/sys") && protected("/sd/data/x"));
     assert!(!protected("/sd/appsx") && !protected("/sd/music") && !protected("/other/apps"));
 }

@@ -499,7 +499,7 @@ impl<'a, P: FilePort> Files<'a, P> {
     fn ask(&mut self) {
         let Some(item) = self.room.list.get(self.at).copied() else { return };
         if protected(self.path()) {
-            self.say("This folder belongs to the system: it can be looked at, not changed.");
+            self.say("This folder belongs to the system. You can only look at it.");
             return;
         }
         let mut l = Line::new();

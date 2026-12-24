@@ -20,3 +20,18 @@ fn every_hint_fits_the_screen() {
         assert!(w <= AVAILABLE, "{name} is {w} px of {AVAILABLE}: {text:?}");
     }
 }
+
+/// The line above the hints, read from the source: everything that the model says, and every answer to a refusal.
+#[test]
+fn every_notice_fits_the_screen() {
+    let src = include_str!("../src/model.rs");
+    let answers = src.split("fn failure(").nth(1).and_then(|f| f.split("\n}\n").next()).unwrap();
+    let literal = |t: &'static str| t.split('"').next().unwrap();
+    let said = src.split("self.say(\"").skip(1).chain(answers.split("=> \"").skip(1)).map(literal);
+    let texts: Vec<&str> = said.collect();
+    assert!(texts.len() >= 12, "only {} found: did the model change its form?", texts.len());
+    for text in texts {
+        let w = Surface::text_width(text, TextSize::Body);
+        assert!(w <= AVAILABLE, "{w} px of {AVAILABLE}: {text:?}");
+    }
+}
