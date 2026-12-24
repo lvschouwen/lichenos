@@ -621,7 +621,8 @@ impl<P: Platform> Home<P> {
         let key = if self.page_key(key) { None } else { key };
         let b = s.bounds();
         let grid = Grid::new(
-            Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 150).max(0)),
+            // the gap under the lowest row too: its focus shadow would reach into the strip
+            Rect::new(MARGIN, 130, b.w - 2 * MARGIN, (b.h - 130 - 150 - GAP).max(0)),
             COLS as i32,
             ROWS as i32,
             GAP,

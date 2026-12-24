@@ -341,6 +341,28 @@ fn the_bullet_is_drawn_as_a_dot_not_a_glyph() {
     assert!(row.iter().filter(|&&p| p == dim).count() >= 6);
 }
 
+/// The focus shadow of the lowest tiles stays clear of the strip under it, on both sides of the grid.
+#[test]
+fn the_lowest_tiles_shadow_ends_above_the_strip() {
+    let strip_top = N as usize - 150;
+    for keys in [&[Key::Down, Key::Down][..], &[Key::Down, Key::Down, Key::Right]] {
+        let mut h = Home::new(Fake::new(6));
+        let mut b = buf();
+        run(&mut h, &mut b, keys);
+        let sheet = b[0];
+        let bare = |y: usize| b[y * N as usize..(y + 1) * N as usize].iter().all(|&p| p == sheet);
+        // one colour ends the picture above the strip: the shadow of the chosen tile
+        let last = (0..strip_top).rev().find(|&y| !bare(y)).unwrap();
+        let row = &b[last * N as usize..(last + 1) * N as usize];
+        let shadow = row.iter().find(|&&p| p != sheet).unwrap();
+        assert!(
+            row.iter().all(|p| p == shadow || *p == sheet)
+                && row.iter().filter(|&p| p == shadow).count() < N as usize / 2
+        );
+        assert!(strip_top - last > 4, "{} free rows above the strip", strip_top - last - 1);
+    }
+}
+
 #[derive(Default)]
 struct FakeFocus {
     focused: usize,
