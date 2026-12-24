@@ -52,6 +52,12 @@ const EXPECTED_FAIL: &[(&str, &str)] = &[
     ("overwrite-in-place/bit-flip/data", NO_DATA_CRC),
 ];
 
+/// A cut in this scenario may leave its new file there, and empty.
+pub fn creates_at_open(scenario: &str) -> bool {
+    let case = std::format!("{scenario}/power-cut/data");
+    EXPECTED_FAIL.contains(&(case.as_str(), OPEN_CREATES))
+}
+
 #[test]
 fn lfs_suite() {
     let results: Vec<Result1> = super::fat::run_all::<Lfs>();

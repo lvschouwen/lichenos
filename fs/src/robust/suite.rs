@@ -359,6 +359,8 @@ pub fn points(total: usize, cap: usize) -> Vec<usize> {
 /// One fault applied to a fresh copy of the prepared volume.
 pub enum Fault {
     Cut(usize),
+    /// A cut that leaves any part of the run it falls in: the write, and a seed.
+    CutInRun(usize, u64),
     Tear(usize),
     ReadErr(usize),
     Flip(usize),
@@ -368,6 +370,7 @@ impl Fault {
     pub fn apply(&self, d: &Disk) {
         match *self {
             Self::Cut(n) => d.cut_after(n),
+            Self::CutInRun(n, seed) => d.cut_in_run(n, seed),
             Self::Tear(n) => d.tear_at(n),
             Self::ReadErr(n) => d.fail_read(n),
             Self::Flip(n) => d.flip_on_read(n, n * 37 + 11, 1 << (n % 8)),
@@ -376,6 +379,7 @@ impl Fault {
     pub fn label(&self) -> String {
         match self {
             Self::Cut(n) => format!("cut after write {n}"),
+            Self::CutInRun(n, seed) => format!("cut in the run of write {n}, seed {seed}"),
             Self::Tear(n) => format!("tear write {n}"),
             Self::ReadErr(n) => format!("read {n} fails"),
             Self::Flip(n) => format!("bit flip in read {n}"),
@@ -418,6 +422,16 @@ pub fn prepare<K: Kind>(sc: &Scenario) -> Prepared {
 
 /// Applies `fault`, runs the operation, cuts the power, mounts again and judges.
 pub fn point<K: Kind>(sc: &Scenario, p: &Prepared, fault: &Fault) -> Point {
+    point_by::<K>(sc, p, fault, |t| old_or_new(&p.old, &p.new, t, sc.keep_one_of))
+}
+
+/// `point` with a verdict of its own on what is there afterwards.
+pub fn point_by<K: Kind>(
+    sc: &Scenario,
+    p: &Prepared,
+    fault: &Fault,
+    verdict: impl FnOnce(&Tree) -> Result<(), String>,
+) -> Point {
     let disk = p.image.fork();
     fault.apply(&disk);
     let ran = guarded(|| {
@@ -438,7 +452,7 @@ pub fn point<K: Kind>(sc: &Scenario, p: &Prepared, fault: &Fault) -> Point {
     if after.runaway() {
         return Point { mounts: Err("the mount does not end (runaway device traffic)".into()), data: Ok(()) };
     }
-    judge(got, &after, &before, |t| old_or_new(&p.old, &p.new, t, sc.keep_one_of))
+    judge(got, &after, &before, verdict)
 }
 
 /// The verdicts for a mount-and-dump result.

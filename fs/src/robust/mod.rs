@@ -1,7 +1,7 @@
 //! Robustness suite (#835, epic #832): a fault-injecting block device and a backend-agnostic property suite over the
 //! [`crate::Backend`] seam, run on FAT now; a LittleFS backend adds one `Kind` impl and an expected-fail table.
 //!
-//! - `disk`: the fault device (power cut after write N, torn sector, read errors, bit flips, reset, runaway guard).
+//! - `disk`: the fault device (power cut after write N or in the middle of a run, torn sector, read errors, bit flips, reset, runaway guard).
 //! - `suite`: the volume facade, the scenarios and the properties.
 //! - `fat`: the FAT run and its recorded baseline of expected failures.
 //! - `concurrent`: interleaved clients through the real fs server.
@@ -19,6 +19,7 @@ mod lfs_big;
 mod lfs_count;
 mod lfs_mount;
 mod lfs_oracle;
+mod lfs_runs;
 mod mount;
 mod mutants;
 mod never_writes;

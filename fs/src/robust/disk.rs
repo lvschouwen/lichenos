@@ -21,6 +21,8 @@ struct State {
     cut_after: Option<usize>,
     /// The sector write with this index lands half new, half old, then the power goes.
     tear_at: Option<usize>,
+    /// `cut_after` leaves any part of the write call it falls in, by this seed: a card programs a run in its own order (#830).
+    mix: Option<u64>,
     /// The read call with this index fails once with `Io`.
     read_err_at: Option<usize>,
     /// The read call with this index returns with one bit flipped: (call, byte, mask).
@@ -69,6 +71,12 @@ impl Disk {
         self.0.borrow_mut().cut_after = Some(n);
     }
 
+    /// `cut_after` for a run: each of its sectors is new, old or half of both, whatever the ones before it are.
+    pub fn cut_in_run(&self, n: usize, seed: u64) {
+        let mut s = self.0.borrow_mut();
+        (s.cut_after, s.mix) = (Some(n), Some(seed));
+    }
+
     pub fn tear_at(&self, n: usize) {
         self.0.borrow_mut().tear_at = Some(n);
     }
@@ -99,6 +107,22 @@ impl Disk {
         let mut s = self.0.borrow_mut();
         let end = (at + SECTOR).min(s.data.len());
         f(&mut s.data[at..end]);
+    }
+
+    /// The part of a run that is on the card when the power goes in the middle of it.
+    fn land_mixed(s: &mut State, at: usize, buf: &[u8], seed: u64) {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for (dst, chunk) in s.data[at..].chunks_mut(SECTOR).zip(buf.chunks(SECTOR)) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = match x >> 33 & 7 {
+                0..=3 => SECTOR,
+                4 => SECTOR / 2,
+                _ => 0,
+            };
+            dst[..len].copy_from_slice(&chunk[..len]);
+        }
     }
 
     fn tick(s: &mut State) -> Result<(), BlockError> {
@@ -161,6 +185,14 @@ impl BlockDevice for Disk {
         if s.read_only {
             return Err(BlockError::ReadOnly);
         }
+        let run = s.writes..s.writes + buf.len() / SECTOR;
+        if let (Some(seed), true, Some(cut)) = (s.mix, s.powered, s.cut_after)
+            && run.contains(&cut)
+        {
+            Self::land_mixed(&mut s, at, buf, seed);
+            s.powered = false;
+            return Err(BlockError::Io);
+        }
         for (i, chunk) in buf.chunks(SECTOR).enumerate() {
             if !s.powered {
                 return Err(BlockError::Io);
@@ -198,6 +230,20 @@ mod tests {
         let img = d.image();
         assert_eq!(img[..SECTOR], [1u8; SECTOR]);
         assert!(img[SECTOR..].iter().all(|b| *b == 0));
+
+        // in a run: any part of the call the cut falls in, and nothing of the calls behind it
+        let mut later_alone = 0;
+        for seed in 0..64 {
+            let mut m = Disk::blank(8);
+            m.cut_in_run(2, seed);
+            assert!(m.write_sectors(0, &[1u8; SECTOR]).is_ok(), "before the cut");
+            assert_eq!(m.write_sectors(1, &[2u8; 3 * SECTOR]), Err(BlockError::Io));
+            assert_eq!(m.write_sectors(4, &[3u8; SECTOR]), Err(BlockError::Io), "stays off");
+            let img = m.image();
+            assert!(img[..SECTOR] == [1u8; SECTOR] && img[4 * SECTOR..].iter().all(|b| *b == 0));
+            later_alone += u32::from(img[SECTOR] == 0 && img[3 * SECTOR] == 2);
+        }
+        assert!(later_alone > 5, "{later_alone}: a later sector is there without an earlier one");
 
         let mut t = Disk::blank(8);
         t.write_sectors(0, &[9u8; SECTOR]).unwrap();
