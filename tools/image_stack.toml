@@ -212,3 +212,9 @@ reason = "a chosen page is drawn at once, without a key; without one it does not
 function = "<lichen_appmgr::root::Root<*>>::frame_root"
 times = 1
 reason = "it calls frame() only after it has set another page than the root"
+
+[[recursion]]
+function = "memtool::deeper"
+times = 1
+examples = true
+reason = "the badge test that runs out of stack on purpose: how often it can be there is what the test finds out"
