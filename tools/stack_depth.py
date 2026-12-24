@@ -36,6 +36,8 @@ import sys
 FUNC = re.compile(r"^([0-9a-f]+) <(?!\.L)(.+)>:$")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")
 TARGET = re.compile(r"<(?!\.L)([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
+# A jump to such a label: `parse` follows none, and one outside the function would be a call that nobody counts.
+LABEL = re.compile(r"(?:(0x[0-9a-f]+)\s+)?<\.L[^>]*>\s*$")
 # Instructions whose first operand is read, not written: stores and branches (and the CSR writes without rd).
 READS_ONLY = re.compile(r"^(c\.)?(s[bhw]|sw?sp|fs[wd]|b[a-z]*|csrw|csrs|csrc|csrwi|csrsi|csrci)$")
 # Bytes added to a root whose reachable code makes indirect calls (#731): about a core::fmt write_fmt path.
@@ -44,10 +46,11 @@ INDIRECT_ALLOWANCE = 1024
 
 # What `parse` knows of a function. The first four are what the kernel's check judges. The others are what it does not
 # follow and `image_stack.py` must account for (#970): `jumps`, each jump through a register as (op, offset its target
-# was loaded from or None, whether the frame was given back just before it); `odd`, what else moves the stack pointer
-# down or to an unknown place; `strays`, jumps into the middle of another function; `again`, whether it calls itself.
+# was loaded from or None, whether the frame was given back just before it, whether the load's address was the sum of two
+# registers, as a table's is); `odd`, what else moves the stack pointer down or to an unknown place; `strays`, jumps into
+# the middle of another function; `again`, whether it calls itself; `pieces`, the outlined piece each such call goes to.
 OUTLINED = ("OUTLINED_FUNCTION_", "__riscv_save_", "__riscv_restore_")
-Func = collections.namedtuple("Func", "frame calls indirect untracked jumps odd strays again")
+Func = collections.namedtuple("Func", "frame calls indirect untracked jumps odd strays again pieces")
 
 
 def imm(s):
@@ -58,7 +61,7 @@ def parse(lines):
     """{function: Func}"""
     funcs = {}
     name, frame, calls, indirect, regs, untracked = None, 0, set(), 0, {}, []
-    extra = Extra("")
+    extra = Extra("", 0)
 
     def close():
         if name is not None:
@@ -69,12 +72,13 @@ def parse(lines):
         if m:
             close()
             name, frame, calls, indirect, regs, untracked = m.group(2), 0, set(), 0, {}, []
-            extra = Extra(name)
+            extra = Extra(name, int(m.group(1), 16))
             continue
         m = INSN.match(line)
         if not m or name is None:
             continue
         op, args = m.group(1), [a.strip() for a in m.group(2).split("<")[0].split(",")]
+        extra.last = int(line.split(":")[0], 16)
         extra.see(op, args, m.group(2), regs)
         if op in ("addi", "c.addi16sp") and args[:2] == ["sp", "sp"] and len(args) == 3:
             v = imm(args[2])
@@ -110,16 +114,19 @@ def parse(lines):
 class Extra:
     """The fields of `Func` the kernel's check does not use, collected instruction by instruction (#970)."""
 
-    def __init__(self, name):
-        self.name, self.loads, self.popped = name, {}, False
-        self.jumps, self.odd, self.strays, self.again = [], [], [], False
+    def __init__(self, name, start):
+        self.name, self.start, self.last = name, start, start
+        self.loads, self.sums, self.labels, self.popped = {}, set(), [], False
+        self.jumps, self.odd, self.strays, self.again, self.pieces = [], [], [], False, []
         self.given = 0
 
     def fields(self, frame):
         # a piece the compiler cut out runs inside its caller: a frame it leaves behind would be on nobody's account
         if self.name.startswith(OUTLINED) and self.given != frame:
             self.odd.append("a different amount than it gives back")
-        return self.jumps, self.odd, self.strays, self.again
+        # known only now: where the function ends
+        self.strays += [text for at, text in self.labels if at is None or not self.start <= at <= self.last]
+        return self.jumps, self.odd, self.strays, self.again, self.pieces
 
     def see(self, op, args, text, regs):
         if op in ("jal", "jalr", "j", "jr", "tail", "call") or re.match(r"b[a-z]+$", op):
@@ -129,9 +136,12 @@ class Extra:
             self.moved(op, args, regs)
         if args[0] and not READS_ONLY.match(op):
             self.loads.pop(args[0], None)
-            m = re.match(r"(-?0x[0-9a-f]+)\(", args[1]) if op == "lw" and len(args) == 2 else None
+            m = re.match(r"(-?0x[0-9a-f]+)\((\w+)\)", args[1]) if op == "lw" and len(args) == 2 else None
             if m:
-                self.loads[args[0]] = imm(m.group(1))
+                self.loads[args[0]] = (imm(m.group(1)), m.group(2) in self.sums)
+            self.sums.discard(args[0])
+            if op == "add" and len(args) == 3:
+                self.sums.add(args[0])
 
     def moved(self, op, args, regs):
         """`addi sp, sp` and `sub sp, sp` are `parse`'s; `add sp, sp, rX` gives a large frame back if rX is positive."""
@@ -146,9 +156,15 @@ class Extra:
 
     def jump(self, op, args, text):
         popped, self.popped = self.popped, False
+        label = LABEL.search(text)
+        if label:
+            self.labels.append((label.group(1) and int(label.group(1), 16), f"{op} {text}"))
+            return
         t = TARGET.search(text)
         if t:
             if t.group(1) != self.name:
+                if t.group(1).startswith(OUTLINED) and not t.group(2):
+                    self.pieces.append(t.group(1))
                 # `parse` follows a jump or call to the start of a function; a branch there is a tail call too
                 if t.group(2) or op[0] == "b":
                     self.strays.append(f"{op} {t.group(1)}{t.group(2) or ''}")
@@ -161,7 +177,8 @@ class Extra:
         # an outlined piece returns through t0 (LLVM calls it with `jal t0`)
         if reg == "ra" and op == "jr" or reg == "t0" and self.name.startswith(OUTLINED):
             return
-        self.jumps.append((op, self.loads.get(reg), popped))
+        offset, table = self.loads.get(reg, (None, False))
+        self.jumps.append((op, offset, popped, table))
 
 
 def depth(funcs, root):

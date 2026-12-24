@@ -8,14 +8,16 @@ is left of the data place above the static data.
 
     image_stack.py bundle [NAME...]     every image of the bundle (or the named ones), as built by build.sh
     image_stack.py examples             the SDK's example apps, as built by sdk/check.sh
-    image_stack.py app ELF...           apps built with the SDK: warns, and fails only on an image it cannot read or one
-                                        that cannot fit whatever its heap does
+    image_stack.py app ELF...           somebody else's apps built with the SDK: what cannot be judged is a warning; fails
+                                        on an image it cannot read or one that cannot fit whatever its heap does
 
 What `stack_depth.py` only counts must be accounted for here, by tools/image_stack.toml, each entry with its reason:
 
 - A call through a pointer (`dyn`, a function pointer; a tail call through one too): a `[[call]]` entry names who calls and
-  whom it may reach. A call no entry names fails. So does a function whose address is taken and that no entry's `to`
-  names: a new target of an old call is caught as well as a new call.
+  whom it may reach, and how many such calls each function has (one, unless its `calls` says another number). A call no
+  entry names fails, and so does another number: a new call in a function that is on the list already. So does a
+  function whose address is taken and that no entry's `to` names: a new target of an old call. What stays unseen: a call
+  that is replaced by another in the same function, with the same number and to a target some entry names.
 - Recursion: a `[[recursion]]` entry says how often a function can be on the stack at once. A cycle without one fails.
 - A stack the process moves itself (net-svc): a `[[switch]]` entry names the function that moves it, the one that then
   runs, and the constant in the source that holds the new stack's size. Each part is judged against its own room.
@@ -57,6 +59,14 @@ class Refused(Exception):
     """The image cannot be judged; the message says why."""
 
 
+def call_counts(rule):
+    """[(pattern, number)] of an entry's `calls`; a function no pattern matches has one."""
+    counts = rule.get("calls", {})
+    if any(type(n) is not int or n < 1 for n in counts.values()):
+        raise Refused(f"`calls` wants a number from 1 for each name: {counts}")
+    return [(glob(p), n) for p, n in counts.items()]
+
+
 def glob(pattern):
     """`*` matches anything; everything else is literal (Rust paths are full of `[`, `?` and `<`)."""
     return re.compile(".*".join(re.escape(p) for p in pattern.split("*")) + r"\Z", re.S)
@@ -65,12 +75,17 @@ def glob(pattern):
 class Rules:
     def __init__(self, data):
         self.calls = [([glob(p) for p in r["from"]], [glob(p) for p in r["to"]], r) for r in data.get("call", [])]
+        self.counts = {id(r): call_counts(r) for _, _, r in self.calls}
         self.recursion = [(glob(r["function"]), r["times"], r) for r in data.get("recursion", [])]
         self.switches = [(glob(r["from"]), glob(r["to"]), r) for r in data.get("switch", [])]
         self.used = set()
         for r in self.entries():
             if not r.get("reason", "").strip():
                 raise Refused(f"an entry of the list has no reason: {r}")
+
+    def count(self, r, name):
+        """How many pointer calls entry `r` says that function `name` has."""
+        return next((n for p, n in self.counts[id(r)] if p.match(name)), 1)
 
     def entries(self):
         return [r for _, _, r in self.calls] + [r for _, _, r in self.recursion] + [r for _, _, r in self.switches]
@@ -97,10 +112,13 @@ class Image:
         return self.names.get(f, f)
 
     def pointer_calls(self, f):
-        """How many of the function's jumps through a register are calls. `jr` is a jump table if its target was loaded
-        from offset 0, the frame is still there, and a data word points into the function; else a tail call."""
-        return sum(1 for op, off, popped in self.funcs[f].jumps
-                   if op == "jalr" or popped or off != 0 or f not in self.tables)
+        """How many of the function's jumps through a register are calls, those of the pieces the compiler cut out of it
+        included. `jr` is a jump table if its target was loaded from offset 0 of a base plus an index, the frame is
+        still there, and a data word points into the function; else a tail call."""
+        fn = self.funcs[f]
+        own = sum(1 for op, off, popped, table in fn.jumps
+                  if op == "jalr" or popped or off != 0 or not table or f not in self.tables)
+        return own + sum(self.pointer_calls(p) for p in fn.pieces if p in self.funcs)
 
 
 def functions_with_tables(at, words):
@@ -117,22 +135,26 @@ def functions_with_tables(at, words):
 
 
 def targets(img, f, rules):
-    """The functions the pointer calls of `f` may reach; Refused when no entry names `f`, or its entries name nothing."""
+    """The functions the pointer calls of `f` may reach; Refused when no entry names `f`, when `f` has another number of
+    them than its entries say, or when they name nothing."""
     if f.startswith(sd.OUTLINED):
         # a piece the compiler cut out of several functions: its calls are theirs (its own name changes with every build)
         callers = {c for c, fn in img.funcs.items() if f in fn.calls and c != f}
         if not callers:
             raise Refused(f"a call through a pointer in `{f}`, which nothing calls directly")
         return set().union(*(targets(img, c, rules) for c in callers))
-    name, out, named, empty = img.name(f), set(), False, False
+    name, out, said, empty = img.name(f), set(), set(), False
     for froms, tos, r in rules.calls:
         if any(p.match(name) for p in froms):
-            named = True
+            said.add(rules.count(r, name))
             empty |= "empty" in r
             rules.used.add(id(r))
             out |= {t for t in img.taken if any(p.match(img.name(t)) for p in tos)}
-    if not named:
+    if not said:
         raise Refused(f"a call through a pointer in `{name}` is not on the list: say in {RULES.name} whom it may reach")
+    if said != {img.pointer_calls(f)}:
+        raise Refused(f"`{name}` has {img.pointer_calls(f)} calls through a pointer, {RULES.name} says "
+                      f"{' and '.join(map(str, sorted(said)))}: see whom each may reach before you change the number")
     if not out and not empty:
         raise Refused(f"a call through a pointer in `{name}`: the image has none of the functions the list names")
     return out
@@ -343,14 +365,16 @@ def data_end(entry):
     return sysbundle.CACHED_BASE + row[2] + row[3]
 
 
-def report(name, img, results, heap):
-    """Prints the lines of one image; whether all of it fits."""
+def report(name, img, results, left):
+    """Prints the lines of one image; whether all of it fits. `left`: what an in-place heap leaves for the stack."""
     ok = True
     for what, need, room, path in results:
         free = room - need
-        verdict = "ok" if free >= 0 else "FAIL: does not fit"
-        extra = f", so its heap can take {max(free, 0)}" if heap and not what else ""
-        print(f"{name}{what}: needs {need} of {room} bytes, {free} free{extra} ({verdict})")
+        meets = not what and left < need <= room
+        verdict = "FAIL: does not fit" if free < 0 else "fits without its heap" if meets else "ok"
+        print(f"{name}{what}: needs {need} of {room} bytes, {free} free ({verdict})")
+        if meets:
+            print(f"WARNING: {name}: its heap may grow until {left} bytes are left, its stack needs {need} (#978)")
         if 0 <= free < room // 8:
             print(f"WARNING: {name}{what}: under an eighth of its stack is free")
         ok &= free >= 0
@@ -369,29 +393,35 @@ def heap_in_place(elf, service):
     return 0 < heap and (heap < SVC_HEAP_BLOCK_MIN if service else heap <= HEAP_IN_PLACE_MAX)
 
 
+def beside_heap(elf, room, service):
+    """What is left of `room` for the stack when the heap has all its manifest asks for. The kernel stops an in-place heap
+    STACK_RESERVE bytes below the top, so never less than that."""
+    if not heap_in_place(elf, service):
+        return room
+    heap = sysbundle.decode_manifest(sysbundle.section(elf, b".lichen.manifest")[1])["heap_max"]
+    return max(room - heap, constant("kcore/src/image.rs:STACK_RESERVE"))
+
+
 def app_room(elf):
-    """(bytes above the static data, bytes that are left when the heap has all the manifest asks for) of an SDK app. The
-    kernel stops an in-place heap STACK_RESERVE bytes below the top, so the second is never less than that."""
+    """(bytes above the static data, bytes of them that are left beside the heap) of an SDK app."""
     h, m = sysbundle.section(elf, b".header"), sysbundle.section(elf, b".lichen.manifest")
     if h is None or len(h[1]) < 24 or m is None:
         raise Refused("no image header or no manifest: not an app of this SDK")
     start, _, place = struct.unpack_from("<III", h[1], 12)
     room = sysbundle.section_addr(elf, b".data") + place - start
-    if not heap_in_place(elf, False):
-        return room, room
-    return room, max(room - sysbundle.decode_manifest(m[1])["heap_max"], constant("kcore/src/image.rs:STACK_RESERVE"))
+    return room, beside_heap(elf, room, False)
 
 
-def app(objdump, path, rules):
-    """One card app: False when it cannot fit. An app author has no entry on our list, so what the list lacks is a
-    warning here."""
+def app(objdump, path, rules, ours):
+    """One card app: False when it cannot fit. Another author has no entry on our list, so what the list lacks is only a
+    warning there; one of `ours` that cannot be judged fails."""
     elf = path.read_bytes()
     room, left = app_room(elf)
     try:
         (_, need, _, steps), = judge(read_image(objdump, path), rules, room)
     except Refused as err:
-        print(f"WARNING: {path.name}: its stack cannot be computed: {err}")
-        return True
+        print(f"{path.name}: FAIL: {err}" if ours else f"WARNING: {path.name}: its stack cannot be computed: {err}")
+        return not ours
     if need > room:
         print(f"{path.name}: FAIL: needs {need} bytes of stack, and the data place has {room} above its static data")
         return False
@@ -420,8 +450,9 @@ def bundle(objdump, only, rules):
             built = built_elf(name, ROOT / "target" / f"app-sys-{name}-esp32p4" / TARGET / "release")
             same_code(shipped, built.read_bytes())
             img = read_image(objdump, built)
-            results = judge(img, rules, data_end(e) - heap_start(shipped))
-            ok &= report(name, img, results, heap_in_place(shipped, e["role"] == "service"))
+            room = data_end(e) - heap_start(shipped)
+            results = judge(img, rules, room)
+            ok &= report(name, img, results, beside_heap(shipped, room, e["role"] == "service"))
         except (Refused, sysbundle.PackError) as err:
             print(f"{name}: FAIL: {err}")
             ok = False
@@ -447,7 +478,7 @@ def main(argv):
             names = [EXAMPLES / "target" / TARGET / "release" / p.stem for p in sorted(EXAMPLES.glob("src/bin/*.rs"))]
             if not names:
                 raise Refused(f"no examples in {EXAMPLES}")
-        return 0 if all([app(objdump, pathlib.Path(p), rules) for p in names]) else 1
+        return 0 if all([app(objdump, pathlib.Path(p), rules, what == "examples") for p in names]) else 1
     except (Refused, sysbundle.PackError, OSError, subprocess.CalledProcessError) as err:
         print(f"image_stack: FAIL: {err}")
         return 1

@@ -78,11 +78,22 @@ class Plan(unittest.TestCase):
         pkgs = PKGS + [pkg("lichen-files", "coreapps/files", ws="coreapps")]
         c = ca.plan(["apps/fs-svc/src/main.rs"], pkgs)["commands"]
         self.assertLess(c.index(["./build.sh", "esp32p4"]), c.index(stack))
-        for f in ("coreapps/files/src/a.rs", "tools/image_stack.toml", "tools/stack_depth.py", "apps/sys.ld.in"):
+        for f in ("coreapps/files/src/a.rs", "tools/image_stack.toml", "tools/stack_depth.py", "apps/sys.ld.in",
+                  "coreapps/Cargo.toml", "coreapps/Cargo.lock", "coreapps/.cargo/config.toml", "tools/app_ld_flags.sh"):
             c = ca.plan([f], pkgs)["commands"]
             self.assertLess(c.index(links), c.index(stack), f)
             self.assertEqual(["./boot/check.sh"] in c, f == "tools/stack_depth.py", f)  # the stage's check uses the parser
         self.assertNotIn(stack, ca.plan(["boot/boot-core/src/x.rs"], pkgs)["commands"])
+
+    def test_the_stack_of_the_examples_is_checked_with_the_sdk_and_with_the_tool(self):
+        examples = ["python3", "-I", "tools/image_stack.py", "examples"]
+        for f in ("sdk/examples/src/bin/hello.rs", "sdk/examples/Cargo.lock", "sdk/examples/.cargo/config.toml"):
+            c = ca.plan([f], PKGS)["commands"]
+            self.assertLess(c.index(["./sdk/check.sh"]), c.index(examples), f)
+        for f in ("tools/image_stack.py", "tools/image_stack.toml", "tools/stack_depth.py"):
+            c = ca.plan([f], PKGS)["commands"]
+            self.assertLess(c.index(ca.BUILD_EXAMPLES), c.index(examples), f)
+        self.assertNotIn(examples, ca.plan(["apps/sys.ld.in"], PKGS)["commands"])
 
     def test_owner_is_longest_prefix(self):
         self.assertEqual(ca.owner("boot/boot-core/src/a.rs", PKGS)["name"], "boot-core")

@@ -3,6 +3,7 @@
 #
 # [[call]]       functions in `from` call through a pointer, and may reach every function in `to` whose address is taken.
 #                `from = []`: the functions in `to` stand in a table but nothing calls them through it.
+#                Each function in `from` has one such call, or the number `[call.calls]` gives for its name.
 #                `empty`: why it is right that no function of `to` is in the image. Without it an empty set fails.
 # [[recursion]]  `function` can be on the stack `times` times at once.
 # [[switch]]     `from` moves the stack pointer to a stack of `room` bytes (a constant in the source) and calls `to`.
@@ -18,16 +19,29 @@ to = [
   "<* as core::fmt::Write>::write_*",
 ]
 reason = "the engine calls the formatter of each argument and the writer for the text between them"
+[call.calls]
+"core::fmt::write" = 5
 
 [[call]]
 from = [
-  "<core::fmt::Formatter>::*",
+  "<core::fmt::Formatter>::pad",
+  "<core::fmt::Formatter>::pad_integral_slow",
+  "<core::fmt::Formatter>::pad_integral_slow::write_prefix",
+  "<core::fmt::Formatter>::debug_c_like_enum_write_str",
   "<* as core::fmt::Display>::fmt*",
   "<* as core::fmt::Debug>::fmt*",
   "<* as core::fmt::LowerHex>::fmt*",
 ]
 to = ["<* as core::fmt::Write>::write_*"]
-reason = "a formatter only calls the writer in its Formatter; `<&dyn Debug>` has the entry above as well"
+reason = "a formatter only calls the writer in its Formatter; `<&dyn Debug>` has the entry above as well. The Formatter's own functions stand here by name: others (debug_struct_field1_finish) take a `&dyn Debug`"
+[call.calls]
+"<core::fmt::Formatter>::pad" = 4
+"<core::fmt::Formatter>::pad_integral_slow" = 6
+"<core::fmt::Formatter>::pad_integral_slow::write_prefix" = 2
+"<&core::panic::panic_info::PanicInfo as core::fmt::Display>::fmt" = 2
+"<&str as core::fmt::Display>::fmt" = 4
+"<char as core::fmt::Debug>::fmt" = 4
+"<core::net::ip_addr::Ipv6Addr as core::fmt::Display>::fmt" = 10
 
 [[recursion]]
 function = "core::fmt::write"
@@ -54,7 +68,7 @@ reason = "it cuts the text for its message at a character boundary it has just l
 [[call]]
 from = []
 to = ["core::ptr::drop_glue::<*>"]
-reason = "the first word of a vtable; the code borrows these objects as `&mut dyn` and never owns one in a Box. A Box would bring a new pointer call, which fails here"
+reason = "the first word of a vtable, for whoever owns the object as a `Box<dyn>`. These programs only borrow theirs (`&dyn`, `&mut dyn`), and what they do own they drop by a direct call, which is counted. A Box would add a pointer call to the function that drops it"
 
 # ---- the file service ----
 
@@ -66,11 +80,18 @@ from = [
 ]
 to = ["hadris_fat_raw::name::fold_ascii", "<hadris_fs::code_page::Cp437 as hadris_fs::code_page::CodePage>::*"]
 reason = "FAT names: the case folding and the code page of short names, both tables without calls"
+[call.calls]
+"hadris_fat::names::matches" = 2
+"hadris_fat_raw::short_name::process_char::<*>" = 2
 
 [[call]]
-from = ["<hadris_fat::embedded::sync::fat::Fat<*>>::create_entry", "<hadris_fat::embedded::sync::fat::Fat<*>>::publish"]
+from = [
+  "<hadris_fat::embedded::sync::fat::Fat<*>>::create_entry",
+  "<hadris_fat::embedded::sync::fat::Fat<*>>::publish",
+  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::open",
+]
 to = ["hadris_fat::embedded::no_clock"]
-reason = "the clock of the FAT volume, a field of `Fat`; the service sets none"
+reason = "the clock of the FAT volume, a field of `Fat`; the service sets none. HybridBackend::open has the creation of a FAT file inlined"
 
 [[call]]
 from = ["<lichen_fs::blkclient::BlkMedium<*> as lichen_fs::server::Medium>::attach"]
@@ -89,8 +110,10 @@ reason = "the guard around the reads and writes of a card check"
 
 [[call]]
 from = [
-  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::*",
-  "<lichen_fs::lfs::LfsBackend<*> as lichen_fs::backend::Backend<*>>::*",
+  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::read",
+  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::seek",
+  "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::close",
+  "<lichen_fs::lfs::LfsBackend<*> as lichen_fs::backend::Backend<*>>::sync",
 ]
 to = ["<littlefs::fs::Fs<*>>::*_barrier"]
 reason = "littlefs FileBarrier: what a file does before it is read, moved or closed"
@@ -156,6 +179,9 @@ reason = "present() draws the screen its caller gives it"
 from = ["<lichen_appmgr::browse::Browse>::*", "<<lichen_appmgr::browse::Browse>::draw_list::{closure#0} as *"]
 to = ["<* as lichen_appmgr::browse::Items>::*"]
 reason = "the lists of the Apps app: menu, installed apps, packages, publishers"
+[call.calls]
+"<lichen_appmgr::browse::Browse>::draw_list" = 4
+"<lichen_appmgr::browse::Browse>::draw_detail" = 3
 
 [[call]]
 from = ["lichen_appmgr::view::list::{closure#0}"]

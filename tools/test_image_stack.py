@@ -69,6 +69,26 @@ class Judge(unittest.TestCase):
     def test_a_call_through_a_pointer_that_is_not_listed_fails(self):
         self.refused("call through a pointer in `work`", image(), rules([dict(RULE, **{"from": ["other"]})]))
 
+    def test_another_call_in_a_listed_function_fails(self):
+        """The list is per function: without the number, a second call to anywhere would pass (review of #970, H1)."""
+        two = DIS.replace("48000046:", "48000045:      \tjalr\ts1\n48000046:")
+        self.refused("`work` has 2 calls through a pointer, image_stack.toml says 1", image(two))
+        said = rules([dict(RULE, calls={"wo*": 2})])
+        self.assertEqual(self.need(image(two), said), 0x100 + 0x40 + 0x200)
+        self.refused("has 1 calls through a pointer, image_stack.toml says 2", image(), said)
+        # two entries for one function must agree
+        self.refused("says 1 and 2", image(two), rules([RULE, dict(RULE, calls={"work": 2})]))
+        for bad in (0, -1, True, "2"):
+            with self.assertRaises(im.Refused):
+                rules([dict(RULE, calls={"work": bad})])
+
+    def test_a_jump_to_a_label_outside_the_function_fails(self):
+        inside = DIS.replace("48000048:", "48000047:      \tbeqz\ta0, 0x48000042 <.Lpcrel_hi9>\n48000048:")
+        self.assertEqual(self.need(image(inside)), 0x100 + 0x40 + 0x200)
+        for op in ("jal", "j", "beqz\ta0,", "jalr\t0x20(ra)"):
+            away = DIS.replace("48000048:", f"48000047:      \t{op}\t0x48000062 <.Ltmp3>\n48000048:")
+            self.refused("jumps into another", image(away))
+
     def test_a_tail_call_through_a_pointer_counts(self):
         tail = DIS.replace("jalr\ta5\n48000046:      \taddi\tsp, sp, 0x40\n48000048:      \tret", "jr\ta5")
         self.assertNotEqual(tail, DIS)
@@ -76,11 +96,17 @@ class Judge(unittest.TestCase):
         self.refused("call through a pointer in `work`", image(tail), rules([dict(RULE, **{"from": []})]))
 
     def test_a_jump_table_is_no_call(self):
-        table = DIS.replace("lw\ta5, 0xc(a1)", "lw\ta5, 0x0(a1)").replace("jalr\ta5", "jr\ta5")
+        plain = DIS.replace("lw\ta5, 0xc(a1)", "lw\ta5, 0x0(a1)").replace("jalr\ta5", "jr\ta5")
+        table = plain.replace("48000042:", "48000041:      \tadd\ta1, a1, a0\n48000042:")
+        self.assertNotEqual(table, plain)
         # the table is a data word that points into `work`
         self.assertEqual(self.need(image(table, {0x48000046}), rules([])), 0x100 + 0x40)
         # without a table it may be the first word of a vtable, and just after the frame was given back it is a tail call
         self.refused("call through a pointer", image(table, set()), rules([]))
+        # without an index in the address it is the first word of a vtable, whatever tables the function has besides
+        self.refused("call through a pointer", image(plain, {0x48000046}), rules([]))
+        late = table.replace("48000042:", "48000041:      \tmv\ta1, s0\n48000042:")
+        self.refused("call through a pointer", image(late, {0x48000046}), rules([]))
         popped = table.replace("48000044:      \tjr", "48000043:      \taddi\tsp, sp, 0x40\n48000044:      \tjr")
         self.refused("call through a pointer", image(popped, {0x48000046}), rules([]))
 
@@ -130,6 +156,9 @@ class Judge(unittest.TestCase):
             "48000084:      \tjr\tt0\n")
         self.assertEqual(self.need(image(cut)), 0x100 + 0x40 + 0x200)
         self.refused("call through a pointer in `work`", image(cut), rules([dict(RULE, **{"from": []})]))
+        # a second way into the same piece is a second call
+        again = cut.replace("48000046:", "48000045:      \tjal\tt0, 0x48000080 <OUTLINED_FUNCTION_3>\n48000046:")
+        self.refused("`work` has 2 calls through a pointer", image(again))
         low = cut.replace("48000084", "48000083:      \taddi\tsp, sp, -0x10\n48000084")
         self.refused("unknown frame", image(low))
 
@@ -176,6 +205,24 @@ class Rooms(unittest.TestCase):
         self.assertEqual(im.app_room(app_elf(128 << 10)), (0xFF00, 4096))  # the kernel keeps STACK_RESERVE free
         self.assertEqual(im.app_room(app_elf(2 << 20)), (0xFF00, 0xFF00))  # a heap block of its own
 
+    def test_what_cannot_be_judged_fails_for_our_examples_and_warns_for_others(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(im, "read_image", lambda *_: image()):
+            path = pathlib.Path(d) / "one"
+            path.write_bytes(app_elf(0))
+            for listed, ours, want, text in ((True, True, True, "(ok)"), (True, False, True, "(ok)"),
+                                             (False, False, True, "WARNING: one: its stack cannot"),
+                                             (False, True, False, "one: FAIL: ")):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(im.app("objdump", path, rules([RULE] if listed else []), ours), want)
+                self.assertIn(text, out.getvalue())
+
+    def test_examples_are_ours(self):
+        for what, ours in (("examples", True), ("app", False)):
+            with mock.patch.object(im, "app", return_value=True) as app, \
+                    mock.patch.object(im, "find_objdump", return_value="objdump"):
+                self.assertEqual(im.main(["image_stack.py", what] + ([] if ours else ["x"])), 0)
+            self.assertEqual({c.args[3] for c in app.call_args_list}, {ours})
+
     def test_the_heap_limits_are_the_abis(self):
         src = (im.ROOT / "abi" / "src" / "manifest.rs").read_text()
         self.assertIn("pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20,", src)
@@ -212,8 +259,8 @@ class Bundle(unittest.TestCase):
         row = im.sysbundle.SYS_TABLE[2]
         self.end = im.sysbundle.CACHED_BASE + row[2] + row[3]
 
-    def run_bundle(self, room, only=(), built=None):
-        self.shipped.write_bytes(app_elf(0, self.end - room))
+    def run_bundle(self, room, only=(), built=None, heap=0):
+        self.shipped.write_bytes(app_elf(heap, self.end - room))
         self.built.write_bytes(built or self.shipped.read_bytes())
         return self.again(only)
 
@@ -233,6 +280,18 @@ class Bundle(unittest.TestCase):
         ok, out = self.run_bundle(need - 1)
         self.assertFalse(ok)
         self.assertIn("does not fit", out)
+
+    def test_a_heap_that_may_reach_the_stack_warns_and_does_not_fail(self):
+        need = 0x100 + 0x40 + 0x200
+        with mock.patch.object(im, "constant", return_value=need):
+            ok, out = self.run_bundle(8192, heap=8192)
+        self.assertTrue(ok)
+        self.assertNotIn("WARNING", out)  # what is left is just enough
+        with mock.patch.object(im, "constant", return_value=need - 1):
+            ok, out = self.run_bundle(8192, heap=8192)
+        self.assertTrue(ok, out)
+        self.assertIn(f"its heap may grow until {need - 1} bytes are left, its stack needs {need} (#978)", out)
+        self.assertNotIn("(ok)", out)
 
     def test_an_eighth_free_does_not_warn(self):
         self.assertNotIn("WARNING", self.run_bundle(1024)[1])
