@@ -1,7 +1,7 @@
 //! The Settings screen (docs/ui-standard.md R1 heading, R3 value always visible, R5 notices that end, R6 hint pinned):
 //! a heading, one list of settings with their values, a notice line and a hint. Up and Down move, Left and Right
 //! change the value (Enter steps it round), Back closes (`Output::back`).
-use crate::model::{ChangeError, Dir, Kind, Settings, DEFS};
+use crate::model::{offset_mc, ChangeError, Dir, Kind, Settings, DEFS};
 use crate::store::{Store, StoreError};
 use core::fmt::Write;
 use lichen_home::home::Line;
@@ -19,6 +19,13 @@ pub fn value_text(i: usize, v: u16) -> Line {
     let _ = match DEFS[i].kind {
         Kind::Percent { .. } => write!(l, "{v}%"),
         Kind::Toggle | Kind::Switch { .. } => l.write_str(if v == 0 { "Off" } else { "On" }),
+        Kind::Offset => match offset_mc(v) {
+            0 => l.write_str("As measured"),
+            mc => {
+                let (t, word) = (mc.unsigned_abs() / 100, if mc < 0 { "less" } else { "more" });
+                write!(l, "{}.{} C {word}", t / 10, t % 10)
+            }
+        },
         Kind::Page => l.write_str("Set"),
         Kind::Storage => l.write_str("SD card"),
         Kind::Choice(list) => {
@@ -137,7 +144,10 @@ impl<S: Store> SettingsScreen<S> {
     /// Whether Left and Right move the focused value along a range with two ends. Only there may a held key go on: a
     /// switch would flip to and fro with every repeat.
     pub fn slides(&self) -> bool {
-        matches!(DEFS.get(usize::from(self.ui.focus())).map(|d| d.kind), Some(Kind::Percent { .. } | Kind::Seconds(_)))
+        matches!(
+            DEFS.get(usize::from(self.ui.focus())).map(|d| d.kind),
+            Some(Kind::Percent { .. } | Kind::Seconds(_) | Kind::Offset)
+        )
     }
 
     /// Whether a value waits to be stored: the app then calls `settle` once the keys have been quiet.

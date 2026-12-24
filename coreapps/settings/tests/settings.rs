@@ -2,9 +2,10 @@
 use lichen_home::present::render_with;
 use lichen_sdk::abi::msg::{self, Payload};
 use lichen_sdk::abi::svc::id;
-use lichen_sdk::abi::svc::system;
+use lichen_sdk::abi::svc::{sensor, system};
 use lichen_sdk::mock::{Answer, MockOs};
-use lichen_settings::model::{step, ChangeError, Dir, Kind};
+use lichen_settings::model::{offset_mc, step, ChangeError, Dir, Kind};
+use lichen_settings::screen::value_text;
 use lichen_settings::{MemStore, Settings, SettingsScreen, Store, StoreError, SystemStore, DEFS};
 use lichen_ui::Key;
 
@@ -441,7 +442,7 @@ fn a_held_arrow_goes_to_the_end_of_a_range_and_moves_nothing_else() {
     let mut frame =
         |s: &mut SettingsScreen<MemStore>, key| render_with(&mut buf, N as u16, N as u16, |f| s.frame(f, key).damage);
     frame(&mut s, None);
-    for i in 0..DEFS.len() {
+    for (i, def) in DEFS.iter().enumerate() {
         if s.slides() {
             for key in [Key::Right, Key::Left] {
                 for _ in 0..40 {
@@ -449,10 +450,77 @@ fn a_held_arrow_goes_to_the_end_of_a_range_and_moves_nothing_else() {
                 }
                 let end = s.settings().value(i);
                 frame(&mut s, Some(key));
-                assert_eq!(s.settings().value(i), end, "{}", DEFS[i].key);
+                assert_eq!(s.settings().value(i), end, "{}", def.key);
             }
         }
-        assert_eq!(s.slides(), [BRIGHTNESS, TIMEOUT, VOLUME].contains(&i), "{}", DEFS[i].key);
+        assert_eq!(s.slides(), [BRIGHTNESS, TIMEOUT, VOLUME, AIR].contains(&i), "{}", def.key);
         frame(&mut s, Some(Key::Down));
     }
+}
+
+/// The row whose value the sensor service keeps (#771).
+const AIR: usize = DEFS.len() - 1;
+
+#[test]
+fn the_air_temperature_is_corrected_in_half_degrees_and_enter_takes_it_back() {
+    let k = DEFS[AIR].kind;
+    assert_eq!((k, value_text(AIR, DEFS[AIR].default).as_str().to_string()), (Kind::Offset, "As measured".to_string()));
+    let mut s = Settings::new(MemStore::new());
+    for (dir, text, stored) in [
+        (Dir::Down, "0.5 C less", "-500"),
+        (Dir::Down, "1.0 C less", "-1000"),
+        (Dir::Up, "0.5 C less", "-500"),
+        (Dir::Up, "As measured", "0"),
+        (Dir::Up, "0.5 C more", "500"),
+    ] {
+        let v = s.change(AIR, dir, false).unwrap();
+        assert_eq!(value_text(AIR, v).as_str(), text);
+        assert_eq!(get(s.store(), "sensor.offset").as_deref(), Some(stored));
+        s.reload();
+        assert_eq!(s.value(AIR), v);
+    }
+    let down = (0..60).fold(DEFS[AIR].default, |v, _| step(k, v, Dir::Down, false));
+    let up = (0..60).fold(DEFS[AIR].default, |v, _| step(k, v, Dir::Up, false));
+    assert_eq!((offset_mc(down), offset_mc(up)), (-10_000, 10_000));
+    assert_eq!((value_text(AIR, down).as_str(), value_text(AIR, up).as_str()), ("10.0 C less", "10.0 C more"));
+    assert_eq!(offset_mc(step(k, down, Dir::Up, true)), 0);
+}
+
+#[test]
+fn the_correction_is_the_sensor_services_and_its_failure_is_that_rows_alone() {
+    let os = MockOs::new();
+    os.serve(id::SYSTEM, |_, bytes| {
+        error(&msg::decode::<system::Request>(bytes).unwrap().0, lichen_sdk::abi::err::ENOENT)
+    });
+    let mut held = -2_250;
+    os.serve(id::SENSOR, move |_, bytes| {
+        let (h, req) = msg::decode::<sensor::Request>(bytes).unwrap();
+        let off = sensor::SensorInfo { state: sensor::State::Disabled, min_interval_ms: 0, error: 0 };
+        match req.unwrap() {
+            sensor::Request::Info => {
+                reply(&h, &sensor::Reply::Info { env: off, motion: off, armed: false, offset_mc: held })
+            }
+            sensor::Request::Calibrate { offset_mc: 10_000 } => error(&h, lichen_sdk::abi::err::EIO),
+            sensor::Request::Calibrate { offset_mc } => {
+                held = offset_mc;
+                reply(&h, &sensor::Reply::Calibrated)
+            }
+            _ => error(&h, lichen_sdk::abi::err::ENOSYS),
+        }
+    });
+    let mut s = Settings::new(SystemStore::connect(&os));
+    assert_eq!(offset_mc(s.value(AIR)), -2_000, "between two steps: the one nearer to none");
+    assert_eq!(s.change(AIR, Dir::Down, false).map(offset_mc), Ok(-2_500));
+    assert_eq!(get(s.store(), "sensor.offset").as_deref(), Some("-2500"));
+    assert!(s.store().set("sensor.offset", b"10000").is_err() && s.available());
+
+    // no sensor service: the row says as measured, a change does not stick, the other rows go on
+    let os = MockOs::new();
+    os.serve(id::SYSTEM, |_, bytes| {
+        error(&msg::decode::<system::Request>(bytes).unwrap().0, lichen_sdk::abi::err::ENOENT)
+    });
+    let mut s = Settings::new(SystemStore::connect(&os));
+    assert_eq!((offset_mc(s.value(AIR)), s.available()), (0, true));
+    assert_eq!(s.change(AIR, Dir::Down, false), Err(ChangeError::Store(StoreError::NotSet)));
+    assert_eq!((offset_mc(s.value(AIR)), s.available()), (0, true));
 }

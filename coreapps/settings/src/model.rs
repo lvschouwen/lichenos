@@ -22,6 +22,9 @@ pub enum Kind {
     /// One of these words, stored as text (`ui.theme`: dark or light); the value is the index. Up, Down and Enter
     /// all cycle: there is no ordering to clamp at.
     Choice(&'static [&'static str]),
+    /// What the owner adds to the air sensor's temperature (#771), in steps of half a degree from -10.0 to +10.0 with
+    /// `OFFSET_NONE` for nothing; stored as milli-degrees.
+    Offset,
     /// Opens a page of its own (date and time, #863): Enter opens it, the arrows do nothing.
     Page,
     /// The Storage page (#836): a `Page` with no setting behind it, so nothing is read from or written to the store.
@@ -40,9 +43,21 @@ pub struct Def {
 const THEMES: [&str; 2] = ["dark", "light"];
 const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 
+/// The air sensor's correction: no key of the settings service but the sensor service's own (`CALIBRATE`).
+pub const SENSOR_OFFSET: &str = "sensor.offset";
+const OFFSET_STEP_MC: i32 = 500;
+/// `Kind::Offset` without a correction, and its highest value.
+pub const OFFSET_NONE: u16 = (lichen_sdk::sensor::OFFSET_MAX_MC / OFFSET_STEP_MC) as u16;
+const OFFSET_TOP: u16 = 2 * OFFSET_NONE;
+
+/// A `Kind::Offset` value in milli-degrees.
+pub fn offset_mc(v: u16) -> i32 {
+    (i32::from(v) - i32::from(OFFSET_NONE)) * OFFSET_STEP_MC
+}
+
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
-/// writes any app may read.
-pub const DEFS: [Def; 17] = [
+/// writes any app may read; and `SENSOR_OFFSET`, which every reading carries.
+pub const DEFS: [Def; 18] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
@@ -61,6 +76,7 @@ pub const DEFS: [Def; 17] = [
     Def { key: "ui.alerts", label: "Alerts", kind: Kind::Toggle, default: 1 },
     Def { key: "ui.alert_text", label: "Text in alerts", kind: Kind::Toggle, default: 1 },
     Def { key: "ui.alert_sound", label: "Notice sounds", kind: Kind::Toggle, default: 1 },
+    Def { key: SENSOR_OFFSET, label: "Air temperature", kind: Kind::Offset, default: OFFSET_NONE },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +95,7 @@ pub enum ChangeError {
 }
 
 /// The next value of `kind` from `v`: `Up` and `Down` clamp for a percentage and a toggle, `wrap` makes them cycle
-/// (Enter). A value outside the kind (a stale or foreign one) is first brought back to a legal one.
+/// (Enter; the temperature's correction goes back to none). A value outside the kind (a stale or foreign one) is first brought back to a legal one.
 pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
     match kind {
         Kind::Percent { step } => {
@@ -94,6 +110,11 @@ pub fn step(kind: Kind, v: u16, dir: Dir, wrap: bool) -> u16 {
             }
         }
         Kind::Toggle | Kind::Switch { .. } => u16::from(v == 0),
+        Kind::Offset => match (dir, wrap) {
+            (_, true) => OFFSET_NONE,
+            (Dir::Up, false) => (v + 1).min(OFFSET_TOP),
+            (Dir::Down, false) => v.min(OFFSET_TOP + 1).saturating_sub(1),
+        },
         Kind::Seconds(list) => {
             let at = list.iter().position(|&s| s == v).unwrap_or(0);
             let n = list.len();
@@ -114,6 +135,10 @@ fn parse(kind: Kind, bytes: &[u8]) -> Option<u16> {
     let text = core::str::from_utf8(bytes.trim_ascii()).ok()?;
     match kind {
         Kind::Choice(list) => list.iter().position(|w| *w == text).map(|i| i as u16),
+        Kind::Offset => {
+            let steps = text.parse::<i32>().ok()?.checked_div(OFFSET_STEP_MC)?;
+            u16::try_from(steps + i32::from(OFFSET_NONE)).ok()
+        }
         _ => text.parse().ok(),
     }
 }
@@ -125,6 +150,7 @@ fn legal(kind: Kind, v: u16) -> bool {
         Kind::Toggle | Kind::Switch { .. } | Kind::ReadOnlyFlag | Kind::Page | Kind::Storage => v <= 1,
         Kind::Seconds(list) => list.contains(&v),
         Kind::Choice(list) => (v as usize) < list.len(),
+        Kind::Offset => v <= OFFSET_TOP,
     }
 }
 
@@ -228,7 +254,15 @@ impl<S: Store> Settings<S> {
         let d = DEFS[i];
         let to = self.values[i];
         let mut text = [0u8; 8];
-        let n = fmt_u16(to, &mut text);
+        let n = match d.kind {
+            Kind::Offset => {
+                let mc = offset_mc(to);
+                let sign = usize::from(mc < 0);
+                text[0] = b'-';
+                sign + fmt_u16(mc.unsigned_abs() as u16, &mut text[sign..])
+            }
+            _ => fmt_u16(to, &mut text),
+        };
         let value = match d.kind {
             Kind::Choice(list) => list.get(to as usize).map_or(&[][..], |w| w.as_bytes()),
             _ => &text[..n],
@@ -246,7 +280,7 @@ impl<S: Store> Settings<S> {
     }
 }
 
-fn fmt_u16(mut v: u16, out: &mut [u8; 8]) -> usize {
+fn fmt_u16(mut v: u16, out: &mut [u8]) -> usize {
     let mut tmp = [0u8; 5];
     let mut n = 0;
     loop {

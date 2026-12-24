@@ -30,7 +30,8 @@ const SPEC: Spec = Spec {
     caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE
         | lichen_sdk::abi::manifest::cap::TIME_SET
         | lichen_sdk::abi::manifest::cap::CARD_FORMAT,
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS]),
+    // SENSOR: the correction of the air temperature (#771)
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS, id::SENSOR]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
