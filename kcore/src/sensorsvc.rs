@@ -7,9 +7,12 @@
 //! - **Rate limited by construction:** a sample closer than the sensor's minimum interval to the last one is refused
 //!   (`push_*` returns false), and a read returns the latest sample, so a fast caller sees the same `seq` again.
 //! - **Explicit states:** a read of an absent, disabled, starting or faulted sensor is an errno, never an old value
-//!   (a sample taken before a fault is dropped from reads when the sensor leaves `Ready`).
-//! - **History:** the last `HIST` environment samples (raw temperature; the offset is applied when served, so changing it
-//!   corrects the whole window) and the gas *trend* over the newest samples: a direction, not an air-quality claim.
+//!   (the latest sample is dropped when the sensor leaves `Ready`).
+//! - **History:** one environment sample every `HIST_PERIOD_MS`, the last `HIST` of them: three hours, for where the
+//!   pressure is going (raw temperature; the offset is applied when served, so changing it corrects the whole window). A
+//!   fault leaves a gap in it, which the samples' times show. The gas *trend* is over its newest samples: a direction, not an
+//!   air-quality claim.
+//! - **At rest it is all zeros** (a test pins it), so the kernel can take it as a zeroed block.
 //! - **Motion events** are queued only while some connection has armed them; the queue is bounded and the loss is reported.
 use crate::ipc::{ConnInfo, Moved, SvcOut, MSG_MAX};
 use lichen_abi::err;
@@ -19,10 +22,11 @@ use lichen_abi::svc::sensor::{
     op, valid, EnvReading, Event, EventKind, GasTrend, MotionReading, Reply, Request, SensorInfo, State, EVENTS_MAX,
     HISTORY_MAX, OFFSET_MAX_MC,
 };
-use lichen_abi::wire::WireError;
+use lichen_abi::wire::{WireEnum, WireError};
 
-/// Environment samples kept.
-pub const HIST: usize = 32;
+/// Environment samples kept for `HISTORY`, and the time between them.
+pub const HIST: usize = 36;
+pub const HIST_PERIOD_MS: u32 = 5 * 60 * 1000;
 /// Motion events kept.
 pub const EVENTQ: usize = 16;
 /// Connections that may arm the motion engine at once.
@@ -42,6 +46,15 @@ const TREND_N: usize = 8;
 /// Relative change that counts as a trend (percent).
 const TREND_PCT: u64 = 5;
 
+/// An `Event` as it is kept: its kind as the wire's number, for which 0 is a place never used.
+#[derive(Clone, Copy)]
+struct Queued {
+    seq: u32,
+    mono_us: u64,
+    kind: u8,
+    arg: u16,
+}
+
 /// What the bus task read from the BME690; `None` for what it could not (or did not) measure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawEnv {
@@ -60,16 +73,17 @@ struct SensorState {
 pub struct SensorSvc {
     env: SensorState,
     motion: SensorState,
+    /// The latest sample, while `last_env_us` is set (no `Option`: its empty value would not be zeros).
+    env_last: EnvReading,
     hist: [EnvReading; HIST],
-    env_count: usize,
+    hist_count: usize,
     env_seq: u32,
     last_env_us: Option<u64>,
     env_misses: u8,
     motion_last: Option<MotionReading>,
     motion_seq: u32,
     last_motion_us: Option<u64>,
-    /// None where none was queued yet: a service at rest is all zeros, so its static costs the loaded image nothing.
-    events: [Option<Event>; EVENTQ],
+    events: [Queued; EVENTQ],
     ev_count: usize,
     ev_head: usize,
     ev_seq: u32,
@@ -101,15 +115,16 @@ impl SensorSvc {
         SensorSvc {
             env: ABSENT,
             motion: ABSENT,
+            env_last: BLANK_ENV,
             hist: [BLANK_ENV; HIST],
-            env_count: 0,
+            hist_count: 0,
             env_seq: 0,
             last_env_us: None,
             env_misses: 0,
             motion_last: None,
             motion_seq: 0,
             last_motion_us: None,
-            events: [None; EVENTQ],
+            events: [Queued { seq: 0, mono_us: 0, kind: 0, arg: 0 }; EVENTQ],
             ev_count: 0,
             ev_head: 0,
             ev_seq: 0,
@@ -131,7 +146,6 @@ impl SensorSvc {
         } else {
             self.env = SensorState { state, error };
             if state != State::Ready {
-                self.env_count = 0;
                 self.last_env_us = None;
             }
         }
@@ -206,23 +220,33 @@ impl SensorSvc {
             r.gas_ohm = g;
         }
         r.valid = v;
-        if self.env_count == HIST {
-            self.hist.copy_within(1.., 0);
-            self.hist[HIST - 1] = r;
-        } else {
-            self.hist[self.env_count] = r;
-            self.env_count += 1;
+        if self.hist_due(now_us) {
+            if self.hist_count == HIST {
+                self.hist.copy_within(1.., 0);
+                self.hist_count -= 1;
+            }
+            self.hist[self.hist_count] = r;
+            self.hist_count += 1;
+            self.hist[self.hist_count - 1].gas_trend = self.trend();
         }
-        let newest = self.env_count - 1;
-        self.hist[newest].gas_trend = self.trend();
+        if v & valid::GAS != 0 {
+            r.gas_trend = self.trend();
+        }
+        self.env_last = r;
         true
     }
 
-    /// The window's `TREND_N` newest samples that have gas, as a trend.
+    /// Whether the history's next sample is due: the one nearest to its period after the last.
+    fn hist_due(&self, now_us: u64) -> bool {
+        let Some(last) = self.hist[..self.hist_count].last() else { return true };
+        now_us.saturating_sub(last.mono_us) / 1000 + u64::from(ENV_PERIOD_MS) / 2 >= u64::from(HIST_PERIOD_MS)
+    }
+
+    /// The history's `TREND_N` newest samples that have gas, as a trend.
     fn trend(&self) -> GasTrend {
         let mut g = [0u64; TREND_N];
         let mut n = 0;
-        for r in self.hist[..self.env_count].iter().rev() {
+        for r in self.hist[..self.hist_count].iter().rev() {
             if r.valid & valid::GAS != 0 {
                 g[n] = u64::from(r.gas_ohm);
                 n += 1;
@@ -262,12 +286,12 @@ impl SensorSvc {
             return false;
         }
         self.ev_seq = self.ev_seq.wrapping_add(1);
-        let e = Event { seq: self.ev_seq, mono_us: now_us, kind, arg };
+        let e = Queued { seq: self.ev_seq, mono_us: now_us, kind: kind.to_u8(), arg };
         if self.ev_count == EVENTQ {
             self.ev_head = (self.ev_head + 1) % EVENTQ;
             self.ev_count -= 1;
         }
-        self.events[(self.ev_head + self.ev_count) % EVENTQ] = Some(e);
+        self.events[(self.ev_head + self.ev_count) % EVENTQ] = e;
         self.ev_count += 1;
         true
     }
@@ -362,8 +386,8 @@ impl SensorSvc {
             }),
             Request::ReadEnv => {
                 Self::ready(&self.env)?;
-                let last = self.env_count.checked_sub(1).ok_or(err::EAGAIN)?;
-                Ok(Reply::Env(self.served(&self.hist[last])))
+                self.last_env_us.ok_or(err::EAGAIN)?;
+                Ok(Reply::Env(self.served(&self.env_last)))
             }
             Request::ReadMotion => {
                 Self::ready(&self.motion)?;
@@ -388,7 +412,8 @@ impl SensorSvc {
     fn history(&self, after: u32) -> Reply {
         let mut samples = [None; HISTORY_MAX];
         let mut n = 0;
-        for r in self.hist[..self.env_count].iter().filter(|r| r.seq.wrapping_sub(after).wrapping_sub(1) < u32::MAX / 2)
+        for r in
+            self.hist[..self.hist_count].iter().filter(|r| r.seq.wrapping_sub(after).wrapping_sub(1) < u32::MAX / 2)
         {
             if n == HISTORY_MAX {
                 break;
@@ -417,7 +442,9 @@ impl SensorSvc {
         let mut n = 0;
         let mut lost = 0;
         for i in 0..self.ev_count {
-            let Some(e) = self.events[(self.ev_head + i) % EVENTQ] else { continue };
+            let q = self.events[(self.ev_head + i) % EVENTQ];
+            let Some(kind) = EventKind::from_u8(q.kind) else { continue };
+            let e = Event { seq: q.seq, mono_us: q.mono_us, kind, arg: q.arg };
             if e.seq.wrapping_sub(after).wrapping_sub(1) >= u32::MAX / 2 {
                 continue; // at or before `after`
             }

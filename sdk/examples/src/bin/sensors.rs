@@ -1,5 +1,5 @@
-//! The sensor bench tool (#771): prints the air's temperature, pressure and humidity once a second for 40 s, then the same
-//! samples from the service's history. It needs no capability: any app may read the sensors.
+//! The sensor bench tool (#771): prints the air's temperature, pressure and humidity once a second for 40 s, then the
+//! service's history (one sample every 5 minutes, three hours of them). It needs no capability: any app may read the sensors.
 //!
 //! The kernel measures every 5 s, so about five lines in a row show the same `seq`. Each line: `sensors: t=<s> seq=<n>
 //! age_ms=<since the measurement began> temp_mc=<..> pa=<..> rh_pm=<tenths of a percent>`, `none` for a value that is not
@@ -7,7 +7,7 @@
 //! - an app without `SETTINGS_WRITE` was refused the temperature offset,
 //! - 200 reads in a row gave the sample that was there (or the next one, once),
 //! - at least six samples came, each with all three values, and never an older one after a newer,
-//! - the history holds every sample from the first one printed to the last, and the last one is the same in both.
+//! - the history has a sample, none newer than the last one read, and each at least 290 s after the one before.
 #![no_std]
 #![no_main]
 
@@ -34,6 +34,7 @@ manifest!(SPEC);
 const RUN_S: u64 = 40;
 const BURST: usize = 200;
 const SAMPLES_MIN: u32 = 6;
+const HISTORY_GAP_US: u64 = 290_000_000;
 const AIR: u32 = valid::TEMP | valid::PRESSURE | valid::HUMIDITY;
 
 /// A value, or `none` when its valid bit is clear.
@@ -76,7 +77,7 @@ fn run() -> Result<bool> {
         return Ok(fail("the offset was not refused"));
     }
     let start = clock.now()?.as_micros();
-    let (mut first, mut last): (Option<EnvReading>, Option<EnvReading>) = (None, None);
+    let (mut first, mut last) = (None::<EnvReading>, None::<EnvReading>);
     let mut ok = true;
     for t in 0..RUN_S {
         let now = clock.now()?.as_micros();
@@ -101,7 +102,7 @@ fn run() -> Result<bool> {
     }
     let (Some(first), Some(last)) = (first, last) else { return Ok(fail("no sample at all")) };
     ok &= last.seq - first.seq + 1 >= SAMPLES_MIN || fail("too few samples");
-    Ok(history(&mut s, &clock, &first, &last)? && ok)
+    Ok(history(&mut s, &clock, &last)? && ok)
 }
 
 /// Reads as fast as it can: the service answers from memory, so the sample stays the same.
@@ -116,21 +117,24 @@ fn burst(s: &mut Sensors, clock: &Clock) -> Result<bool> {
     Ok(to - from <= 1 || fail("reading fast made it measure"))
 }
 
-fn history(s: &mut Sensors, clock: &Clock, first: &EnvReading, last: &EnvReading) -> Result<bool> {
-    let (mut after, mut n, mut same) = (first.seq - 1, 0, false);
-    while after < last.seq {
-        let page = s.history(after)?;
-        for e in page.iter().filter(|e| e.seq <= last.seq) {
+fn history(s: &mut Sensors, clock: &Clock, last: &EnvReading) -> Result<bool> {
+    let (mut before, mut n, mut ok) = (None::<EnvReading>, 0, true);
+    loop {
+        let page = s.history(before.map_or(0, |e| e.seq))?;
+        let newest = before;
+        for e in page.iter() {
             line("history", clock.now()?.as_micros(), &e);
+            ok &= before.is_none_or(|b| e.mono_us >= b.mono_us + HISTORY_GAP_US);
+            before = Some(e);
             n += 1;
-            same |= e == *last;
         }
-        match page.iter().last() {
-            Some(e) => after = e.seq,
-            None => break,
+        if before == newest {
+            break;
         }
     }
-    Ok((n == last.seq - first.seq + 1 && same) || fail("the history is not the samples that were read"))
+    println!("sensors: {n} in the history");
+    // a sample may have come since the last read
+    Ok((ok && before.is_some_and(|e| e.seq <= last.seq + 1)) || fail("the history is not five minutes apart"))
 }
 
 fn main(_: Args) -> Result<()> {

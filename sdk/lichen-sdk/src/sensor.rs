@@ -94,7 +94,8 @@ impl<O: Os> Sensors<O> {
         }
     }
 
-    /// Environment samples with `seq` above `after`, oldest first (at most `HISTORY_MAX`; call again from the last).
+    /// The history's samples with `seq` above `after`, oldest first (at most `HISTORY_MAX`; call again from the last): one
+    /// every 5 minutes for three hours, so their `seq` have gaps. The latest sample is `read_env`'s.
     pub fn history(&mut self, after: u32) -> Result<History> {
         match self.call(&Request::History { after })? {
             Reply::History { samples, .. } => Ok(History { list: samples }),

@@ -298,9 +298,9 @@ Strip the ELF first when its size matters (keep the manifest section, see above)
 
 ## Reading the sensors (#771)
 
-`lichen_sdk::sensor::Sensors` gives the air's temperature, pressure and humidity. An app needs no capability for it, only `id::SENSOR` in its manifest's services (the owner is told at the install). `read_env` returns the latest sample and never waits; the kernel measures every 5 s, so read about that often and compare `seq` to see whether it is a new one. Ask each value through its `_valid` function: a value that could not be measured is `None`, and gas always is today. `history(after)` gives the samples after a `seq`, six at a time, from the last 160 s. The temperature is that of the sensor inside the badge, which is warmer than the room, and the humidity belongs to that temperature.
+`lichen_sdk::sensor::Sensors` gives the air's temperature, pressure and humidity. An app needs no capability for it, only `id::SENSOR` in its manifest's services (the owner is told at the install). `read_env` returns the latest sample and never waits; the kernel measures every 5 s, so read about that often and compare `seq` to see whether it is a new one. Ask each value through its `_valid` function: a value that could not be measured is `None`, and gas always is today. `history(after)` gives the samples after a `seq`, six at a time: one every 5 minutes for the last three hours (so with gaps in `seq`), for where the pressure is going. The temperature is that of the sensor inside the badge, which is warmer than the room, and the humidity belongs to that temperature.
 
-`sdk/examples/src/bin/sensors.rs` is the bench tool: a line a second for 40 s, 200 reads in a row that must not make the sensor measure, the history against what was read, and `sensors: RESULT PASS`.
+`sdk/examples/src/bin/sensors.rs` is the bench tool: a line a second for 40 s, 200 reads in a row that must not make the sensor measure, the history, and `sensors: RESULT PASS`.
 
 ## Bench tools for the clock and the wait (#764, #766)
 

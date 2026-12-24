@@ -1,5 +1,6 @@
 use super::*;
 use lichen_abi::manifest::cap;
+extern crate std;
 
 const S: u64 = 1_000_000;
 
@@ -98,31 +99,42 @@ fn the_offset_corrects_what_is_served_including_the_history_and_needs_its_capabi
     assert_eq!(s.offset_mc(), OFFSET_MAX_MC);
 }
 
+fn history(s: &mut SensorSvc, after: u32) -> std::vec::Vec<EnvReading> {
+    let Ok(Reply::History { n, samples }) = s.handle(1, 0, &Request::History { after }) else { panic!() };
+    assert_eq!(n as usize, samples.iter().flatten().count());
+    samples.into_iter().flatten().collect()
+}
+
 #[test]
-fn history_is_the_samples_after_a_seq_oldest_first_and_bounded() {
+fn history_is_a_sample_every_five_minutes_for_three_hours_oldest_first_and_bounded() {
     let mut s = ready();
-    for i in 1..=10u64 {
-        s.push_env(i * S, env(i as i32 * 1000, None));
+    // four hours of the watch's polls, 60 to a history sample, each a few ms off its time
+    let at = |i: u64| i * 5 * S + (i * 7919) % 9000;
+    for i in 0..4 * 720 {
+        assert!(s.push_env(at(i), env(i as i32, None)));
+        assert_eq!(read(&mut s).unwrap().temp_mc, i as i32, "the latest sample is every poll's");
     }
-    let Ok(Reply::History { n, samples }) = s.handle(1, 0, &Request::History { after: 0 }) else { panic!() };
-    assert_eq!(n as usize, HISTORY_MAX);
-    assert_eq!(samples[0].unwrap().seq, 1);
-    let Ok(Reply::History { n, samples }) = s.handle(1, 0, &Request::History { after: 8 }) else { panic!() };
-    assert_eq!((n, samples[0].unwrap().seq, samples[1].unwrap().seq), (2, 9, 10));
-    let Ok(Reply::History { n, .. }) = s.handle(1, 0, &Request::History { after: 10 }) else { panic!() };
-    assert_eq!(n, 0);
-    // the window keeps the newest HIST samples
-    for i in 11..=(HIST as u64 + 20) {
-        s.push_env(i * S, env(0, None));
+    let mut all = std::vec::Vec::new();
+    loop {
+        let page = history(&mut s, all.last().map_or(0, |e: &EnvReading| e.seq));
+        assert!(page.len() <= HISTORY_MAX);
+        if page.is_empty() {
+            break;
+        }
+        all.extend(page);
     }
-    let Ok(Reply::History { samples, .. }) = s.handle(1, 0, &Request::History { after: 0 }) else { panic!() };
-    assert_eq!(samples[0].unwrap().seq, (HIST + 20 - HIST + 1) as u32);
+    assert_eq!(all.len(), 36);
+    // sequence numbers are those of the polls, so they have gaps
+    assert!(all.windows(2).all(|w| w[1].seq - w[0].seq == 60 && w[1].mono_us - w[0].mono_us > 299 * S));
+    assert_eq!(all[35].seq, 2821, "the newest is less than five minutes old");
+    assert_eq!(history(&mut s, all[33].seq).len(), 2);
+    assert_eq!(history(&mut s, all[33].seq + 1).len(), 2, "after a seq that is not in it");
 }
 
 fn trend_after(gas: &[u32]) -> GasTrend {
     let mut s = ready();
     for (i, g) in gas.iter().enumerate() {
-        s.push_env((i as u64 + 1) * S, env(20_000, Some(*g)));
+        s.push_env(i as u64 * 300 * S, env(20_000, Some(*g)));
     }
     read(&mut s).unwrap().gas_trend
 }
@@ -142,9 +154,9 @@ fn the_gas_trend_needs_a_window_and_compares_old_half_to_new_half() {
     let mut s = ready();
     for i in 0..9u64 {
         let gas = (i != 4).then_some(100_000);
-        s.push_env((i + 1) * S, env(20_000, gas));
+        s.push_env(i * 300 * S, env(20_000, gas));
     }
-    s.push_env(10 * S, env(20_000, Some(100_000)));
+    s.push_env(2700 * S, env(20_000, Some(100_000)));
     assert_eq!(read(&mut s).unwrap().gas_trend, GasTrend::Steady);
 }
 
@@ -232,8 +244,9 @@ fn one_missed_poll_keeps_the_last_sample_and_three_are_a_fault() {
     assert_eq!((state(&mut s), read(&mut s)), ((State::Fault, 5), Err(err::EIO)));
     s.env_polled(60 * S, Some(env(23_000, None)));
     assert_eq!((state(&mut s), read(&mut s).unwrap().seq), ((State::Ready, 0), 3));
-    let Ok(Reply::History { n, .. }) = s.handle(1, 0, &Request::History { after: 0 }) else { panic!() };
-    assert_eq!(n, 1, "nothing from before the fault");
+    assert_eq!(history(&mut s, 0).len(), 1, "the three hours go on over a fault, five minutes apart");
+    s.env_polled(305 * S, Some(env(23_000, None)));
+    assert_eq!(history(&mut s, 0).iter().map(|e| e.seq).collect::<std::vec::Vec<_>>(), [1, 4]);
 }
 
 #[test]
@@ -298,4 +311,30 @@ fn an_offset_is_in_force_once_it_is_saved_and_flash_is_written_only_for_a_new_on
     assert_eq!(call(&mut s, cap::SETTINGS_WRITE, 2 * S, &cal(500), true), (Ok(Reply::Calibrated), Some(500)));
     assert_eq!(s.offset_mc(), 500);
     assert_eq!(call(&mut s, cap::SETTINGS_WRITE, 2 * S + 1, &cal(500), true), (Ok(Reply::Calibrated), None));
+}
+
+/// The kernel takes the service as a zeroed PSRAM block.
+#[test]
+#[allow(unsafe_code)]
+fn an_all_zero_service_is_a_fresh_one() {
+    // SAFETY: what this test is for: no field has an invalid zero pattern (integers, arrays of them, `Option`s of plain
+    // data, and enums whose first value is 0).
+    let mut zeroed: SensorSvc = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+    let mut fresh = SensorSvc::new();
+    for s in [&mut zeroed, &mut fresh] {
+        assert_eq!((state(s), read(s), s.armed(), s.offset_mc()), ((State::Absent, 0), Err(err::ENODEV), false, 0));
+        s.set_state(false, State::Ready, 0);
+        s.set_state(true, State::Ready, 0);
+        assert_eq!(read(s), Err(err::EAGAIN));
+        assert!(history(s, 0).is_empty());
+        assert!(s.push_env(0, env(20_000, None)) && s.push_motion(0, [1, 2, 3], [4, 5, 6]));
+        s.handle(1, 0, &Request::MotionArm { on: true }).unwrap();
+        assert!(s.push_event(0, EventKind::Tap, 1));
+        assert_eq!((read(s).unwrap().seq, history(s, 0).len()), (1, 1));
+        let Ok(Reply::Events { lost: 0, n: 1, .. }) = s.handle(1, 0, &Request::MotionPoll { after: 0 }) else {
+            panic!()
+        };
+        assert_eq!(call(s, cap::SETTINGS_WRITE, 0, &Request::Calibrate { offset_mc: 5 }, true).1, Some(5));
+    }
+    assert!(core::mem::size_of::<SensorSvc>() <= 4096, "one PSRAM page");
 }

@@ -133,6 +133,10 @@ fn take(bus: &mut impl Bus, c: &Calib) -> Option<Taken> {
     let mut f = [0u8; 8];
     read(bus, REG_FIELD, &mut f)?;
     write(bus, REG_CTRL_MEAS, MEASURE)?;
+    // Never a value of a measurement that is not finished: the chip fills these registers, and sets this flag, only when a
+    // whole measurement is done (sections 5.3.5 and 5.3.6: shadowed while they are read), and the flag and the value come
+    // out of one transaction. A poll that comes too soon after the last (a stalled serve pass) finds the flag clear, which
+    // is no reading.
     if f[0] & NEW_DATA == 0 {
         return None;
     }
@@ -189,7 +193,10 @@ impl Bme690 {
             self.air = air::Calib::read(bus);
         }
         let Some(c) = self.air else { return Some(Air::default()) };
-        Some(Air { pressure_pa: c.pascal(t.linear, t.pressure), humidity_pm: hum.map(|h| c.permille(t.linear, h)) })
+        Some(Air {
+            pressure_pa: c.pascal(t.linear, t.pressure),
+            humidity_pm: hum.and_then(|h| c.permille(t.linear, h)),
+        })
     }
 }
 

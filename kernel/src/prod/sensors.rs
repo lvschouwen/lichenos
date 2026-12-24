@@ -4,32 +4,46 @@
 //! that same measurement over here; a request only ever copies them out, so no app makes the bus move and nothing waits.
 //! All of it is cold code on core 0's serve pass: `polled` rides the watch's cold entry, `call` and `closed` the block
 //! service's (`prod::blk`), `restore` the system service's.
-use crate::global::Global;
 use crate::kprintln;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
+use lichen_abi::err;
 use lichen_abi::svc::sensor::State;
 use lichen_kcore::bme690::{Bme690, Bus};
 use lichen_kcore::ipc::{ConnInfo, SvcOut, MSG_MAX};
+use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::sensorsvc::{RawEnv, SensorSvc};
 
 /// The settings key of the owner's temperature offset (milli-degrees C, 4 bytes, little endian), the kernel's own.
 const OFFSET_KEY: &str = "kernel.sensor.offset";
 
-static SVC: Global<SensorSvc> = Global::new(SensorSvc::new());
-/// Set once the service was told that the board has the sensor (a service at rest is all zeros: `Absent`).
-static BEGUN: AtomicBool = AtomicBool::new(false);
+/// The service's PSRAM block (cached address), 0 until it is taken.
+static PTR: AtomicUsize = AtomicUsize::new(0);
+/// The saved offset, for the service when it has its block.
+static OFFSET: AtomicI32 = AtomicI32::new(0);
 /// The first air values were logged (the bench reads them).
 static SEEN: AtomicBool = AtomicBool::new(false);
 
+/// The service, taking its block on the first call: three hours of samples have no place in fast memory. None while there
+/// is no PSRAM (the thermal watch goes on without it).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn with<T>(f: impl FnOnce(&mut SensorSvc) -> T) -> T {
-    // SAFETY: core 0's serve pass is the only caller (the watch, the router and the boot's settings load all run there,
-    // outside any trap), and no `f` calls back into this module.
-    let s = unsafe { SVC.get() };
-    if !BEGUN.swap(true, Relaxed) {
-        s.set_state(false, State::Starting, 0);
+fn with<T>(f: impl FnOnce(&mut SensorSvc) -> T) -> Option<T> {
+    let mut p = PTR.load(Relaxed);
+    let fresh = p == 0;
+    if fresh {
+        let size = core::mem::size_of::<SensorSvc>();
+        let (_, b) = crate::psram::alloc_kernel(Kind::Data, size, Purpose::KernelData, Life::Service).ok()?;
+        p = CACHED_BASE + b.off;
+        PTR.store(p, Relaxed);
     }
-    f(s)
+    // SAFETY: the block holds at least a `SensorSvc`, page-aligned, zeroed by the allocator and held by nothing else; an
+    // all-zero one is a fresh service (kcore sensorsvc test `an_all_zero_service_is_a_fresh_one`). Core 0's serve pass is
+    // the only caller (the watch and the router, outside any trap), and no `f` calls back into this module.
+    let s = unsafe { &mut *(p as *mut SensorSvc) };
+    if fresh {
+        s.set_state(false, State::Starting, 0);
+        s.restore_offset(OFFSET.load(Relaxed));
+    }
+    Some(f(s))
 }
 
 /// The watch polled the board sensor: `mc` is its temperature (0: no reading) of the measurement started at `at_us`.
@@ -47,7 +61,7 @@ pub(super) fn polled(at_us: u64, mc: i32, sensor: &mut Bme690, bus: &mut impl Bu
     {
         kprintln!("kernel: air: {pa} Pa, humidity {pm} per mille");
     }
-    with(|s| s.env_polled(at_us, raw));
+    let _ = with(|s| s.env_polled(at_us, raw));
 }
 
 /// One request (`ColdBlk::call` for id `SENSOR`). Never inlined: its buffers would sit in the frame of the cold entry it
@@ -59,20 +73,21 @@ pub(super) fn call(c: &ConnInfo, buf: &mut [u8; MSG_MAX], len: usize) -> SvcOut 
         let b = offset.to_le_bytes();
         super::system::save_kernel(OFFSET_KEY, if offset == 0 { &[] } else { &b })
     };
-    with(|s| s.call(c, buf, len, crate::timebase::now_us(), save))
+    with(|s| s.call(c, buf, len, crate::timebase::now_us(), save)).unwrap_or(SvcOut::Fail(err::EAGAIN))
 }
 
 /// A connection to the service ended.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn closed(c: &ConnInfo) {
-    with(|s| s.release(c.pid));
+    let _ = with(|s| s.release(c.pid));
 }
 
-/// The saved offset into the service, once at boot. `stored` reads a kernel-owned key.
+/// The saved offset, once at boot, before the watch's first poll takes the service's block. `stored` reads a
+/// kernel-owned key.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn restore(stored: impl FnOnce(&str, &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize>) {
     let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
     if stored(OFFSET_KEY, &mut v) == Some(4) {
-        with(|s| s.restore_offset(i32::from_le_bytes([v[0], v[1], v[2], v[3]])));
+        OFFSET.store(i32::from_le_bytes([v[0], v[1], v[2], v[3]]), Relaxed);
     }
 }

@@ -219,7 +219,8 @@ pub enum Request {
     Info,
     ReadEnv,
     ReadMotion,
-    /// Environment samples with `seq` above `after`, oldest first, at most `HISTORY_MAX`.
+    /// Environment samples with `seq` above `after`, oldest first, at most `HISTORY_MAX`. The service keeps one of every so
+    /// many (`kcore::sensorsvc`: one every 5 minutes, three hours of them), so their `seq` have gaps.
     History {
         after: u32,
     },

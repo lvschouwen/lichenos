@@ -68,7 +68,7 @@ fn no_calibration_and_no_reading_overflows() {
             for adc in [0, 0x00FF_FFFF] {
                 c.pressure_q8(t, adc);
                 c.pascal(t, adc);
-                assert!(c.permille(t, adc as u16) <= 1000);
+                assert!(c.permille(t, adc as u16).is_none_or(|pm| pm <= 1000));
             }
         }
     }
@@ -108,8 +108,11 @@ fn values_a_badge_reads_come_out_to_the_pascal_and_the_tenth_of_a_percent() {
                 }
                 None => assert!(!(30_000.4..109_999.6).contains(&want), "{want} Pa is in range"),
             }
-            let want = reference_rh(&c, deg, hum).clamp(0.0, 100.0) * 10.0;
-            assert!((f64::from(c.permille(t, hum)) - want).abs() <= 0.51, "{want}");
+            let want = reference_rh(&c, deg, hum) * 10.0;
+            match c.permille(t, hum) {
+                Some(pm) => assert!((f64::from(pm) - want.clamp(0.0, 1000.0)).abs() <= 0.51, "{pm} for {want}"),
+                None => assert!(!(-50.0..1050.0).contains(&want), "{want} is near enough"),
+            }
         }
     }
     assert!(seen > 1000, "{seen} readings in range: the sample says nothing");

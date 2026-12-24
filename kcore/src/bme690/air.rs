@@ -25,6 +25,9 @@ const REG_HUM: u8 = 0x25; // the humidity's raw value, high byte first
 /// The full accuracy range of the pressure (table 9), in Pa. Outside it is no reading.
 const RANGE_PA: core::ops::RangeInclusive<i64> = 30_000..=110_000;
 const FULL_PM: i64 = 1000;
+/// How far past 0 or 100 % still counts as 0 or 100 %: the sensor's accuracy and hysteresis (table 8), and a little. A value
+/// further out is no reading.
+const OVER_PM: i64 = 50;
 
 /// `x t + c 2^up`, down by 2^down: one step of a polynomial. Out of line, for size.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
@@ -142,10 +145,12 @@ impl Calib {
         RANGE_PA.contains(&pa).then_some(pa as u32)
     }
 
-    /// The relative humidity in tenths of a percent, cut to 0..=100 % as the datasheet does.
+    /// The relative humidity in tenths of a percent, 0..=1000. The datasheet cuts any result to that; here only one that is
+    /// near it, so that a calibration read wrongly shows nothing instead of 0 or 100 %.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-    pub(super) fn permille(&self, t: i64, adc: u16) -> u16 {
-        ((self.humidity_q16(t, adc) * 10 + (1 << 15)) >> 16).clamp(0, FULL_PM) as u16
+    pub(super) fn permille(&self, t: i64, adc: u16) -> Option<u16> {
+        let pm = (self.humidity_q16(t, adc) * 10 + (1 << 15)) >> 16;
+        (-OVER_PM..=FULL_PM + OVER_PM).contains(&pm).then(|| pm.clamp(0, FULL_PM) as u16)
     }
 }
 
