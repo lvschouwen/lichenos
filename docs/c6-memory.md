@@ -159,8 +159,8 @@ controller nor its interrupt entry. When the controller runs: `docs/c6-boot.md`,
   59,216 B, measured when the P4 was reset while joined (78,150 B free at rest, 18,952 B at the lowest). The engine therefore
   takes and drops them when no session is up, or when the P4 has read none for `NET_STALL_MS` (500 ms); a P4 that reads keeps
   them waiting. Since #986 at most 24 wait (`RX_QUEUE`), and at most 8 are on their way to the air (`TX_QUEUE`, 1.7 KB each). By
-  calculation the worst case is 44,400 B waiting, 11,100 B in a block-ack window of 6 and 13,600 B going out: 69,100 of the
-  78,150 B, about 9 KB left. Not measured yet.
+  calculation the worst case is 59,200 B in the 32 receive buffers the driver may hold (`dynamic_rx_buf_num`; those that wait are
+  among them) and 13,600 B going out: 72,800 of the 78,150 B, about 5 KB left. Not measured yet.
 - **SDIO receive buffers:** 11 since #770 (one for the Wi-Fi channel's credit), +1,536 B of `.bss`.
 - **Runtime thread stacks:** the pool above; its slot size follows the measured requests and high-water marks.
 - **SDIO slave (#736, measured at its first increment):** static SRAM 60,160 B of the 452,112 B window (`_stack_top` - 0x40800000), about

@@ -730,7 +730,7 @@ impl<B: Backlight> Engine<B> {
     /// Whether the radio side takes the next frame from the air and hands it to `put_net`. While the host reads, only when there
     /// is a slot: a burst waits in the driver (TCP retransmits what the driver itself drops) instead of being tail-dropped here
     /// (#770). Without a host that reads, always, for `put_net` to throw away: nobody will ever want those frames (a new host
-    /// starts with a new lease), and each one left in the driver holds 1,850 B of the radio heap, up to 59 KB for its 32.
+    /// starts with a new lease), and each one left in the driver holds 1,850 B of the radio heap, 44 KB for the 24 that may wait.
     pub fn net_room(&self) -> bool {
         let stalled = self.net_full_ms.is_some_and(|at| self.now_ms.wrapping_sub(at) >= NET_STALL_MS);
         !self.net_out.is_full() || stalled
