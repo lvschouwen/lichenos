@@ -56,12 +56,21 @@
 #                                key, setting, power, c6up, wifi and screen words, `pkg app` included (no p4up words, no `wifi join` argument: the
 #                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
 #                                Output and archive rules as wifi-bench: kernel-sys-dev-net.* in LICHEN_WIFI_OUT only
+#   ./build.sh esp32p4 sys-dev-net-dummy
+#                                the same image with the gate's dummy credentials, for a lane's checks: one plain word, so
+#                                that yard can queue it (`tools/managed.sh image-esp32p4 sys-dev-net-dummy`, #865)
 #   ./build.sh esp32p4 sys-dev-prod
 #                                (#844, #909) the prod bundle with the dev console: fs, pkg, key, setting, power and the
 #                                p4up update words (update-usb/-sd rows) and screen. The c6up, wifi and `pkg app` words are in sys-dev-net, the `time` words in sys-dev (#944)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
+# #865: a word instead of a variable, because yard passes a task none. Whatever the caller had set, only the dummy is used.
+if [ "${2:-}" = sys-dev-net-dummy ]; then
+  set -- "$1" sys-dev-net "${@:3}"
+  export LICHEN_WIFI_FILE=$PWD/tools/tests/wifi-gate-dummy
+  unset LICHEN_WIFI_OUT
+fi
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
 [ -z "${LICHEN_NET_V6_ONLY:-}" ] || [ "${2:-}" = sys-dev-net ] ||
   { echo "LICHEN_NET_V6_ONLY is only for the sys-dev-net image" >&2; exit 2; }
