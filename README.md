@@ -1,66 +1,113 @@
 # Lichen OS
 
-A native Rust operating system for the WHY2025 badge (ESP32-P4 application processor, ESP32-C6 radio coprocessor).
-The P4 runs the Lichen kernel: RISC-V M-mode, apps in U-mode behind per-app PMP, services as separate processes in
-PSRAM. The C6 runs Lichen's own Rust firmware. WHY2025 is the first supported platform; there is no hardware
-abstraction layer beyond what the badge needs. MeshCore is an app on top.
+An operating system for the WHY2025 badge, written from scratch in Rust. The badge has two processors, and Lichen runs on
+both: the ESP32-P4 has the kernel, the system services and the apps, the ESP32-C6 is the radio (Wi-Fi and LoRa). MeshCore, the
+messenger for LoRa, is an app on top.
 
-The earlier C/ESP-IDF/LVGL firmware (v1 BadgeVMS, v2 Lichen) is preserved on the `legacy/v1` and `legacy/v2`
-branches and tags and is no longer developed. Licence: Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`).
+**Status: before the first release.** What this page describes runs on the badge today; the checklist of the first release,
+[#724](https://github.com/lvschouwen/lichenos/issues/724), says what is still open. There are no files to download yet.
 
-## Why Lichen?
-A lichen is a symbiotic partnership between distinct organisms that function together as one. The name was inspired
-by the dual-chip architecture of the WHY2025 badge: the ESP32-P4 and ESP32-C6, working together as a single system.
+<p>
+  <img src="docs/img/home.png" width="360" alt="Home: six large coloured cards named Apps, Status, Settings, Updater, Wi-Fi and Files">
+  <img src="docs/img/settings.png" width="360" alt="Settings: a list of rows with their values, from Screen brightness to Date and time">
+</p>
 
-This principle of cooperation between specialised, independent components remains at the heart of Lichen OS, beyond
-its original hardware platform.
+## What it does
 
-## Layout
-- `kernel/`: the M-mode kernel: boot, traps, scheduler with CPU budgets, per-app PMP (text R+X, data R+W, the rest
-  denied), the syscall dispatch with range-checked copy-in, capability handles, IPC, shared-memory grants, the ELF
-  loader and process manager, and the bring-up and isolation rows (`tests.rs`).
-- `kcore/`: no_std pure logic shared by the kernel and the tools, host-tested (proptest).
-- `abi/`: the app ABI, **version 2** (`ABI_VERSION`; the kernel loads images built for 1..=2), numbers and registers
-  only and callable from C, plus the app runtime (`rt` feature). Service protocols live in `abi/src/svc/`.
-- `fs/`, `gfx/`, `ui/`, `link/`: the filesystem, graphics and UI libraries, and `lichen-link` (the P4 <-> C6 protocol).
-- `platform/esp32p4/`: hand-written register access for the parts the badge uses.
-- `apps/`: the test and resident apps embedded in the images (worker, rogue, heartbeat, attacker), each linked for
-  its own place (`apps/app.ld.in`). `coreapps/` holds the core apps (home), `sdk/` the Rust SDK for external apps.
-- `boot/` (P4 and C6 boot stages), `c6/` (the Rust C6 firmware) and `bench/` (`lichen-bench`, the host bench tool)
-  are their own workspaces.
+- **Home and eight core apps**: Apps, Status, Settings, Updater, Wi-Fi, Files, Logs and Notices. Everything works with the
+  keyboard, in a dark and a light look. They live in the badge's own flash.
+- **Apps from the SD card**, each in a process of its own that sees its own memory and its own folder and nothing else. A
+  package is signed by its maker; the badge asks before it trusts a new one, shows what an app may use, and asks again when a
+  newer version wants more. An app that crashes or never lets go ends alone. One app can go on in the background and send a
+  notice.
+- **Network**: Wi-Fi with a list of known networks, IPv4 and IPv6 side by side, TCP, UDP and DNS for apps, and the time.
+- **LoRa**: one radio for all apps, and every app has its own share of the airtime.
+- **Storage**: one part of the card is the system's and survives a power cut in the middle of a write (LittleFS), the other is
+  an ordinary FAT volume for exchanging files with a computer.
+- **Updates** for both processors together, signed, into the half of the flash that is not in use. A new version that does not
+  come up well is left again without anybody's help.
+- **Sensors**: temperature, air pressure and humidity.
 
-## Images
-`./build.sh esp32p4 [profile]` builds RAM-only images (`target/lichen/esp32p4/`); with no profile it builds prod and
-the check images. Only prod is a release image; the others never ship.
-- `prod` (`kernel.bin`): the persistent kernel. No bring-up row is compiled in; the gate fails if one is.
-- `check` (`kernel-check-a.bin`, `-check-b`, `-check-c`): bring-up runs that print `CHECK` rows and `END`, judged by
-  `tools/v3_bench_report.py`. a: platform rows; b: process stages and the isolation harness; c: b's twin with the
-  heavy lifecycle rows.
-- Bench and dev kernels: `probe-622`, `health-bench`, `crash-test`, `crash-test-late`, `display-bench`, `gfx-bench`,
-  `compositor-bench` (bench only), `c6-dev`, `sys-dev` (dev commands, for a dev slot). `build.sh` documents each.
+Not there yet: Bluetooth (its radio side runs in a test image only), sound (the service runs, the amplifier stays off until the
+loudspeaker's connection is known) and the vibration motor.
 
-`./build.sh qemu-virt run` runs the kernel logic under QEMU (needs `qemu-system-riscv32`). The full gate is
-`./check.sh`.
+## How it is built
 
-## Status
-Development is working towards the Core Release (#724); that checklist is the source of truth for what is done.
-| Where | Result |
+- The kernel is small and runs in RISC-V machine mode. Apps **and** services run in user mode, each behind the processor's
+  memory protection, in the external RAM. Files, graphics, network, sound and random numbers are such services: one that fails
+  is started again while the rest goes on ([`docs/adr-001-system-services.md`](docs/adr-001-system-services.md)).
+- What runs on the badge is Rust without the standard library and without ESP-IDF, with a few lines of assembly. One part comes
+  in binary form: Espressif's radio libraries for Wi-Fi, which the C6's firmware links through `esp-radio`.
+- It is written for this badge. There is no layer for other hardware that nobody has.
+- Logic that needs no hardware lives in crates of its own and is tested on the computer, much of it with random input and with
+  power cuts at every step. What only the hardware can show is measured on the badge, and the issues say so.
+
+## Try it, change it
+
+You need `rustup` (the toolchain is pinned in `rust-toolchain.toml`), Python 3 and, for the emulator, `qemu-system-riscv32`.
+
+```sh
+./build.sh qemu-virt run       # the kernel, its isolation tests and the test apps in the emulator
+./build.sh esp32p4 prod        # the image for the badge, in target/lichen/esp32p4/
+./check.sh --affected          # the checks for what you changed
+./check.sh                     # all of them; main only moves to a commit that has passed this
+```
+
+**Write an app** in a directory of your own, outside this repository:
+
+```sh
+sdk/new-app.sh ~/work/myapp myapp
+cd ~/work/myapp && cargo build --release
+```
+
+[`docs/sdk.md`](docs/sdk.md) goes on from there: windows, keys, files, network, LoRa, notices, sound, packaging and signing.
+
+## Where is what
+
+| Directory | What |
 |---|---|
-| QEMU virt (rv32) | the isolation harness, run by `./check.sh` on every commit |
-| WHY2025 badge, ESP32-P4 rev v1.0 | prod boots from flash into kernel slot B (`kernel ready`, 12-08, #776); check-a `END ok` at 33858bdc (load-ram, 12-07, #748); check-b (isolation 30/30) and check-c `END ok` at 7476d6ad (12-08, #755) |
-| WHY2025 badge, ESP32-C6 | the Rust C6 image builds in the gate; its install, link, radio and acceptance items are open on #724 |
+| `kernel/`, `kcore/` | the kernel, and its logic without hardware |
+| `abi/` | the contract between apps and system: calls, services, manifest ([`docs/abi.md`](docs/abi.md)) |
+| `apps/` | the system services (`*-svc`) and the test apps |
+| `coreapps/` | Home and the core apps |
+| `sdk/` | the kit for apps, its examples, and the tool that packs and signs them |
+| `fs/`, `net/`, `gfx/`, `ui/`, `audio/`, `rng/`, `bt/`, `meshcore-proto/` | the libraries behind the services and the apps |
+| `link/`, `linkhost/` | the protocol between the two processors, and the P4's end of it |
+| `platform/esp32p4/` | the badge's hardware, register by register |
+| `boot/`, `c6/` | the boot stages of both processors, and the C6's firmware |
+| `bench/`, `tools/`, `perf/` | the bench tool for a badge on a cable, the checks, and the speed targets |
+| `probe-*`, `perflab/` | small images that answered a question about the hardware |
+| `third_party/littlefs/` | LittleFS (BSD-3-Clause), used by the file service |
 
-Not covered yet: the items still open on #724, among them the hostile-app suite and soak (#623, #663) and the combined
-P4+C6 bench session. An emulator result is never evidence of hardware isolation.
+`boot/`, `c6/`, `sdk/`, `coreapps/` and `bench/` are Cargo workspaces of their own, each with a `check.sh`.
 
-## Third-party notices (#687)
-`THIRD_PARTY_NOTICES.txt` lists the crates linked into the shipped images (stage, kernel, the worker and rogue apps)
-with their own licence texts. It is generated by `python3 -I tools/gen_notices.py` from the Cargo.lock files and the
-registry sources (offline); the gate (`tools/gen_notices.py --check`) fails when it is out of date. It is a release
-artefact: it ships next to every released image (there is no release packaging list yet; whoever adds one must
-include this file).
+**Images.** `prod` is the only one that is released. The others carry test code or a console for the bench: `check` (test rows
+that the badge runs by itself), `sys-dev-prod` (production plus console words), and more for a single question; `build.sh`
+describes each. The build id is the commit, with `-dirty` for uncommitted changes. To compare two builds byte by byte, give both
+the same id: `LICHEN_PIN_BUILD_ID=pinned00 ./build.sh esp32p4 prod`.
 
-Byte-identity proof for a tooling-only commit: `build.sh` stamps the git sha into the kernel, so pin it on both sides (a dedicated variable, so an exported LICHEN_BUILD_ID cannot rename a build),
-e.g. `LICHEN_PIN_BUILD_ID=pinned00 ./build.sh esp32p4 prod` and `LICHEN_STAGE_BUILD=pinned0 boot/pack.sh --slice out.bin` at
-the base commit and at the new one (a clean `git worktree` each), then compare the sha256 of `kernel.bin`, the app
-images and the slice. Unset, the id is the sha as before.
+## More to read
+
+- [`docs/v3-engineering-policy.md`](docs/v3-engineering-policy.md): what counts here, and in which order
+- [`docs/v3-memory-map.md`](docs/v3-memory-map.md), [`docs/psram-architecture.md`](docs/psram-architecture.md),
+  [`docs/c6-memory.md`](docs/c6-memory.md): the memory of both processors
+- [`docs/c6-boot.md`](docs/c6-boot.md): how the P4 installs and repairs the C6's firmware
+- [`docs/update-trust.md`](docs/update-trust.md), [`docs/release-key.md`](docs/release-key.md): who may sign what
+- [`docs/sysdata.md`](docs/sysdata.md): settings and what survives a restart
+- [`docs/acceptance.md`](docs/acceptance.md): the run that a release has to pass
+- [`docs/ui-standard.md`](docs/ui-standard.md): the rules for every screen
+
+There is no CI service: the checks run on the developer's computer, and a push hook refuses a commit that has not passed them.
+
+## The name
+
+A lichen is two different organisms that live together as one. That fits a badge with two processors that work as a single
+system, and it stays a good picture for small, separate parts that depend on each other.
+
+## Earlier versions and licence
+
+The firmware before this one (v1, BadgeVMS, and v2, both in C on ESP-IDF) is kept on the branches `legacy/v1` and `legacy/v2`
+and is no longer developed. None of its code is in here; two tables of facts about the hardware are, `NOTICE` names them.
+
+Apache-2.0 (`LICENSE`, `NOTICE`). `THIRD_PARTY_NOTICES.txt` has the licences of everything that is linked into the images; it is
+generated (`tools/gen_notices.py`), checked with every commit, and part of every release.
