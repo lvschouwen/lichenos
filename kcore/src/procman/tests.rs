@@ -8,7 +8,7 @@ use std::string::String;
 use std::vec::Vec;
 
 const N: usize = 16;
-const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps", "wifi", "files", "logs", "notices"];
+const BUILTIN: &[&str] = &["home", "settings", "status", "updater", "apps", "wi-fi", "files", "logs", "notices"];
 
 /// The kernel's install check (rev-634b L3): a system app at any place of the table, an SD app only at places 8-15 (0-3 core apps, 4-7 services).
 #[test]

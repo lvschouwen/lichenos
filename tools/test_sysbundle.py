@@ -459,7 +459,12 @@ class Windows(unittest.TestCase):
         region = self.rust("kcore/src/palloc.rs", r"pub const LINK_REGION: usize = (0x[0-9A-Fa-f_]+);")[0]
         self.assertEqual((stride, region), (sb.LINK_STRIDE, sb.LINK_REGION))
         rows = re.search(r"CORE_APPS: \[[^=]*=\s*(\[.*?\]);", (self.root / "kcore/src/procman.rs").read_text(), re.S).group(1)
-        self.assertEqual(tuple(int(p) for p in re.findall(r'\("[a-z]+", (\d)\)', rows)), sb.CORE_PLACE_LIST)
+        apps = re.findall(r'\("([a-z-]+)", (\d)\)', rows)
+        self.assertEqual(tuple(int(p) for _, p in apps), sb.CORE_PLACE_LIST)
+        # the kernel knows a started core app by its manifest's name (`core_app_at`): rename one and it is a stranger
+        crates = [n.replace("-", "") for n, _ in apps]
+        said = [re.search(r'^    name: "([^"]+)",$', (self.root / f"coreapps/{c}-app/src/main.rs").read_text(), re.M) for c in crates]
+        self.assertEqual([m and m.group(1).lower() for m in said], [n for n, _ in apps])
 
     def test_the_python_table_is_the_rust_table(self):
         import re

@@ -38,7 +38,7 @@ pub const SERVICE_SLOTS: usize = 4;
 pub const SERVICE_INDICES: u32 = ((1 << SERVICE_SLOTS) - 1) << SERVICE_BASE;
 const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the group block at 8-15");
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
-/// The built-in core apps (#711) and the places their images are linked for: every one is a system place, so no SD
+/// The built-in core apps (#711) by the names of their manifests, without looking at capitals, and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
 pub const CORE_APPS: [(&str, usize); 9] = [
     ("home", 0),
@@ -46,7 +46,7 @@ pub const CORE_APPS: [(&str, usize); 9] = [
     ("status", 2),
     ("updater", 3),
     ("apps", 3),
-    ("wifi", 3),
+    ("wi-fi", 3),
     ("files", 3),
     ("logs", 3),
     ("notices", 3),
