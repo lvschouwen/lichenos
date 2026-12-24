@@ -9,7 +9,9 @@
 //! - `v3-load-ram.lock` is flocked too, so a load-ram run that started before main took the bench finishes first;
 //! - a `bench.lock` lichen-bench made carries [`MARKER`]: when one is found with its flock free, the run that made it
 //!   died without cleaning up (Ctrl-C, a lost terminal: Drop does not run on a signal) and it is taken over. Until the
-//!   next lichen-bench run such a stale file keeps `v3-load-ram.sh` refusing, which errs on the safe side.
+//!   next lichen-bench run such a stale file keeps `v3-load-ram.sh` refusing, which errs on the safe side;
+//! - `bench.run` says which command has the bench and since when, so that the refusal of the next run tells real work
+//!   from a leftover (#971). A file of its own, because the content of `bench.lock` may be somebody's claim.
 //!
 //! The locks are local: lichen-bench runs where `tools/v3-load-ram.sh` runs, not on the flash host.
 #[cfg(test)]
@@ -21,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 pub const BENCH_LOCK: &str = "bench.lock";
 pub const LOAD_RAM_LOCK: &str = "v3-load-ram.lock";
+/// The record of the run that has the bench: `<command>, process <id>`, written at its start.
+pub const RUN_INFO: &str = "bench.run";
 /// The first bytes of a bench.lock lichen-bench created (main's own is empty or says something else).
 pub const MARKER: &str = "lichen-bench ";
 
@@ -29,6 +33,7 @@ pub struct BenchGuard {
     _bench: File,
     _load_ram: File,
     created: Option<Created>,
+    run: PathBuf,
 }
 
 /// A bench.lock this run made (or took over): its path, device and inode, so Drop removes only that file.
@@ -44,15 +49,32 @@ fn same_file(f: &File, path: &Path) -> Option<(u64, u64)> {
     (a.dev() == b.dev() && a.ino() == b.ino()).then_some((a.dev(), a.ino()))
 }
 
-fn try_flock(f: &File, what: &str) -> Result<()> {
+/// Take the kernel's lock on `f`, a file in `dir`, or say which run has it.
+fn try_flock(f: &File, what: &str, dir: &Path) -> Result<()> {
     match f.try_lock() {
         Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => refused(format!("{what} is held by another run")),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            refused(format!("{what} is held by another run ({})", holder(dir).as_deref().unwrap_or("no record of it")))
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(crate::error::io(what, e)),
     }
 }
 
-fn create(bench_path: &Path) -> Result<(File, Option<Created>)> {
+/// The run that has the bench by its own record, with the time since its start. None for a record whose process is
+/// gone: that run was killed, and something else has the lock.
+fn holder(dir: &Path) -> Option<String> {
+    let path = dir.join(RUN_INFO);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let (command, id) = text.trim_end().split_once(", process ")?;
+    let id: u32 = id.parse().ok()?;
+    if !Path::new("/proc").join(id.to_string()).exists() {
+        return None;
+    }
+    let secs = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?.as_secs();
+    Some(format!("lichen-bench {command}, process {id}, for {} min {} s", secs / 60, secs % 60))
+}
+
+fn create(bench_path: &Path, dir: &Path) -> Result<(File, Option<Created>)> {
     let mut f = match OpenOptions::new().write(true).create_new(true).open(bench_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -60,7 +82,7 @@ fn create(bench_path: &Path) -> Result<(File, Option<Created>)> {
         }
         Err(e) => return Err(crate::error::io("bench.lock", e)),
     };
-    let marked = try_flock(&f, "bench.lock").and_then(|()| {
+    let marked = try_flock(&f, "bench.lock", dir).and_then(|()| {
         use std::io::Write;
         writeln!(f, "{MARKER}{}", std::process::id()).map_err(|e| crate::error::io("bench.lock", e))
     });
@@ -75,7 +97,7 @@ fn create(bench_path: &Path) -> Result<(File, Option<Created>)> {
 }
 
 /// An existing bench.lock: main's (refused unless `i_hold_bench`), or a stale one of ours (taken over).
-fn existing(bench_path: &Path, i_hold_bench: bool) -> Result<(File, Option<Created>)> {
+fn existing(bench_path: &Path, dir: &Path, i_hold_bench: bool) -> Result<(File, Option<Created>)> {
     let text = std::fs::read_to_string(bench_path).unwrap_or_default();
     let ours = text.starts_with(MARKER);
     if !ours && !i_hold_bench {
@@ -85,7 +107,7 @@ fn existing(bench_path: &Path, i_hold_bench: bool) -> Result<(File, Option<Creat
         ));
     }
     let f = File::open(bench_path).map_err(|e| crate::error::io("bench.lock", e))?;
-    try_flock(&f, "bench.lock")?;
+    try_flock(&f, "bench.lock", dir)?;
     if !ours || i_hold_bench {
         // main says the file is its claim (it may have touched a stale one): never remove it
         return Ok((f, None));
@@ -102,7 +124,7 @@ pub fn acquire(dir: &Path, i_hold_bench: bool) -> Result<BenchGuard> {
     std::fs::create_dir_all(dir).map_err(|e| crate::error::io("badge-logs", e))?;
     let bench_path = dir.join(BENCH_LOCK);
     let (bench, created) =
-        if bench_path.exists() { existing(&bench_path, i_hold_bench)? } else { create(&bench_path)? };
+        if bench_path.exists() { existing(&bench_path, dir, i_hold_bench)? } else { create(&bench_path, dir)? };
     // From here the guard exists, so an early return below still removes a bench.lock this run created.
     let load_ram = OpenOptions::new()
         .write(true)
@@ -122,15 +144,23 @@ pub fn acquire(dir: &Path, i_hold_bench: bool) -> Result<BenchGuard> {
             return Err(e);
         }
     };
-    if let Err(e) = try_flock(&load_ram, "v3-load-ram.lock (a v3-load-ram run is active)") {
+    if let Err(e) = try_flock(&load_ram, "v3-load-ram.lock (a v3-load-ram run is active)", dir) {
         guard_cleanup(created);
         return Err(e);
     }
-    Ok(BenchGuard { _bench: bench, _load_ram: load_ram, created })
+    let run = dir.join(RUN_INFO);
+    let record = format!("{}, process {}\n", crate::transport::command_name(), std::process::id());
+    if let Err(e) = std::fs::write(&run, record) {
+        // the locks hold without it; only the next run's message says less
+        eprintln!("lichen-bench: {RUN_INFO}: {e}");
+    }
+    Ok(BenchGuard { _bench: bench, _load_ram: load_ram, created, run })
 }
 
 impl Drop for BenchGuard {
     fn drop(&mut self) {
+        // still under both locks, so the record is this run's own
+        let _ = std::fs::remove_file(&self.run);
         if let Some((path, dev, ino)) = &self.created {
             // only the file this run made: never a bench.lock main put there afterwards
             if let Ok(m) = std::fs::metadata(path)
@@ -239,6 +269,30 @@ pub mod tests {
         let _g = acquire(&d, false).unwrap();
         assert!(acquire(&d, false).is_err());
         assert!(acquire(&d, true).is_err(), "flocked by the first run");
+    }
+
+    /// What the second run says (#971): which command has the bench, its process, and for how long.
+    #[test]
+    fn the_refusal_names_the_run_that_has_the_bench_and_since_when() {
+        let d = tmpdir("holder");
+        std::fs::write(d.join(BENCH_LOCK), b"agent 861 1766550000\n").unwrap();
+        let why = |r: Result<BenchGuard>| r.map(|_| ()).unwrap_err().to_string();
+        {
+            let _g = acquire(&d, true).unwrap();
+            let started = std::time::SystemTime::now() - std::time::Duration::from_secs(131);
+            let record = OpenOptions::new().write(true).open(d.join(RUN_INFO)).unwrap();
+            record.set_modified(started).unwrap();
+            let said = why(acquire(&d, true));
+            assert!(said.contains(&format!(", process {}, for 2 min 1", std::process::id())), "{said}");
+            assert_eq!(std::fs::read(d.join(BENCH_LOCK)).unwrap(), b"agent 861 1766550000\n", "the claim is untouched");
+        }
+        assert!(!d.join(RUN_INFO).exists(), "gone with the run");
+
+        // a killed run left its record, and something else has the lock now
+        std::fs::write(d.join(RUN_INFO), format!("soak, process {}\n", u32::MAX)).unwrap();
+        let other = File::open(d.join(BENCH_LOCK)).unwrap();
+        other.lock().unwrap();
+        assert!(why(acquire(&d, true)).contains("no record of it"));
     }
 
     #[test]

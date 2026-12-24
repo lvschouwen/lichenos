@@ -120,8 +120,8 @@ fn lifeline(mut pipe: impl Write + Send + 'static, every: std::time::Duration) -
     alive
 }
 
-/// The command word of this run, for the flash host's record of who holds it.
-fn command_name() -> String {
+/// The command word of this run, for the record of who holds the bench, here (`lock`) and on the flash host.
+pub fn command_name() -> String {
     let word = std::env::args().nth(1).unwrap_or_default();
     let ok = (1..=24).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     if ok {
