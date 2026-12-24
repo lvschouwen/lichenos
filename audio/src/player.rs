@@ -26,14 +26,16 @@ pub trait Output {
     fn start(&mut self) -> Result<(), isize>;
     fn stop(&mut self) -> Result<(), isize>;
     fn block(&mut self) -> &mut Block;
+    /// Microseconds since boot.
+    fn now(&mut self) -> u64;
 }
 
 /// What woke the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Woke {
-    /// The kernel's signal, or the time `pass` gave is over.
+    /// The kernel's signal.
     Output,
-    /// Something else: a client.
+    /// Something else: a client, or time that is over (`pass` looks at the clock itself).
     Other,
 }
 
@@ -74,6 +76,9 @@ pub struct Player {
     late_before: u32,
     late: u32,
     played: Option<Played>,
+    /// When the time that `pass` gave last is over. It holds across the wakes in between: clients that ask often must not
+    /// put off the next block.
+    due: Option<u64>,
 }
 
 impl Default for Player {
@@ -84,23 +89,34 @@ impl Default for Player {
 
 impl Player {
     pub const fn new() -> Player {
-        Player { state: State::Off, blind: true, blocks: 0, late_before: 0, late: 0, played: None }
+        Player { state: State::Off, blind: true, blocks: 0, late_before: 0, late: 0, played: None, due: None }
     }
 
     /// One pass: hear what the kernel has to say, then give it the next block if it is time for one.
     pub fn pass<M: Mem>(&mut self, svc: &mut Service<M>, out: &mut impl Output, woke: Woke) -> Wait {
-        if self.blind || woke == Woke::Output {
+        let now = out.now();
+        // what is left of the time given last; None: it is over
+        let left = self.due.and_then(|due| due.checked_sub(now)).filter(|us| *us > 0).map(|us| Wait::Micros(us as u32));
+        if self.blind || woke == Woke::Output || (self.due.is_some() && left.is_none()) {
             self.ask(svc, out);
         }
         match self.state {
-            State::On { ours: false, .. } => return Wait::Micros(ASK_AGAIN_US),
-            // paced by the time alone: a client that asks something does not make the sound go faster
-            State::Unheard if woke == Woke::Other => return Wait::Micros(BLOCK_US),
+            State::On { ours: false, .. } => return left.unwrap_or_else(|| self.sleep(now, ASK_AGAIN_US)),
+            // paced by the time alone: a client that asks something makes the sound go neither faster nor slower
+            State::Unheard => {
+                if let Some(left) = left {
+                    return left;
+                }
+            }
             _ => {}
         }
         if !svc.active() {
             self.end(out);
-            return if self.blind { Wait::Micros(ASK_AGAIN_US) } else { Wait::Forever };
+            if self.blind {
+                return self.sleep(now, ASK_AGAIN_US);
+            }
+            self.due = None;
+            return Wait::Forever;
         }
         if !matches!(self.state, State::On { .. }) {
             self.begin(out);
@@ -108,12 +124,17 @@ impl Player {
         for part in out.block().begin().as_chunks_mut::<PART>().0 {
             svc.render(part);
         }
-        let State::On { seq, .. } = self.state else { return Wait::Micros(BLOCK_US) };
+        let State::On { seq, .. } = self.state else { return self.sleep(now, BLOCK_US) };
         let seq = next_seq(seq);
         out.block().publish(seq);
         self.state = State::On { seq, ours: false };
         self.blocks = self.blocks.saturating_add(1);
-        Wait::Micros(ASK_AGAIN_US)
+        self.sleep(now, ASK_AGAIN_US)
+    }
+
+    fn sleep(&mut self, now: u64, us: u32) -> Wait {
+        self.due = Some(now + us as u64);
+        Wait::Micros(us)
     }
 
     /// The sound that ended since the last call, if it was a long one or not all of it was heard.
@@ -140,6 +161,9 @@ impl Player {
     }
 
     fn begin(&mut self, out: &mut impl Output) {
+        // Before START: from then on the kernel takes the block that carries number 1, and after a sound of one block the
+        // memory still does. Core 0 may look before this process goes on.
+        out.block().begin();
         self.state = match out.start() {
             Ok(()) => {
                 (self.blocks, self.late_before) = (0, self.late);

@@ -14,6 +14,9 @@ struct Kernel {
     block: Block,
     heard: Vec<i16>,
     calls: Vec<&'static str>,
+    now: u64,
+    /// Core 0 looks at the block right after START, before the process goes on.
+    quick: bool,
 }
 
 impl Kernel {
@@ -25,6 +28,8 @@ impl Kernel {
             block: Block::new(),
             heard: Vec::new(),
             calls: Vec::new(),
+            now: 1_000_000,
+            quick: false,
         }
     }
     /// One look at the block; true when it was taken.
@@ -60,6 +65,9 @@ impl Output for Kernel {
             return Err(err::EBUSY);
         }
         (self.want, self.status.taken) = (Some(1), 0);
+        if self.quick {
+            self.take();
+        }
         Ok(())
     }
     fn stop(&mut self) -> Result<(), isize> {
@@ -70,12 +78,16 @@ impl Output for Kernel {
     fn block(&mut self) -> &mut Block {
         &mut self.block
     }
+    fn now(&mut self) -> u64 {
+        self.now
+    }
 }
 
 /// Wakes the player for each block the kernel took, until it wants to sleep for ever; how many blocks that were.
 fn play(p: &mut Player, svc: &mut Service<Fake>, k: &mut Kernel) -> usize {
     let mut n = 0;
     while p.pass(svc, k, Woke::Output) != Wait::Forever {
+        k.now += BLOCK_US as u64;
         n += usize::from(k.take());
         assert!(n < 10_000, "it never ends");
     }
@@ -122,6 +134,36 @@ fn a_block_is_not_touched_before_the_kernel_took_it() {
 }
 
 #[test]
+fn the_kernel_never_takes_the_last_block_of_the_sound_before() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    k.quick = true;
+    let a = r.app(A, 48_000);
+    for level in [5000, 9000] {
+        k.heard.clear();
+        // over within its first block, which therefore still lies there with number 1
+        r.ring(a, 0).push(&[level; 300]);
+        r.start(a, 0, true);
+        assert_eq!(play(&mut p, &mut r.svc, &mut k), 1);
+        assert_eq!(k.heard.len(), SAMPLES);
+        let loudest = k.heard.iter().max().copied().unwrap_or(0);
+        assert!((level / 2..=level).contains(&loudest), "{level}: {loudest}");
+    }
+}
+
+#[test]
+fn a_lost_signal_is_made_up_for_while_clients_keep_asking() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    sound(&mut r, 4000, 5000);
+    p.pass(&mut r.svc, &mut k, Woke::Output);
+    assert!(k.take(), "and its signal is lost");
+    for _ in 0..=ASK_AGAIN_US / 1000 {
+        p.pass(&mut r.svc, &mut k, Woke::Other);
+        k.now += 1000;
+    }
+    assert!(k.take(), "asked after its time, so the next block is there");
+}
+
+#[test]
 fn what_the_kernel_says_reaches_the_clients() {
     let (mut r, mut k, mut p) = (Rig::new(B), Kernel::new(B.pid), Player::new());
     k.deaf = true;
@@ -151,9 +193,13 @@ fn without_an_output_a_sound_still_ends_in_its_own_time() {
     k.status.present = false;
     assert_eq!(p.pass(&mut r.svc, &mut k, Woke::Output), Wait::Micros(BLOCK_US));
     let mut passes = 0;
-    while p.pass(&mut r.svc, &mut k, Woke::Output) != Wait::Forever {
-        // whoever else wakes the process does not make it go faster
-        assert_eq!(p.pass(&mut r.svc, &mut k, Woke::Other), Wait::Micros(BLOCK_US));
+    k.now += BLOCK_US as u64;
+    while p.pass(&mut r.svc, &mut k, Woke::Other) != Wait::Forever {
+        // whoever else wakes the process, and however often, makes it go neither faster nor slower
+        for gone in (0..BLOCK_US).step_by(1000) {
+            assert_eq!(p.pass(&mut r.svc, &mut k, Woke::Other), Wait::Micros(BLOCK_US - gone));
+            k.now += 1000;
+        }
         passes += 1;
         assert!(passes < 100);
     }
