@@ -443,6 +443,9 @@ def bin_end_bytes(d: bytes) -> int:
 # flash-only image is bound by LOAD_LIMIT and can move code to KCOLD; a load-ram one is bound by the RAM download.
 WARN_FLASH = 16 * 1024
 WARN_RAM = 4 * 1024
+# #976: KCOLD is 256 KiB for good, so a lane must see it fill up before a link fails: every feature with kernel code
+# takes from it, a few KB each.
+WARN_KCOLD = 6 * 1024
 
 
 def headroom(end: int, ram_run: bool, flash_only: bool) -> tuple:
@@ -452,6 +455,13 @@ def headroom(end: int, ram_run: bool, flash_only: bool) -> tuple:
     if ram_run:
         return LOAD_RAM_INTACT_END - end, LOAD_RAM_INTACT_END, "the RAM-download intact limit", WARN_RAM
     return LOAD_RAM_END - end, LOAD_RAM_END, "the load-ram limit", WARN_RAM
+
+
+def kcold_headroom(d: bytes) -> int | None:
+    """Bytes left in KCOLD after the image's cold code; None for an image without any (#976)."""
+    secs, _syms = elf_sections_and_symbols(d)
+    ends = [a + sz for n, _t, _f, a, sz in secs if n == b".text.kcold" and sz]
+    return KCOLD_BASE + KCOLD_LEN - max(ends) if ends else None
 
 
 def check_flash_only_kcold(end: int, flash_only: bool, kcold: bool) -> list[str]:
@@ -542,6 +552,7 @@ def main(argv: list[str]) -> int:
             load = bin_load_bytes(b)
             end = bin_end_bytes(b)
             left, bound, name, warn = headroom(end, ram_run, flash_only)
+            cold_left = kcold_headroom(e) if kcold else None
             errs += check_flash_only_kcold(end, flash_only, kcold)
     except (OSError, ValueError, struct.error) as e:
         print(f"check_image: {e}", file=sys.stderr)
@@ -554,6 +565,11 @@ def main(argv: list[str]) -> int:
     if left < warn:
         print(f"check_image: WARNING: LOAD headroom {left} B is under {warn} B: move cold code to KCOLD (a module named "
               "`cold`, docs/v3-memory-map.md) before the next resident addition (#852)")
+    if cold_left is not None:
+        print(f"check_image: KCOLD headroom {cold_left} B of {KCOLD_LEN}")
+        if cold_left < WARN_KCOLD:
+            print(f"check_image: WARNING: KCOLD headroom {cold_left} B is under {WARN_KCOLD} B: the region does not grow, "
+                  "make room (#976) before the next cold addition")
     return 1 if errs else 0
 
 

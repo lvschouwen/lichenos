@@ -1,8 +1,12 @@
 """Host tests for check_image.py: synthetic ELF and esptool images."""
+import contextlib
+import io
 import os
 import re
 import struct
+import tempfile
 import unittest
+from unittest import mock
 
 import check_image as ci
 
@@ -559,6 +563,33 @@ class KcoldTests(unittest.TestCase):
         self.assertEqual(self.with_sections([(b".text.kcold", 1, 6, ci.KCOLD_BASE, ci.KCOLD_LEN)]), [])
         for addr, size in [(ci.KCOLD_BASE - 4, 8), (ci.KCOLD_BASE, ci.KCOLD_LEN + 4), (0x4FF01000, 16)]:
             self.assertTrue(self.with_sections([(b".text.kcold", 1, 6, addr, size)]), f"{addr:#x} {size}")
+
+    def test_the_room_left_is_counted_from_the_end_of_the_cold_code(self):
+        # #976
+        def left(secs):
+            with mock.patch.object(ci, "elf_sections_and_symbols", lambda d: (secs, {})):
+                return ci.kcold_headroom(b"")
+        self.assertEqual(left([(b".text.kcold", 1, 6, ci.KCOLD_BASE, ci.KCOLD_LEN - 100)]), 100)
+        self.assertEqual(left([(b".text.kcold", 1, 6, ci.KCOLD_BASE + 60, ci.KCOLD_LEN - 100)]), 40)
+        self.assertEqual(left([(b".text.kcold", 1, 6, ci.KCOLD_BASE, ci.KCOLD_LEN)]), 0)
+        self.assertIsNone(left([(b".text.kcold", 1, 6, ci.KCOLD_BASE, 0), (b".text", 1, 6, 0x4FF01000, 100)]))
+
+    def test_main_warns_when_kcold_runs_out_and_still_passes(self):
+        # #976: a warning, not a finding: the check that fails is the one for a section past the region's end
+        def run(left, *opts):
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out), \
+                    mock.patch.object(ci, "kcold_headroom", lambda d: left):
+                self.assertEqual(CliTests().run_main(tmp, *opts), 0, out.getvalue())
+            return out.getvalue()
+        slot = ("--flash-only", "--kcold")
+        self.assertIn("WARNING: KCOLD headroom 6143 B is under 6144 B", run(6143, *slot))
+        self.assertIn("WARNING: KCOLD headroom 0 B", run(0, *slot))
+        roomy = run(6144, *slot)
+        self.assertIn("KCOLD headroom 6144 B of 262144", roomy)
+        self.assertNotIn("WARNING", roomy)
+        self.assertNotIn("KCOLD", run(None, *slot), "no cold code, nothing to say")
+        self.assertNotIn("KCOLD", run(0), "a load-ram image has no KCOLD")
 
     def test_kcold_matches_the_memory_map_and_the_link_script(self):
         import pathlib

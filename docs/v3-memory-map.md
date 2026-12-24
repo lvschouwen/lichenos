@@ -174,7 +174,7 @@ mailbox, `.text.ram` (cache maintenance, PSRAM init and map), the console and th
 
 Image growth is measured rather than planned. The only load limit is the load window (236496 B since #740, the linker's
 `LOAD_LIMIT`, checked by `check_image.py`, which prints each image's headroom and warns under 16 KiB). Cold kernel code
-lives in KCOLD, an M-only PSRAM segment (#793); since #852 every slot-booted image is a kcold profile and new non-hot
+lives in KCOLD, an M-only PSRAM segment (#793) of a fixed 256 KiB (a warning under 6 KiB left, #976); since #852 every slot-booted image is a kcold profile and new non-hot
 code goes in a `cold` module (docs/psram-architecture.md, "The tier rule").
 
 ## Fixed, and verified at boot
