@@ -91,13 +91,14 @@ gate_steps() {
   printf 'links\t-\t./build.sh esp32p4 links\n'
   printf 'boot\t-\t./boot/check.sh\n'
   printf 'host-tests\t-\t%s\n' "cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-audio -p lichen-ui -p lichen-link -p lichen-bt -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-net -p lichen-link-host -p lichen-platform-esp32p4 --target $HOST; \
-cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST"
+cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST; \
+cargo test --locked -q -p lichen-link-host --features bt-test --target $HOST" # above without Bluetooth, the pair that ships (#873)
   # vendored, a workspace of its own (#969): three seconds
   printf 'littlefs\t-\tcargo test --locked -q --manifest-path third_party/littlefs/Cargo.toml --target %s --target-dir target/littlefs\n' "$HOST"
   printf 'c6\tboot\t./c6/check.sh\n'
   for t in $IMAGES; do
     case $t in
-      wifi-bench | sys-dev-net) ;; # below, with its file
+      wifi-bench | sys-dev-net | sys-dev-bt) ;; # below, with its file
       # #909: the dev images build with a C6 manifest, as the bench installs paired images (it costs KCOLD; a link failure must show here)
       sys-dev-prod) printf 'image-%s\tlinks\tLICHEN_C6_MANIFEST=%q ./build.sh esp32p4 %s --linked\n' "$t" "$C6_DUMMY" "$t" ;;
       *) printf 'image-%s\tlinks\t./build.sh esp32p4 %s --linked\n' "$t" "$t" ;;
@@ -105,7 +106,9 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
     images+="image-$t,"
   done
   printf 'image-wifi-bench\tlinks\tLICHEN_WIFI_FILE=%q ./build.sh esp32p4 wifi-bench --linked\n' "$WIFI_DUMMY"
-  printf 'image-sys-dev-net\tlinks\tLICHEN_WIFI_FILE=%q LICHEN_C6_MANIFEST=%q ./build.sh esp32p4 sys-dev-net --linked\n' "$WIFI_DUMMY" "$C6_DUMMY"
+  for t in sys-dev-net sys-dev-bt; do
+    printf 'image-%s\tlinks\tLICHEN_WIFI_FILE=%q LICHEN_C6_MANIFEST=%q ./build.sh esp32p4 %s --linked\n' "$t" "$WIFI_DUMMY" "$C6_DUMMY" "$t"
+  done
   printf 'image-qemu\t-\t./build.sh qemu-virt\n'
   printf 'probe-perf\t-\t./probe-perf/check.sh\n'
   printf 'sdk\t-\t./sdk/check.sh\n'
@@ -118,7 +121,7 @@ cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,p
   for t in load arm verify; do
     printf 'probe-low-%s\t-\tLICHEN_PROBE_LOW_MODE=%s cargo build --locked -q --release -p lichen-probe-low --target %s --target-dir target/probe-low-%s\n' "$t" "$t" "$TARGET" "$t"
   done
-  printf 'clippy\t%simage-wifi-bench,image-sys-dev-net,image-qemu\ttools/gate_clippy.sh\n' "$images"
+  printf 'clippy\t%simage-wifi-bench,image-sys-dev-net,image-sys-dev-bt,image-qemu\ttools/gate_clippy.sh\n' "$images"
 }
 if [ "${1:-}" = --steps ]; then gate_steps; exit 0; fi
 
@@ -160,7 +163,7 @@ in_list() { local k=$1; shift; local x; for x in "$@"; do [ "$x" = "$k" ] && ret
 # cross into a child bash, so the two guards that need them call this first.
 image_classes() {
   ram_run=(kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-compositor-bench)
-  flash_only=(kernel kernel-c6-dev kernel-c6-link-bench kernel-sys-fs-bench kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-kcold-bench kernel-health-clock kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app)
+  flash_only=(kernel kernel-c6-dev kernel-c6-link-bench kernel-sys-fs-bench kernel-crash-test kernel-crash-test-late kernel-sys-bench kernel-sys-bench-echo kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-kcold-bench kernel-health-clock kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app)
 }
 export NM SYSROOT_BIN TARGET
 export -f check_only pool_syms in_list image_classes
@@ -202,7 +205,7 @@ guard_prod_contains_no_check_code() {
     echo "guard self-test failed: the check image shows no static SHM pool symbol" >&2
     exit 1
   fi
-  for k in kernel kernel-sys-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-dev kernel-health-bench kernel-gfx-bench kernel-compositor-bench kernel-display-bench kernel-crash-test kernel-crash-test-late kernel-kcold-bench kernel-health-clock; do
+  for k in kernel kernel-sys-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-dev kernel-health-bench kernel-gfx-bench kernel-compositor-bench kernel-display-bench kernel-crash-test kernel-crash-test-late kernel-kcold-bench kernel-health-clock; do
     if [ "$(pool_syms target/lichen/esp32p4/$k.elf)" -ne 0 ]; then
       echo "the prod-family image $k links the static SHM pool (#792)" >&2
       exit 1
@@ -264,7 +267,7 @@ guard_crash_test_stays_out_of_prod_and_the_che() {
     echo "guard self-test failed: the crash-test image shows no crash-test symbol or text" >&2
     exit 1
   fi
-  for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-health-bench kernel-display-bench kernel-gfx-bench kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+  for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-health-bench kernel-display-bench kernel-gfx-bench kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -q "$ct_syms" <<<"$k_nm" || grep -aq 'crash test' target/lichen/esp32p4/$k.bin; then
@@ -300,7 +303,7 @@ guard_display_bench_stays_out_of_every_other_i() {
     exit 1
   fi
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-gfx-bench \
-    kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+    kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -q "$db_syms" <<<"$k_nm" || grep -aq "$db_text" target/lichen/esp32p4/$k.bin; then
@@ -325,7 +328,7 @@ guard_gfx_bench_stays_out_of_every_other_image() {
     fi
   done
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-display-bench \
-    kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+    kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -Eq "$gb_syms" <<<"$k_nm" || grep -aq "$gb_text" target/lichen/esp32p4/$k.bin; then
@@ -354,7 +357,7 @@ guard_c6_dev_stays_out_of_every_other_image() {
     exit 1
   fi
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-    kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-kcold-bench kernel-health-clock; do
+    kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-kcold-bench kernel-health-clock; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -Eq "$c6_syms" <<<"$k_nm" || grep -aq "$c6_text" target/lichen/esp32p4/$k.bin; then
@@ -362,7 +365,7 @@ guard_c6_dev_stays_out_of_every_other_image() {
       exit 1
     fi
     # prod and the two dev images carry the C6 manager (#734, #852: the c6up words), so the ROM session belongs to all three
-    [ $k = kernel ] || [ $k = kernel-sys-dev-prod ] || [ $k = kernel-sys-dev-net ] && continue
+    [ $k = kernel ] || [ $k = kernel-sys-dev-prod ] || [ $k = kernel-sys-dev-net ] || [ $k = kernel-sys-dev-bt ] && continue
     if grep -Eq "$c6_rom" <<<"$k_nm"; then
       echo "the C6 ROM session in $k, which has no C6 manager" >&2
       exit 1
@@ -388,7 +391,7 @@ guard_compositor_bench_stays_out_of_every_othe() {
     exit 1
   fi
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late \
-    kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+    kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     # nm outside the `if`: under set -e a failure inside a condition would be swallowed and the guard would pass
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -Eq "$cb_syms" <<<"$k_nm" || grep -aq "$cb_text" target/lichen/esp32p4/$k.bin; then
@@ -436,37 +439,51 @@ guard_sys_dev_stays_out_of_every_other_image() {
       exit 1
     fi
   done
-  # #909: the dev console's C6 words are split. The P4 update words (p4up) are in sys-dev-prod only; the C6 install (c6up),
-  # the Wi-Fi bench words (wifi) and Bluetooth (bt, #873) in sys-dev-net only, each in the one image that carries its bench rows.
+  # #909: the dev console's C6 words are split. The P4 update words (p4up) are in sys-dev-prod only; the C6 install (c6up)
+  # and the Wi-Fi bench words (wifi) in the network images, sys-dev-net and sys-dev-bt; Bluetooth (bt, #873) in sys-dev-bt only,
+  # which has no fs, pkg and setting words for it. Each in the image that carries its bench rows.
   if ! grep -Eq 'p4up::cold::word' <<<"$sdp_nm" || ! grep -aq 'bad_p4up_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin; then
     echo "guard self-test failed: kernel-sys-dev-prod lacks the p4up words" >&2
     exit 1
   fi
-  if ! grep -Eq 'c6::mgr::cold::word' <<<"$sdn_nm" || ! grep -aq 'bad_c6up_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin \
-    || ! grep -Eq 'c6::cold::wifi::word' <<<"$sdn_nm" || ! grep -aq 'bad_wifi_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin \
-    || ! grep -Eq 'c6::cold::bt::word' <<<"$sdn_nm" || ! grep -aq 'bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin; then
-    echo "guard self-test failed: kernel-sys-dev-net lacks the c6up, wifi or bt words" >&2
+  sdb_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev-bt.elf)
+  for k in sys-dev-net sys-dev-bt; do
+    k_nm=$sdn_nm; [ $k = sys-dev-bt ] && k_nm=$sdb_nm
+    if ! grep -Eq 'c6::mgr::cold::word' <<<"$k_nm" || ! grep -aq 'bad_c6up_cmd' target/lichen/esp32p4/kernel-$k.bin \
+      || ! grep -Eq 'c6::cold::wifi::word' <<<"$k_nm" || ! grep -aq 'bad_wifi_cmd' target/lichen/esp32p4/kernel-$k.bin; then
+      echo "guard self-test failed: kernel-$k lacks the c6up or wifi words" >&2
+      exit 1
+    fi
+  done
+  bt_syms='btcmd::|c6::cold::bt::|lichen_bt::|bt_hci::'
+  if ! grep -Eq 'c6::cold::bt::word' <<<"$sdb_nm" || ! grep -Eq 'lichen_bt::' <<<"$sdb_nm" || ! grep -aq 'bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev-bt.bin; then
+    echo "guard self-test failed: kernel-sys-dev-bt lacks the bt words" >&2
     exit 1
   fi
-  if grep -Eq 'c6::mgr::cold::word|c6::cold::wifi::word|c6upcmd::|wificmd::|btcmd::|c6::cold::bt::|lichen_bt::' <<<"$sdp_nm" || grep -aqE 'bad_c6up_cmd|bad_wifi_cmd|bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin \
-    || grep -Eq 'p4up::cold::word|p4upcmd::' <<<"$sdn_nm" || grep -aq 'bad_p4up_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin; then
+  if grep -Eq "$bt_syms" <<<"$sdn_nm$sdp_nm$sd_nm" || grep -aq 'bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev{,-prod,-net}.bin \
+    || grep -Eq 'fscmd::|pkgcmd::|jobcmd::command|prod::pkgapp::' <<<"$sdb_nm" || grep -aqE 'bad_fs_cmd|bad_pkg_cmd|bad_caps' target/lichen/esp32p4/kernel-sys-dev-bt.bin; then
+    echo "the bt words are not in exactly kernel-sys-dev-bt, or the storage and setting words are in it (#873)" >&2
+    exit 1
+  fi
+  if grep -Eq 'c6::mgr::cold::word|c6::cold::wifi::word|c6upcmd::|wificmd::' <<<"$sdp_nm" || grep -aqE 'bad_c6up_cmd|bad_wifi_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin \
+    || grep -Eq 'p4up::cold::word|p4upcmd::' <<<"$sdn_nm$sdb_nm" || grep -aq 'bad_p4up_cmd' target/lichen/esp32p4/kernel-sys-dev-{net,bt}.bin; then
     echo "a dev console word group is in the wrong dev image (#909)" >&2
     exit 1
   fi
-  # #916, #941: the `screen` capture is in both dev images with the prod bundle (its frame lines are format pieces; the
+  # #916, #941: the `screen` capture is in every dev image with the prod bundle (its frame lines are format pieces; the
   # symbols are the proof)
-  if ! grep -Eq 'prod::shot::' <<<"$sdp_nm" || ! grep -Eq 'prod::shot::' <<<"$sdn_nm" || grep -Eq 'prod::shot::|fbcap::' <<<"$sd_nm"; then
-    echo "the screen capture (#916, #941) is not in exactly kernel-sys-dev-prod and kernel-sys-dev-net" >&2
+  if ! grep -Eq 'prod::shot::' <<<"$sdp_nm" || ! grep -Eq 'prod::shot::' <<<"$sdn_nm" || ! grep -Eq 'prod::shot::' <<<"$sdb_nm" || grep -Eq 'prod::shot::|fbcap::' <<<"$sd_nm"; then
+    echo "the screen capture (#916, #941) is not in exactly kernel-sys-dev-prod, kernel-sys-dev-net and kernel-sys-dev-bt" >&2
     exit 1
   fi
   # #944: `pkg app ...` is in sys-dev-net only and the `time` words in sys-dev only: the other two have no KCOLD for them.
   # Short format pieces make poor greps, so the symbols are the proof.
   if ! grep -Eq 'prod::pkgapp::' <<<"$sdn_nm" || ! grep -Eq 'sysdev::time' <<<"$sd_nm" \
-    || grep -Eq 'prod::pkgapp::|sysdev::time' <<<"$sdp_nm" || grep -Eq 'sysdev::time' <<<"$sdn_nm"; then
+    || grep -Eq 'prod::pkgapp::|sysdev::time' <<<"$sdp_nm" || grep -Eq 'sysdev::time' <<<"$sdn_nm$sdb_nm"; then
     echo "the app words or time words (#944) are in the wrong dev image" >&2
     exit 1
   fi
-  echo "sys-dev: only in kernel-sys-dev, kernel-sys-dev-prod, kernel-sys-dev-net and kernel-health-clock"
+  echo "sys-dev: only in kernel-sys-dev, kernel-sys-dev-prod, kernel-sys-dev-net, kernel-sys-dev-bt and kernel-health-clock"
 }
 
 guard_svc_kill_stays_out_of_prod_and_every_oth() {
@@ -576,11 +593,11 @@ guard_the_wifi_bench_credentials_and_marker_st() {
   # other kernel image, slot image or KCOLD blob.
   wb_text='LICHEN-WIFI-BENCH-BUILD|lichen-gate-dummy-ssid|lichen-gate-dummy-psk'
   for v in LICHEN-WIFI-BENCH-BUILD lichen-gate-dummy-ssid lichen-gate-dummy-psk; do
-    for w in kernel-wifi-bench kernel-sys-dev-net; do
+    for w in kernel-wifi-bench kernel-sys-dev-net kernel-sys-dev-bt; do
       grep -aq "$v" target/lichen/esp32p4/$w.slot.bin || { echo "guard self-test failed: $w lacks $v" >&2; exit 1; }
     done
   done
-  mapfile -t wb_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -v -e 'kernel-wifi-bench' -e 'kernel-sys-dev-net')
+  mapfile -t wb_others < <(ls target/lichen/esp32p4/kernel*.elf | grep -v '\.flash\.elf$' | grep -v -e 'kernel-wifi-bench' -e 'kernel-sys-dev-net' -e 'kernel-sys-dev-bt')
   [ ${#wb_others[@]} -ge 10 ] || { echo "guard self-test failed: only ${#wb_others[@]} other kernel images found" >&2; exit 1; }
   for e in "${wb_others[@]}"; do
     if grep -aqE "$wb_text" "$e" "${e%.elf}.bin" "${e%.elf}.slot.bin" "${e%.elf}.kcold.blob" 2>/dev/null; then
@@ -588,12 +605,12 @@ guard_the_wifi_bench_credentials_and_marker_st() {
       exit 1
     fi
   done
-  echo "wifi-bench: credentials and marker only in kernel-wifi-bench and kernel-sys-dev-net (#909)"
+  echo "wifi-bench: credentials and marker only in kernel-wifi-bench, kernel-sys-dev-net and kernel-sys-dev-bt (#909)"
 }
 
 guard_c6_link_bench_stays_out_of_every_other_i() {
   # The bench's glue (`c6::linkbench`, its #[inline(never)] command) and the console's reply text in the loaded image. The
-  # session itself is in the images with prod's link (`c6::prodlink`, which comes with `blk`: kernel, kernel-sys-dev-prod kernel-sys-dev-net)
+  # session itself is in the images with prod's link (`c6::prodlink`, which comes with `blk`: kernel, kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt)
   # and in no other.
   lb_syms='linkbench::'
   lh_syms='lichen_link_host::|c6::prodlink'
@@ -603,7 +620,7 @@ guard_c6_link_bench_stays_out_of_every_other_i() {
     echo "guard self-test failed: the c6-link-bench image shows no link host symbol or text" >&2
     exit 1
   fi
-  for k in kernel kernel-sys-dev-prod kernel-sys-dev-net; do
+  for k in kernel kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt; do
     k_nm=$("$NM" -C target/lichen/esp32p4/$k.elf)
     if grep -Eq "$lb_syms" <<<"$k_nm" || grep -aq "$lb_text" target/lichen/esp32p4/$k.bin; then
       echo "c6-link-bench code in $k" >&2
@@ -721,7 +738,7 @@ guard_the_hostile_suite_is_check_b_s_only() {
     exit 1
   fi
   for k in kernel kernel-check-a kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-    kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+    kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     if grep -aq "$hs_text" target/lichen/esp32p4/$k.bin; then
       echo "hostile suite in $k" >&2
       exit 1
@@ -735,7 +752,7 @@ guard_each_image_wants_its_own_l2_line() {
   # 128 B; only kernel-gfx-bench-l2-64 wants 64 B. Differing bytes alone could be feature-hash noise.
   want128='want 256 KB / 128 B lines'
   want64='want 256 KB / 64 B lines'
-  for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench; do
+  for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench; do
     b=target/lichen/esp32p4/$k.bin
     if [ $k = kernel-gfx-bench-l2-64 ]; then have=$want64; lack=$want128; else have=$want128; lack=$want64; fi
     if ! grep -aqF "$have" "$b" || grep -aqF "$lack" "$b"; then
@@ -747,7 +764,7 @@ guard_each_image_wants_its_own_l2_line() {
 }
 
 guard_the_kcold_slot_image_carries_the_blob_it() {
-  for k in kernel kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench kernel-health-clock kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app; do
+  for k in kernel kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-sys-bench kernel-sys-bench-echo kernel-kcold-bench kernel-health-clock kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app; do
     python3 -I tools/kcold_pack.py verify-slot target/lichen/esp32p4/$k.slot.bin target/lichen/esp32p4/$k.elf
   done
 }
@@ -791,16 +808,16 @@ guard_every_kernel_image_is_either_load_ram_or() {
 guard_image_check_both_profiles() {
   image_classes
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test kernel-crash-test-late kernel-display-bench \
-    kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app; do
+    kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app; do
     limit=()
     # The health-bench, crash-test, display-bench and gfx-bench images are prod plus a bench hook: the same prod check.
     # Prod images have no app slots (#662b): --prod fails one that links anything there but its own bss and stacks (#852).
     if [ $k = kernel ] || [ $k = kernel-health-bench ] || [ $k = kernel-crash-test ] || [ $k = kernel-crash-test-late ] || [ $k = kernel-display-bench ] ||
       [ $k = kernel-gfx-bench ] || [ $k = kernel-gfx-bench-l2-64 ] || [ $k = kernel-c6-dev ] || [ $k = kernel-compositor-bench ] ||
-      [ $k = kernel-sys-dev ] || [ $k = kernel-sys-dev-prod ] || [ $k = kernel-sys-dev-net ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ] || [ $k = kernel-health-clock ] || [ $k = kernel-sys-fs-bench ] || [[ $k == kernel-sd-* ]] || [ $k = kernel-rng-dump ] || [ $k = kernel-wifi-bench ] || [ $k = kernel-ext-app ]; then limit=(--prod); fi
+      [ $k = kernel-sys-dev ] || [ $k = kernel-sys-dev-prod ] || [ $k = kernel-sys-dev-net ] || [ $k = kernel-sys-dev-bt ] || [ $k = kernel-c6-link-bench ] || [ $k = kernel-sys-bench ] || [ $k = kernel-sys-bench-echo ] || [ $k = kernel-kcold-bench ] || [ $k = kernel-health-clock ] || [ $k = kernel-sys-fs-bench ] || [[ $k == kernel-sd-* ]] || [ $k = kernel-rng-dump ] || [ $k = kernel-wifi-bench ] || [ $k = kernel-ext-app ]; then limit=(--prod); fi
     # a slot-boot profile carries its cold code in the slot blob, not in the image (#793); it is slot-booted, so no --ram-run
     # #852: every flash-only image is one (check_image fails a flash-only image past the RAM bound without it)
-    case $k in kernel | kernel-c6-dev | kernel-c6-link-bench | kernel-sys-dev | kernel-sys-dev-prod | kernel-sys-dev-net | kernel-sys-bench | kernel-sys-bench-echo | kernel-kcold-bench | kernel-health-clock | kernel-sys-fs-bench | kernel-sd-absent | kernel-sd-init | kernel-sd-read | kernel-sd-image | kernel-rng-dump | kernel-wifi-bench | kernel-ext-app | kernel-crash-test | kernel-crash-test-late | kernel-display-bench | kernel-gfx-bench | kernel-gfx-bench-l2-64) limit+=(--kcold) ;; esac
+    case $k in kernel | kernel-c6-dev | kernel-c6-link-bench | kernel-sys-dev | kernel-sys-dev-prod | kernel-sys-dev-net | kernel-sys-dev-bt | kernel-sys-bench | kernel-sys-bench-echo | kernel-kcold-bench | kernel-health-clock | kernel-sys-fs-bench | kernel-sd-absent | kernel-sd-init | kernel-sd-read | kernel-sd-image | kernel-rng-dump | kernel-wifi-bench | kernel-ext-app | kernel-crash-test | kernel-crash-test-late | kernel-display-bench | kernel-gfx-bench | kernel-gfx-bench-l2-64) limit+=(--kcold) ;; esac
     # Every image the bench loads by RAM must end inside the bound the ROM's RAM download leaves intact (#792, #800). The rest
     # (display/gfx-bench, sys-dev/-bench) are flashed or slot-booted; v3_load_ram_check.py refuses them
     # at the front door (tools/tests/v3_load_ram_test.py), so they carry no --ram-run. c6-dev and c6-link-bench (#794) ended under the bound until #631; with the cold system service (#842) they are slot-booted like sys-dev (kcold, flash-only). crash-test(-late) are prod plus a crash hook and grow with prod; crash-test-late crossed the bound by 0x40 with #787 step 5, so both are flash-only since then (slot-booted for the #681 drills). kernel (prod) is slot-booted since #803: its table names the gfx service, which keeps the service start path (+2.9 KB) and ends it 0x808 past the bound, 0x4FF397C8; services only run from a slot, the stage copies it, so it carries --prod only and the front door refuses it as a RAM image (v3_load_ram_test.py). KCOLD (#793) may bring it back under the bound; --ram-run is then a convenience. #852: crash-test(-late), display-bench and gfx-bench are kcold slot images too; every flash-only image is (check_image fails one past the RAM bound without --kcold). c6-dev and c6-link-bench keep the 1 KiB load-ram margin below (#827) though they are slot-booted.
@@ -827,7 +844,7 @@ guard_update_trust_no_dev_update_key_outside_s() {
 # on a 4 KB trap stack of its own per hart (link-esp32p4.ld _trap_stack_top / _trap_stack1_top): its own spec, required
 # in the check images (a renamed vector must fail, rev-628d L1); the prod-like images have no trap_entry (#731).
 STACK_IMAGES="kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test
-  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app"
+  kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-compositor-bench kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock kernel-sys-bench kernel-sys-bench-echo kernel-sys-fs-bench kernel-sd-absent kernel-sd-init kernel-sd-read kernel-sd-image kernel-rng-dump kernel-wifi-bench kernel-ext-app"
 stack_depth() { # image name, or qemu
   local img=$1 te=
   if [ "$img" = qemu ]; then
@@ -872,7 +889,7 @@ guard_size_report() {
   done
   # The load window is every image's limit (#720, #740: 0x4FF01000..0x4FF3ABD0; the ld ASSERTs and check_image enforce it)
   for k in kernel kernel-check-a kernel-check-b kernel-check-c kernel-probe-622 kernel-health-bench kernel-crash-test \
-    kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
+    kernel-crash-test-late kernel-display-bench kernel-gfx-bench kernel-gfx-bench-l2-64 kernel-c6-dev kernel-sys-dev kernel-sys-dev-prod kernel-sys-dev-net kernel-sys-dev-bt kernel-c6-link-bench kernel-kcold-bench kernel-health-clock; do
     echo "esp32p4 loaded image $k.bin: $(stat -c %s target/lichen/esp32p4/$k.bin) bytes (limit 0x39BD0 = 236496, #740)"
   done
 }

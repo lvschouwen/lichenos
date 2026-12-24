@@ -170,13 +170,7 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*12lichen_kcore5fscmd*",
         ]);
         // #794: the C6 link, and its 1 KiB CRC table, which only that cold code reads; entry in c6/prodlink.rs.
-        g.extend([".text.*2c64wire*", ".text.*2c68prodlink*", ".text.*16lichen_link_host*"]);
-        if has("DEV_BT") {
-            // all but `lichen_link::hci`, which the resident Bluetooth library calls (#873, `c6::btpipe`)
-            g.extend([".text.*11lichen_link", ".text.*11lichen_link[!3]*", ".text.*11lichen_link3[!h]*"]);
-        } else {
-            g.push(".text.*11lichen_link*");
-        }
+        g.extend([".text.*2c64wire*", ".text.*2c68prodlink*", ".text.*16lichen_link_host*", ".text.*11lichen_link*"]);
         g.extend([".text.*esp32p44sdio*", ".rodata.*11lichen_link*9CRC_TABLE*"]);
         // #734: the C6 manager (`c6::mgr`), its ROM session (`c6::link`, kcore `c6rom`, `c6mgr`) and the boot-core parts
         // only it uses (`c6img`, `md5`, `c6man`, `c6sel`, `bootstate::slot_good`), and its UART.
@@ -189,9 +183,11 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.push(".text.*12lichen_kcore5c6log*");
         // #734: the C6 install's console words (kcore `c6upcmd`), called from the cold console dispatch only
         g.push(".text.*12lichen_kcore7c6upcmd*");
-        // #873: the order of the `bt` words and the library's outer loop, called from the cold `c6::cold::bt` only; the rest of
-        // the library stays resident (`c6::btpipe`)
-        g.extend([".text.*12lichen_kcore5btcmd*", ".text.*9lichen_bt7session16read_until_error*"]);
+        // #873: Bluetooth's host side (`dev-bt`), called from the cold `c6::cold::bt` only
+        if has("DEV_BT") {
+            g.extend([".text.*9lichen_bt[1-9]*", ".text.*6bt_hci[1-9]*", ".text.*12embassy_sync[1-9]*"]);
+            g.extend([".text.*17futures_intrusive[1-9]*", ".text.*12lichen_kcore5btcmd*"]);
+        }
         // #916: the screen capture's codec (kcore `fbcap`), reached from the cold `prod::shot::cold` only
         g.push(".text.*12lichen_kcore5fbcap*");
         // #640: the P4 slot writer and its words (kcore `p4up`, `p4upcmd`) and boot-core's rule for the other slot,

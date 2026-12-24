@@ -116,7 +116,8 @@ sys-dev = ["esp32p4", "lichen-link-host?/wifi-scan"]
 dev-p4up = ["sys-dev", "c6-mgr"]
 dev-c6up = ["sys-dev", "c6-mgr"]
 dev-wifi = ["sys-dev", "c6-mgr"]
-# #873: `bt start|info|stop`, the C6's Bluetooth controller through `lichen-bt`. sys-dev-net only: nothing else links the library.
+# #873: `bt start|info|stop`, the C6's Bluetooth controller through `lichen-bt`. The image sys-dev-bt only: nothing else links the
+# library, and the words `setting`, `fs` and `pkg` are not in it (sysdev.rs).
 dev-bt = ["sys-dev", "c6-mgr", "dep:lichen-bt", "dep:critical-section", "lichen-link-host/bt"]
 # #916: the `screen` word, the frame on the glass as console lines (prod/shot.rs, cold code; fbcap in kcore). Needs the display service: the
 # images with the prod bundle (sys-dev-prod, sys-dev-net).

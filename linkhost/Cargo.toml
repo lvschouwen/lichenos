@@ -18,14 +18,16 @@ lora = []
 
 # Bluetooth (#873): the switch and the HCI channel, two packet slots (0.5 KB) and the code for them. Only a `sys-dev` image asks for it.
 bt = []
+# The tests with it, against a C6 that has it too; without this feature they run the pair that ships.
+bt-test = ["bt", "lichen-c6-sdio/ble"]
 
 [dependencies]
 lichen-link = { path = "../link" }
 
 [dev-dependencies]
-lichen-link-host = { path = ".", features = ["net", "wifi-scan", "lora", "bt"] }
+lichen-link-host = { path = ".", features = ["net", "wifi-scan", "lora"] }
 # The device end, in memory: the same engine the C6 runs (its own workspace, tests only).
-lichen-c6-sdio = { path = "../c6/sdio", features = ["ble"] }
+lichen-c6-sdio = { path = "../c6/sdio" }
 # The library that talks HCI over the slots, end to end; its wakers take a critical section.
 lichen-bt = { path = "../bt" }
 critical-section = { version = "1", features = ["std"] }

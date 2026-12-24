@@ -13,7 +13,7 @@ lichen_archive_elf() { # elf name
   local root=${LICHEN_ELF_ARCHIVE:-$HOME/.local/state/lichen-elfs}
   [ "$root" = off ] && return 0
   # the #770 wifi-bench kernel carries the bench network's credentials: it stays in target/, never in the archive
-  case $2 in *wifi-bench* | *sys-dev-net*) return 0 ;; esac
+  case $2 in *wifi-bench* | *sys-dev-net* | *sys-dev-bt*) return 0 ;; esac
   mkdir -p "$root/$LICHEN_BUILD_ID" && cp -f "$1" "$root/$LICHEN_BUILD_ID/$2.elf" || return 0
   touch "$root/$LICHEN_BUILD_ID" # cp -f onto an existing file leaves the directory's age alone, and the prune goes by age
   ls -1t "$root" | tail -n +$((${LICHEN_ELF_KEEP:-5} + 1)) | while IFS= read -r old; do rm -rf -- "${root:?}/$old"; done

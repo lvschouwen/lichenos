@@ -307,7 +307,7 @@ impl Host for Board {
 #[cfg(feature = "sys-dev")]
 static EJECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(feature = "sys-dev", not(feature = "sd-image")))]
+#[cfg(all(feature = "sys-dev", not(any(feature = "sd-image", feature = "dev-bt"))))]
 pub(super) fn set_ejected(on: bool) {
     if EJECTED.swap(on, Relaxed) != on {
         let d = drv();

@@ -48,6 +48,10 @@ compile_error!("sys-dev and c6-link-bench both read UART0: build them as separat
 
 const RX_BURST: usize = 64;
 
+/// The words `setting`, `fs` and `pkg` are in every image but the Bluetooth one (#873), whose rows need none of them: they take
+/// the KCOLD that the Bluetooth library needs there. The storage words' module (`prod::jobcmd`) is not built in it either.
+const STORE_WORDS: bool = cfg!(not(feature = "dev-bt"));
+
 static RX: Global<LineAssembler> = Global::new(LineAssembler::new_lenient_lead());
 
 /// Injected key events (#844) waiting for the input service's pump: 4 full batches.
@@ -115,9 +119,12 @@ pub fn console_poll() {
 
 /// A line this console answers itself.
 fn is_word(l: &str) -> bool {
-    setcmd::is_setting(l) || setcmd::is_power(l) || keycmd::is_key(l) || l.starts_with("fs ")
+    (STORE_WORDS && setcmd::is_setting(l))
+        || setcmd::is_power(l)
+        || keycmd::is_key(l)
+        || (STORE_WORDS && l.starts_with("fs "))
         // #640 publishers' trust store, dispatched in `command` under the same feature (#906)
-        || (cfg!(feature = "blk") && lichen_kcore::pkgcmd::is_pkg(l))
+        || (cfg!(feature = "blk") && STORE_WORDS && lichen_kcore::pkgcmd::is_pkg(l))
         || (cfg!(feature = "dev-clock") && setcmd::is_time(l))
         // resident: a prefix test, the parser itself is cold (#734)
         || (cfg!(feature = "dev-c6up") && l.starts_with("c6up "))
@@ -155,7 +162,7 @@ fn command(line: &str) {
         return crate::prod::shot::start(line);
     }
     // #640: the app publishers' trust store
-    #[cfg(feature = "blk")]
+    #[cfg(all(feature = "blk", not(feature = "dev-bt")))]
     if lichen_kcore::pkgcmd::is_pkg(line) {
         return crate::prod::jobcmd::pkg_word(line);
     }
@@ -182,6 +189,9 @@ fn command(line: &str) {
     #[cfg(feature = "dev-p4up")]
     if lichen_kcore::p4upcmd::is_p4up(line) {
         return crate::p4up::word(line);
+    }
+    if !STORE_WORDS {
+        return; // `is_word` let no other line in
     }
     let cmd = match setcmd::parse(line) {
         Ok(c) => c,
@@ -218,9 +228,9 @@ fn command(line: &str) {
 /// One storage line (#836): `prod::jobcmd`, in an image that has the card.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn fs(line: &str) {
-    #[cfg(feature = "blk")]
+    #[cfg(all(feature = "blk", not(feature = "dev-bt")))]
     crate::prod::jobcmd::command(line);
-    #[cfg(not(feature = "blk"))]
+    #[cfg(any(not(feature = "blk"), feature = "dev-bt"))]
     {
         let _ = line;
         kreplyln!("fs err reason=nocard");

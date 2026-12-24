@@ -65,7 +65,7 @@ pub(crate) enum Why {
     /// A launch: the record gates the image that is loaded next (`kcore::appinstall::launch_gate`).
     Launch,
     /// An upload for the app begins: the old record is what the install plan is judged against.
-    #[cfg(feature = "sys-dev")]
+    #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
     Install,
     /// `pkg app info`.
     #[cfg(feature = "dev-pkgapp")]
@@ -188,7 +188,7 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
         _ if super::pkginstall::step_done(job, status) => {}
         // every other job is the dev console's; an image without it files none
         _ => {
-            #[cfg(feature = "sys-dev")]
+            #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
             super::jobcmd::report(job, status, _text);
         }
     }
@@ -206,7 +206,7 @@ pub(super) fn lost(job: Job) {
         #[cfg(feature = "c6-mgr")]
         crate::c6::window_failed(lichen_abi::err::EIO as i32);
     } else {
-        #[cfg(feature = "sys-dev")]
+        #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
         super::jobcmd::lost(job);
     }
 }

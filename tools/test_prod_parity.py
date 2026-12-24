@@ -16,7 +16,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # needs. `lichen-link-host?/wifi-scan` is already in prod through `c6-link`, so it is not a difference.
 ALLOWED_DEV = {"sys-dev", "dev-p4up", "dev-screen"}
 # #909: the bench network image adds the credentials feature and the C6 and Wi-Fi console words instead of the update words
-ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi", "dev-bt", "dev-pkgapp", "dev-screen"}
+ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi", "dev-pkgapp", "dev-screen"}
+# #873: the same image with the Bluetooth words instead of the app words
+ALLOWED_BT = ALLOWED_NET - {"dev-pkgapp"} | {"dev-bt"}
 
 
 def function_body(text, name):
@@ -31,10 +33,20 @@ def slinks(body):
     return [" ".join(m.split()) for m in re.findall(r"^\s*(shared(?:_prod| .*?))(?:\s+#.*)?$", body, re.M)]
 
 
-def kernel_call(body):
+def kernel_call(body, *args):
     m = re.search(r"^\s*(?:KERNEL_CARGO_CFG=.*\\\n\s*)?kernel (\S+) (\S+) (\S+)", body, re.M)
     assert m, "no `kernel <profile> <features> <name>` call"
-    return m.group(1), m.group(2).split(","), m.group(3)
+    words = [w.strip('"') for w in m.groups()]
+    for i, a in enumerate(args, 1):
+        words = [w.replace(f"${i}", a) for w in words]
+    return words[0], words[1].split(","), words[2]
+
+
+def net_args(text, name):
+    """What build.sh hands `sys_dev_net` for the image `name`."""
+    m = re.search(r'\[ "\$2" = %s \] && build="sys_dev_net (\S+) (\S+)"' % re.escape(name), text)
+    assert m, f"build.sh does not build {name} with sys_dev_net"
+    return m.groups()
 
 
 def table_args(body):
@@ -80,19 +92,21 @@ class ProdParity(unittest.TestCase):
         have, want = closure(prod, self.table), closure(dev, self.table)
         self.assertEqual(have - want, set(), "prod has features the bench image lacks")
         self.assertEqual(want - have, ALLOWED_DEV)
-        _, net, _ = kernel_call(self.net)
-        have, want = closure(prod, self.table), closure(net, self.table)
-        self.assertEqual(have - want, set(), "prod has features the network image lacks")
-        self.assertEqual(want - have, ALLOWED_NET)
+        for name, allowed in (("sys-dev-net", ALLOWED_NET), ("sys-dev-bt", ALLOWED_BT)):
+            _, net, _ = kernel_call(self.net, *net_args(self.text, name))
+            have, want = closure(prod, self.table), closure(net, self.table)
+            self.assertEqual(have - want, set(), f"prod has features {name} lacks")
+            self.assertEqual(want - have, allowed)
 
     def test_prod_has_no_dev_console_feature(self):
         _, prod, _ = kernel_call(self.prod)
-        self.assertFalse(closure(prod, self.table) & (ALLOWED_DEV | ALLOWED_NET))
+        self.assertFalse(closure(prod, self.table) & (ALLOWED_DEV | ALLOWED_NET | ALLOWED_BT))
 
     def test_the_scan_sees_what_it_is_about(self):
         self.assertEqual(kernel_call(self.prod)[0], "prod")
         self.assertEqual(kernel_call(self.dev)[0], "sys-dev-prod")
-        self.assertEqual(kernel_call(self.net)[0], "sys-dev-net")
+        for name in ("sys-dev-net", "sys-dev-bt"):
+            self.assertEqual(kernel_call(self.net, *net_args(self.text, name))[::2], (name, f"kernel-{name}"))
         named = [e["elf"] for e in json.loads((ROOT / "apps/sys-prod.json").read_text())["images"]]
         self.assertIn("sys-lichen-home-app.elf", named)
 

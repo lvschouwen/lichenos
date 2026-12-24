@@ -121,7 +121,7 @@ fn recorded(why: Why, status: i32) {
         Why::PkgRecord | Why::Pkg => super::pkginstall::read_done(why, status),
         #[cfg(feature = "c6-mgr")]
         Why::Updater => crate::p4up::manifest_arrived(status),
-        #[cfg(feature = "sys-dev")]
+        #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
         Why::Install => super::jobcmd::record_arrived(status),
         #[cfg(feature = "dev-pkgapp")]
         Why::Info | Why::Remove | Why::Forget => super::pkgapp::record_arrived(why, status),

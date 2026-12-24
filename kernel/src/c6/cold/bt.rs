@@ -2,8 +2,7 @@
 //! yet: it shows that the controller answers and what it costs. Nothing is advertised or scanned.
 //!
 //! The start-up is a future. It lies in one PSRAM block with the channel's slots and is polled once per link pass, so nothing
-//! waits for the C6. The library it runs is resident code (`c6::btpipe`). `lichen_kcore::btcmd::Life` keeps the order; this file carries it out.
-use crate::c6::btpipe::Channel;
+//! waits for the C6. `lichen_kcore::btcmd::Life` keeps the order; this file carries it out.
 use crate::c6::cold::radios;
 use crate::global::Global;
 use crate::kprintln;
@@ -12,12 +11,12 @@ use core::cell::Cell;
 use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use lichen_bt::{Error, Info};
+use lichen_bt::{Error, Info, Pipe, PipeError};
 use lichen_kcore::btcmd::{self, Act, Bt, Life, Phase, Said};
 use lichen_kcore::palloc::{Kind, Life as Keep, Purpose, CACHED_BASE};
 use lichen_link::msg::bt_refusal;
 use lichen_link::BtState;
-use lichen_link_host::{BtSlots, Session};
+use lichen_link_host::{BtSlots, ReqError, Session};
 
 /// Reset, version and buffer sizes together.
 const TALK_MS: u32 = 3000;
@@ -56,6 +55,29 @@ fn state() -> &'static mut State {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn ms() -> u32 {
     (now_us() / 1000) as u32
+}
+
+/// The HCI channel's slots as `lichen_bt`'s pipe.
+struct Channel(&'static BtSlots);
+
+impl Pipe for Channel {
+    fn poll_recv(&self, _: &mut Context<'_>, out: &mut [u8]) -> Poll<Result<usize, PipeError>> {
+        if !self.0.is_live() {
+            return Poll::Ready(Err(PipeError::Down));
+        }
+        self.0.recv(out).map_or(Poll::Pending, |r| Poll::Ready(r.map_err(|_| PipeError::Oversize)))
+    }
+
+    fn poll_send(&self, _: &mut Context<'_>, packet: &[u8]) -> Poll<Result<(), PipeError>> {
+        if !self.0.is_live() {
+            return Poll::Ready(Err(PipeError::Down));
+        }
+        match self.0.send(packet) {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(ReqError::Busy) => Poll::Pending,
+            Err(ReqError::TooLong) => Poll::Ready(Err(PipeError::Oversize)),
+        }
+    }
 }
 
 /// The whole talk with one controller: the start-up, then whatever it says, until an error.

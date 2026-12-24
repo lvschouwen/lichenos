@@ -44,7 +44,6 @@ impl Default for BtSlots {
 }
 
 /// `src` into the start of `dst`; false, and nothing written, when it does not fit.
-#[inline(always)]
 fn put(dst: &Cell<[u8; HCI_MAX]>, src: &[u8]) -> bool {
     let dst: &Cell<[u8]> = dst;
     let Some(d) = dst.as_slice_of_cells().get(..src.len()) else { return false };
@@ -66,10 +65,7 @@ impl BtSlots {
         }
     }
 
-    // This one, `send` and `recv` are inlined where they are used: that may be resident code, and this crate is cold code in the
-    // kernel.
     /// Packets can cross: a session is up and its device agreed to the channel.
-    #[inline(always)]
     pub fn is_live(&self) -> bool {
         self.live.get()
     }
@@ -79,7 +75,6 @@ impl BtSlots {
     }
 
     /// One packet for the controller; `Busy` while the previous one has not left.
-    #[inline(always)]
     pub fn send(&self, packet: &[u8]) -> Result<(), ReqError> {
         if self.tx_len.get() != 0 {
             return Err(ReqError::Busy);
@@ -92,7 +87,6 @@ impl BtSlots {
     }
 
     /// The controller's packet, if one waits, copied to the start of `out`. One that does not fit is dropped.
-    #[inline(always)]
     pub fn recv(&self, out: &mut [u8]) -> Option<Result<usize, ReqError>> {
         let n = self.rx_len.replace(0);
         if n == 0 {

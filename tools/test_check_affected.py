@@ -215,7 +215,8 @@ class SharedWithTheGate(unittest.TestCase):
         wifi = f"LICHEN_WIFI_FILE={ca.ROOT}/tools/tests/wifi-gate-dummy "
         man = f"LICHEN_C6_MANIFEST={ca.ROOT}/tools/tests/c6-gate-manifest "
         for p in known - {"links", "both", "check"}:
-            pre = (wifi if p in ("wifi-bench", "sys-dev-net") else "") + (man if p in ("sys-dev-prod", "sys-dev-net") else "")
+            pre = (wifi if p in ("wifi-bench", "sys-dev-net", "sys-dev-bt") else "") + \
+                (man if p in ("sys-dev-prod", "sys-dev-net", "sys-dev-bt") else "")
             want[f"image-{p}"] = pre + f"./build.sh esp32p4 {p} --linked"
         # a test file nobody runs is no test
         for f in os.listdir(os.path.join(ca.ROOT, "tools", "tests")):
@@ -262,11 +263,12 @@ class SharedWithTheGate(unittest.TestCase):
         self.assertEqual(linked, dict(ca.service_profiles()))
 
     def test_host_tested_is_the_gates_list(self):
-        first, second = [c.strip() for c in self.steps()["host-tests"][1].split(";")]
+        first, second, third = [c.strip() for c in self.steps()["host-tests"][1].split(";")]
         host = " --target x86_64-unknown-linux-gnu"
         crates = re.fullmatch(r"cargo test --locked -q (-p .*)" + host, first).group(1)
         self.assertEqual(set(crates.split()[1::2]), set(ca.HOST_TESTED))
         self.assertEqual(second, "cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622" + host)
+        self.assertEqual(third.split(), ca.LINK_BT)
 
     # #969: root workspace members (path dependencies are members too) whose tests another script of the gate runs
     OWN_CHECK = {"lichen-perflab": "probe-perf/check.sh", "lichen-appmgr": "coreapps/check.sh",

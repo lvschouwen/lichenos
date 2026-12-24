@@ -274,7 +274,7 @@ clears status and notifies it.
   levels in the reply are read back from the LEDC duty registers after two PWM periods, never echoed from the request.
   Wi-Fi (channel 4, #770; layout in `lichen_link::wifi`): host to device JOIN (SSID and passphrase), LEAVE, STATUS_REQ;
   device to host STATUS (state off/joining/up/retry/fault, last disconnect reason, channel, RSSI, station MAC, joins and
-  failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` and `sys-dev-net` ones); a QUIESCE
+  failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but `wifi-bench`, `sys-dev-net` and `sys-dev-bt`); a QUIESCE
   reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
   retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`), and never within 1 s of the end of the last attempt or
   association; a scan starts at the earliest 3 s after the last one, and a request while one
@@ -340,7 +340,7 @@ clears status and notifies it.
   scans, and a new session gets a new controller. The C6 passes it one command at a time, and only Reset, the reads of version,
   features, address and buffer sizes, and the two event masks, each with its exact length. Any other command is answered
   "command disallowed" and counted, so nothing is advertised, scanned or connected, whatever the P4 sends. On the P4 only the
-  `sys-dev-net` image asks for it: `bt start` switches it on and reads its version and buffer sizes (`lichen_bt::Session::start`),
+  `sys-dev-bt` image asks for it: `bt start` switches it on and reads its version and buffer sizes (`lichen_bt::Session::start`),
   `bt info` prints them with the packets that crossed, `bt stop` switches it off. Any failure, airplane mode included, switches it
   off too (`lichen_kcore::btcmd`).
 - **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour

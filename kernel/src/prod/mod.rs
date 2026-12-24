@@ -177,10 +177,11 @@ mod light {
     #[cfg(feature = "kcold")]
     pub(super) fn led_off() {}
 }
-/// The dev console's storage words (#836): dev images with the card.
+/// The dev console's storage words (#836): dev images with the card, but for the Bluetooth one, which needs their KCOLD (#873).
 #[cfg(all(
     feature = "sys-dev",
     feature = "blk",
+    not(feature = "dev-bt"),
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod jobcmd;

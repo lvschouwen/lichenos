@@ -59,20 +59,24 @@
 #   ./build.sh esp32p4 sys-dev-net-dummy
 #                                the same image with the gate's dummy credentials, for a lane's checks: one plain word, so
 #                                that yard can queue it (`tools/managed.sh image-esp32p4 sys-dev-net-dummy`, #865)
+#   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-bt     (or: ./build.sh esp32p4 sys-dev-bt-dummy)
+#                                (#873) sys-dev-net with the `bt` words (the C6's Bluetooth controller; needs its `ble` build)
+#                                instead of fs, pkg and setting; key, power, c6up, wifi and screen stay. A test aid until the
+#                                Bluetooth host runs as a process of its own; the image goes then
 #   ./build.sh esp32p4 sys-dev-prod
 #                                (#844, #909) the prod bundle with the dev console: fs, pkg, key, setting, power and the
-#                                p4up update words (update-usb/-sd rows) and screen. The c6up, wifi, bt and `pkg app` words are in sys-dev-net, the `time` words in sys-dev (#944)
+#                                p4up update words (update-usb/-sd rows) and screen. The c6up, wifi and `pkg app` words are in sys-dev-net, the `time` words in sys-dev (#944)
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
 # #865: a word instead of a variable, because yard passes a task none. Whatever the caller had set, only the dummy is used.
-if [ "${2:-}" = sys-dev-net-dummy ]; then
-  set -- "$1" sys-dev-net "${@:3}"
+case ${2:-} in sys-dev-net-dummy | sys-dev-bt-dummy)
+  set -- "$1" "${2%-dummy}" "${@:3}"
   export LICHEN_WIFI_FILE=$PWD/tools/tests/wifi-gate-dummy
   # the gate's own manifest too: without it this image is smaller than the one the gate judges
   export LICHEN_C6_MANIFEST=$PWD/tools/tests/c6-gate-manifest
-  unset LICHEN_WIFI_OUT
-fi
+  unset LICHEN_WIFI_OUT ;;
+esac
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
 [ -z "${LICHEN_NET_V6_ONLY:-}" ] || [ "${2:-}" = sys-dev-net ] ||
   { echo "LICHEN_NET_V6_ONLY is only for the sys-dev-net image" >&2; exit 2; }
@@ -330,7 +334,7 @@ else
     LICHEN_SYSIMG_TABLE=$SYSTABLE LICHEN_APP_HEARTBEAT=$PWD/$OUT/heartbeat.bin LICHEN_APP_ATTACKER=$PWD/$OUT/attacker.bin \
     LICHEN_APP_WORKER=$PWD/$OUT/worker.bin \
     LICHEN_APP_ROGUE=$PWD/$OUT/rogue.bin LICHEN_APP_ROGUE0=$PWD/$OUT/rogue0.bin env "${papps[@]}" \
-    RUSTFLAGS='--cfg=sha2_backend_soft="compact"' \
+    RUSTFLAGS="--cfg=sha2_backend_soft=\"compact\"${KERNEL_RUSTFLAGS:+ $KERNEL_RUSTFLAGS}" \
     cargo build --locked -q --release ${KERNEL_CARGO_CFG:-} -p lichen-kernel --target $TARGET --no-default-features --features "$2" \
       --target-dir "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}"
     cp "${KERNEL_TARGET_DIR:-target/kernel-esp32p4-$1}/$TARGET/release/lichen-kernel" "$OUT/$3.elf"
@@ -405,18 +409,22 @@ else
     SYSTABLE=$empty
   }
   # The #909 bench network image: sys-dev-prod's bundle with the wifi-bench credentials (build.rs: LICHEN_WIFI_FILE, refused for every
-  # other image) and the console words fs, pkg, key, setting, power, c6up, wifi, bt and screen. No `wifi join` argument exists: the
-  # credentials are the image's own. Built through the `wifi-bench | sys-dev-net` case below (LICHEN_WIFI_OUT).
+  # other image) and the console words fs, pkg, key, setting, power, c6up, wifi and screen. No `wifi join` argument exists: the
+  # credentials are the image's own. Built through the `wifi-bench | sys-dev-net | sys-dev-bt` case below (LICHEN_WIFI_OUT).
+  # `sys_dev_net <name> <words>`: sys-dev-net has the `pkg app` words, sys-dev-bt (#873) the `bt` words.
   # The same crates built for size as in sys-dev-prod: timings from it are not release figures.
   sys_dev_net() {
-    local empty=$SYSTABLE
+    local empty=$SYSTABLE KERNEL_RUSTFLAGS=
+    # The compiler moves equal pieces of functions out into resident code. Three equal ends of the cold Bluetooth library became
+    # one that jumps back into cold code, which check_image.py refuses. It saved a few bytes; only pieces that save 32 are moved here.
+    [ "$1" != sys-dev-bt ] || KERNEL_RUSTFLAGS="-Cllvm-args=-outliner-benefit-threshold=32"
     shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
     KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
-      kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-bt,dev-pkgapp,dev-screen kernel-sys-dev-net kcold
-    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-net.bin" "$OUT/kernel-sys-dev-net.slot.bin" "$OUT/kernel-sys-dev-net.kcold.blob"
-    echo "slot image: $OUT/kernel-sys-dev-net.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-net.slot.bin") bytes)"
+      kernel "$1" "esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,$2,dev-screen" "kernel-$1" kcold
+    python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-$1.bin" "$OUT/kernel-$1.slot.bin" "$OUT/kernel-$1.kcold.blob"
+    echo "slot image: $OUT/kernel-$1.slot.bin ($(stat -c %s "$OUT/kernel-$1.slot.bin") bytes)"
     SYSTABLE=$empty
   }
   case ${2:-both} in
@@ -431,12 +439,13 @@ else
     sd-init) prod_variant sd-init sd-fault-init ;;
     sd-read) prod_variant sd-read sd-fault-read ;;
     rng-dump) prod_variant rng-dump rng-dump ;;
-    wifi-bench | sys-dev-net)
+    wifi-bench | sys-dev-net | sys-dev-bt)
       # #770: a real network's credentials never stay in the slot's target/: with any file but the gate's dummy, the
       # kernel's target dir (its build script writes the credentials there) and the images go to LICHEN_WIFI_OUT, a
       # scratchpad the bench names. Only the gate's dummy builds in place (check.sh's guard reads it there).
       build="prod_variant wifi-bench wifi-bench"
-      [ "$2" = sys-dev-net ] && build=sys_dev_net
+      [ "$2" = sys-dev-net ] && build="sys_dev_net sys-dev-net dev-pkgapp"
+      [ "$2" = sys-dev-bt ] && build="sys_dev_net sys-dev-bt dev-bt"
       if [ "$(realpath -m -- "${LICHEN_WIFI_FILE:-/}")" != "$(realpath tools/tests/wifi-gate-dummy)" ]; then
         [ -n "${LICHEN_WIFI_OUT:-}" ] || { echo "$2: set LICHEN_WIFI_OUT to a scratchpad dir (credentials stay out of target/)" >&2; exit 2; }
         mkdir -p "$LICHEN_WIFI_OUT"

@@ -101,7 +101,7 @@ P4UP_WORD = re.compile(r"p4up (put (?:[0-9a-f]{2}){1,40}|verify|clear|abort|stat
 # The sys-dev-net Wi-Fi words (#871, scenario.rs send_allowed: keep both equal): argument-free, `join` uses the image's own
 # network. A reply is `wifi <tag> ...` records (a scan list has several) closed by `ok`, or `err reason=<x>`.
 WIFI_WORD = re.compile(r"wifi (scan|list|status|join|leave)")
-# The sys-dev-net Bluetooth words (#873, kcore btcmd), answered the same way: `bt <tag> ...` records, then `ok`.
+# The sys-dev-bt Bluetooth words (#873, kcore btcmd), answered the same way: `bt <tag> ...` records, then `ok`.
 BT_WORD = re.compile(r"bt (start|info|stop)")
 # The app publisher words (#640, remote.rs pkg_word_ok: keep both equal)
 PKG_WORD = re.compile(r"pkg (list|clear|add [0-9a-f]{64}|remove [0-9a-f]{16})")

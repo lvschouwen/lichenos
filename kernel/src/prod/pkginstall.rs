@@ -505,6 +505,7 @@ const RETURN_USAGE: u16 = 0x0028;
 /// answered by the same key scan, and a dev image's injected keys count as the matrix; there is no pid that holds the
 /// focus, so any focus will do, and the question is read at once (nobody draws it, the console says it).
 #[cfg(feature = "sys-dev")]
+#[cfg(not(feature = "dev-bt"))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn begin_dev(id: &str) {
     // SAFETY: as `begin`.
@@ -517,6 +518,7 @@ pub(super) fn begin_dev(id: &str) {
 
 /// `pkg list|add|remove|clear` of the dev console: this boot's trust, on the job's own store.
 #[cfg(feature = "sys-dev")]
+#[cfg(not(feature = "dev-bt"))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn dev_word(cmd: lichen_kcore::pkgcmd::PkgCmd<'_>) {
     use crate::kreplyln;

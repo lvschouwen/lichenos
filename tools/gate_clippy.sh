@@ -22,6 +22,7 @@ for c in lichen-kcore lichen-abi lichen-gfx lichen-audio lichen-ui lichen-link l
   if want "$c"; then host+=(-p "$c"); fi
 done
 [ ${#host[@]} -eq 0 ] || "${CL[@]}" "${host[@]}" --all-targets --target $HOST -- -D warnings
+cl lichen-link-host --features bt-test --all-targets --target $HOST # #873
 cl lichen-link --target $TARGET # no_std proof (#721)
 cl lichen-bt --target $TARGET # no_std proof (#873)
 cl lichen-fs --target $TARGET # no_std proof for the FAT service (#630)
@@ -58,4 +59,5 @@ for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,p
   cl lichen-kernel --target $TARGET --no-default-features --features $f
 done
 LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,wifi-bench
-LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-bt,dev-pkgapp,dev-clock # #909, #944
+LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-pkgapp,dev-clock # #909, #944
+LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-bt,dev-screen # #873

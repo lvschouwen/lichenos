@@ -1,4 +1,5 @@
-"""#865: `build.sh esp32p4 sys-dev-net-dummy` is the network image with the gate's dummy credentials, whatever the caller had set."""
+"""#865: `build.sh esp32p4 sys-dev-net-dummy` (and sys-dev-bt-dummy, #873) is the network image with the gate's dummy credentials,
+whatever the caller had set."""
 import os
 import subprocess
 import tempfile
@@ -28,9 +29,10 @@ class NetDummy(unittest.TestCase):
         c6 = os.path.join(ROOT, "tools", "tests", "c6-gate-manifest")
         self.assertTrue(os.path.exists(dummy) and os.path.exists(c6))
         for variables in ({}, {"LICHEN_WIFI_FILE": "/some/real/file", "LICHEN_WIFI_OUT": "/some/folder"}):
-            r = build("esp32p4", "sys-dev-net-dummy", **variables)
-            self.assertIn(f"file={dummy} out=none c6={c6}", r.stderr)
-            self.assertNotEqual(r.returncode, 0)
+            for word in ("sys-dev-net-dummy", "sys-dev-bt-dummy"):
+                r = build("esp32p4", word, **variables)
+                self.assertIn(f"file={dummy} out=none c6={c6}", r.stderr)
+                self.assertNotEqual(r.returncode, 0)
 
     def test_the_other_images_keep_what_the_caller_set(self):
         r = build("esp32p4", "sys-dev-net", LICHEN_WIFI_FILE="/some/real/file", LICHEN_WIFI_OUT="/some/folder")
