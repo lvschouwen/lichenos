@@ -103,10 +103,38 @@ impl Path {
     }
 }
 
-/// net-svc's loop as it runs since #986: it looks when the kernel signals or when its own sleep is over, never otherwise.
+/// net-svc's loop as it runs since #986: `Inbox` says when it looks, on the kernel's signal or when its own sleep is over.
 struct Sleeper {
+    inbox: Inbox,
     next: u64,
     looks: u32,
+}
+
+/// The time that passes in a sleep, up to `end`; no client is there, the tests call the stack themselves.
+struct Clock<'a> {
+    p: &'a mut Path,
+    end: u64,
+    /// `end` came before the sleep was over: the next `run` goes on with it.
+    cut: bool,
+}
+
+impl Port for Clock<'_> {
+    fn receive(&mut self, _: usize) -> Option<Got> {
+        None
+    }
+    fn wait(&mut self, ms: u64) -> Woken {
+        let from = self.p.now;
+        let until = self.end.min(from + ms);
+        let mut link = false;
+        while !link && self.p.now < until {
+            self.p.now += 1;
+            self.p.peer.step(self.p.now);
+            self.p.driver();
+            self.p.svc.borrow_mut().poll(&mut |_, _| link = true);
+        }
+        self.cut = !link && until < from + ms;
+        Woken { clients: false, link }
+    }
 }
 
 impl Sleeper {
@@ -117,20 +145,26 @@ impl Sleeper {
         self.next = p.now + p.net.sleep_ms(p.now);
     }
 
+    fn new() -> Sleeper {
+        Sleeper { inbox: Inbox::new(), next: 0, looks: 0 }
+    }
+
     fn run(&mut self, p: &mut Path, ms: u64) {
-        for _ in 0..ms {
-            p.now += 1;
-            p.peer.step(p.now);
-            p.driver();
-            let mut woken = false;
-            p.svc.borrow_mut().poll(&mut |_, _| woken = true);
-            if woken || p.now >= self.next {
-                self.looks += 1;
-                p.net.dev_link().refresh();
-                p.net.poll(p.now);
-                self.next = p.now + p.net.loop_sleep_ms(p.now, false);
-                p.driver();
+        let end = p.now + ms;
+        while p.now < end {
+            let sleep = self.next.saturating_sub(p.now);
+            let mut clock = Clock { p: &mut *p, end, cut: false };
+            let message = self.inbox.next(&mut clock, sleep);
+            let cut = clock.cut;
+            assert!(!message);
+            if cut {
+                return;
             }
+            self.looks += 1;
+            p.net.dev_link().refresh();
+            p.net.poll(p.now);
+            self.next = p.now + p.net.loop_sleep_ms(p.now, false);
+            p.driver();
         }
     }
 }
@@ -138,7 +172,7 @@ impl Sleeper {
 #[test]
 fn a_frame_is_answered_without_waiting_for_a_look_and_an_idle_service_sleeps() {
     let mut p = path(PeerCfg { rdnss: Some(REMOTE6), dns: names(), ..PeerCfg::default() });
-    let mut s = Sleeper { next: 0, looks: 0 };
+    let mut s = Sleeper::new();
     s.run(&mut p, 8000);
     assert!(p.net.status().ipv4.is_some() && p.net.status().global6.is_some(), "{:?}", p.net.status());
 
@@ -166,7 +200,7 @@ fn a_frame_is_answered_without_waiting_for_a_look_and_an_idle_service_sleeps() {
 #[test]
 fn a_deadline_ends_the_sleep() {
     let mut p = path(PeerCfg::default());
-    let mut s = Sleeper { next: 0, looks: 0 };
+    let mut s = Sleeper::new();
     s.run(&mut p, 8000);
     // the request ends a sleep of up to a second, and its time counts from now
     p.net.at(p.now);
@@ -205,7 +239,7 @@ fn connected(p: &mut Path, s: &mut Sleeper) -> Sock {
 fn an_idle_service_sleeps_on_a_network_without_ipv6() {
     for pc in v4_only() {
         let mut p = path(pc);
-        let mut s = Sleeper { next: 0, looks: 0 };
+        let mut s = Sleeper::new();
         s.run(&mut p, 15_000);
         p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
         for open in [0, 2] {
@@ -227,7 +261,7 @@ fn an_idle_service_sleeps_on_a_network_without_ipv6() {
 fn a_lost_segment_is_repeated_on_time_on_a_network_without_ipv6() {
     for pc in v4_only() {
         let mut p = path(pc);
-        let mut s = Sleeper { next: 0, looks: 0 };
+        let mut s = Sleeper::new();
         s.run(&mut p, 15_000);
         p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
         let t = connected(&mut p, &mut s);
@@ -256,7 +290,7 @@ fn a_lost_segment_is_repeated_on_time_on_a_network_without_ipv6() {
 #[test]
 fn an_unseen_reset_is_over_at_the_next_look() {
     let mut p = path(PeerCfg::default());
-    let mut s = Sleeper { next: 0, looks: 0 };
+    let mut s = Sleeper::new();
     s.run(&mut p, 8000);
     p.svc.borrow_mut().set_link(false);
     p.svc.borrow_mut().set_link(true);
@@ -270,7 +304,7 @@ fn an_unseen_reset_is_over_at_the_next_look() {
 fn a_call_without_an_answer_in_time_costs_no_connection() {
     use lichen_abi::err::ETIMEDOUT;
     let mut p = path(PeerCfg::default());
-    let mut s = Sleeper { next: 0, looks: 0 };
+    let mut s = Sleeper::new();
     s.run(&mut p, 15_000);
     p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
     let t = connected(&mut p, &mut s);
@@ -313,7 +347,7 @@ fn a_call_without_an_answer_in_time_costs_no_connection() {
 fn without_the_frame_service_the_loop_sleeps() {
     let mut p = path(PeerCfg::default());
     *p.fail.borrow_mut() = Some(Box::new(|_| Some(lichen_abi::err::ENODEV)));
-    let mut s = Sleeper { next: 0, looks: 0 };
+    let mut s = Sleeper::new();
     s.run(&mut p, 10_000);
     assert!(!p.net.status().link_up && s.looks <= 11, "{} looks in 10 s", s.looks);
 }

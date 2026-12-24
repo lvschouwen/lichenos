@@ -30,8 +30,8 @@ use lichen_abi as abi;
 use lichen_net::sntp::schedule::Outcome;
 use lichen_net::sntp::Wall;
 use lichen_net::{
-    empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, SyncEvent, TimeSync, Transport,
-    V4Mode, IDLE_MS,
+    empty_slots, Aux, Class, Config, Got, Inbox, KernelLink, NetStack, Port, Quota, Server, Slots, SyncEvent, TimeSync,
+    Transport, V4Mode, Woken, IDLE_MS,
 };
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -56,9 +56,6 @@ const LINK_TIMEOUT_US: usize = 200_000;
 /// The notification's bits: a request or a notice waits; the kernel has a frame, or the link changed.
 const CLIENTS: usize = 0;
 const LINK: usize = 1;
-/// How long the loop stays in IPC_RECV after a request. An app that moves data asks again at once, and then a request costs
-/// one system call and not three; a frame that comes meanwhile waits this long at most.
-const LINGER_US: usize = 1_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
 
@@ -123,18 +120,15 @@ impl Wire {
     }
 }
 
-/// Where the loop sleeps (#986): the clients' endpoint and the kernel's frame service are two bits of one notification
-/// (EP_BIND, SVC_CONNECT), so a frame ends the sleep as a request does.
-struct Inbox {
+/// The system calls behind `Inbox`: the clients' endpoint, and the notification its and the frame service's bits are on
+/// (EP_BIND, SVC_CONNECT).
+struct Doors {
     recv: usize,
     notify: usize,
-    /// The endpoint may hold something. It signals once until the next receive, so it is emptied before the sleep.
-    maybe: bool,
-    /// How long that receive may block: `LINGER_US` right after a request, else it only looks.
-    linger: usize,
+    inbox: Inbox,
 }
 
-impl Inbox {
+impl Doors {
     /// Without a notification the service could not sleep: the process ends, and the supervisor starts it again.
     fn new(recv: usize) -> Self {
         let notify = abi::syscall(abi::sys::NOTIFY_CREATE, 0, 0, 0);
@@ -142,30 +136,39 @@ impl Inbox {
             abi::write("net-svc: nothing to wait on\n");
             abi::exit(abi::err::ENOMEM)
         }
-        Inbox { recv, notify: notify as usize, maybe: true, linger: 0 }
+        Doors { recv, notify: notify as usize, inbox: Inbox::new() }
     }
 
-    /// True: a message or a notice is in `d`. False: a frame or a change of the link came, or `sleep_ms` passed.
+    /// `Inbox::next`; true: a message or a notice is in `d`.
     fn next(&mut self, d: &mut IpcDesc, sleep_ms: u64) -> bool {
-        loop {
-            if self.maybe {
-                if ipc(abi::sys::IPC_RECV, self.recv, d, self.linger) == 0 {
-                    self.linger = if d.out_flags & recv::PEER_CLOSED == 0 { LINGER_US } else { 0 };
-                    return true;
-                }
-                (self.maybe, self.linger) = (false, 0);
+        self.inbox.next(&mut Calls { recv: self.recv, notify: self.notify, d }, sleep_ms)
+    }
+}
+
+struct Calls<'a> {
+    recv: usize,
+    notify: usize,
+    d: &'a mut IpcDesc,
+}
+
+impl Port for Calls<'_> {
+    fn receive(&mut self, timeout_us: usize) -> Option<Got> {
+        (ipc(abi::sys::IPC_RECV, self.recv, self.d, timeout_us) == 0).then(|| {
+            if self.d.out_flags & recv::PEER_CLOSED == 0 {
+                Got::Request
+            } else {
+                Got::Closed
             }
-            let bits = match abi::syscall(abi::sys::EVENT_WAIT, self.notify, sleep_ms as usize * 1000, 0) {
-                abi::err::ETIMEDOUT => 0,
-                e if e < 0 => abi::exit(e),
-                bits => bits as usize,
-            };
-            self.maybe = bits & 1 << CLIENTS != 0;
-            // the frames first: what a client asks for may be in them
-            if !self.maybe || bits & 1 << LINK != 0 {
-                return false;
-            }
-        }
+        })
+    }
+
+    fn wait(&mut self, ms: u64) -> Woken {
+        let bits = match abi::syscall(abi::sys::EVENT_WAIT, self.notify, ms as usize * 1000, 0) {
+            abi::err::ETIMEDOUT => 0,
+            e if e < 0 => abi::exit(e),
+            bits => bits as usize,
+        };
+        Woken { clients: bits & 1 << CLIENTS != 0, link: bits & 1 << LINK != 0 }
     }
 }
 
@@ -301,7 +304,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
 /// Lays the stack out in the heap block and serves forever.
 extern "C" fn run(base: usize, recv_handle: usize) -> ! {
     let seed = seed();
-    let mut inbox = Inbox::new(recv_handle);
+    let mut inbox = Doors::new(recv_handle);
     let mut link = KernelLink::new(Frames(Wire::signalled(id::NETLINK, inbox.notify)));
     let mut server = Server::new(QUOTA);
     // the station's MAC comes with the first status; until then requests are answered ENETDOWN
@@ -371,7 +374,7 @@ unsafe fn put<T>(at: usize, make: impl FnOnce() -> T) -> &'static mut T {
 
 /// Waits for a request, or for the kernel to know the station's address. With no stack yet every request is answered
 /// ENETDOWN, and `server` remembers who asked: that client may wait for the signal that the network is there.
-fn refuse_next(inbox: &mut Inbox, server: &mut Server, sleep_ms: u64) {
+fn refuse_next(inbox: &mut Doors, server: &mut Server, sleep_ms: u64) {
     let mut buf = [0u8; MSG_MAX];
     let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
     if inbox.next(&mut d, sleep_ms) {
@@ -387,7 +390,7 @@ fn refuse_next(inbox: &mut Inbox, server: &mut Server, sleep_ms: u64) {
     }
 }
 
-fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, inbox: &mut Inbox) -> ! {
+fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, inbox: &mut Doors) -> ! {
     let mut buf = [0u8; MSG_MAX];
     let (rng_wire, sys_wire) = (Wire::new(id::RNG), Wire::new(id::SYSTEM));
     let mut sync = TimeSync::new();
