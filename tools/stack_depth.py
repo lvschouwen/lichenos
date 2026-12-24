@@ -132,6 +132,9 @@ class Extra:
         if op in ("jal", "jalr", "j", "jr", "tail", "call") or re.match(r"b[a-z]+$", op):
             self.jump(op, args, text)
             return
+        if op == "ret":
+            self.popped = False  # what follows is another path, with the frame still there
+            return
         if args[0] == "sp" and not READS_ONLY.match(op):
             self.moved(op, args, regs)
         if args[0] and not READS_ONLY.match(op):

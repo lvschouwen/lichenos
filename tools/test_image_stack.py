@@ -109,6 +109,13 @@ class Judge(unittest.TestCase):
         self.refused("call through a pointer", image(late, {0x48000046}), rules([]))
         popped = table.replace("48000044:      \tjr", "48000043:      \taddi\tsp, sp, 0x40\n48000044:      \tjr")
         self.refused("call through a pointer", image(popped, {0x48000046}), rules([]))
+        # an early return gives the frame back on its own path only: behind it the frame is there, and a table a table
+        early = table.replace(
+            "48000044:      \tjr",
+            "48000043:      \taddi\tsp, sp, 0x40\n48000043:      \tret\n48000044:      \tjr",
+        )
+        self.assertNotEqual(early, table)
+        self.assertEqual(self.need(image(early, {0x48000046}), rules([])), 0x100 + 0x40)
 
     def test_a_new_target_of_a_listed_call_fails(self):
         new = DIS + "\n48000080 <newcomer>:\n48000080:      \tret\n"
