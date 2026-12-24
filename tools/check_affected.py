@@ -43,7 +43,7 @@ IMAGE_CHECKS = [[*_CHECK, "--prod", "--flash-only", "--kcold", f"{_OUT}.elf", f"
 # The list of functions built for speed reads these sources (#976).
 HOT_SOURCES = ("kernel/src/", "kcore/src/")
 HOT_TEST = ["python3", "-I", "tools/test_hot_functions.py"]
-INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/par.py", "tools/pool.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
+INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/par.py", "tools/pool.sh", "tools/service-profiles.txt", "tools/app_ld_flags.sh", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
 
 
 def service_profiles(path=os.path.join(ROOT, "tools", "service-profiles.txt")):

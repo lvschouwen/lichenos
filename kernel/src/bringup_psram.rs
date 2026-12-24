@@ -182,6 +182,7 @@ pub fn run(t: &mut Tally) -> Option<usize> {
     let a_sp = view_of(&a);
     own_rows(t, &a, &b, a_sp);
     crate::bringup_words::user(t, cached(&a.b), BLOCK, a_sp);
+    crate::bringup_words::split(t, cached(&a.b), BLOCK, a_sp);
     deny_rows(t, &a.b, &b.b, a_sp);
     zero_row(t, a, ax, b);
     icache_row(t);

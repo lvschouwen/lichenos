@@ -12,12 +12,15 @@
 //! - `core1.words.l2mem`, `core1.words.psram`: the same passes on core 1.
 //! - `psram.u.words`: an app copies inside its own block while a tick interrupts it all the time (`user`, called by the
 //!   PSRAM rows with the app's view loaded).
+//! - `psram.deny.split-*`: an app's word or half that lies partly outside its block ends the run and changes nothing out there
+//!   (`split`, called like `user`).
 use crate::bringup::{begin, record};
 use crate::global::Global;
 use crate::smp::{self, Link};
 use crate::{csr, mtrap, psram, timebase};
 use lichen_kcore::check::Tally;
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
+use lichen_kcore::trap;
 
 core::arch::global_asm!(
     r#"
@@ -37,11 +40,26 @@ bw_copy:
     bnez t0, bw_copy
     li   a7, 1
     ecall
+# `u_load` and `u_store` for a half.
+    .global bw_load_half
+bw_load_half:
+    lhu  a0, 0(a0)
+    li   a7, 1
+    ecall
+    .global bw_store_half
+bw_store_half:
+    sh   a1, 0(a0)
+    li   a7, 1
+    ecall
 "#
 );
 
 unsafe extern "C" {
     fn bw_copy();
+    fn bw_load_half();
+    fn bw_store_half();
+    fn u_load();
+    fn u_store();
 }
 
 /// Words of a pass in L2MEM (a check image has no room for more in its bss) and in PSRAM; powers of two, so that `STEP`
@@ -163,7 +181,8 @@ fn passes(areas: &Areas, mut on: Option<&mut Link>) -> Option<(u32, Option<Wrong
     Some((n, first))
 }
 
-fn row(t: &mut Tally, id: &str, areas: &Areas, on: Option<&mut Link>) {
+/// The row `id` on core 1 with a link and on this hart without. False when core 1 did not answer: it may still be writing.
+fn row(t: &mut Tally, id: &str, areas: &Areas, on: Option<&mut Link>) -> bool {
     begin(id);
     let got = passes(areas, on);
     let ok = matches!(got, Some((0, None)));
@@ -173,6 +192,16 @@ fn row(t: &mut Tally, id: &str, areas: &Areas, on: Option<&mut Link>) {
         Some(ok),
         format_args!("{} bytes in {} passes; wrong bytes and the first: {got:?}", areas.bytes, LANES.len()),
     );
+    got.is_some()
+}
+
+/// `row` on core 1. When that core is not up the row fails: this hart must not stand in for it.
+fn row_core1(t: &mut Tally, id: &str, areas: &Areas, core1: &mut Option<Link>) -> bool {
+    if let Some(l) = core1 {
+        return row(t, id, areas, Some(l));
+    }
+    record(t, id, Some(false), format_args!("core 1 is not up"));
+    true
 }
 
 /// Cycles a word of `copy` in L2MEM, on a multiple of four and off it. Both runs find their lines in the cache.
@@ -211,18 +240,19 @@ pub fn run(t: &mut Tally, psram_up: bool, core1: &mut Option<Link>) {
         ),
     );
     row(t, "words.l2mem", &small, None);
-    row(t, "core1.words.l2mem", &small, core1.as_mut());
+    let mut quiet = row_core1(t, "core1.words.l2mem", &small, core1);
     let block = || psram::alloc_kernel(Kind::Data, 4 * LARGE + EDGE, Purpose::Bench, Life::Service);
     let (a, b) = if psram_up { (block().ok(), block().ok()) } else { (None, None) };
     if let (Some(a), Some(b)) = (a, b) {
         let large = Areas { src: CACHED_BASE + a.1.off, dst: CACHED_BASE + b.1.off, bytes: 4 * LARGE };
         large.fill();
         row(t, "words.psram", &large, None);
-        row(t, "core1.words.psram", &large, core1.as_mut());
+        quiet &= row_core1(t, "core1.words.psram", &large, core1);
     } else {
         record(t, "words.psram", Some(false), format_args!("no memory for it, PSRAM up {psram_up}"));
     }
-    for (h, _) in [a, b].into_iter().flatten() {
+    // a core 1 that did not answer may still write there, so the blocks stay taken
+    for (h, _) in [a, b].into_iter().flatten().filter(|_| quiet) {
         let _ = psram::free_kernel(h);
     }
 }
@@ -272,4 +302,40 @@ pub fn user(t: &mut Tally, base: usize, len: usize, sp: usize) {
             lanes.len()
         ),
     );
+}
+
+/// `psram.deny.split-*`: the app whose view is loaded reads and writes a number of which one part lies in its block, `len`
+/// bytes at the cached address `base`, and one part outside it. The run must end with a fault, and the bytes outside must be as
+/// they were. A part of the store may have reached the app's own bytes: that is its own memory.
+pub fn split(t: &mut Tally, base: usize, len: usize, sp: usize) {
+    const VALUE: usize = 0xBAD1_BAD3;
+    let end = base + len;
+    // the row, the stub, where it reads or writes, whether it writes, and the word outside
+    let cases: [(&str, unsafe extern "C" fn(), usize, bool, usize); 6] = [
+        ("psram.deny.split-load", u_load, end - 2, false, end),
+        ("psram.deny.split-store", u_store, end - 2, true, end),
+        ("psram.deny.split-load-half", bw_load_half, end - 1, false, end),
+        ("psram.deny.split-store-half", bw_store_half, end - 1, true, end),
+        ("psram.deny.split-load-front", u_load, base - 2, false, base - 4),
+        ("psram.deny.split-store-front", u_store, base - 2, true, base - 4),
+    ];
+    for (id, stub, at, store, outside) in cases {
+        begin(id);
+        // SAFETY: an aligned word of mapped PSRAM next to the block; the kernel only reads it.
+        let look = || unsafe { core::ptr::read_volatile(outside as *const u32) };
+        let before = look();
+        let u = mtrap::run_u(stub as *const () as usize, sp, at, VALUE);
+        let after = look();
+        let (code, tval) = u.fault.map_or((0xFFF, 0), |f| (trap::decode(f.cause).code, f.tval as usize));
+        // refused as a forbidden address or as one that is not aligned: either ends the app
+        let want: [u16; 2] = if store { [7, 6] } else { [5, 4] };
+        record(
+            t,
+            id,
+            Some(want.contains(&code) && u.exit.is_none() && before == after),
+            format_args!(
+                "A at {at:#010x}: code {code} (want {want:?}) mtval {tval:#x}, outside {before:#x} then {after:#x}"
+            ),
+        );
+    }
 }
