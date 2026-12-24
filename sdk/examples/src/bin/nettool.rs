@@ -6,6 +6,9 @@
 //! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6`, `reconnect` and `bulk`,
 //! and `wait` (default `any`); each is its own acceptance case: the
 //! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
+//! The echo server of a lab often has no name: `<v4 address>+<v6 address>` as the host gives both, and the family chooses.
+//! `names` is the other half, a lookup alone: the host must have an address of each family, and nothing is connected, so
+//! any public name with both will do.
 //! A missing file is a usage line and the interface report, then `RESULT NOT RUN` and an error exit.
 //!
 //! **A case passes only on the complete payload**: every byte sent (partial sends are continued), every byte echoed back
@@ -70,6 +73,22 @@ struct Target<'a> {
     cases: &'a str,
 }
 
+impl Target<'_> {
+    /// The two addresses of a host without a name, v4 first.
+    fn pair(&self) -> Option<(&str, &str)> {
+        self.host.split_once('+')
+    }
+
+    /// The host to look up for `family`.
+    fn host(&self, family: Family) -> &str {
+        match (self.pair(), family) {
+            (Some((v4, _)), Family::V4) => v4,
+            (Some((_, v6)), _) => v6,
+            (None, _) => self.host,
+        }
+    }
+}
+
 fn target(buf: &mut [u8; 160]) -> Result<Target<'_>> {
     let n = Fs::connect(Sys)?.read_file(TARGET, buf)?;
     let text = core::str::from_utf8(&buf[..n]).map_err(|_| Error::INVAL)?.trim();
@@ -120,7 +139,7 @@ enum Case {
     /// A name of that family resolves and the echo runs against it.
     Echo(Kind, Family),
     /// A dual-stack network: the interface holds both a v4 lease and a global v6 address, and the echo works over v4, v6
-    /// and whichever the name resolves to first.
+    /// and whichever the name resolves to first (a host without a name has no such row).
     Dual,
     /// An IPv6-only network: no v4 lease at all, a global v6 address, and the echo works over v6 (TCP and UDP) and by `any`,
     /// which must not need IPv4.
@@ -133,6 +152,8 @@ enum Case {
     Bulk,
     /// One wait for keys, a timer and two sockets (#766): how often it ends when nothing happens and during a transfer.
     Wait,
+    /// The network's own name server gives the host an address of each family.
+    Names,
 }
 
 fn case_of(name: &str) -> Option<Case> {
@@ -147,6 +168,7 @@ fn case_of(name: &str) -> Option<Case> {
         "reconnect" => Case::Reconnect,
         "bulk" => Case::Bulk,
         "wait" => Case::Wait,
+        "names" => Case::Names,
         _ => return None,
     })
 }
@@ -271,9 +293,36 @@ fn shape_case(net: &mut Net, t: &Target<'_>, only6: bool) -> Result<()> {
         ]
     };
     for &(k, f) in rows {
+        if f == Family::Any && t.pair().is_some() {
+            println!("nettool:   no name given, so no row for whichever family answers first");
+            continue;
+        }
         run_case(net, t, k, f)?;
     }
     Ok(())
+}
+
+/// `names`: each family asked for alone, then both at once as an app does that does not care.
+fn names_case(net: &mut Net, t: &Target<'_>) -> Result<()> {
+    for family in [Family::V4, Family::V6, Family::Any] {
+        let t0 = now_ms();
+        let addrs = net.lookup(t.host(family), family, TRIES, wait)?;
+        let v4 = addrs.iter().filter(|a| a.is_ipv4()).count();
+        let v6 = addrs.iter().filter(|a| a.is_ipv6()).count();
+        println!("nettool:   {v4} v4 and {v6} v6 addresses in {} ms", now_ms() - t0);
+        if !addrs.iter().any(|a| fits(family, a)) {
+            return Err(Error::NOENT);
+        }
+    }
+    Ok(())
+}
+
+fn fits(family: Family, a: IpAddr) -> bool {
+    match family {
+        Family::V4 => a.is_ipv4(),
+        Family::V6 => a.is_ipv6(),
+        _ => true,
+    }
 }
 
 /// The stream of the `bulk` row, and how long it may go without a single byte moving either way.
@@ -558,19 +607,11 @@ fn reconnect_case(net: &mut Net, t: &Target<'_>) -> Result<()> {
 /// One named case from resolution to the echo. Any failure is an `Err` with the reason; there is no soft outcome.
 fn run_case(net: &mut Net, t: &Target<'_>, kind: Kind, family: Family) -> Result<()> {
     let t0 = now_ms();
-    let addrs = net.lookup(t.host, family, TRIES, wait)?;
-    let mut chosen = None;
+    let addrs = net.lookup(t.host(family), family, TRIES, wait)?;
     for a in addrs.iter() {
         println!("nettool:   dns {a}");
-        let fits = match family {
-            Family::V4 => a.is_ipv4(),
-            Family::V6 => a.is_ipv6(),
-            _ => true,
-        };
-        if chosen.is_none() && fits {
-            chosen = Some(a);
-        }
     }
+    let chosen = addrs.iter().find(|&a| fits(family, a));
     // a name with no address of the asked family is a failed case, not a skipped one
     let addr = chosen.ok_or(Error::NOENT)?;
     match kind {
@@ -588,7 +629,7 @@ fn main(_: Args) -> Result<()> {
         Ok(t) => t,
         Err(_) => {
             println!(
-                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,reconnect,bulk,wait]' to /data/nettool/target on the card"
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,names,reconnect,bulk,wait]' to /data/nettool/target on the card"
             );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
@@ -611,6 +652,7 @@ fn main(_: Args) -> Result<()> {
             Case::Reconnect => reconnect_case(&mut net, &t),
             Case::Bulk => bulk_case(&mut net, &t),
             Case::Wait => wait_case(&mut net, &mut hub, &t),
+            Case::Names => names_case(&mut net, &t),
         };
         match r {
             Ok(()) => println!("nettool: case {name} PASS ({} ms)", now_ms() - t0),
