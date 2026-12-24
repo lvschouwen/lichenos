@@ -197,3 +197,43 @@ fn a_close_that_fails_still_gives_the_app_s_other_files_back() {
     }
     s.load("/u1", &mut |_, _| Ok(())).unwrap();
 }
+
+/// #968: a long copy after a write in the middle is EINPROGRESS part by part; another app is served in between, and an app
+/// that ends in the middle of one leaves no slot taken.
+#[test]
+fn a_long_copy_gives_another_app_its_turn() {
+    let mut s = server();
+    let (one, two) = (app(10), app(20));
+    let long = open_as(&mut s, &one, "/sd/data/long", NEW).unwrap();
+    for _ in 0..1200 {
+        ask(&mut s, &one, Request::Write { file: long, data: &[1; 200] }).unwrap();
+    }
+    ask(&mut s, &one, Request::Close { file: long }).unwrap();
+    let mut parts = Vec::new();
+    for ends in [Request::Sync, Request::Close { file: 0 }] {
+        let long = open_as(&mut s, &one, "/sd/data/long", open::READ | open::WRITE).unwrap();
+        ask(&mut s, &one, Request::Write { file: long, data: b"x" }).unwrap();
+        let ends = if ends == Request::Sync { ends } else { Request::Close { file: long } };
+        let mut n = 0;
+        while let Err(e) = ask(&mut s, &one, ends) {
+            assert_eq!(e, err::EINPROGRESS);
+            n += 1;
+            let mine = open_as(&mut s, &two, "/sd/data/mine", NEW).unwrap();
+            ask(&mut s, &two, Request::Write { file: mine, data: b"abc" }).unwrap();
+            assert_eq!(ask(&mut s, &two, Request::Sync), Ok(0), "its own is done, whatever the other left");
+            ask(&mut s, &two, Request::Close { file: mine }).unwrap();
+        }
+        parts.push(n);
+        if ends == Request::Sync {
+            ask(&mut s, &one, Request::Close { file: long }).unwrap();
+        }
+    }
+    assert_eq!(parts, [3, 3], "240,000 bytes: three parts and the rest");
+    for _ in 0..FILES {
+        let long = open_as(&mut s, &one, "/sd/data/long", open::READ | open::WRITE).unwrap();
+        ask(&mut s, &one, Request::Write { file: long, data: b"x" }).unwrap();
+        assert_eq!(ask(&mut s, &one, Request::Close { file: long }), Err(err::EINPROGRESS));
+        assert!(!s.closed(one.badge), "its last write did not reach the card, and that is said");
+    }
+    open_as(&mut s, &one, "/sd/data/long", open::READ).unwrap();
+}

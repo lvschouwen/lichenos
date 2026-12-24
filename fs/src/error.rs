@@ -16,6 +16,8 @@ pub enum FsError {
     NoSpace,
     /// A write that starts more than `GAP_MAX` past the end of the file.
     TooFar,
+    /// A part of a long copy is done and the request itself is not: ask again (`COPY_MAX`).
+    InProgress,
     ReadOnly,
     /// A name or path component is too long.
     NameTooLong,

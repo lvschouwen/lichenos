@@ -32,6 +32,10 @@
 7. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.
    An empty `[workspace]` table is added (own workspace root; the repository workspace also excludes the path).
    `rustfmt.toml` and this file are additions.
+8. The copy behind a write in steps (#968): `finish_data`'s copy loop is `copy_suffix` with an end, unchanged otherwise;
+   `file_rest` says how much is left and `file_settle` copies a part of it, keeping the place in the `FileCheckpoint` that
+   upstream keeps after a copy that failed. `file_abandon` releases a handle as a close of an erred one does.
+   `Volume::rest/settle/abandon/sync_device` hand them out. A caller that uses none of these gets the old behaviour.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).

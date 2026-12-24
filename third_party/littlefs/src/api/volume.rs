@@ -218,6 +218,31 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Sync)
     }
 
+    /// Bytes behind the last write that a sync, seek, read or close of `id` would copy first (see `file_settle`).
+    pub fn rest(&mut self, id: FileId) -> Result<u32> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        Ok(self.fs.file_rest(&o.st))
+    }
+
+    /// Copies at most `max` of those bytes now, when there are more.
+    pub fn settle(&mut self, id: FileId, max: u32) -> Result<()> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_settle(&mut o.st, max)
+    }
+
+    /// Closes without writing anything more: the file stays as its last sync left it.
+    pub fn abandon(&mut self, id: FileId) -> Result<()> {
+        let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        self.fs.file_abandon(&o.st);
+        self.files[usize::from(id.0)] = None;
+        Ok(())
+    }
+
+    /// The device's own sync, without the open files.
+    pub fn sync_device(&mut self) -> Result<()> {
+        self.fs.dev.inner.sync()
+    }
+
     /// Syncs and closes; the slot is free afterwards whether or not the sync worked (upstream `File::close`).
     pub fn close(&mut self, id: FileId) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;

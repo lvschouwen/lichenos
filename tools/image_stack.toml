@@ -131,7 +131,7 @@ from = [
   "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::read",
   "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::seek",
   "<lichen_fs::hybrid::HybridBackend<*> as lichen_fs::backend::Backend<*>>::close",
-  "<lichen_fs::lfs::LfsBackend<*> as lichen_fs::backend::Backend<*>>::sync",
+  "<littlefs::api::volume::Volume<*>>::sync_file",
 ]
 to = ["<littlefs::fs::Fs<*>>::*_barrier"]
 reason = "littlefs FileBarrier: what a file does before it is read, moved or closed"

@@ -85,6 +85,28 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     }
     /// Makes everything written so far durable.
     fn sync(&mut self) -> Result<(), FsError>;
+    /// Makes one file's written data durable, and nothing of another's. `flush` finishes it: a volume whose writes go in
+    /// place has all of its work there.
+    fn sync_file(&mut self, _file: &Self::File) -> Result<(), FsError> {
+        Ok(())
+    }
+    /// The volume's own part of a sync: what no open file holds back.
+    fn flush(&mut self) -> Result<(), FsError> {
+        self.sync()
+    }
+    /// Bytes that the next sync, seek, read or close of `file` copies before anything else. LittleFS never writes in place:
+    /// after a write in the middle everything behind it moves along (#968).
+    fn rest(&mut self, _file: &Self::File) -> Result<u64, FsError> {
+        Ok(0)
+    }
+    /// Copies at most `max` of `rest` now. What was copied stays copied; the file on the medium changes at its sync.
+    fn settle(&mut self, _file: &Self::File, _max: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+    /// Closes the file without copying its `rest`: on the medium it stays as it was at its last sync.
+    fn abandon(&mut self, file: Self::File) -> Result<(), FsError> {
+        self.close(file)
+    }
     /// Free space in bytes.
     fn free_space(&mut self) -> Result<u64, FsError>;
     /// `(free, total)` bytes of the volume that holds `path`, from a count that is already known; never scans, so a

@@ -165,6 +165,12 @@ finishes a cut in that gap). A failed write removes its temp. This is the way to
 
 **At most two files and two folders open per app** (#968), over all its connections, `/sd/data` and `/sd/assets` together; one more is `EMFILE`. Close what you have read, and open a file for as long as you use it. A file does not grow by a seek: a write that starts more than 64 KiB past the end is `TOO_BIG` and writes nothing.
 
+**A write in the middle of a large file is slow** (#968). In `/sd/data` nothing is changed in place: everything behind the
+write is copied before the next `sync`, `seek`, `read` or `close` returns. The SDK does that in parts of 64 KiB, so other apps
+go on, but yours waits: a header rewritten after every record of a 4 MiB log costs 4 MiB each time. Append, or keep what
+changes in a small file of its own. `sync` or `close` before the app ends: one that just stops with more than 64 KiB still to
+copy leaves the file as its last `sync` did.
+
 Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
 
 **Read-only assets.** An installed app sees `/sd/assets` as the volume's `/apps/<id>/assets` (put there by the installer or the dev console's `fs put`), read-only, beside its read-write `/sd/data`. The id is the kernel's attestation of the caller (`Medium::app_of`), never a path component; nothing else under `/apps` (another app's assets, its own `app.elf` or record) is reachable, `..` is refused, and every write, create, mkdir, remove and rename on it is EACCES. A handle opened there is the assets capability's, so it never works against the data directory. System peers keep their whole-card view.

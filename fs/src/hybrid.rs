@@ -225,6 +225,40 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
         a.and(b)
     }
 
+    fn sync_file(&mut self, file: &Self::File) -> Result<(), FsError> {
+        match file {
+            HybridFile::Sys(f) => self.sys()?.sync_file(f),
+            HybridFile::Bulk(f) => self.bulk()?.sync_file(f),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), FsError> {
+        let a = self.sys.as_mut().map_or(Ok(()), |s| s.flush());
+        let b = self.bulk.as_mut().map_or(Ok(()), |s| s.flush());
+        a.and(b)
+    }
+
+    fn rest(&mut self, file: &Self::File) -> Result<u64, FsError> {
+        match file {
+            HybridFile::Sys(f) => self.sys()?.rest(f),
+            HybridFile::Bulk(f) => self.bulk()?.rest(f),
+        }
+    }
+
+    fn settle(&mut self, file: &Self::File, max: u64) -> Result<(), FsError> {
+        match file {
+            HybridFile::Sys(f) => self.sys()?.settle(f, max),
+            HybridFile::Bulk(f) => self.bulk()?.settle(f, max),
+        }
+    }
+
+    fn abandon(&mut self, file: Self::File) -> Result<(), FsError> {
+        match file {
+            HybridFile::Sys(f) => self.sys()?.abandon(f),
+            HybridFile::Bulk(f) => self.bulk()?.abandon(f),
+        }
+    }
+
     /// The bulk volume's free space (what clients ask it for), else the system volume's.
     fn free_space(&mut self) -> Result<u64, FsError> {
         match self.bulk.as_mut() {

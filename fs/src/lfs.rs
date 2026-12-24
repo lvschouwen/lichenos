@@ -247,6 +247,28 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
         self.run(|v| v.sync())
     }
 
+    fn sync_file(&mut self, file: &LfsFile) -> Result<(), FsError> {
+        self.run(|v| v.sync_file(file.0))
+    }
+
+    fn flush(&mut self) -> Result<(), FsError> {
+        self.run(|v| v.sync_device())
+    }
+
+    fn rest(&mut self, file: &LfsFile) -> Result<u64, FsError> {
+        self.run(|v| v.rest(file.0)).map(u64::from)
+    }
+
+    fn settle(&mut self, file: &LfsFile, max: u64) -> Result<(), FsError> {
+        self.changed();
+        self.run(|v| v.settle(file.0, u32::try_from(max).unwrap_or(u32::MAX)))
+    }
+
+    fn abandon(&mut self, file: LfsFile) -> Result<(), FsError> {
+        self.changed();
+        self.run(|v| v.abandon(file.0))
+    }
+
     /// The last walk's count, possibly stale after writes (refreshed when idle); the first call walks.
     fn free_space(&mut self) -> Result<u64, FsError> {
         if let Some(free) = self.vol.storage().free {

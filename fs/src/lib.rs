@@ -34,7 +34,7 @@ pub use fatcheck::{Inspected, Verdict, Watch, SCRATCH};
 pub use mbr::{find_fat_partition, Partition};
 pub use path::{Prefix, MAX_PATH, NAME_MAX};
 pub use service::{
-    Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat, GAP_MAX,
+    Capability, DirEntry, FileHandle, FileKind, FsService, OpenMode, ReadDir, Rights, SeekFrom, Stat, COPY_MAX, GAP_MAX,
 };
 
 pub use fat::{FatBackend, MountToken};

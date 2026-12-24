@@ -247,7 +247,9 @@ impl<O: Os> Client<O> {
         Ok(r)
     }
 
-    /// `transact` for a reply that brings no handle: one that comes anyway is closed. Returns the reply's length.
+    /// `transact` for a reply that brings no handle: one that comes anyway is closed. Returns the reply's length. A service
+    /// that did a part of a long request (EINPROGRESS) is asked again, until it is done: each part has the whole deadline,
+    /// and other clients are served in between.
     #[inline(never)]
     fn transact_plain(
         &mut self,
@@ -257,9 +259,16 @@ impl<O: Os> Client<O> {
         buf: &mut [u8; MSG_MAX],
         timeout: u32,
     ) -> Result<usize> {
-        let r = self.transact(out, n, to, buf, timeout)?;
-        self.close_received(&r);
-        Ok(r.len)
+        loop {
+            match self.transact(out, n, to, buf, timeout) {
+                Err(Error::INPROGRESS) => {}
+                r => {
+                    let r = r?;
+                    self.close_received(&r);
+                    return Ok(r.len);
+                }
+            }
+        }
     }
 
     /// What `msg::decode` checks before the body, and that the reply answers this request.
@@ -430,6 +439,34 @@ mod tests {
         // 3: a good reply with a handle nobody asked for
         assert!(c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf).is_ok());
         assert_eq!(os.open_count(), base);
+    }
+
+    /// A long request done in parts (#968): the app makes one call, each part is a request of its own, and what the last one
+    /// says is the answer.
+    #[test]
+    fn a_request_in_progress_is_asked_again_until_it_is_done() {
+        use std::{cell::RefCell, rc::Rc, vec::Vec};
+        for (last, want) in [(0, Ok(input::Reply::Focus { granted: true })), (crate::abi::err::EIO, Err(Error::IO))] {
+            let os = MockOs::new();
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let log = seen.clone();
+            os.serve(id::INPUT, move |_, bytes| {
+                let (h, req) = msg::decode::<input::Request>(bytes).unwrap();
+                assert_eq!(req, Ok(input::Request::Focus));
+                log.borrow_mut().push(h.txn);
+                match (log.borrow().len(), last) {
+                    (1..=3, _) => error(&h, crate::abi::err::EINPROGRESS),
+                    (_, 0) => reply(&h, &input::Reply::Focus { granted: true }, None),
+                    (_, code) => error(&h, code),
+                }
+            });
+            let mut c = Client::connect(&os, id::INPUT, None).unwrap();
+            let mut buf = [0u8; MSG_MAX];
+            assert_eq!(c.call_plain::<_, input::Reply>(&input::Request::Focus, &mut buf), want);
+            let txns = seen.borrow();
+            assert_eq!(txns.len(), 4);
+            assert!(txns.windows(2).all(|t| t[0] != t[1]), "{txns:?}");
+        }
     }
 
     #[test]

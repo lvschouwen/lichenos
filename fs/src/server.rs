@@ -905,6 +905,7 @@ pub const fn errno(e: FsError) -> isize {
         FsError::NotEmpty => err::ENOTEMPTY,
         FsError::NoSpace => err::ENOSPC,
         FsError::TooFar => err::E2BIG,
+        FsError::InProgress => err::EINPROGRESS,
         FsError::ReadOnly => err::EROFS,
         FsError::NameTooLong => err::ENAMETOOLONG,
         FsError::TooManyOpen => err::EMFILE,

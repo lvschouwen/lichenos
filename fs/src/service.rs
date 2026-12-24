@@ -14,6 +14,11 @@ static NEXT_CAP: AtomicU32 = AtomicU32::new(1);
 /// as the card takes, and fills it. This much is 128 sectors of zeros. A file grows further by being written.
 pub const GAP_MAX: u64 = 64 * 1024;
 
+/// How much of a file one request copies (#968). LittleFS never writes in place: what lies behind a write in the middle of a
+/// file moves along before the next sync, seek, read or close. Up to this much is done within that request; with more to
+/// go it copies one part and answers `InProgress`, others get their turn, and the caller asks again.
+pub const COPY_MAX: u64 = 64 * 1024;
+
 /// What a capability allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights {
@@ -154,6 +159,8 @@ struct Slot<F> {
     writable: bool,
     /// The position may be past the file's end: looked at before the next write.
     moved: bool,
+    /// A long copy was begun (`COPY_MAX`): the engine finishes it before the next write.
+    copying: bool,
 }
 
 /// The mounted volume and its open-file table: capability checks and handle bookkeeping over a [`Backend`].
@@ -179,6 +186,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
             readable: false,
             writable: false,
             moved: false,
+            copying: false,
         });
         Ok(Self { vol, slots, _token: core::marker::PhantomData })
     }
@@ -195,13 +203,15 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     }
 
     /// Ends a capability: closes every file it still has open and frees the slots. The kernel calls this when the
-    /// owning app exits or the capability is withdrawn. The capability is consumed, and its id is never reissued, on this or any other mount.
+    /// owning app exits or the capability is withdrawn. The capability is consumed, and its id is never reissued, on this or
+    /// any other mount. A file with more than `COPY_MAX` still to copy stays as its last sync left it (nobody is there to
+    /// ask again), which is `InProgress` here.
     pub fn revoke(&mut self, cap: Capability) -> Result<(), FsError> {
         let mut result = Ok(());
         for i in 0..FILES {
             if self.slots[i].owner == cap.id
                 && let Some(file) = self.slots[i].file.take()
-                && let Err(e) = self.vol.close(file)
+                && let Err(e) = self.close_now(file)
             {
                 result = Err(e);
             }
@@ -219,12 +229,48 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.sync()
     }
 
-    /// `sync` for a capability: flushing the whole volume costs card wear, so it needs the write right.
+    /// Closes `file` without a long copy.
+    fn close_now(&mut self, file: B::File) -> Result<(), FsError> {
+        if self.vol.rest(&file).is_ok_and(|n| n > COPY_MAX) {
+            return self.vol.abandon(file).and(Err(FsError::InProgress));
+        }
+        self.vol.close(file)
+    }
+
+    /// Before a request that ends the writing of the file in slot `i`: at most `COPY_MAX` bytes are left to copy, or one
+    /// part of them is copied now and the request waits (`InProgress`).
+    fn settled(&mut self, i: usize) -> Result<u64, FsError> {
+        let s = &mut self.slots[i];
+        let file = s.file.as_ref().ok_or(FsError::BadHandle)?;
+        let rest = self.vol.rest(file)?;
+        s.copying = rest > COPY_MAX;
+        if s.copying {
+            self.vol.settle(file, COPY_MAX)?;
+            return Err(FsError::InProgress);
+        }
+        Ok(rest)
+    }
+
+    /// `sync` for a capability: its own files, one part of a long copy at a time, then what the volume itself holds back.
+    /// Another's unfinished file is not its business and not its wait. Writing costs card wear, so it needs the right.
     pub fn sync_as(&mut self, cap: &Capability) -> Result<(), FsError> {
         if !cap.rights.write {
             return Err(FsError::Denied);
         }
-        self.vol.sync()
+        let mut copied = 0;
+        for i in 0..FILES {
+            if self.slots[i].file.is_none() || self.slots[i].owner != cap.id || !self.slots[i].writable {
+                continue;
+            }
+            let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
+            if copied > 0 && copied + self.vol.rest(file)? > COPY_MAX {
+                return Err(FsError::InProgress); // the files before this one are done
+            }
+            copied += self.settled(i)?;
+            let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
+            self.vol.sync_file(file)?;
+        }
+        self.vol.flush()
     }
 
     /// `(free, total)` bytes of the volume holding `path` (readable by `cap`), from a known count; `None` while unknown.
@@ -319,6 +365,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
             readable: reads,
             writable: writes,
             moved: false,
+            copying: false,
         };
         Ok(FileHandle { index: index as u8, generation: s.generation })
     }
@@ -336,6 +383,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         if !self.slots[i].readable || !cap.rights.read {
             return Err(FsError::Denied);
         }
+        self.settled(i)?;
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
         self.vol.read(file, buf)
     }
@@ -345,9 +393,13 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         if !self.slots[i].writable || !cap.rights.write {
             return Err(FsError::Denied);
         }
+        if self.slots[i].copying {
+            self.settled(i)?;
+        }
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
-        // an append handle too: LittleFS fills the gap there as well
-        if self.slots[i].moved {
+        // An append handle too: LittleFS fills the gap there as well. No look when something lies behind the position: there
+        // is no gap then, and the look would copy all of that.
+        if self.slots[i].moved && self.vol.rest(file)? == 0 {
             let at = self.vol.seek(file, SeekFrom::Current(0))?;
             let end = self.vol.seek(file, SeekFrom::End(0))?;
             self.vol.seek(file, SeekFrom::Start(at))?;
@@ -363,6 +415,13 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     /// Moves the position, past the end too: that costs nothing until something is written there (`GAP_MAX`).
     pub fn seek(&mut self, cap: &Capability, h: FileHandle, to: SeekFrom) -> Result<u64, FsError> {
         let i = self.slot(cap, h)?;
+        let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
+        let at = self.vol.seek(file, SeekFrom::Current(0))?;
+        // asking where the position is, or setting it where it is, ends no writing
+        if matches!(to, SeekFrom::Current(0)) || matches!(to, SeekFrom::Start(n) if n == at) {
+            return Ok(at);
+        }
+        self.settled(i)?;
         self.slots[i].moved = true;
         let file = self.slots[i].file.as_ref().ok_or(FsError::BadHandle)?;
         self.vol.seek(file, to)
@@ -379,10 +438,19 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.truncate(file, len)
     }
 
+    /// Writes what is left and gives the slot back; `InProgress` leaves the file open.
     pub fn close(&mut self, cap: &Capability, h: FileHandle) -> Result<(), FsError> {
         let i = self.slot(cap, h)?;
+        let settled = self.settled(i);
+        if settled == Err(FsError::InProgress) {
+            return Err(FsError::InProgress);
+        }
         let file = self.slots[i].file.take().ok_or(FsError::BadHandle)?;
-        self.vol.close(file)
+        match settled {
+            Ok(_) => self.vol.close(file),
+            // the slot is free also after a copy that failed, and the copy is not begun again
+            Err(e) => self.vol.abandon(file).and(Err(e)),
+        }
     }
 }
 

@@ -563,26 +563,60 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         Ok(())
     }
 
+    /// Bytes of the unmodified suffix that the next flush still has to copy.
+    pub fn file_rest(&mut self, st: &St<S>) -> u32 {
+        let s = self.sl(st.slot);
+        if s.flags & F_WRITING == 0 { return 0; }
+        s.size.saturating_sub(st.checkpoint.resume_at(st.pos))
+    }
+
+    /// Copy at most `max` bytes of that suffix. The place is kept as an
+    /// interrupted copy keeps it, so every later flush goes on from there.
+    pub fn file_settle(&mut self, st: &mut St<S>, max: u32) -> Result<()> {
+        let rest = self.file_rest(st);
+        // An inline value is in the cache whole; only a flush seals it.
+        if rest <= max || self.sl(st.slot).head == INLINE { return Ok(()); }
+        self.resume_interrupted()?;
+        let pos = st.pos;
+        let size = self.sl(st.slot).size;
+        st.pos = st.checkpoint.resume_at(pos);
+        let result = self.copy_suffix(st, size, size - rest + max);
+        st.checkpoint = FileCheckpoint(core::mem::replace(&mut st.pos, pos) as i32);
+        result
+    }
+
     // Keep the suffix copy buffer off the stack while resuming a directory edit.
     #[inline(never)]
     fn finish_data(&mut self, st: &mut St<S>, size: u32) -> Result<()> {
-        let slot_index = st.slot;
-        let s = self.sl(slot_index);
-        let head = s.head;
-        // An uncached inline payload occupies a range of one physical block.
-        let start = if s.pins_inline::<S>() { s.whead } else { 0 };
-        if head == INLINE && st.pos < size {
+        let s = self.sl(st.slot);
+        if s.head == INLINE && st.pos < size {
             // An entire cached inline value is still in the first program
             // window. Include its unmodified suffix only when sealing it.
             st.cache.size = size;
             st.off = size;
             st.pos = size;
         }
-        // copy the unmodified rest of the old file behind our writes
+        self.copy_suffix(st, size, size)?;
+        loop {
+            match bd::flush(&mut self.dev, &mut st.cache, Some(&mut self.rcache)) {
+                Err(Error::Corrupt) => self.file_relocate(st)?,
+                r => break r?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy the unmodified rest of the old file behind our writes, up to `end`.
+    #[inline(never)]
+    fn copy_suffix(&mut self, st: &mut St<S>, size: u32, end: u32) -> Result<()> {
+        let s = self.sl(st.slot);
+        let head = s.head;
+        // An uncached inline payload occupies a range of one physical block.
+        let start = if s.pins_inline::<S>() { s.whead } else { 0 };
         self.rcache.drop();
         let (mut rblock, mut roff) = (NULL, S::BLOCK_SIZE);
         let mut tmp = [0u8; 64];
-        while st.pos < size {
+        while st.pos < end {
             if roff == S::BLOCK_SIZE {
                 roff = st.pos + start;
                 rblock = ctz::find(&mut self.dev, &mut self.rcache, head, size + start, &mut roff)?;
@@ -590,17 +624,11 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             // End the first chunk on a buffer boundary. CTZ skip pointers
             // often put the start of the payload a few bytes into a block.
             let room = tmp.len() as u32 - roff % tmp.len() as u32;
-            let k = (size - st.pos).min(S::BLOCK_SIZE - roff).min(room);
+            let k = (end - st.pos).min(S::BLOCK_SIZE - roff).min(room);
             let chunk = bd::head_mut(&mut tmp, k as usize);
             bd::read(&mut self.dev, None, &mut self.rcache, k, rblock, roff, chunk)?;
             roff += k;
             self.flushed_write(st, chunk)?;
-        }
-        loop {
-            match bd::flush(&mut self.dev, &mut st.cache, Some(&mut self.rcache)) {
-                Err(Error::Corrupt) => self.file_relocate(st)?,
-                r => break r?,
-            }
         }
         Ok(())
     }
@@ -724,6 +752,11 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             s.flags = if r.is_ok() { s.flags & F_ERASED_TAIL } else { 0 };
         }
         r
+    }
+
+    /// Release the handle as a close of an erred one does: nothing is written.
+    pub fn file_abandon(&mut self, st: &St<S>) {
+        *self.fl(st.slot) = 0;
     }
 
     pub fn file_read(&mut self, st: &mut St<S>, buf: &mut [u8], barrier: FileBarrier<'s, S, N>) -> Result<usize> {

@@ -130,6 +130,8 @@ pub mod err {
     pub const EPROTO: isize = -71;
     pub const ENOTSUP: isize = -95;
     pub const ETIMEDOUT: isize = -110;
+    /// A part of a long request is done: the same call again goes on with it (fs, #968).
+    pub const EINPROGRESS: isize = -115;
     // #770 (network): Linux's numbers again.
     pub const EAFNOSUPPORT: isize = -97;
     pub const EADDRINUSE: isize = -98;

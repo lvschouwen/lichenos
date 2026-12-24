@@ -27,6 +27,8 @@ impl Error {
     pub const NOSYS: Error = Error(err::ENOSYS);
     pub const PROTO: Error = Error(err::EPROTO);
     pub const TIMEDOUT: Error = Error(err::ETIMEDOUT);
+    /// A part of a long request is done; `Client` asks again by itself, so an app does not see it.
+    pub const INPROGRESS: Error = Error(err::EINPROGRESS);
     pub const REVOKED: Error = Error(err::EREVOKED);
     pub const TOO_BIG: Error = Error(err::E2BIG);
     pub const NOSPC: Error = Error(err::ENOSPC);
@@ -70,6 +72,7 @@ impl Error {
             err::ENOTSUP => "ENOTSUP",
             err::EPROTO => "EPROTO",
             err::ETIMEDOUT => "ETIMEDOUT",
+            err::EINPROGRESS => "EINPROGRESS",
             err::EREVOKED => "EREVOKED",
             err::EAFNOSUPPORT => "EAFNOSUPPORT",
             err::EADDRINUSE => "EADDRINUSE",
