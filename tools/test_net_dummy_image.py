@@ -6,7 +6,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The first tool build.sh calls after its guards: it says what the build would have used and stops it there.
-STUB = '#!/bin/sh\necho "file=${LICHEN_WIFI_FILE:-none} out=${LICHEN_WIFI_OUT:-none}" >&2\nexit 1\n'
+STUB = ('#!/bin/sh\necho "file=${LICHEN_WIFI_FILE:-none} out=${LICHEN_WIFI_OUT:-none} c6=${LICHEN_C6_MANIFEST:-none}" >&2\n'
+        'exit 1\n')
 
 
 def build(*args, **variables):
@@ -24,15 +25,16 @@ def build(*args, **variables):
 class NetDummy(unittest.TestCase):
     def test_the_word_uses_the_dummy_and_builds_in_place(self):
         dummy = os.path.join(ROOT, "tools", "tests", "wifi-gate-dummy")
-        self.assertTrue(os.path.exists(dummy))
+        c6 = os.path.join(ROOT, "tools", "tests", "c6-gate-manifest")
+        self.assertTrue(os.path.exists(dummy) and os.path.exists(c6))
         for variables in ({}, {"LICHEN_WIFI_FILE": "/some/real/file", "LICHEN_WIFI_OUT": "/some/folder"}):
             r = build("esp32p4", "sys-dev-net-dummy", **variables)
-            self.assertIn(f"file={dummy} out=none", r.stderr)
+            self.assertIn(f"file={dummy} out=none c6={c6}", r.stderr)
             self.assertNotEqual(r.returncode, 0)
 
     def test_the_other_images_keep_what_the_caller_set(self):
         r = build("esp32p4", "sys-dev-net", LICHEN_WIFI_FILE="/some/real/file", LICHEN_WIFI_OUT="/some/folder")
-        self.assertIn("file=/some/real/file out=/some/folder", r.stderr)
+        self.assertIn("file=/some/real/file out=/some/folder c6=none", r.stderr)
 
 
 if __name__ == "__main__":

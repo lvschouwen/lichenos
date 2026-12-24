@@ -69,6 +69,8 @@ cd "$(dirname "$0")"
 if [ "${2:-}" = sys-dev-net-dummy ]; then
   set -- "$1" sys-dev-net "${@:3}"
   export LICHEN_WIFI_FILE=$PWD/tools/tests/wifi-gate-dummy
+  # the gate's own manifest too: without it this image is smaller than the one the gate judges
+  export LICHEN_C6_MANIFEST=$PWD/tools/tests/c6-gate-manifest
   unset LICHEN_WIFI_OUT
 fi
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod
