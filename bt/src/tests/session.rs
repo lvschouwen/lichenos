@@ -159,6 +159,36 @@ fn a_late_answer_does_not_pass_for_the_next_one() {
 }
 
 #[test]
+fn what_an_earlier_start_left_in_the_channel_is_dropped_before_the_reset() {
+    // the late answer to a Reset: taken for the new one's, the next command would reach a controller that is still resetting
+    let l = link(vec![]);
+    l.deliver(&complete(opcode::RESET, &[0]));
+    assert_eq!(start(&l).err(), Some(Error::Timeout));
+    assert_eq!(l.sent(), [[1, 0x03, 0x0C, 0]], "nothing follows a Reset without an answer");
+    // whatever else it was, it says nothing about this start
+    for old in [complete(opcode::RESET, &[0x0C]), vec![4, event::HARDWARE_ERROR, 1, 3], vec![9, 9], vec![4; 300]] {
+        let l = link(start_up(251, 12));
+        (0..40).for_each(|_| l.deliver(&old));
+        assert!(start(&l).is_ok(), "{old:?}");
+    }
+    let l = link(start_up(251, 12));
+    l.0.borrow_mut().down = true;
+    assert_eq!(start(&l).err(), Some(Error::Pipe(PipeError::Down)));
+}
+
+#[test]
+fn a_command_credit_that_comes_by_itself_counts() {
+    // the answer to the Reset hands out no credit; it follows as Command Complete, or as Command Status, for opcode 0
+    let by_status = vec![4, event::COMMAND_STATUS, 4, 0, 1, 0, 0];
+    for credit in [complete(0, &[]), by_status] {
+        let mut script = start_up(251, 12);
+        script[0][0][3] = 0;
+        script[0].push(credit.clone());
+        assert!(start(&link(script)).is_ok(), "{credit:?}");
+    }
+}
+
+#[test]
 fn a_start_after_a_timeout_begins_with_a_reset() {
     let l = link(vec![]);
     assert_eq!(start(&l).err(), Some(Error::Timeout));

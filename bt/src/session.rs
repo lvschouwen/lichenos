@@ -77,10 +77,12 @@ pub struct Session<P: Pipe> {
 }
 
 impl<P: Pipe> Session<P> {
-    /// Resets the controller and reads its version and buffer sizes.
+    /// Resets the controller and reads its version and buffer sizes. What an earlier session left in the pipe is dropped first.
     pub async fn start(pipe: P, limit: impl Future<Output = ()>) -> Result<Self, Error> {
-        let hci = ExternalController::new(HciTransport::new(pipe));
+        let transport = HciTransport::new(pipe);
         let mut limit = pin!(limit);
+        drain(&transport, limit.as_mut()).await?;
+        let hci = ExternalController::new(transport);
         run(&hci, Reset::new(), limit.as_mut()).await?;
         let v = run(&hci, ReadLocalVersionInformation::new(), limit.as_mut()).await?;
         let b = run(&hci, LeReadBufferSize::new(), limit.as_mut()).await?;
@@ -123,6 +125,17 @@ impl<P: Pipe> Session<P> {
     pub async fn watch(&mut self) -> Error {
         read_until_error(&self.hci).await
     }
+}
+
+async fn drain<P: Pipe>(t: &HciTransport<P>, mut limit: Pin<&mut impl Future<Output = ()>>) -> Result<(), Error> {
+    let mut empty = pin!(t.drain());
+    poll_fn(|cx| {
+        if let Poll::Ready(r) = empty.as_mut().poll(cx) {
+            return Poll::Ready(r);
+        }
+        limit.as_mut().poll(cx).map(|()| Err(Error::Timeout))
+    })
+    .await
 }
 
 /// Runs one command. bt-hci delivers its answer from the reader, so both run here, and the limit beside them.

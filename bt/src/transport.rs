@@ -96,6 +96,24 @@ impl<P: Pipe> HciTransport<P> {
         &self.pipe
     }
 
+    /// Drops what an earlier session left in the pipe: its late answer would pass for the answer to a command of this one.
+    /// Ends when the pipe is empty; a controller that never stops sending keeps it going, so the caller sets a limit.
+    pub async fn drain(&self) -> Result<(), Error> {
+        let mut buf = [0u8; PACKET_MAX];
+        poll_fn(|cx| {
+            for _ in 0..BURST {
+                match self.pipe.poll_recv(cx, &mut buf) {
+                    Poll::Pending => return Poll::Ready(Ok(())),
+                    Poll::Ready(Err(PipeError::Down)) => return Poll::Ready(Err(PipeError::Down.into())),
+                    Poll::Ready(Ok(_) | Err(PipeError::Oversize)) => {}
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
     fn poll_packet(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize, PipeError>> {
         if self.burst.get() >= BURST {
             self.burst.set(0);
@@ -118,6 +136,16 @@ impl<P: Pipe> Transport for HciTransport<P> {
         let n = poll_fn(|cx| self.poll_packet(cx, &mut buf)).await?;
         // no await from here on: a packet taken from the pipe always reaches the caller, or is an error
         let payload = buf.get(..n).ok_or(Error::Pipe(PipeError::Oversize))?;
+        // Command Complete for opcode 0 only hands out command credits, and bt-hci drops those (it takes them from an answer
+        // with a status). As the Command Status that says the same it counts them.
+        let credits;
+        let payload = match payload {
+            [hci::IND_EVENT, event::COMMAND_COMPLETE, 3, n, 0, 0] => {
+                credits = [hci::IND_EVENT, event::COMMAND_STATUS, 4, 0, *n, 0, 0];
+                credits.as_slice()
+            }
+            p => p,
+        };
         let kind = match hci::decode(payload)? {
             Packet::Event { code, params } => {
                 match code {
