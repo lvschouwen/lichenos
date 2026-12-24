@@ -248,6 +248,18 @@ class Folder(t.Bench):
             self.assertFalse(r.names_build(code(build ^ 0x1000), build))
         self.assertFalse(r.names_build(code(0x12345678, 10)[:4] + code(0x12345678, 11)[4:], 0x12345678), "two registers")
 
+    def test_the_commit_is_found_as_the_compiler_writes_it(self):
+        """`fn f() -> u32 { ID }`, compiled for riscv32imac with opt-level=z: the short forms are the compiler's choice."""
+        compiled = {0x12345001: "3755341205058280", 0x1234501F: "375534127d058280", 0x12345020: "37553412130505028280",
+                    0x12345FE0: "3765341201158280", 0x12345FFF: "376534127d158280", 0x12345FDF: "376534121305f5fd8280",
+                    0x12345000: "375534128280", 0x00012345: "4965130555348280", 0x0001F010: "7d6541058280",
+                    0xFFFE1234: "0575130545238280"}
+        for build, text in compiled.items():
+            self.assertEqual([b for b in compiled if r.names_build(bytes.fromhex(text), b)],
+                             # lui alone is the whole constant of ...000
+                             [b for b in compiled if b == build or (b, build) in ((0x12345000, 0x12345001), (0x12345000, 0x1234501F),
+                                                                                   (0x12345000, 0x12345020))], hex(build))
+
     def test_a_request_with_another_link(self):
         self.bad(self.make(link=9), "names link major 9, this commit has 2")
 

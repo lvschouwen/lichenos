@@ -205,14 +205,21 @@ def check_kernel(data, tree):
 
 
 def names_build(code, build):
-    """Whether RISC-V code loads the constant `build` (`lui`, then `addi` on the same register within a few instructions)."""
-    low, high = build & 0xFFF, (build + 0x800) >> 12 & 0xFFFFF
+    """Whether RISC-V code loads the constant `build`: `lui`, then `addi` on the same register within a few instructions. The
+    compiler takes the 2-byte form of either one when its number fits into six bits with a sign."""
+    low, high = (build & 0xFFF ^ 0x800) - 0x800, (build + 0x800 >> 12 & 0xFFFFF ^ 0x80000) - 0x80000
     words = [int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code) - 3, 2)]
+
+    def forms(rd, long, funct3, number):
+        short = funct3 << 13 | (number >> 5 & 1) << 12 | rd << 7 | (number & 31) << 2 | 1
+        return lambda w: w == long or (-32 <= number < 32 and number != 0 and w & 0xFFFF == short)
+
     for i, w in enumerate(words):
-        if w & 0x7F == 0x37 and w >> 12 == high:
-            rd = w >> 7 & 31
-            if low == 0 or low << 20 | rd << 15 | rd << 7 | 0x13 in words[i + 2:i + 32]:
-                return True
+        rd = w >> 7 & 31
+        lui = forms(rd, (high & 0xFFFFF) << 12 | rd << 7 | 0x37, 3, high)
+        addi = forms(rd, (low & 0xFFF) << 20 | rd << 15 | rd << 7 | 0x13, 0, low)
+        if lui(w) and (low == 0 or any(map(addi, words[i + 1:i + 32]))):
+            return True
     return False
 
 

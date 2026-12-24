@@ -114,9 +114,10 @@ boot's ROM check that finds the pair's kernel in its slot, clears the count. The
 other: the repair waits while an update is under way, and an update is refused (`busy`) while the repair runs. The card
 repair and `c6up sd` hold the card from start to end: a job that would change it (an upload, a remove, a format, an app
 install) is refused `busy` at once, and the repair starts only once the storage job slot is free and no job has changed
-the card for 5 s, so it does not read a file between two pieces of its upload (#951). The slot's tail needs neither the
-hold nor the wait. `c6up sd` and the updater's C6 step take the hold without that wait; while a write is open the
-updater tries again on each pass. The hold is refused too while an app install reads its package or asks about its
+the card for 5 s, so it does not read a file between two pieces of its upload (#951). A repair from the slot's tail holds
+and waits in the same way, so no app install can take the job slot for its question while the C6 waits in its ROM loader
+(#984); it does not wait for the fs service. `c6up sd` and the updater's C6 step take the hold without that wait; while a
+write is open the updater tries again on each pass. The hold is refused too while an app install reads its package or asks about its
 publisher (30 s at most): `c6up sd` answers `fs_busy` and the updater waits for the app install. Without the fs service
 30 s after boot both files end with `nofs` for the boot. A repair that ends after `GATE_MS` (a stalled card window)
 costs a trial its GOOD this boot (`Timeout`, fail closed). While the repair is still to come or runs, a trial's GOOD
