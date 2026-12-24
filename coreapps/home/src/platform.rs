@@ -108,9 +108,11 @@ pub enum LaunchError {
     NoMemory,
     NotFound,
     Denied,
-    /// Another card app is in the way: both card-app slots are held, it is this app, or a place this one needs is taken
-    /// or still being freed (#880).
+    /// Another card app is in the way: both card-app slots are held, it is this app, or no place is free or freed in time
+    /// (#880).
     Busy,
+    /// A running card app has the one place this app was built for (#756): a build of it that can move fits beside that one.
+    PlaceTaken,
     Other,
 }
 
@@ -121,6 +123,7 @@ impl From<Error> for LaunchError {
             Error::NOENT => LaunchError::NotFound,
             Error::PERM => LaunchError::Denied,
             Error::BUSY => LaunchError::Busy,
+            Error::ADDRINUSE => LaunchError::PlaceTaken,
             _ => LaunchError::Other,
         }
     }

@@ -162,12 +162,19 @@ pub fn launch_failure(name: &str, why: LaunchError) -> Line {
         LaunchError::NoMemory => write!(l, "{name}: not enough memory. Close an app, try again."),
         LaunchError::NotFound => write!(l, "{name} did not start: it is gone. Check the SD card."),
         LaunchError::Denied => write!(l, "{name} did not start: it is not allowed to run."),
-        LaunchError::Busy => {
+        LaunchError::Busy | LaunchError::PlaceTaken => {
             // the action first: a long name is what the line's end may cut
             write!(l, "Stop the other card app (Back), then open {name}.")
         }
         LaunchError::Other => write!(l, "{name} did not start. Try again."),
     };
+    l
+}
+
+/// `name` runs at one place only, and the parked app `other` has it (#756).
+pub fn place_taken(name: &str, other: &str) -> Line {
+    let mut l = Line::new();
+    let _ = write!(l, "Stop {other} (Back). A newer {name} runs beside it.");
     l
 }
 
@@ -840,7 +847,12 @@ impl<P: Platform> Home<P> {
                 self.stopped = None;
                 self.give_screen(pid);
             }
-            Err(e) => self.notice = launch_failure(name.as_str(), e),
+            Err(e) => {
+                self.notice = match self.parked {
+                    Some((_, other)) if e == LaunchError::PlaceTaken => place_taken(name.as_str(), other.as_str()),
+                    _ => launch_failure(name.as_str(), e),
+                }
+            }
         }
         self.ui.invalidate();
     }

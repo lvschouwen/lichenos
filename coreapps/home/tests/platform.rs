@@ -253,6 +253,9 @@ fn launch_sends_a_spawn_and_maps_errors() {
     let os = MockOs::new();
     serve_proc(&os, Err(lichen_sdk::abi::err::ENOENT));
     assert_eq!(SdkPlatform::connect(&os).launch("Settings"), Err(LaunchError::NotFound));
+    let os = MockOs::new();
+    serve_proc(&os, Err(lichen_sdk::abi::err::EADDRINUSE));
+    assert_eq!(SdkPlatform::connect(&os).launch("Settings"), Err(LaunchError::PlaceTaken));
 }
 
 #[test]

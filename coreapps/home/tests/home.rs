@@ -774,6 +774,26 @@ fn the_card_slot_being_held_is_said_in_words() {
     assert_eq!(h.notice(), "Stop the other card app (Back), then open app0.");
 }
 
+/// #756: an app that was built for one place, and the app behind Home has that place.
+#[test]
+fn an_app_whose_place_is_taken_names_the_app_in_the_way() {
+    let mut f = Fake::new(2);
+    f.background = vec!["app0".into()];
+    let mut h = Home::new(f);
+    let mut b = buf();
+    run(&mut h, &mut b, &[Key::Enter]);
+    h.on_focus(true);
+    h.platform().fail = Some(LaunchError::PlaceTaken);
+    run(&mut h, &mut b, &[Key::Right, Key::Enter]);
+    assert_eq!(h.notice(), "Stop app0 (Back). A newer app1 runs beside it.");
+    // Back does what the line says, and then there is room
+    run(&mut h, &mut b, &[Key::Back]);
+    assert_eq!(h.notice(), "Stopped app0.");
+    // with nothing behind Home there is no name to give
+    run(&mut h, &mut b, &[Key::Enter]);
+    assert_eq!(h.notice(), "Stop the other card app (Back), then open app1.");
+}
+
 #[test]
 fn a_tick_reads_the_strip_but_relists_the_apps_only_when_something_asks() {
     use lichen_home::home::RELIST_TICKS;
@@ -1127,6 +1147,7 @@ fn every_launch_notice_fits_its_line_for_a_name_like_meshcores() {
     for why in [NoMemory, NotFound, Denied, Busy, Other] {
         fits(launch_failure("meshcore", why).as_str());
     }
+    fits(lichen_home::home::place_taken("lora-air", "meshcore").as_str());
     // the longest name there is: the action still shows, only the name is cut
     let long = "a".repeat(lichen_home::apps::NAME_MAX);
     let busy = launch_failure(&long, Busy);
