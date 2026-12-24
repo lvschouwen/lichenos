@@ -116,7 +116,8 @@ fn a_card_repair_that_used_up_its_tries_is_not_tried_again() {
     for _ in 1..SESSIONS_PER_FW {
         assert!(boot_repair(&mut s, Card::Fails("md5")));
     }
-    // the next boot: c6rec back in the slot and released, the mark kept, no card repair
+    // the next boot, of the pair that is GOOD: c6rec back in the slot and released, the mark kept, no card repair
+    s.p4_trial = false;
     s.new_boot();
     let mut m = Manager::new(s.record());
     m.arm_auto();
@@ -125,9 +126,9 @@ fn a_card_repair_that_used_up_its_tries_is_not_tried_again() {
     assert_eq!((running(&s), m.diag().rescue), (Some((R, 0)), true), "released onto c6rec");
     assert_eq!(tries(&s), Some((T, SESSIONS_PER_FW)), "the boot's c6rec session keeps the mark");
     assert_eq!(m.gate(), Gate::Closed(Closed::Rescue), "nothing to wait for");
-    assert_eq!(m.on_recovery(), Some(Recovery::Spent), "files on the card do not help any more");
+    assert_eq!((m.on_recovery(), m.install_slot(true)), (Some(Recovery::Stays), Ok(1)), "an update still helps (#988)");
     assert_eq!(m.auto_repair(), Some(Err("card_failed")));
-    assert_eq!((m.auto_repair(), m.on_recovery()), (None, Some(Recovery::Spent)), "said once");
+    assert_eq!((m.auto_repair(), m.on_recovery()), (None, Some(Recovery::Stays)), "said once");
     // a repair by hand that verifies clears the mark, and a later boot may use the card again
     let a = m.install(t).unwrap();
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);

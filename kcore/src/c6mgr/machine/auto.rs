@@ -53,11 +53,12 @@ pub const UPDATE_BUNDLE: &str = "/update/c6.bundle";
 pub enum Recovery {
     /// On c6rec, with the repair to come or running.
     Repairing = 1,
-    /// On c6rec for this boot: no source had the pair's image. The next boot looks again.
+    /// On c6rec for this boot: no source had the pair's image, or its tries are used up. The next boot looks again. An
+    /// update helps in either case: it brings another pair and writes the other slot (`install_slot`, #988).
     Stays = 2,
     /// Held in its ROM loader after a failed write: the next boot starts over.
     Held = 3,
-    /// The tries for this image are used up: no source is tried again. A new installation clears the record.
+    /// Held, and the boot check's own tries are used up: every boot ends here. A new installation clears the record.
     Spent = 4,
 }
 
@@ -154,16 +155,12 @@ impl Manager {
 
     /// What to say of a C6 at rest on c6rec or held; None elsewhere.
     pub fn on_recovery(&self) -> Option<Recovery> {
-        let spent = || self.target.is_some_and(|t| self.card_spent(&t));
         match self.phase {
             // `begin_session`: past its bounds the next boot ends the same way
             Phase::Held if self.diag.reason.is_some_and(|r| r.starts_with("exhausted")) => Some(Recovery::Spent),
             Phase::Held => Some(Recovery::Held),
-            Phase::Running if self.diag.rescue => Some(match (self.auto_waits(), spent()) {
-                (true, _) => Recovery::Repairing,
-                (false, true) => Recovery::Spent,
-                (false, false) => Recovery::Stays,
-            }),
+            Phase::Running if self.auto_waits() => Some(Recovery::Repairing),
+            Phase::Running if self.diag.rescue => Some(Recovery::Stays),
             _ => None,
         }
     }

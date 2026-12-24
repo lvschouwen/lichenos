@@ -94,8 +94,8 @@ minute or so. Your settings and apps stay.
 - The Updater refuses the files: it says why and what to do. The version that runs is not changed.
 - The new version does not start: the badge goes back to the old one after a few tries. Give it some minutes.
 - Status says **recovery only, no Wi-Fi or LoRa** or **stopped, no Wi-Fi or LoRa**: the radio chip lost its software. Do what the
-  line at the bottom of Status says: restart, or copy the update files of the version that runs to the card and restart, or
-  install again with the cable. Files of a newer version do not help here.
+  line at the bottom of Status says: restart, or install an update from the card as described above (the version that runs, or a
+  newer one), or install again with the cable.
 - **No key for this update, or its key is no longer good.** Try a newer release. If that is refused too, install again with the cable.
 - Nothing starts any more: install again with the cable (section 1). That erases the settings, not the card.
 

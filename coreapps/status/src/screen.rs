@@ -8,8 +8,8 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
 /// What to do about a radio chip that does not run its own image (#984): no source had it, the write failed, or the tries
-/// are used up. Only the files of the version that runs help: an update to another one needs a working radio chip.
-pub const RECOVERY: &str = "Radio chip: copy this version's files to the card and restart.";
+/// are used up. On its recovery image an update helps, to the version that runs or to a newer one (#988).
+pub const RECOVERY: &str = "Radio chip: copy an update to the card, then open the Updater.";
 pub const RECOVERY_HELD: &str = "Radio chip: the repair did not finish. Restart the badge.";
 pub const RECOVERY_SPENT: &str = "Radio chip: the repair failed. Install again with the USB cable.";
 pub const HINT: &str = "Up and Down: scroll. Enter: open a page. Back: close.";

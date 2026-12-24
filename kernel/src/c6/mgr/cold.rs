@@ -5,8 +5,9 @@
 //!
 //! 1. **The paired manifest.** The other P4 slot's image carries the C6 manifest its pair must match; nothing else
 //!    says where, so its kernel image is verified (its SHA-256) and the whole verified image scanned for it
-//!    (`c6man::find_verified`): exactly one manifest in verified bytes, or no install. When the C6 runs c6rec (recovery without SD), the target is this slot's own pair
-//!    instead, and the manager repairs the working slot.
+//!    (`c6man::find_verified`): exactly one manifest in verified bytes, or no install. When the C6 runs c6rec and no
+//!    update asks (the manager's own repair, a `c6up` word), the target is this slot's own pair instead, and the
+//!    manager repairs the working slot (`Manager::install_slot`).
 //! 2. **The header.** The bundle's first window: its 4 KiB header must parse (CRC, canonical layout) and name exactly
 //!    that manifest's image (`c6mgr::matches`) before the C6 is touched.
 //! 3. **The stream.** The manager writes the kernel part in one pass (`Action::Stream`); a block that is not in the
@@ -195,8 +196,8 @@ fn run(line: &str) -> Result<(), &'static str> {
             stop(w, now, "aborted");
             Ok(())
         }
-        C6Up::Sd(path) => open(w, sd_source(path)?),
-        C6Up::Usb(total) => open(w, Source::Usb { total }),
+        C6Up::Sd(path) => open(w, sd_source(path)?, false),
+        C6Up::Usb(total) => open(w, Source::Usb { total }, false),
     }
 }
 
@@ -209,8 +210,8 @@ pub(crate) enum InstallSource<'a> {
     Usb { total: u32 },
 }
 
-/// Start a full C6 install from `src` into the C6 slot the other P4 slot pairs with (or, with the C6 on c6rec, the
-/// repair of the working slot): the `c6up` words' start, for the updater (#640). The refusals are the words' (`busy`,
+/// Start a full C6 install from `src` into the C6 slot the other P4 slot pairs with, also with the C6 on c6rec (#988):
+/// the `c6up` words' start, for the updater (#640). The refusals are the words' (`busy`,
 /// `nofs`, `no_target`, `may_install`'s, `notready`); the outcome comes from `result`. The other P4 slot must not
 /// change until then: its image is verified and its manifest read at the start.
 #[allow(dead_code)] // until the updater (#640) calls it
@@ -222,14 +223,14 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
         InstallSource::Usb { total } if total > 0 => Source::Usb { total },
         InstallSource::Usb { .. } => return Err("short"),
     };
-    open(w, src)?;
+    open(w, src, signed.is_some())?;
     // the hashes the signed manifest named for this install (set after `open` armed it, before its first pass)
     w.s.inst.sig = signed.map(|(stage, kernel)| SigCheck { stage, kernel: StreamCheck::new(kernel) });
     Ok(())
 }
 
-/// Whether an install into the other C6 slot may start now (`Manager::may_install`): the updater asks before its first
-/// P4 erase.
+/// Whether an update's install into the other C6 slot may start now (`Manager::install_slot`, the rule `open` follows):
+/// the updater asks before its first P4 erase.
 #[allow(dead_code)] // until the updater (#640) calls it
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn may_install_other() -> Result<(), &'static str> {
@@ -238,8 +239,7 @@ pub(crate) fn may_install_other() -> Result<(), &'static str> {
     if w.s.inst.src.is_some() {
         return Err("busy");
     }
-    let own = w.s.mgr.target().ok_or("no_target")?.slot;
-    w.s.mgr.may_install(1 - own)
+    w.s.mgr.install_slot(true).map(|_| ())
 }
 
 /// An install runs (the card repair included): the updater does not start beside it, from its manifest read on.
@@ -268,11 +268,11 @@ fn sd_source(path: &str) -> Result<Source, &'static str> {
     Ok(Source::Sd { path: p, len: path.len() as u8 })
 }
 
-/// Begin an install: the manager at rest with a pair of its own, the staging memory ready. The updater (#640) will
-/// start one here too.
+/// Begin an install: the manager at rest with a pair of its own, the staging memory ready. `update`: the new pair of a
+/// signed update, which never goes to the working slot (`Manager::install_slot`).
 #[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
+fn open(w: &mut Work, src: Source, update: bool) -> Result<(), &'static str> {
     let d = w.s.mgr.diag();
     let at_rest = d.state == c6mgr::State::Running && matches!(w.s.op, super::ops::Op::Idle);
     if let Some(why) = lichen_kcore::c6upcmd::refusal(w.s.inst.src.is_some(), queue().window_open(), at_rest) {
@@ -280,7 +280,8 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     }
     let own = *w.s.mgr.target().ok_or("no_target")?;
     // the manager's refusals before anything is fetched (an unchecked C6, a P4 pair on trial)
-    w.s.mgr.may_install(if d.rescue { own.slot } else { 1 - own.slot })?;
+    let slot = w.s.mgr.install_slot(update)?;
+    let repair = slot == own.slot;
     if !stage_ready() {
         return Err("notready");
     }
@@ -292,14 +293,13 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     let auto = core::mem::take(&mut w.s.inst.auto);
     w.s.inst.reset();
     (w.s.inst.src, w.s.inst.auto) = (Some(src), auto);
-    if d.rescue {
+    if repair {
         // the working pair runs c6rec: its own image goes back into its own slot (the manager's repair), no scan
         (w.s.inst.target, w.s.inst.step) = (Some(own), Step::Header);
     } else {
         w.s.inst.step = Step::Scan;
     }
-    let slot = if d.rescue { own.slot } else { 1 - own.slot };
-    say(auto, format_args!("begin slot={}{}", slot_name(slot), if d.rescue { " repair" } else { "" }));
+    say(auto, format_args!("begin slot={}{}", slot_name(slot), if repair { " repair" } else { "" }));
     Ok(())
 }
 
@@ -336,7 +336,7 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     let r = r.and_then(|fw| {
         w.s.inst.auto = true;
         let src = auto_source(w, from, fw)?;
-        open(w, src)
+        open(w, src, false)
     });
     // a refusal (`card_failed`, `nofs`, ...): the next source, or the C6 stays on c6rec and the gate decides
     if let Err(e) = r {

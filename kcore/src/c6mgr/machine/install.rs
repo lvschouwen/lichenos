@@ -58,6 +58,16 @@ impl Manager {
         Ok(self.up_rom(FAST_BAUD))
     }
 
+    /// The C6 slot an install would write now, or why none may begin (`may_install`): one rule for the updater, which
+    /// asks before it erases its own slot, and for the install itself. An update brings a new pair, so it always takes
+    /// the other slot, also while the C6 runs c6rec: that one stays in the working slot as the way back (#988).
+    /// Without an update c6rec is replaced first, by the working pair's own image in its own slot (the repair).
+    pub fn install_slot(&self, update: bool) -> Result<u8, &'static str> {
+        let own = self.target.ok_or("no_target")?.slot;
+        let slot = if self.diag.rescue && !update { own } else { 1 - own };
+        self.may_install(slot).map(|()| slot)
+    }
+
     /// Whether an install into C6 slot `slot` may begin now (`install`'s refusals but the image's own): a source
     /// asks before it fetches anything.
     #[inline(never)] // one copy for its five callers (the cold-code budget, #938)

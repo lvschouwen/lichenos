@@ -79,6 +79,11 @@ held, unchecked (a manifest that gives no target too), another image, or no verd
 its attempts. Non-trial boots and slots without a manifest never wait for the C6. Full images come from the P4 slot
 update (#640, into the other C6 slot before the P4 slot is activated) or the sys-dev `c6up` words.
 
+An update goes to the other C6 slot also while the C6 runs `c6rec` (#988, `Manager::install_slot`): the slot is free, and
+`c6rec` stays in the working slot as the way back until the new P4 slot has booted. The updater asks the same rule
+before it erases its own slot. Only an install without an update repairs the working slot: the manager's own (below) and
+`c6up sd|usb`.
+
 The repair (#938, #984, `c6mgr::Manager::auto_repair`, `kernel/src/c6/mgr/cold.rs`): a C6 that comes to rest
 on `c6rec` although the booted P4 slot names a full image (a first installation, a P4 slot written without its C6 pair,
 or a lost C6 slot) gets it back without a console word. The manager looks for the pair's bundle in three places, in this
@@ -110,8 +115,8 @@ back and releases it. The install record counts the repair's tries of that fw_id
 written before the erase: whatever failed (a power cut, a read error, a timeout, an MD5 that does not match after the
 pre-read did) is tried again on a later boot, 3 times in all (`SESSIONS_PER_FW`). A repair whose tries are used up
 answers `c6mgr: repair err reason=card_failed`, for the slot's tail too, until a verified repair (`c6up sd`), or a
-boot's ROM check that finds the pair's kernel in its slot, clears the count. The repair and a P4 update exclude each
-other: the repair waits while an update is under way, and an update is refused (`busy`) while the repair runs. The card
+boot's ROM check that finds the pair's kernel in its slot, clears the count; an update still works. The repair and a P4
+update exclude each other: the repair waits while an update is under way, and an update is refused (`busy`) while the repair runs. The card
 repair and `c6up sd` hold the card from start to end: a job that would change it (an upload, a remove, a format, an app
 install) is refused `busy` at once, and the repair starts only once the storage job slot is free and no job has changed
 the card for 5 s, so it does not read a file between two pieces of its upload (#951). A repair from the slot's tail holds

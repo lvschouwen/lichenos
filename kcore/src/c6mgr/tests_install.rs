@@ -523,3 +523,89 @@ fn without_the_record_the_stage_is_c6recs_or_left_alone() {
     let m = boot(&mut s, true);
     assert_eq!((m.diag().reason, s.stage), (Some("no_rescue"), Cell::Whole(u32::from(STAGE_NEW))));
 }
+
+/// #988: an update on a badge whose C6 runs c6rec goes into the other slot like any update. c6rec stays in the working
+/// slot and runs on until the new P4 slot boots, whose check then moves the selector to the new pair.
+#[test]
+fn an_update_on_c6rec_writes_the_other_slot_and_the_new_pair_runs() {
+    let (mut s, mut m) = on_rescue();
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Ok(1), Ok(0)), "an update, and the repair");
+    assert_eq!(install(&mut s, &mut m, target_staged(1, N, STAGE_NEW)), Action::Idle);
+    assert_eq!((s.slots, &s.boot_writes[..]), ([Cell::Whole(R), Cell::Whole(N)], &[SLOT_AT[1], 0][..]));
+    assert_eq!(running(&s), Some((R, 0)), "c6rec runs on, on the new stage");
+    assert!(s.record().is_some_and(|(_, r)| !r.installing()));
+    let d = m.diag();
+    assert_eq!((d.state, d.up, d.up_slot, d.up_fw, d.rescue), (State::Running, Up::Done, 1, N, true));
+    let installed = s.clone();
+    // the P4's trial boot of the new pair
+    (s.slot, s.pair, s.pair_stage, s.p4_trial) = (1, N, STAGE_NEW, true);
+    let m = boot(&mut s, true);
+    assert_eq!((running(&s), Sim::choice(s.sel)), (Some((N, 1)), Some((1, false))), "GOOD like any pair");
+    assert!(!m.diag().rescue && s.boot_writes.iter().all(|a| matches!(a, 0x8000 | 0x9000)), "{:x?}", s.boot_writes);
+    // GOOD withheld: back on the old pair with c6rec, whose repair is still possible
+    s = installed;
+    (s.slot, s.pair, s.pair_stage, s.p4_trial) = (1, N, STAGE_NEW, true);
+    let _ = boot(&mut s, false);
+    (s.slot, s.pair, s.pair_stage, s.p4_trial) = (0, T, STAGE_OK, false);
+    let mut m = boot(&mut s, true);
+    assert_eq!((running(&s), m.diag().rescue, m.install_slot(false)), (Some((R, 0)), true, Ok(0)));
+    install(&mut s, &mut m, target_fw(0, T));
+    assert_eq!((running(&s), s.slots), (Some((T, 0)), [Cell::Whole(T), Cell::Whole(N)]));
+}
+
+/// The slot rule beside the other refusals: off c6rec every install takes the other slot; on trial an update waits,
+/// the repair does not; without a pair of its own nothing is written.
+#[test]
+fn the_slot_of_an_install() {
+    let (_, m) = working();
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Ok(1), Ok(1)));
+    let mut s = Sim::new(Cell::Whole(R), Cell::Whole(O), Some(0), 0);
+    s.p4_trial = true;
+    let mut m = boot(&mut s, false);
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Err("p4_trial"), Ok(0)));
+    let _ = m.install(target_fw(0, T)).unwrap();
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Err("busy"), Err("busy")));
+    s.no_manifest = true;
+    let m = boot(&mut s, true);
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Err("no_target"), Err("no_target")));
+}
+
+/// An update on c6rec that fails or is cut, at every step: the working slot is never touched, and the old pair comes
+/// back to c6rec with the record clear, ready for the repair or for another try.
+#[test]
+fn a_failed_or_cut_update_on_c6rec_leaves_c6rec_running() {
+    let (mut s, mut m) = on_rescue();
+    s.write_fail_left = 1;
+    install(&mut s, &mut m, target_staged(1, N, STAGE_NEW));
+    assert_eq!((m.diag().up, running(&s), s.slots[0]), (Up::Failed, Some((R, 0)), Cell::Whole(R)));
+    assert_eq!((m.install_slot(true), m.install_slot(false)), (Ok(1), Ok(0)));
+    install(&mut s, &mut m, target_staged(1, N, STAGE_NEW));
+    assert_eq!((m.diag().up, s.slots), (Up::Done, [Cell::Whole(R), Cell::Whole(N)]));
+    for cut in 0.. {
+        let (mut s, mut m) = on_rescue();
+        let mut a = m.install(target_staged(1, N, STAGE_NEW)).unwrap();
+        let mut n = 0;
+        let finished = loop {
+            if n == cut {
+                s.partial(a);
+                break false;
+            }
+            n += 1;
+            match s.exec(a) {
+                Some(ev) => a = m.next(ev),
+                None => break true,
+            }
+            assert!(n < MAX);
+        };
+        s.power_on();
+        for _ in 0..2 {
+            m = boot(&mut s, true);
+        }
+        assert_eq!((running(&s), s.slots[0], m.diag().rescue), (Some((R, 0)), Cell::Whole(R), true), "cut {cut}");
+        assert!(s.record().is_none_or(|(_, r)| !r.installing()), "cut {cut}");
+        assert_eq!((m.install_slot(true), m.install_slot(false)), (Ok(1), Ok(0)), "cut {cut}");
+        if finished {
+            break;
+        }
+    }
+}
