@@ -4,8 +4,9 @@
 //! machine glue: the IPC syscalls for the serve loop and for the calls to the kernel's frame service (`svc::netlink`).
 //!
 //! - **Memory.** Everything that scales lives in the heap block the manifest's `heap_max` earns (`manifest::service_heap_block`,
-//!   128 KiB): the socket buffers, smoltcp's socket slots, the stack's state, and this process's stack, which moves to the top
-//!   of the block (the 4 KiB reserve at the top of the 8 KiB data place is too little for smoltcp). Nothing is allocated after
+//!   128 KiB): the socket buffers, smoltcp's socket slots, the stack's state, and this process's stack, which moves to the
+//!   bottom of the block (the 8 KiB data place is too small for smoltcp's): below the block nothing is granted, so a stack that
+//!   runs over faults instead of writing over the sockets (#978). Nothing is allocated after
 //!   start; a start that cannot get its block ends the process, and the supervisor's backoff takes it from there.
 //! - **Frames** come only from the kernel's frame service, in parts through IPC; no MMIO, no DMA. The station MAC is the C6's own,
 //!   as the frame service reports it; nothing is configured here.
@@ -42,7 +43,7 @@ const HEAP_MAX: usize = CLASS.heap_grant(lichen_net::SERVICE_OVERHEAD);
 const _: () = assert!(HEAP_MAX == 45_056 + 65_536, "build.rs and the class disagree");
 /// The block the kernel gives for that grant: a power of two (`manifest::service_heap_block`).
 const BLOCK: usize = HEAP_MAX.next_power_of_two();
-/// This process's stack, at the top of the block.
+/// This process's stack, at the bottom of the block.
 const STACK: usize = 32 * 1024;
 /// What each client may hold: sockets, buffer bytes (a TCP socket of the class costs 2 x its buffer), lookups.
 const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * 2 * CLASS.tcp_buf as u32, dns: 2 };
@@ -221,9 +222,9 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         abi::write("net-svc: no heap block\n");
         return abi::err::ENOMEM;
     }
-    let top = base as usize + BLOCK;
-    // SAFETY: switches to a stack in the block's top STACK bytes, which `run` never touches as heap (it uses
-    // [base, top - STACK)); the process has one thread and never returns here.
+    let top = base as usize + STACK;
+    // SAFETY: switches to a stack in the block's lowest STACK bytes, which `run` never touches as heap (it uses
+    // [base + STACK, base + BLOCK)); the process has one thread and never returns here.
     unsafe {
         core::arch::asm!(
             "mv sp, {top}",
@@ -251,11 +252,11 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         }
         idle_until_poll(recv_handle, &mut server);
     };
-    let slots_at = align_up(base, 16);
+    let slots_at = align_up(base + STACK, 16);
     let aux_at = align_up(slots_at + core::mem::size_of::<Slots<'static>>(), 16);
     let net_at = align_up(aux_at + core::mem::size_of::<Aux>(), 16);
     let arena_at = align_up(net_at + core::mem::size_of::<NetStack<'static, KernelLink<Frames>>>(), 16);
-    assert!(arena_at + class.arena_bytes() <= base + BLOCK - STACK, "the class does not fit the block");
+    assert!(arena_at + class.arena_bytes() <= base + BLOCK, "the class does not fit the block");
     // SAFETY: the regions are inside the heap block (checked above), aligned, disjoint and zeroed by the kernel; each
     // is written once before any reference to it exists and lives as long as the process (`run` never returns).
     let net: &'static mut NetStack<'static, KernelLink<Frames>> = unsafe {

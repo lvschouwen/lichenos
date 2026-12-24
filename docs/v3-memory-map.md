@@ -231,10 +231,10 @@ the place, and `_start` moves it: an image from before keeps its stack up there 
 check apps (`apps/app.ld.in`) keep it there too.
 
 `tools/image_stack.py` computes the deepest stack of every service and core app from the image and compares it with that
-size, in the gate. Two limits:
+size, in the gate. net-svc moves to a stack of its own, the lowest 32 KiB of its heap block; the tool compares that one
+too. One limit:
 
 - **One large frame can step over the fault.** The target has no stack probes: a function takes its whole frame at once
   and may write to the far end of it first. The tool names every frame over 4 KiB. For an app whatever lies below its place
   is not its own, however far it steps (its text, its heap block and shared windows are elsewhere), so this matters only
   when a frame is larger than the distance to such a grant.
-- **net-svc** moves to a stack of its own in its heap block.
