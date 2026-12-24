@@ -56,8 +56,9 @@ class Plan(unittest.TestCase):
         self.assertIn("nothing to run", p["notes"][0])
 
     def test_infra_says_full_gate(self):
-        p = ca.plan(["build.sh"], PKGS)
-        self.assertTrue(any("--full" in n for n in p["notes"]))
+        for f in ("build.sh", "tools/app_ld_flags.sh"):  # the flags of every image of the P4 (#976)
+            self.assertTrue(os.path.exists(os.path.join(ca.ROOT, f)))
+            self.assertTrue(any("--full" in n for n in ca.plan([f], PKGS)["notes"]), f)
 
     def test_tools_python_runs_unittests(self):
         p = ca.plan(["tools/check_image.py"], PKGS)
