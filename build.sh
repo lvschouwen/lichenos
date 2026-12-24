@@ -218,6 +218,7 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       fs-svc) slink fs-svc 0 ;; # #630: the filesystem service, the one that needs a 256 KiB text place (S0)
       rng-svc) slink rng-svc 2 ;; # #773: random bytes for apps; the kernel's entropy source is read only by this process (32 KiB text, 8 KiB data)
       net-svc) slink net-svc 5 ;; # #770: sockets and DNS for apps over the C6's Ethernet channel (128 KiB text, 8 KiB data, a 128 KiB heap block)
+      audio-svc) slink audio-svc 3 ;; # #874: sound for the app in front (16 KiB text, 8 KiB data, a 64 KiB heap block)
       echo-svc) slink echo-svc 3 ;; # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       rogue-svc) slink rogue-svc 4 ;;
       lichen-home-app) PLACECMD=coreplace slink lichen-home-app 0 home ;; # #787: Home, the core app that GOOD also waits for (core app place 0, #814)

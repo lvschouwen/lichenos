@@ -234,6 +234,8 @@ class ProdBundle(unittest.TestCase):
                 dict(elf="sys-rng-svc.elf", role="service", service=10, window="system", place=2, restart="backoff"),
                 # #770: sockets and DNS over the C6's Ethernet channel, system place 5 (128 KiB text) and a heap block
                 dict(elf="sys-net-svc.elf", role="service", service=11, window="system", place=5, restart="backoff"),
+                # #874: sound for the app in front, system place 3 (16 KiB text) and a heap block
+                dict(elf="sys-audio-svc.elf", role="service", service=12, window="system", place=3, restart="backoff"),
                 dict(elf="sys-lichen-home-app.elf", role="coreapp", window="app", place=0, restart="never"),
                 # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, the others share 2)
                 dict(elf="sys-lichen-settings-app.elf", role="coreapp", window="app", place=1, restart="never"),
@@ -268,7 +270,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps", "Wi-Fi", "Files", "Logs", "Notices")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "audio-svc", "Home", "Settings", "Status", "Updater", "Apps", "Wi-Fi", "Files", "Logs", "Notices")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name), core=e["window"] == "app"))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
@@ -277,12 +279,13 @@ class ProdBundle(unittest.TestCase):
 
     def test_the_generator_accepts_the_prod_spec_and_the_table_has_the_service_then_the_core_app(self):
         t, _ = self.table()
-        self.assertEqual(sb.table_roles(t), [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(sb.table_roles(t), [1] * 5 + [0] * 9)
         self.assertEqual(t[12:16], b"gfx-")
         self.assertEqual(t[96:100], b"fs-s")
         self.assertEqual(t[180:184], b"rng-")
         self.assertEqual(t[264:268], b"net-")
-        self.assertEqual(t[348:352], b"Home")
+        self.assertEqual(t[348:352], b"audi")
+        self.assertEqual(t[432:436], b"Home")
 
     def test_a_prod_image_with_that_table_needs_the_gate(self):
         t, d = self.table()

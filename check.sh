@@ -647,24 +647,24 @@ guard_the_system_stand_ins_stay_out_of_prod_an() {
     fi
   done
   # The tables as built: every profile but prod and the sys-bench ones embeds the empty table (a header, 12 bytes, count 0);
-  # prod's is exactly thirteen entries (84 bytes each after the 12-byte header: 1104 bytes, count 13): the gfx service, the fs
-  # service (#630), the rng service (#773), then the core apps Home (#787), Settings and Status (#822), Updater (#640), Apps (#864, the Updater's place 3), Wi-Fi, Files and Logs (#863, place 3 too), Notices (#953, place 3); roles service (1) or core app (0), no stand-in.
+  # prod's is exactly fourteen entries (84 bytes each after the 12-byte header: 1188 bytes, count 14): the gfx service, the fs
+  # service (#630), the rng service (#773), the net service (#770), the audio service (#874), then the core apps Home (#787), Settings and Status (#822), Updater (#640), Apps (#864), Wi-Fi, Files and Logs (#863), Notices (#953), from Status on at one shared place; roles service (1) or core app (0), no stand-in.
   if [ "$(stat -c %s target/lichen/esp32p4/sysimg-empty.bin)" -ne 12 ] || ! cmp -s <(head -c 8 target/lichen/esp32p4/sysimg-empty.bin) <(printf 'LSIT\1\0\0\0'); then
     echo "the empty system image table is not empty" >&2
     exit 1
   fi
   prod_table=target/lichen/esp32p4/sysimg-prod.bin
   prod_ok=1
-  if [ "$(stat -c %s $prod_table)" -ne 1104 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\15\0'); then prod_ok=0; fi
+  if [ "$(stat -c %s $prod_table)" -ne 1188 ] || ! cmp -s <(head -c 8 $prod_table) <(printf 'LSIT\1\0\16\0'); then prod_ok=0; fi
   k=0
-  for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 Home:0 Settings:0 Status:0 Updater:0 Apps:0 Wi-Fi:0 Files:0 Logs:0 Notices:0; do
+  for want in gfx-svc:1 fs-svc:1 rng-svc:1 net-svc:1 audio-svc:1 Home:0 Settings:0 Status:0 Updater:0 Apps:0 Wi-Fi:0 Files:0 Logs:0 Notices:0; do
     off=$((12 + 84 * k)); name=${want%:*}; role=${want#*:}
     if ! cmp -s <(tail -c +$((off + 1)) $prod_table | head -c $((${#name} + 1))) <(printf '%s\0' "$name") ||
       [ "$(od -An -tu1 -j$((off + 56)) -N1 $prod_table | tr -d ' ')" != "$role" ]; then prod_ok=0; fi
     k=$((k + 1))
   done
   if [ $prod_ok -ne 1 ]; then
-    echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, then the core apps Home, Settings, Status, Updater, Apps, Wi-Fi, Files, Logs and Notices" >&2
+    echo "the prod system image table is not gfx-svc, fs-svc, rng-svc, net-svc, audio-svc, then the core apps Home, Settings, Status, Updater, Apps, Wi-Fi, Files, Logs and Notices" >&2
     exit 1
   fi
   # The health gate (#783, #791) replaces the release lock: a kernel image whose EMBEDDED table (exactly one per image)
@@ -693,7 +693,7 @@ guard_the_system_stand_ins_stay_out_of_prod_an() {
   # bench's own check of a slot image (bundle header, bounds) accepts it
   python3 -I tools/check_image.py --prod --flash-only --kcold target/lichen/esp32p4/kernel.elf target/lichen/esp32p4/kernel.slot.bin
   cargo run --locked -q --release --manifest-path bench/Cargo.toml --target-dir bench/target -- check-image --slot target/lichen/esp32p4/kernel.slot.bin
-  echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc, fs-svc, rng-svc and the core apps), health gate in prod and sys-bench"
+  echo "system stand-ins: only in kernel-sys-bench (prod table is gfx-svc, fs-svc, rng-svc, net-svc, audio-svc and the core apps), health gate in prod and sys-bench"
 }
 
 # The fs service's bench self-test (#630) is the sys-fs-bench image's alone: its marker is in that bundle's fs image and in no

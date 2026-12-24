@@ -199,9 +199,10 @@ the compositor's other buffer missed. Any key quits. `fps=0.00`: in those 5 s no
 
 ## Sound (#874)
 
-Name `id::AUDIO` in the manifest's services; no capability is needed. No image carries the audio service yet, so for now every sound is
-silent. Sound is optional for an app: without the service or without an output it goes on in silence. Only the app in front is heard, so
-it needs a surface on the screen.
+Name `id::AUDIO` in the manifest's services; no capability is needed. The production image carries the audio service, but the kernel does not
+switch the amplifier on yet, so for now every sound is played in silence. Sound is optional for an app: without the service or without an
+output it goes on in silence. Only the app in front is heard, so it needs a surface on the screen. The service has room for four
+connections with streams, two at most from one app; past that `open` answers `Error::NOSPC`.
 
 `lichen_sdk::audio::Sounds` is for effects and loops, and never fails:
 
@@ -227,6 +228,8 @@ After a restart of the service the old streams answer `Error::BADF`: open new on
 An app's own host tests use `audio::mock::FakeAudio` (feature `mock`): `FakeAudio::serve(&os)`, then `advance(&os, ms)` lets time go by,
 `heard(n)` is what stream `n` played and `set_front` takes the app out of front. The SDK's tests run the same script against this fake and
 the real service's core. `sdk/examples/src/bin/tone.rs` plays effects, a loop and a streamed sine, and prints what the service answers.
+`sdk/examples/src/bin/soundload.rs` is the measuring app: ten seconds of a stream while it draws the whole screen without a pause. It prints
+its own `gaps`; the audio service's line after it (`audio-svc: played .. ms, late ..`) says how many 10 ms blocks came late (target 0).
 
 ## utc (#764): the wall clock in userspace
 

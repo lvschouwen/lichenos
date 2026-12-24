@@ -31,6 +31,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-svc"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+ "lichen-audio",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

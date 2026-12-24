@@ -31,7 +31,7 @@ EXAMPLES = "sdk/examples/"
 SDK_WORKSPACE = ("sdk/Cargo.", "sdk/check.sh")  # its manifest, lock file and check belong to no package
 BUILD_EXAMPLES = ["bash", "-c", "cd sdk/examples && cargo build --locked -q --release"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
-IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
+IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc", "audio-svc"}
 # The images `./build.sh esp32p4` writes (prod and the check halves), with the gate's own check of each: a second an image. It
 # finds what builds and boots nowhere, a pointer to cold code in resident data for one.
 _OUT, _CHECK = "target/lichen/esp32p4/kernel", ["python3", "-I", "tools/check_image.py"]

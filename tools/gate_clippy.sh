@@ -42,7 +42,7 @@ for app in worker rogue; do
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/$app.ld cl $app --target $TARGET
 done
 LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-fs-svc.ld cl fs-svc --features benchfmt --target $TARGET # #840 bench provisioning
-for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc net-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service, the #773 rng service and the #770 net service, linked in the system window
+for app in echo-svc rogue-svc gfx-svc fs-svc rng-svc net-svc audio-svc; do # the #782 stand-ins, the #790 gfx service, the #630 fs service, the #773 rng service, the #770 net service and the #874 audio service, linked in the system window
   LICHEN_APP_LD=$PWD/target/lichen/esp32p4/sys-$app.ld cl $app --target $TARGET
 done
 
