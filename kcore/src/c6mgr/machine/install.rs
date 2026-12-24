@@ -68,6 +68,17 @@ impl Manager {
         self.may_install(slot).map(|()| slot)
     }
 
+    /// `install_slot` for an update whose signed manifest names link major `major` (#989). An install of another major
+    /// than the working pair's is refused only once the C6 is in its ROM loader (`stage_major`), so the updater asks here
+    /// before it erases anything.
+    pub fn update_slot(&self, major: u16) -> Result<u8, &'static str> {
+        let slot = self.install_slot(true)?;
+        if self.target.is_some_and(|own| u16::from(own.link_major) != major) {
+            return Err("link_major");
+        }
+        Ok(slot)
+    }
+
     /// Whether an install into C6 slot `slot` may begin now (`install`'s refusals but the image's own): a source
     /// asks before it fetches anything.
     #[inline(never)] // one copy for its five callers (the cold-code budget, #938)

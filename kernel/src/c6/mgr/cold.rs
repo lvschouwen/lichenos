@@ -12,7 +12,7 @@
 //!    that manifest's image (`c6mgr::matches`) before the C6 is touched.
 //! 3. **The stream.** The manager writes the kernel part in one pass (`Action::Stream`); a block that is not in the
 //!    window held makes the stream wait and the next window is asked for: from the card a `Job::Window` (fs reads it),
-//!    from the slot's tail the kernel reads it itself (`SLOT_WINDOW`), over USB a window upload the host is asked for
+//!    from a slot's tail the kernel reads it itself (`SLOT_WINDOW`), over USB a window upload the host is asked for
 //!    with `c6up want off=<n> len=<m>` and sends as `fs data` lines and `fs commit <sha256>` (the storage words'
 //!    upload, held for the kernel instead of written to the card).
 //!
@@ -61,7 +61,8 @@ enum Source {
     Usb {
         total: u32,
     },
-    /// The tail of the booted P4 slot, at this flash offset (#984).
+    /// The tail of a P4 slot, at this flash offset: the booted one's for the repair (#984), the other one's for the
+    /// install of an update (#989).
     Slot {
         at: u32,
     },
@@ -101,6 +102,8 @@ pub(in crate::c6) struct Inst {
     pub(super) feed: Feed,
     /// The bundle offset the stream waits for: set by the ROM write's source (`ops::RomIo::Stream`).
     pub(super) need: Option<u32>,
+    /// How far into the kernel part the ROM write has asked for bytes (`sent`).
+    pub(super) sent: u32,
     /// The window asked for and not arrived yet, and since when no byte of it came (`got`: the staged count then).
     asked: Option<u32>,
     since: u64,
@@ -141,6 +144,7 @@ impl Inst {
             target: None,
             feed: Feed::new(0, 0),
             need: None,
+            sent: 0,
             asked: None,
             since: 0,
             got: 0,
@@ -201,13 +205,15 @@ fn run(line: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Where a full C6 image comes from (the kernel-internal start, `start`): a bundle on the card, or a USB upload of
-/// `total` bytes whose windows the host sends when the badge asks (`c6up want`).
+/// Where a full C6 image comes from (the kernel-internal start, `start`): a bundle on the card, a USB upload of
+/// `total` bytes whose windows the host sends when the badge asks (`c6up want`), or the copy the updater put in the
+/// other P4 slot's tail (#989).
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // until the updater (#640) calls it
 pub(crate) enum InstallSource<'a> {
     Sd(&'a str),
     Usb { total: u32 },
+    Slot,
 }
 
 /// Start a full C6 install from `src` into the C6 slot the other P4 slot pairs with, also with the C6 on c6rec (#988):
@@ -222,6 +228,7 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
         InstallSource::Sd(path) => sd_source(path)?,
         InstallSource::Usb { total } if total > 0 => Source::Usb { total },
         InstallSource::Usb { .. } => return Err("short"),
+        InstallSource::Slot => slot_source(1 - (w.s.mgr.target().ok_or("no_target")?.slot & 1)),
     };
     open(w, src, signed.is_some())?;
     // the hashes the signed manifest named for this install (set after `open` armed it, before its first pass)
@@ -229,17 +236,23 @@ pub(crate) fn start(src: InstallSource<'_>, signed: Option<(Image, Image)>) -> R
     Ok(())
 }
 
-/// Whether an update's install into the other C6 slot may start now (`Manager::install_slot`, the rule `open` follows):
-/// the updater asks before its first P4 erase.
+/// Whether an update's install into the other C6 slot may start now (`Manager::update_slot`, on the rule `open` follows)
+/// for a pair of link major `major`: the updater asks before its first P4 erase.
 #[allow(dead_code)] // until the updater (#640) calls it
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-pub(crate) fn may_install_other() -> Result<(), &'static str> {
+pub(crate) fn may_install_other(major: u16) -> Result<(), &'static str> {
     let w = work().ok_or("no_manager")?;
     // a card repair in its pre-read holds windows while the manager still rests (review-938b L5)
     if w.s.inst.src.is_some() {
         return Err("busy");
     }
-    w.s.mgr.install_slot(true).map(|_| ())
+    w.s.mgr.update_slot(major).map(|_| ())
+}
+
+/// Bytes of the running install's kernel part the C6 has been sent, for the updater's progress.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(crate) fn sent() -> u32 {
+    work().map_or(0, |w| w.s.inst.sent)
 }
 
 /// An install runs (the card repair included): the updater does not start beside it, from its manifest read on.
@@ -346,6 +359,12 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     }
 }
 
+/// The tail of P4 slot `slot`.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn slot_source(slot: u8) -> Source {
+    Source::Slot { at: layout::KERNEL_SLOTS[usize::from(slot & 1)].offset + layout::SLOT_C6_OFFSET }
+}
+
 /// Where `from` has the bundle of `fw`, said on the console.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn auto_source(w: &Work, from: RepairSource, fw: u32) -> Result<Source, &'static str> {
@@ -354,9 +373,7 @@ fn auto_source(w: &Work, from: RepairSource, fw: u32) -> Result<Source, &'static
         RepairSource::Slot => {
             let slot = w.s.mgr.target().ok_or("no_target")?.slot;
             say(true, format_args!("from slot={}", slot_name(slot)));
-            return Ok(Source::Slot {
-                at: layout::KERNEL_SLOTS[usize::from(slot & 1)].offset + layout::SLOT_C6_OFFSET,
-            });
+            return Ok(slot_source(slot));
         }
         RepairSource::System => core::str::from_utf8(&path).unwrap_or(""),
         RepairSource::Update => c6mgr::UPDATE_BUNDLE,

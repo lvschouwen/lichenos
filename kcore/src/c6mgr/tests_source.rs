@@ -13,7 +13,7 @@ const ORDER: [RepairSource; 3] = [RepairSource::Slot, RepairSource::System, Repa
 /// What lies where a source looks: nothing (or no bundle), the bundle of `fw`, or that bundle with a body that is not
 /// what its header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lies {
+pub(super) enum Lies {
     Nothing,
     Bundle(u32),
     Damaged(u32),
@@ -30,17 +30,22 @@ fn on_c6rec(fw: u32) -> (Sim, Target) {
 /// The answer of a source: whether an install may begin.
 fn readable(t: &Target, lies: Lies) -> bool {
     let (Bundle(fw) | Damaged(fw)) = lies else { return false };
-    let b = target_fw(0, fw);
+    let b = target_fw(t.slot, fw);
     matches(t, fw, b.stage, b.kernel).is_ok() && lies == Bundle(fw)
 }
 
 /// One boot with `t` as the P4 slot's pair, cut after `cut` actions of the install when one is given: the sources it
 /// asked, and the manager after it (None: cut).
-fn boot(s: &mut Sim, t: Target, lies: [Lies; 3], cut: Option<usize>) -> (Vec<RepairSource>, Option<Manager>) {
+pub(super) fn boot(
+    s: &mut Sim,
+    t: Target,
+    lies: [Lies; 3],
+    cut: Option<usize>,
+) -> (Vec<RepairSource>, Option<Manager>) {
     s.new_boot();
     let mut m = Manager::new(s.record());
     m.arm_auto();
-    let a = m.start(Ok(t), Some(rescue(0)), s.p4_trial);
+    let a = m.start(Ok(t), Some(rescue(t.slot)), s.p4_trial);
     assert_eq!(drive(&mut m, s, a, MAX), Action::Idle);
     let mut asked = Vec::new();
     while let Some(from) = m.auto_due() {
@@ -67,7 +72,7 @@ fn tries(s: &Sim) -> Option<(u32, u8)> {
     s.record().and_then(|(_, r)| r.card_tries)
 }
 
-fn runs(s: &Sim) -> Option<u32> {
+pub(super) fn runs(s: &Sim) -> Option<u32> {
     match s.mode {
         Mode::Running { fw, .. } => Some(fw),
         _ => None,
@@ -111,7 +116,8 @@ fn without_a_right_source_every_boot_asks_all_and_writes_nothing() {
     }
 }
 
-/// An update writes the slot's image and leaves its tail: the old bundle there is never installed for the new pair.
+/// An update that could not keep the new bundle in the slot may leave the old one there (#989): it is never installed
+/// for the new pair.
 #[test]
 fn an_older_bundle_in_the_tail_is_passed_over_after_an_update() {
     let (mut s, new) = on_c6rec(N);

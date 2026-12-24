@@ -20,8 +20,8 @@ use crate::c6mgr::SESSIONS_PER_FW;
 /// Where the pair's bundle may be, in the order the repair tries them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairSource {
-    /// The tail of the booted P4 slot (boot-core `layout::SLOT_C6_OFFSET`): the first installation puts it there. Needs
-    /// no card and no fs. After an update of the slot it may hold an older bundle.
+    /// The tail of the booted P4 slot (boot-core `layout::SLOT_C6_OFFSET`): the first installation puts it there, and
+    /// every update (#989). Needs no card and no fs.
     Slot,
     /// The system tree on the card (`card_path`).
     System,

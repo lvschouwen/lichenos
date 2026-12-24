@@ -85,6 +85,9 @@ fn every_row_reads_in_words_and_an_absent_service_reads_unavailable() {
     assert_eq!(text::update(&s).as_str(), "Ready: restart to try it");
     let w = UpdaterStatus { progress: 427, ..st(Phase::Writing) };
     assert_eq!(text::update(&w).as_str(), "Writing 42%");
+    // one count over the whole update (#989): it goes on where the writing of the slot ended
+    let w = UpdaterStatus { progress: 791, ..st(Phase::Pairing) };
+    assert_eq!(text::update(&w).as_str(), "Installing the C6 software 79%");
     assert_eq!(text::running(&UpdaterStatus { slot: NO_SLOT, ..st(Phase::Idle) }).as_str(), "version 5");
 
     let log = Rc::new(RefCell::new(Log::default()));

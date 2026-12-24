@@ -44,7 +44,7 @@ Inside a kernel slot (offsets from the slot's start; `layout::SLOT_*`, `kcore::k
 
 The blob sits below the bundle so that a slot image is no longer than its content (about 1.5 MB for prod) while the
 bundle can grow to the tail. The first installation writes the tail of slot a (`tools/release.py`, which refuses a slot
-image that reaches it); an update does not touch it, so after one it may hold an older bundle or nothing.
+image that reaches it), an update the tail of the slot it fills (#989; a kernel that reaches it goes in without a copy).
 
 ## L2MEM (0x4FF00000-0x4FFC0000, 768 KB)
 

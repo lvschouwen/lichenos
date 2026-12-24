@@ -5,45 +5,49 @@ use std::vec::Vec;
 const SLOT: u32 = 0x20_000;
 
 /// A NOR slot (erase sets 0xFF, program clears bits) that loses power after `budget` erase or program operations:
-/// every later one fails and changes nothing. Records the highest byte any write touched.
-struct Nor {
-    mem: Vec<u8>,
-    ops: usize,
-    budget: Option<usize>,
+/// every later one fails and changes nothing (`torn`: the first of them is done by half). Records the highest byte any
+/// write touched.
+#[derive(Clone)]
+pub(crate) struct Nor {
+    pub mem: Vec<u8>,
+    pub ops: usize,
+    pub budget: Option<usize>,
+    pub torn: bool,
     high: u32,
 }
 
 impl Nor {
-    fn new(old: u8) -> Nor {
-        Nor { mem: std::vec![old; SLOT as usize], ops: 0, budget: None, high: 0 }
+    pub fn new(old: u8) -> Nor {
+        Nor { mem: std::vec![old; SLOT as usize], ops: 0, budget: None, torn: false, high: 0 }
     }
-    fn spend(&mut self) -> Result<(), IoError> {
+    /// One operation over `n` bytes: how many of them it reaches, and whether the power lasts.
+    fn spend(&mut self, n: usize) -> (usize, Result<(), IoError>) {
         if self.budget.is_some_and(|b| self.ops >= b) {
-            return Err(IoError);
+            return (if core::mem::take(&mut self.torn) { n / 2 } else { 0 }, Err(IoError));
         }
         self.ops += 1;
-        Ok(())
+        (n, Ok(()))
     }
 }
 
 impl SlotIo for Nor {
     fn erase(&mut self, off: u32) -> Result<(), IoError> {
         assert_eq!(off % SECTOR, 0, "unaligned erase");
-        self.spend()?;
-        self.mem[off as usize..(off + SECTOR) as usize].fill(0xFF);
-        self.high = self.high.max(off + SECTOR);
-        Ok(())
+        let (n, r) = self.spend(SECTOR as usize);
+        self.mem[off as usize..off as usize + n].fill(0xFF);
+        self.high = self.high.max(off + n as u32);
+        r
     }
     fn program(&mut self, off: u32, data: &[u8]) -> Result<(), IoError> {
         assert_eq!(off / SECTOR, (off + data.len() as u32 - 1) / SECTOR, "a program across sectors");
         let at = off as usize;
         assert!(self.mem[at..at + data.len()].iter().all(|&b| b == 0xFF), "a program over unerased bytes");
-        self.spend()?;
-        for (m, d) in self.mem[at..at + data.len()].iter_mut().zip(data) {
+        let (n, r) = self.spend(data.len());
+        for (m, d) in self.mem[at..at + n].iter_mut().zip(data) {
             *m &= d;
         }
-        self.high = self.high.max(off + data.len() as u32);
-        Ok(())
+        self.high = self.high.max(off + n as u32);
+        r
     }
     fn read(&mut self, off: u32, buf: &mut [u8]) -> Result<(), IoError> {
         buf.copy_from_slice(&self.mem[off as usize..off as usize + buf.len()]);
@@ -52,7 +56,7 @@ impl SlotIo for Nor {
 }
 
 /// A slot image: an ESP32-P4 header with the hash flag, then pseudo-random bytes.
-fn image(len: usize) -> Vec<u8> {
+pub(crate) fn image(len: usize) -> Vec<u8> {
     let mut v: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(7) as u8).collect();
     v[0] = 0xE9;
     v[1] = 3;
@@ -61,12 +65,12 @@ fn image(len: usize) -> Vec<u8> {
     v
 }
 
-fn expect(img: &[u8]) -> Expect {
+pub(crate) fn expect(img: &[u8]) -> Expect {
     Expect { len: img.len() as u32, sha256: Sha256::digest(img).into() }
 }
 
 /// Run the writer to its end, the source handing windows of `win` bytes from wherever it is asked.
-fn run(w: &mut Writer, nor: &mut Nor, src: &[u8], win: usize) -> Step {
+pub(crate) fn run<I: SlotIo>(w: &mut Writer, nor: &mut I, src: &[u8], win: usize) -> Step {
     let mut held: Option<u32> = None;
     let mut head = [0u8; SECTOR as usize];
     for _ in 0..100_000 {

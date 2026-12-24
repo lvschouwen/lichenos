@@ -85,3 +85,5 @@ mod tests_cut;
 mod tests_install;
 #[cfg(test)]
 mod tests_source;
+#[cfg(test)]
+mod tests_update;

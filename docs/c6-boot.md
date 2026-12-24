@@ -89,9 +89,8 @@ on `c6rec` although the booted P4 slot names a full image (a first installation,
 or a lost C6 slot) gets it back without a console word. The manager looks for the pair's bundle in three places, in this
 order (`c6mgr::RepairSource`), and runs the same repair as `c6up sd` from the first that has it:
 
-1. the tail of the booted P4 slot (`layout::SLOT_C6_OFFSET`, 4 MiB into the slot), where the first installation puts it
-   (`tools/release.py`). It needs no card and no fs service. An update does not write it, so after one it can hold an
-   older bundle, which does not match;
+1. the tail of the booted P4 slot (`layout::SLOT_C6_OFFSET`, 4 MiB into the slot), where the first installation
+   (`tools/release.py`) and every update (below) put it. It needs no card and no fs service;
 2. `/sys/c6/<fw_id>.c6img` (the manifest's fw_id, 8 lower-case hex digits; the system tree on the LittleFS partition,
    which the Files role never writes);
 3. `/update/c6.bundle` on the FAT partition: the files of the last update are often still there.
@@ -128,6 +127,25 @@ publisher (30 s at most): `c6up sd` answers `fs_busy` and the updater waits for 
 costs a trial its GOOD this boot (`Timeout`, fail closed). While the repair is still to come or runs, a trial's GOOD
 gate waits for it (inside `GATE_MS`); a repaired pair proves itself and opens it. Bench deploys that write a P4 slot
 directly put the pair's bundle in the slot's tail or at one of those paths.
+
+### An update keeps the bundle in the slot (#989)
+
+`kernel/src/p4up/cold.rs` and its `copy` module, in this order. The running slot, its tail and the C6 slot of the running
+pair are not written by any step.
+
+| step | what is written | a cut leaves |
+|---|---|---|
+| 1 | nothing: the signed manifest and every refusal, another link major than the running pair's too (`link_major`) | the badge as it was |
+| 2 | the header sector of the other slot's tail erased, then the kernel: sector 0 erased first, programmed last, then verified | no image there, or a verified one that nothing prefers; no copy |
+| 3 | the bundle from the source into the tail, header sector last, after the C6's stage and kernel were read back and hash to what the signed manifest names | a tail without a header: no copy |
+| 4 | the C6's other slot, from the tail: the source (card or USB) is not read again | a torn C6 slot that the running pair does not use |
+| 5 | TRIAL in the boot record | the old pair starts; the new slot is whole and waits |
+
+The copy is never a condition. When it cannot be made (a flash error, a bundle that is not right, a kernel that reaches
+the tail), the console says `p4up nocopy reason=<reason>`, the tail's header is erased, and step 4 reads the source
+instead; a wrong bundle then ends the update with the install's own reason. Only a source that stops answering
+(`sd_timeout`, `upload_timeout`) ends the update in step 3. An old bundle that stayed because its sector did not erase
+names another pair and is passed over (`matches`).
 
 ## RAM (HP SRAM 0x40800000..0x40880000)
 

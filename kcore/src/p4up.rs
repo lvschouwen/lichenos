@@ -20,8 +20,15 @@
 //!   fails; the header itself is read back against the copy (`Failed(ReadBack)`).
 //! - The writer never sets TRIAL: the kernel does, only after `Written`, the ESP image verify and the C6 pair install
 //!   (a refusal there makes the kernel erase sector 0 again).
-//! - The writer only sees the slot (offsets from its start, below `align_up(len)`); the kernel's flash driver refuses
-//!   any write outside the one slot armed for it, and never arms the booted slot.
+//! - The writer only sees the slot (offsets from its start, below `align_up(len)`, and the tail's first sector); the
+//!   kernel's flash driver refuses any write outside the one slot armed for it, and never arms the booted slot.
+//!
+//! # The radio chip's bundle in the slot's tail (#989)
+//! The same writer (`Writer::bundle`) keeps the C6 bundle of the new pair in the slot's tail, where the repair without a
+//! card looks first (#984). Its header sector is erased first and programmed last too, and only once the C6's stage and
+//! kernel, read back from the flash, hash to what the signed manifest names: a tail without a whole header holds no copy.
+//! The old bundle goes before the old kernel does (`Writer::erasing_tail`), so no cut leaves it beside a new kernel. The
+//! copy is a help for later: when it cannot be made, the update goes on without it.
 use lichen_abi::svc::updater::SlotState;
 use sha2::{Digest, Sha256};
 
@@ -86,6 +93,20 @@ impl Error {
     }
 }
 
+/// A piece of the written bytes with a digest of its own, and where it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub at: u32,
+    pub want: Expect,
+}
+
+impl Span {
+    /// The first byte after it; None when that is no offset.
+    fn end(&self) -> Option<u32> {
+        self.at.checked_add(self.want.len)
+    }
+}
+
 /// What one `step` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -104,7 +125,7 @@ enum Phase {
     Start,
     /// The stream: sector 0's bytes into `head`, every later sector erased and programmed in order.
     Body,
-    /// The hash: sector 0 from `head`, the rest read back from the flash.
+    /// The hash of each span: sector 0 from `head`, the rest read back from the flash.
     Check,
     /// Sector 0 programmed from `head`, last, and only after the hash matched.
     Head,
@@ -117,15 +138,24 @@ enum Phase {
 /// Sector 0's bytes, held until the last program: the caller's (`step` borrows it), so the writer itself stays small.
 pub type Head = [u8; SECTOR as usize];
 
-/// The writer's state (about 200 bytes; sector 0's copy is the caller's `Head`).
+/// The writer's state (about 300 bytes; sector 0's copy is the caller's `Head`).
 pub struct Writer {
-    expect: Expect,
+    len: u32,
+    /// What the read-back must hash to: the whole image, or a bundle's two signed parts.
+    spans: [Span; 2],
+    /// How many of `spans` count.
+    count: u8,
+    /// A slot image, which must start like one (`precheck`); the caller has judged a bundle's header.
+    image: bool,
+    /// The sector to erase before sector 0: the old bundle's header (`erasing_tail`).
+    old_tail: Option<u32>,
     phase: Phase,
     /// Image bytes taken from the stream so far (held in `head` below `SECTOR`, programmed above).
     pos: u32,
     /// The end of the erased part: every sector below it is erased (or programmed since).
     erased: u32,
-    /// Image bytes hashed (sector 0's from the copy, the rest from the flash).
+    /// The span being hashed, and its bytes hashed so far (sector 0's from the copy, the rest from the flash).
+    span: u8,
     checked: u32,
     sha: Sha256,
 }
@@ -160,11 +190,50 @@ impl Writer {
         if expect.len > slot_len {
             return Err(Error::TooLong);
         }
-        Ok(Writer { expect, phase: Phase::Start, pos: 0, erased: 0, checked: 0, sha: Sha256::new() })
+        Ok(Writer::over(expect.len, [Span { at: 0, want: expect }; 2], 1, true))
     }
 
-    pub fn expect(&self) -> Expect {
-        self.expect
+    /// A writer for a C6 bundle of `len` bytes into a tail of `room` bytes (#989): `stage` and `kernel` are where its
+    /// parts lie, in that order, and what the signed manifest says they hash to. Its first sector is the header, which
+    /// the caller has parsed.
+    pub fn bundle(len: u32, stage: Span, kernel: Span, room: u32) -> Result<Writer, Error> {
+        let (Some(a), Some(b)) = (stage.end(), kernel.end()) else { return Err(Error::Short) };
+        if stage.at < SECTOR || a > kernel.at || b > len {
+            return Err(Error::Short);
+        }
+        if len > room {
+            return Err(Error::TooLong);
+        }
+        Ok(Writer::over(len, [stage, kernel], 2, false))
+    }
+
+    fn over(len: u32, spans: [Span; 2], count: u8, image: bool) -> Writer {
+        let sha = Sha256::new();
+        Writer {
+            len,
+            spans,
+            count,
+            image,
+            old_tail: None,
+            phase: Phase::Start,
+            pos: 0,
+            erased: 0,
+            span: 0,
+            checked: 0,
+            sha,
+        }
+    }
+
+    /// The same, but the sector at `tail` (the header of the bundle the slot held) is erased before the image's first
+    /// one. An image that reaches `tail` writes over it anyway.
+    pub fn erasing_tail(mut self, tail: u32) -> Writer {
+        self.old_tail = (self.len <= tail).then_some(tail);
+        self
+    }
+
+    /// The bytes to write.
+    pub fn total(&self) -> u32 {
+        self.len
     }
 
     /// Image bytes taken from the source so far.
@@ -172,7 +241,7 @@ impl Writer {
         self.pos
     }
 
-    /// Whether the first erase happened: the slot no longer holds its old image.
+    /// Whether sector 0 was erased: the slot no longer holds its old image.
     pub fn touched(&self) -> bool {
         self.erased > 0
     }
@@ -200,8 +269,14 @@ impl Writer {
         if b.len() < HEADER_LEN as usize {
             return Ok(Step::Need(0));
         }
-        if !precheck(b) {
+        if self.image && !precheck(b) {
             return Err(Error::NotImage);
+        }
+        if let Some(tail) = self.old_tail.take() {
+            // a sector that does not erase costs no update: the old bundle names another pair and is passed over, and
+            // the copy that comes later meets the same sector and says so
+            let _ = io.erase(tail);
+            return Ok(Step::Busy);
         }
         io.erase(0).map_err(|_| Error::Flash)?;
         (self.erased, self.phase) = (SECTOR, Phase::Body);
@@ -209,7 +284,7 @@ impl Writer {
     }
 
     fn body<I: SlotIo>(&mut self, io: &mut I, window: Option<(u32, &[u8])>, head: &mut Head) -> Result<Step, Error> {
-        let len = self.expect.len;
+        let len = self.len;
         if self.pos == len {
             self.phase = Phase::Check;
             return Ok(Step::Busy);
@@ -236,40 +311,43 @@ impl Writer {
     }
 
     fn check<I: SlotIo>(&mut self, io: &mut I, head: &Head) -> Result<Step, Error> {
-        let len = self.expect.len;
-        if self.checked == 0 {
-            let n = SECTOR.min(len);
+        let Span { at, want } = self.spans[usize::from(self.span & 1)];
+        if at == 0 && self.checked == 0 {
+            let n = SECTOR.min(want.len);
             self.sha.update(&head[..n as usize]);
             self.checked = n;
         }
-        let end = len.min(self.checked + CHECK_PER_STEP);
+        let end = want.len.min(self.checked + CHECK_PER_STEP);
         let mut buf = [0u8; READ_CHUNK];
         while self.checked < end {
             let n = (end - self.checked).min(READ_CHUNK as u32) as usize;
-            io.read(self.checked, &mut buf[..n]).map_err(|_| Error::Flash)?;
+            io.read(at + self.checked, &mut buf[..n]).map_err(|_| Error::Flash)?;
             self.sha.update(&buf[..n]);
             self.checked += n as u32;
         }
-        if self.checked < len {
+        if self.checked < want.len {
             return Ok(Step::Busy);
         }
         let digest: [u8; 32] = core::mem::take(&mut self.sha).finalize().into();
-        if digest != self.expect.sha256 {
+        if digest != want.sha256 {
             return Err(Error::Digest);
         }
-        self.phase = Phase::Head;
+        (self.span, self.checked) = (self.span + 1, 0);
+        if self.span == self.count {
+            self.phase = Phase::Head;
+        }
         Ok(Step::Busy)
     }
 
     fn program_head<I: SlotIo>(&mut self, io: &mut I, head: &Head) -> Result<Step, Error> {
-        let n = SECTOR.min(self.expect.len) as usize;
+        let n = SECTOR.min(self.len) as usize;
         io.program(0, &head[..n]).map_err(|_| Error::Flash)?;
         self.phase = Phase::HeadCheck;
         Ok(Step::Busy)
     }
 
     fn check_head<I: SlotIo>(&mut self, io: &mut I, head: &Head) -> Result<Step, Error> {
-        let n = SECTOR.min(self.expect.len) as usize;
+        let n = SECTOR.min(self.len) as usize;
         let mut buf = [0u8; READ_CHUNK];
         for at in (0..n).step_by(READ_CHUNK) {
             let k = (n - at).min(READ_CHUNK);
@@ -290,6 +368,29 @@ pub fn pair_ok(install: Result<(u32, u8), &'static str>, fw_id: u32, slot: u8) -
         (fw, c6) if fw == fw_id && c6 == slot => Ok(()),
         _ => Err("c6_pair"),
     }
+}
+
+/// How far an update is, for one progress over all it writes (#989).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Done {
+    /// So many bytes of the system image.
+    Kernel(u32),
+    /// The image, and so many bytes of the radio chip's bundle kept in the slot.
+    Copy(u32),
+    /// The image, the copy (made or given up), and so many bytes in the radio chip.
+    Radio(u32),
+}
+
+/// `done` in thousandths of an image of `kernel` bytes and radio software of `radio` bytes, which is written twice: into
+/// the slot, then into the radio chip. An update that goes on without the copy skips its part.
+pub fn permille(kernel: u32, radio: u32, done: Done) -> u16 {
+    let (k, r) = (u64::from(kernel), u64::from(radio));
+    let at = match done {
+        Done::Kernel(n) => k.min(n.into()),
+        Done::Copy(n) => k + r.min(n.into()),
+        Done::Radio(n) => k + r + r.min(n.into()),
+    };
+    (at * 1000 / (k + 2 * r).max(1)) as u16
 }
 
 /// Where the update is, as far as an abort cares (the kernel maps its own phase onto this).
@@ -332,4 +433,6 @@ pub const fn abort_plan(s: Stage) -> Abort {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+mod tests_tail;

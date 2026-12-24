@@ -85,6 +85,8 @@ An app can leave a message, also while you use another app. It shows for a momen
 1. Copy the three files from the folder `update` of the release into a folder `update` on the card: `manifest.sig`, `p4.bin`
    and `c6.bundle`. All three must come from the same release.
 2. Put the card in, open **Updater** and choose **Install update from the SD card**. Leave the card in and the badge on.
+   The percentage covers the whole update: the new system, a copy of the radio chip's software that the badge can repair
+   itself with, and the radio chip. It can take a few minutes.
 3. When it says **Ready: restart to try it**, choose **Restart now**.
 
 The new version is on trial at first. After the restart, open Updater again: **This start** should say **Confirmed** within a

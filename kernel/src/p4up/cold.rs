@@ -7,20 +7,25 @@
 //!    one, and the slot's length and SHA-256, the C6 stage's and the C6 image's all come from it.
 //! 1. **Start** (`p4up sd <path>` / `p4up usb`, after a verified manifest): only when this boot is behind
 //!    its GOOD (`health::good_settled`), the bootstate record holds the booted slot GOOD for this image and the boot
-//!    was a plain one (`slotwrite::other_slot`), and the C6 side would accept an install for the other slot
-//!    (`c6::install_may_other`). Then the flash driver arms the other slot, and nothing else.
-//! 2. **Write**: the writer (`lichen_kcore::p4up`) takes the windows in order, sector 0 erased first; the slot read
-//!    back against the announced SHA-256; sector 0 programmed last, only on a match.
+//!    was a plain one (`slotwrite::other_slot`), and the C6 side would accept an install of the signed link major for
+//!    the other slot (`c6::install_may_other`). Then the flash driver arms the other slot, and nothing else.
+//! 2. **Write**: the writer (`lichen_kcore::p4up`) erases the header of the C6 bundle in the slot's tail (the old
+//!    pair's), then takes the windows in order, sector 0 erased first; the slot read back against the announced SHA-256;
+//!    sector 0 programmed last, only on a match.
 //! 3. **Verify**: boot-core's `image::verify` of the slot's ESP image (its SHA-256 is the bootstate binding), its end
 //!    below the KCOLD offset, and exactly one C6 manifest in it (`c6man::find_verified`): what the pair must hold. A
 //!    refusal erases sector 0 again. Either way the slot is disarmed here, before the C6 install reads it.
-//! 4. **Pair** (`p4up c6 sd <path>` / `p4up c6 usb <len>`): the C6 install (#734) into the C6 slot of the same number.
-//! 5. **TRIAL** on that install's Ok for that slot and firmware, after the ESP image is verified once more: health
+//! 4. **Copy** (`p4up c6 sd <path>` / `p4up c6 usb <len>`; `copy`, #989): the C6 bundle from the source into the slot's
+//!    tail, its header sector last, the C6's stage and kernel read back against the signed hashes. The repair without a
+//!    card finds it there. Without a copy (no room, a flash error, a bundle that is not right) the update goes on.
+//! 5. **Pair**: the C6 install (#734) into the C6 slot of the same number, from that copy (the source is not needed any
+//!    more), or from the source when there is none: then its refusals are the ones that count.
+//! 6. **TRIAL** on that install's Ok for that slot and firmware, after the ESP image is verified once more: health
 //!    stops any GOOD of the booted slot first (it would make the booted slot preferred again), then the record.
 //!
-//! A cut, an abort or any refusal before 5 leaves the bootstate as it was: the running pair stays preferred and GOOD,
+//! A cut, an abort or any refusal before 6 leaves the bootstate as it was: the running pair stays preferred and GOOD,
 //! the other slot is erased at its header or holds a verified image nothing selects.
-use crate::c6::{self, InstallSource};
+use crate::c6;
 use crate::kreplyln;
 use crate::platform::hw::flash::{self, SpiFlash};
 use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
@@ -33,12 +38,14 @@ use boot_core::{c6man, fwkeys, layout, slotwrite};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
-use lichen_kcore::p4up::{slot_shown, Head, IoError, SlotIo, Step, Writer, SECTOR};
+use lichen_kcore::p4up::{permille, slot_shown, Done, Head, IoError, SlotIo, Step, Writer, SECTOR};
 #[cfg(feature = "dev-p4up")]
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::sigdomain::FirmwareKey;
 use lichen_kcore::updsig::{self, Gather, Verified};
+
+mod copy;
 
 /// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
 /// is fed every pass. A bench row tunes it.
@@ -74,9 +81,11 @@ enum Source {
         path: [u8; JOB_PATH_MAX],
         len: u8,
     },
-    /// The dev words' upload (the updater app reads the card).
+    /// The dev words' upload of `total` bytes (the updater app reads the card).
     #[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
-    Usb,
+    Usb {
+        total: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +99,17 @@ enum Phase {
     Written {
         sha8: [u8; 8],
         fw_id: u32,
+    },
+    /// The C6 bundle goes into the slot's tail (`copy`).
+    Copying {
+        sha8: [u8; 8],
+        fw_id: u32,
+    },
+    /// The C6 install starts as soon as the card is free: from the copy (`kept`), or from the source.
+    Ready {
+        sha8: [u8; 8],
+        fw_id: u32,
+        kept: bool,
     },
     Pairing {
         sha8: [u8; 8],
@@ -111,6 +131,8 @@ struct State {
     since: u64,
     got: u32,
     lost: u8,
+    /// A window fs was still writing when its reader stopped: it lands held later, and goes back then.
+    orphan: bool,
     /// An install started by the updater app (`start_sd`): the image and C6 paths still to use.
     auto: Option<Auto>,
     /// How the last install ended (`status`).
@@ -174,6 +196,7 @@ fn alloc() -> Result<&'static mut Up, &'static str> {
         since: 0,
         got: 0,
         lost: 0,
+        orphan: false,
         auto: None,
         outcome: Outcome::None,
         c6_fw: 0,
@@ -257,23 +280,27 @@ fn run(line: &str) -> Result<(), &'static str> {
             Ok(())
         }
         P4Up::Sd(path) => open(u, sd_source(path)?),
-        P4Up::Usb => open(u, Source::Usb),
-        P4Up::C6Sd(path) => pair(u, InstallSource::Sd(path)),
-        P4Up::C6Usb(total) => pair(u, InstallSource::Usb { total }),
+        P4Up::Usb => {
+            let total = u.s.verified.map_or(0, |v| v.p4_expect().len);
+            open(u, Source::Usb { total })
+        }
+        P4Up::C6Sd(path) => copy::begin(u, sd_source(path)?),
+        P4Up::C6Usb(total) => copy::begin(u, Source::Usb { total }),
         P4Up::Abort => abort(u),
         P4Up::Status => {
-            let (taken, len) = u.s.writer.as_ref().map_or((0, 0), |w| (w.taken(), w.expect().len));
+            let (taken, len) = u.s.writer.as_ref().map_or((0, 0), |w| (w.taken(), w.total()));
             kreplyln!("p4up status phase={} slot={} taken={taken}/{len}", phase_name(u.s.phase), slot_name(u.s.slot));
             Ok(())
         }
     }
 }
 
-#[cfg_attr(not(feature = "dev-p4up"), allow(dead_code))]
 fn sd_source(path: &str) -> Result<Source, &'static str> {
     if crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err("nofs");
     }
+    // the C6 install's own rule, for every caller (review-734 L3: the updater app's paths too)
+    let path = lichen_kcore::jobpath::path_ok(path)?;
     let mut p = [0u8; JOB_PATH_MAX];
     p.get_mut(..path.len()).ok_or("bad_path")?.copy_from_slice(path.as_bytes());
     Ok(Source::Sd { path: p, len: path.len() as u8 })
@@ -292,18 +319,25 @@ fn open(u: &mut Up, src: Source) -> Result<(), &'static str> {
         return Err("not_confirmed");
     }
     let slot = writable_slot()?;
-    c6::install_may_other()?;
+    c6::install_may_other(signed.link_major())?;
     if !stage_ready() {
         return Err("notready");
     }
     let writer = Writer::new(expect, layout::KERNEL_SLOTS[usize::from(slot)].size).map_err(|e| e.name())?;
+    // the old pair's bundle goes first, so that no cut leaves it beside the new kernel (#989)
+    let writer = writer.erasing_tail(layout::SLOT_C6_OFFSET);
     flash::arm_slot(slot).map_err(|_| "arm")?;
     // one start per announcement: a later file never runs against an earlier digest
     (u.s.verified, u.s.active) = (None, Some(signed));
     (u.s.phase, u.s.src, u.s.slot, u.s.writer) = (Phase::Writing, Some(src), slot, Some(writer));
-    (u.s.asked, u.s.lost, u.s.got, u.s.since) = (None, 0, queue().received(), now_us());
+    listen(u);
     kreplyln!("p4up begin slot={} len={}", slot_name(slot), expect.len);
     Ok(())
+}
+
+/// Nothing asked of the source yet.
+fn listen(u: &mut Up) {
+    (u.s.asked, u.s.lost, u.s.got, u.s.since) = (None, 0, queue().received(), now_us());
 }
 
 /// The slot `slotwrite` allows from the BootInfo and the bootstate record as they are now.
@@ -321,7 +355,7 @@ fn abort(u: &mut Up) -> Result<(), &'static str> {
         Phase::Idle => Stage::Idle,
         Phase::Manifest => Stage::Manifest,
         Phase::Writing => Stage::Writing { touched: u.s.writer.as_ref().is_some_and(|w| w.touched()) },
-        Phase::Verify | Phase::Written { .. } => Stage::Written,
+        Phase::Verify | Phase::Written { .. } | Phase::Copying { .. } | Phase::Ready { .. } => Stage::Written,
         Phase::Pairing { .. } => Stage::Pairing,
     };
     match abort_plan(stage) {
@@ -338,13 +372,25 @@ fn abort(u: &mut Up) -> Result<(), &'static str> {
     }
 }
 
-/// The update ends: the slot disarmed, a window of its own dropped, the result line.
-fn end(u: &mut Up, r: Result<(), &'static str>) {
+/// The writing is over: the slot disarmed, a window of the update's own dropped, the card free again.
+fn let_go(u: &mut Up) {
     flash::disarm_slot();
-    if u.s.src.is_some() && !queue().drop_window() && queue().window().is_some() {
-        queue().release();
+    if u.s.src.is_some() {
+        if !queue().drop_window() && queue().window().is_some() {
+            queue().release();
+        }
+        u.s.orphan = queue().window_open();
     }
-    (u.s.phase, u.s.src, u.s.writer, u.s.asked) = (Phase::Idle, None, None, None);
+    if matches!((u.s.phase, u.s.src), (Phase::Copying { .. }, Some(Source::Sd { .. }))) {
+        queue().release_card();
+    }
+    (u.s.writer, u.s.asked) = (None, None);
+}
+
+/// The update ends, with its result line.
+fn end(u: &mut Up, r: Result<(), &'static str>) {
+    let_go(u);
+    (u.s.phase, u.s.src) = (Phase::Idle, None);
     // no verified manifest outlives an update: a later `p4up sd` needs its own
     (u.s.active, u.s.auto, u.s.verified) = (None, None, None);
     match r {
@@ -433,7 +479,7 @@ fn auto_pair(u: &mut Up) {
     let Some(path) = core::str::from_utf8(&auto.c6[..usize::from(auto.c6_len)]).ok() else {
         return end(u, Err("bad_path"));
     };
-    match pair(u, InstallSource::Sd(path)) {
+    match sd_source(path).and_then(|src| copy::begin(u, src)) {
         // the card is being written (#951): the slot stays written and the next pass tries again
         Ok(()) | Err("fs_busy") => {}
         Err(e) => {
@@ -487,9 +533,9 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
         Some(u) => {
             let p = match u.s.phase {
                 Phase::Manifest => P::Manifest,
-                Phase::Writing => P::Writing,
+                Phase::Writing | Phase::Copying { .. } => P::Writing,
                 Phase::Verify | Phase::Written { .. } => P::Verifying,
-                Phase::Pairing { .. } => P::Pairing,
+                Phase::Ready { .. } | Phase::Pairing { .. } => P::Pairing,
                 Phase::Idle => match u.s.outcome {
                     Outcome::Staged => P::Staged,
                     Outcome::Failed(_) => P::Failed,
@@ -497,14 +543,7 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
                 },
             };
             let reason = if let Outcome::Failed(e) = u.s.outcome { e } else { "" };
-            let progress = u.s.writer.as_ref().map_or(
-                if matches!(p, P::Verifying | P::Pairing | P::Staged) { 1000 } else { 0 },
-                |w| {
-                    let total = u64::from(w.expect().len.max(1));
-                    (u64::from(w.taken()) * 1000 / total).min(1000) as u16
-                },
-            );
-            (p, progress, reason, u.s.c6_fw)
+            (p, if p == P::Staged { 1000 } else { progress(u) }, reason, u.s.c6_fw)
         }
     };
     Status {
@@ -520,6 +559,23 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
     }
 }
 
+/// How far the running update is, in thousandths of all it writes: the image, the slot's copy of the C6 software, and
+/// the C6 (0 while nothing is written).
+fn progress(u: &Up) -> u16 {
+    let Some(v) = u.s.active else { return 0 };
+    let kernel = v.p4_expect().len;
+    let taken = u.s.writer.as_ref().map_or(0, |w| w.taken());
+    let done = match u.s.phase {
+        Phase::Idle | Phase::Manifest => return 0,
+        Phase::Writing => Done::Kernel(taken),
+        Phase::Verify | Phase::Written { .. } => Done::Kernel(kernel),
+        Phase::Copying { .. } => Done::Copy(taken),
+        Phase::Ready { .. } => Done::Radio(0),
+        Phase::Pairing { .. } => Done::Radio(c6::install_sent()),
+    };
+    permille(kernel, v.stage().len.saturating_add(v.c6().len), done)
+}
+
 /// An update is under way, from the manifest read on: the C6 card repair waits (review-938b L5).
 pub(crate) fn busy() -> bool {
     up().is_some_and(|u| !matches!(u.s.phase, Phase::Idle))
@@ -528,19 +584,26 @@ pub(crate) fn busy() -> bool {
 /// One serve pass.
 pub(super) fn poll() {
     let Some(u) = up() else { return };
-    let writing = matches!(u.s.phase, Phase::Writing | Phase::Verify | Phase::Pairing { .. });
+    let writing = !matches!(u.s.phase, Phase::Idle | Phase::Manifest | Phase::Written { .. });
     super::WRITING.store(writing, core::sync::atomic::Ordering::Relaxed);
+    if u.s.orphan {
+        if queue().window().is_some() {
+            queue().release();
+        }
+        u.s.orphan = queue().window_open();
+    }
     match u.s.phase {
         Phase::Idle | Phase::Manifest => {}
         // the app's install goes on to the C6 pair; the words' install waits for `p4up c6`
         Phase::Written { .. } => auto_pair(u),
-        Phase::Writing => write_pass(u, now_us()),
+        Phase::Writing | Phase::Copying { .. } => write_pass(u, now_us()),
         Phase::Verify => verify(u),
+        Phase::Ready { sha8, fw_id, kept } => copy::install(u, sha8, fw_id, kept),
         Phase::Pairing { sha8, fw_id } => paired(u, sha8, fw_id),
     }
 }
 
-/// The writer's slot, through the flash driver (offsets from the slot's start).
+/// The writer's slot, or its tail, through the flash driver (offsets from its start).
 struct Io<'a> {
     f: &'a mut SpiFlash,
     base: u32,
@@ -558,13 +621,18 @@ impl SlotIo for Io<'_> {
     }
 }
 
-/// Writer steps for up to `PASS_US`, with the window held now; the next window asked for when it is used up.
+/// Writer steps for up to `PASS_US`, with the window held now; the next window asked for when it is used up. The image,
+/// and after it the C6 bundle in the slot's tail (`Phase::Copying`), whose writer its header makes.
 fn write_pass(u: &mut Up, now: u64) {
+    let copying = matches!(u.s.phase, Phase::Copying { .. });
     if let Err(e) = arrival(u, now) {
-        return end(u, Err(e));
+        return failed(u, e);
+    }
+    if copying && u.s.writer.is_none() && !copy::header(u, now) {
+        return;
     }
     let Some(mut f) = SpiFlash::take() else { return }; // busy: the next pass
-    let base = layout::KERNEL_SLOTS[usize::from(u.s.slot)].offset;
+    let base = layout::KERNEL_SLOTS[usize::from(u.s.slot)].offset + if copying { layout::SLOT_C6_OFFSET } else { 0 };
     let Some(w) = u.s.writer.as_mut() else { return end(u, Err("no_writer")) };
     let step = loop {
         let held = queue().window();
@@ -583,9 +651,13 @@ fn write_pass(u: &mut Up, now: u64) {
             if held.is_some() {
                 queue().release();
             }
+            if copying {
+                return copy::done(u);
+            }
             u.s.phase = Phase::Verify;
             kreplyln!("p4up read back slot={}: sha256 ok", slot_name(u.s.slot));
         }
+        (Step::Failed(e), _) if copying => failed(u, e.name()),
         (Step::Failed(e), _) => {
             // once anything was erased the header goes too: a flash error during or after its program may leave a
             // complete one that no verify has seen
@@ -595,7 +667,7 @@ fn write_pass(u: &mut Up, now: u64) {
             end(u, Err(e.name()))
         }
         // the window asked for came and still lacks the byte: the file or the upload ends too soon
-        (Step::Need(at), Some((h, _))) if h == at && u.s.asked.is_none() => end(u, Err("short")),
+        (Step::Need(at), Some((h, _))) if h == at && u.s.asked.is_none() => failed(u, "short"),
         (Step::Need(_), _) if u.s.asked.is_some() => {}
         (Step::Need(at), held) => {
             if held.is_some() {
@@ -603,6 +675,14 @@ fn write_pass(u: &mut Up, now: u64) {
             }
             ask(u, at, now);
         }
+    }
+}
+
+/// The source or the flash gave up: the end of an image's write, not of the update when only the copy is lost.
+fn failed(u: &mut Up, why: &'static str) {
+    match u.s.phase {
+        Phase::Copying { sha8, fw_id } => copy::failed(u, sha8, fw_id, why),
+        _ => end(u, Err(why)),
     }
 }
 
@@ -624,7 +704,7 @@ fn arrival(u: &mut Up, now: u64) -> Result<(), &'static str> {
         (u.s.got, u.s.since) = (got, now);
     }
     let (idle, why) = match u.s.src {
-        Some(Source::Usb) => (UPLOAD_IDLE_US, "upload_timeout"),
+        Some(Source::Usb { .. }) => (UPLOAD_IDLE_US, "upload_timeout"),
         _ => (SD_IDLE_US, "sd_timeout"),
     };
     if u.s.asked.is_some() && now.saturating_sub(u.s.since) > idle {
@@ -633,29 +713,30 @@ fn arrival(u: &mut Up, now: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Ask the source for the window from image byte `at`.
+/// Ask the source for the window from byte `at` of the image or bundle.
 fn ask(u: &mut Up, at: u32, now: u64) {
-    let len = u.s.active.map_or(0, |v| v.p4_expect().len);
     let q = queue();
     let asked = match u.s.src {
         Some(Source::Sd { path, len }) => {
             q.request_window(core::str::from_utf8(&path[..usize::from(len)]).unwrap_or(""), at)
         }
-        Some(Source::Usb) if at < len => {
-            let n = (len - at).min(JOB_WINDOW);
+        Some(Source::Usb { total }) if at < total => {
+            let n = (total - at).min(JOB_WINDOW);
             let r = q.begin_window_put(at, n, STAGE_LEN);
             if r.is_ok() {
-                kreplyln!("p4up want off={at} len={n}");
+                // the C6 install's own word for its bundle: the host sends the same bytes to either reader
+                let word = if matches!(u.s.phase, Phase::Copying { .. }) { "c6up" } else { "p4up" };
+                kreplyln!("{word} want off={at} len={n}");
             }
             r
         }
-        _ => return end(u, Err("short")),
+        _ => return failed(u, "short"),
     };
     match asked {
         Ok(()) => (u.s.asked, u.s.since) = (Some(at), now),
         // another job holds the slot (a console upload, an app load): asked again on the next pass
         Err(Refusal::Busy) => {}
-        Err(e) => end(u, Err(e.name())),
+        Err(e) => failed(u, e.name()),
     }
 }
 
@@ -730,25 +811,18 @@ fn verify(u: &mut Up) {
 
 /// Sector 0 of `slot` erased (the ESP header: the stage refuses the slot from then on), the slot disarmed after.
 fn blank(slot: u8) -> Result<(), &'static str> {
+    erase_header(slot, 0)
+}
+
+/// The sector at `off` of `slot` erased, the slot disarmed after.
+fn erase_header(slot: u8, off: u32) -> Result<(), &'static str> {
     flash::arm_slot(slot).map_err(|_| "arm")?;
     let r = match SpiFlash::take() {
-        Some(mut f) => f.erase_sector(layout::KERNEL_SLOTS[usize::from(slot)].offset).map_err(|_| "flash"),
+        Some(mut f) => f.erase_sector(layout::KERNEL_SLOTS[usize::from(slot)].offset + off).map_err(|_| "flash"),
         None => Err("flash_busy"),
     };
     flash::disarm_slot();
     r
-}
-
-/// The C6 bundle for the written slot's pair (#734's install, its own words' lines and refusals).
-fn pair(u: &mut Up, src: InstallSource<'_>) -> Result<(), &'static str> {
-    let Phase::Written { sha8, fw_id } = u.s.phase else { return Err("not_written") };
-    let _ = c6::install_result(); // an older install's outcome is not this one's
-                                  // the C6 stage's and image's signed hashes go with the install, both checked before its first erase (a mismatch
-                                  // fails the install, so no TRIAL)
-    let v = u.s.active.ok_or("no_manifest")?;
-    c6::install_start(src, Some((v.stage(), v.c6())))?;
-    u.s.phase = Phase::Pairing { sha8, fw_id };
-    Ok(())
 }
 
 /// The C6 install's outcome: TRIAL only for this slot's pair, else the slot stays written and the C6 step may be
@@ -767,15 +841,17 @@ fn paired(u: &mut Up, sha8: [u8; 8], fw_id: u32) {
                 h8(&s8)
             );
         }
-        Err(e) => {
-            u.s.phase = Phase::Written { sha8, fw_id };
-            kreplyln!("p4up err reason={e}");
-            // the app's install ends here: the slot holds a verified image that nothing prefers (the stage would take it
-            // if the running slot failed)
-            if u.s.auto.take().is_some() {
-                (u.s.phase, u.s.active, u.s.outcome) = (Phase::Idle, None, Outcome::Failed(e));
-            }
-        }
+        Err(e) => pair_failed(u, sha8, fw_id, e),
+    }
+}
+
+/// The C6 step failed: the slot stays written, and the words may try the step again. An app's install ends here: the
+/// slot holds a verified image that nothing prefers (the stage would take it if the running slot failed).
+fn pair_failed(u: &mut Up, sha8: [u8; 8], fw_id: u32, e: &'static str) {
+    (u.s.phase, u.s.src) = (Phase::Written { sha8, fw_id }, None);
+    kreplyln!("p4up err reason={e}");
+    if u.s.auto.take().is_some() {
+        (u.s.phase, u.s.active, u.s.outcome) = (Phase::Idle, None, Outcome::Failed(e));
     }
 }
 
@@ -812,6 +888,8 @@ fn phase_name(p: Phase) -> &'static str {
         Phase::Writing => "writing",
         Phase::Verify => "verify",
         Phase::Written { .. } => "written",
+        Phase::Copying { .. } => "copying",
+        Phase::Ready { .. } => "ready",
         Phase::Pairing { .. } => "pairing",
     }
 }

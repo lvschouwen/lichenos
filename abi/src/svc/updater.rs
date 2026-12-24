@@ -47,7 +47,7 @@ wire_enum! {
 }
 
 /// STATUS's reply. Wire: phase u8, slot u8, version u32, running u8, other u8, preferred u8, c6_fw u32, progress u16
-/// (permille of the P4 image written), reason (str).
+/// (permille of all the update writes: the P4 image, the slot's copy of the C6 software, the C6), reason (str).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status<'a> {
     pub phase: Phase,

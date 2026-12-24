@@ -10,6 +10,7 @@ const AVAILABLE: i32 = 720 - 2 * 36;
 /// The files that hold the reasons, and from which line on (the text before it says other words in quotes).
 const SOURCES: &[(&str, &str)] = &[
     (include_str!("../../../kernel/src/p4up/cold.rs"), "fn alloc("),
+    (include_str!("../../../kernel/src/p4up/cold/copy.rs"), "fn begin("),
     (include_str!("../../../kcore/src/p4up.rs"), "impl Error {"),
     (include_str!("../../../kcore/src/updsig.rs"), "impl Error {"),
     (include_str!("../../../kcore/src/ingress.rs"), "pub const fn name("),
@@ -32,11 +33,12 @@ const UNTOLD: &[&str] = &[
     "upload_timeout",
 ];
 
-/// Quoted words of the same files that are no reasons: the names of phases and steps, a list of digits, a field.
+/// Quoted words of the same files that are no reasons: the names of phases and steps, a list of digits, a field, a
+/// console word, and why the slot got no copy (`no_room`, for the log: the update goes on).
 #[rustfmt::skip]
 const OTHER: &[&str] = &[
-    "0123456789abcdef", "header", "manifest", "pairing", "scan", "stream", "verify",
-    "writing", "written",
+    "0123456789abcdef", "c6up", "copying", "header", "manifest", "no_room", "p4up", "pairing", "ready", "scan", "stream",
+    "verify", "writing", "written",
 ];
 
 /// The quoted short names in `src` from `from` up to its tests: `Err("x")`, `ok_or("x")`, `=> "x"`, `Some("x")`, ...

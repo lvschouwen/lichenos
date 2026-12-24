@@ -3,9 +3,9 @@
 //! the card or a USB upload (`prod::jobs`' window slot), the writer is `lichen_kcore::p4up`, and the decision when the
 //! other slot may be written is boot-core's `slotwrite`.
 //!
-//! Order (agreed with #734): the inactive P4 slot written and verified -> the C6 install for that slot (it verifies
-//! the P4 image again and reads its C6 manifest; the slot cannot change meanwhile, the flash driver disarms it after
-//! the write) -> TRIAL for the P4 slot only on that install's Ok. GOOD and rollback are the boot path's, as for any
+//! Order (agreed with #734): the inactive P4 slot written and verified -> the C6 bundle copied into that slot's tail
+//! (#989) -> the C6 install for that slot from the copy (it verifies the P4 image again and reads its C6 manifest; the
+//! slot cannot change meanwhile, the flash driver disarms it after the writes) -> TRIAL for the P4 slot only on that install's Ok. GOOD and rollback are the boot path's, as for any
 //! trial: the stage's attempts, the 10 s confirm behind the service window and the C6 gate.
 //!
 //! All of it is cold code (`cold`) behind one entry; images with the C6 manager. The dev words and the updater app's

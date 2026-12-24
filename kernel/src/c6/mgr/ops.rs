@@ -654,7 +654,10 @@ impl Io for RomIo<'_> {
     fn ready(&mut self, offset: u32, len: u32) -> bool {
         match self {
             RomIo::Stream { inst, .. } => match inst.feed.range(offset, len) {
-                Ok(_) => true,
+                Ok(_) => {
+                    inst.sent = inst.sent.max(offset + len);
+                    true
+                }
                 Err(at) => {
                     inst.need = Some(at);
                     false

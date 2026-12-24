@@ -35,7 +35,8 @@ Bytes of other firmware, or of an older Lichen, are not harmless everywhere:
 
 If no source fits, Status says so in plain words, and Settings does not offer Wi-Fi or LoRa.
 
-An update does not write the tail of the slot it fills. That slot then has no first source; the second and third remain.
+An update writes the tail of the slot it fills too (#989, `docs/c6-boot.md`), so after it the first source is there as well.
+If that copy could not be made the update goes on without it; the second and third source remain.
 
 ## The card as people have it
 

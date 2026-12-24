@@ -76,7 +76,7 @@ pub fn update(st: &UpdaterStatus) -> Line {
         Phase::Manifest => l.write_str("Checking the signature"),
         Phase::Writing => write!(l, "Writing {}%", st.progress / 10),
         Phase::Verifying => l.write_str("Verifying the new system"),
-        Phase::Pairing => l.write_str("Installing the C6 software"),
+        Phase::Pairing => write!(l, "Installing the C6 software {}%", st.progress / 10),
         Phase::Staged => l.write_str("Ready: restart to try it"),
         Phase::Failed => l.write_str("Failed"),
     };
@@ -121,6 +121,7 @@ pub const REASONS: &[(&[&str], &str, &str)] = &[
     (&["sig_version"], "The update's version does not match its image.", "It was not installed. Get the update again."),
     (&["sig_length", "sig_format"], "manifest.sig is not a valid update manifest.", "Copy it to /update/ again."),
     (&["sig_link_major"], "The update needs another C6 software generation.", "Use the matching update."),
+    (&["link_major"], "This version cannot be installed by an update.", "Install it with the USB cable."),
     (&["manifest_read"], "Could not read /update/manifest.sig.", "Check the SD card and the file, then try again."),
     (&["no_file"], "A file of the update is not on the card.", "/update/ needs manifest.sig, p4.bin and c6.bundle."),
     (&["nofs", "notready"], "The SD card is not available.", "Insert it and try again."),

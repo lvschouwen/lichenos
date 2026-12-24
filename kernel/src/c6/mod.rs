@@ -39,7 +39,7 @@ pub(crate) use mgr::cold::word as install_word;
 #[cfg(feature = "c6-mgr")]
 #[allow(unused_imports)] // the updater (#640) is the prod caller
 pub(crate) use mgr::cold::{
-    may_install_other as install_may_other, result as install_result, running as install_running,
+    may_install_other as install_may_other, result as install_result, running as install_running, sent as install_sent,
     start as install_start, InstallSource,
 };
 #[cfg(any(feature = "c6-dev", feature = "c6-link-bench"))]
