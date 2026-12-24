@@ -4,7 +4,7 @@ use crate::kprintln;
 use crate::platform::{self, hw};
 use crate::smp::{self, Link, Msg, REPLY};
 use lichen_kcore::ipi::{drain, Share};
-use lichen_kcore::sched::{end_decode, EndLine};
+use lichen_kcore::sched::{end_decode, End, EndLine};
 
 /// What core 0 takes from core 1 per round (#967): an app can make core 1 send without a pause, and the keys, the
 /// services and the watchdog have their turn once a round. 32 messages are half the mailbox and more than all processes
@@ -109,6 +109,8 @@ fn report_end(m: Msg) {
     };
     let name = APPS.get(i).map_or_else(|| super::plaunch::name(i), |a| a.0);
     crate::services::close_lines();
-    kprintln!("kernel: {}", EndLine { name, end, ticks });
+    // causes 5 and 7: a load or a store it may not do
+    let stack = matches!(end, End::Fault { cause: 5 | 7, tval, .. } if crate::psram::below_stack(i, tval));
+    kprintln!("kernel: {}", EndLine { name, end, ticks, stack });
     super::procmgr::ended(i, end);
 }

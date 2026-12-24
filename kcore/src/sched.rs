@@ -86,6 +86,8 @@ pub struct EndLine<'a> {
     pub name: &'a str,
     pub end: End,
     pub ticks: u32,
+    /// A fault just below the process's stack (`palloc::below_stack`, #978): probably, since a wild pointer can hit it too.
+    pub stack: bool,
 }
 impl core::fmt::Display for EndLine<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -95,6 +97,9 @@ impl core::fmt::Display for EndLine<'_> {
             End::Fault { cause, tval, pc } => write!(f, "fault cause {cause} pc {pc:#010x} tval {tval:#010x}")?,
             End::Budget => write!(f, "budget")?,
             End::Killed => write!(f, "killed")?,
+        }
+        if self.stack {
+            f.write_str(", probably stack overflow")?;
         }
         write!(f, " at tick {}", self.ticks)
     }
@@ -173,13 +178,18 @@ mod tests {
     fn the_end_line_is_what_the_bench_judge_reads() {
         extern crate std;
         use std::string::ToString;
-        let line = |end| EndLine { name: "rogue", end, ticks: 42 }.to_string();
+        let line = |end| EndLine { name: "rogue", end, ticks: 42, stack: false }.to_string();
         assert_eq!(line(End::Exit(0)), "app rogue ended: exit 0 at tick 42");
         assert_eq!(line(End::Budget), "app rogue ended: budget at tick 42");
         assert_eq!(line(End::Killed), "app rogue ended: killed at tick 42");
         assert_eq!(
             line(End::Fault { cause: 7, tval: 0x10, pc: 0x4FF6_0010 }),
             "app rogue ended: fault cause 7 pc 0x4ff60010 tval 0x00000010 at tick 42"
+        );
+        let end = End::Fault { cause: 7, tval: 0x485F_5FFC, pc: 0x4828_0010 };
+        assert_eq!(
+            EndLine { name: "rogue", end, ticks: 42, stack: true }.to_string(),
+            "app rogue ended: fault cause 7 pc 0x48280010 tval 0x485f5ffc, probably stack overflow at tick 42"
         );
     }
 

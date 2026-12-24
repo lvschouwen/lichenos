@@ -342,6 +342,11 @@ pub fn mem() -> lichen_kcore::life::Mem {
         }
     })
 }
+/// Whether a load or store fault of process `owner` at `at` was its stack running over (`Palloc::below_stack`).
+#[cfg_attr(feature = "check", allow(dead_code))]
+pub fn below_stack(owner: usize, at: usize) -> bool {
+    with(|a| a.below_stack(owner, at))
+}
 pub fn usage(owner: usize) -> usize {
     with(|a| a.usage(owner))
 }

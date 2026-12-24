@@ -674,6 +674,30 @@ fn alloc_at_places_the_block_exactly_and_zeroes_it() {
 }
 
 #[test]
+fn a_fault_just_below_the_owners_data_block_is_a_stack_that_ran_over() {
+    let mut a = fresh(1 << 20);
+    let mut mem = Mem::new();
+    let (off, text) = (DATA.0 + 64 * PAGE, EXEC.0 + 16 * PAGE);
+    a.alloc_at(3, Kind::Data, off, 16 * PAGE, &mut mem).unwrap();
+    a.alloc_at(3, Kind::Exec, text, 16 * PAGE, &mut mem).unwrap();
+    let base = CACHED_BASE + off;
+    for (at, want) in [
+        (base - 1, true),
+        (base - 4096, true),
+        (base - STACK_STEP, true),
+        (base - STACK_STEP - 1, false),
+        (base, false),
+        (base + 16 * PAGE, false), // above it: the end of a heap, not of a stack
+        (0, false),
+        (usize::MAX - 1, false),
+        (CACHED_BASE + text - 4, false), // below its code
+    ] {
+        assert_eq!(a.below_stack(3, at), want, "{at:#x}");
+        assert!(!a.below_stack(4, at), "another process's block");
+    }
+}
+
+#[test]
 fn alloc_at_refuses_a_bad_place() {
     let mut a = Palloc::EMPTY;
     let mut mem = Mem::new();
