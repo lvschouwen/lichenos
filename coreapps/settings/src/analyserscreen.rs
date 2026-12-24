@@ -30,15 +30,20 @@ pub fn channel_label(c: u8) -> Line {
     l
 }
 
-/// A channel row's value (R4): "2 here, 5 near, -48 dBm", "none here, 3 near", or "free".
+/// A channel row's value (R4): "2 here, 3 near, -48 dBm", "1 here, -74 dBm", "none here, 3 near", or "free".
 pub fn channel_value(ch: &Channel) -> Line {
     let mut l = Line::new();
-    let _ = match (ch.aps, ch.strongest) {
-        (0, _) if ch.near == 0 => l.write_str("free"),
-        (0, _) => write!(l, "none here, {} near", ch.near),
-        (n, Some(s)) => write!(l, "{n} here, {} near, {s} dBm", ch.near),
-        (n, None) => write!(l, "{n} here, {} near", ch.near),
+    // `Channel::near` counts the ones on this channel too; side by side, two numbers read as two different groups
+    let near = ch.near.saturating_sub(ch.aps);
+    let _ = match (ch.aps, near) {
+        (0, 0) => l.write_str("free"),
+        (0, _) => write!(l, "none here, {near} near"),
+        (n, 0) => write!(l, "{n} here"),
+        (n, _) => write!(l, "{n} here, {near} near"),
     };
+    if let Some(dbm) = ch.strongest {
+        let _ = write!(l, ", {dbm} dBm");
+    }
     l
 }
 
@@ -122,9 +127,10 @@ fn summary_text(an: &Analyser) -> Line {
     } else if a.total == 0 {
         l.write_str("No access points yet: press Enter to scan.")
     } else {
+        let s = if a.total == 1 { "" } else { "s" };
         match a.quietest() {
-            Some(q) => write!(l, "{} access points. Quietest of 1, 6 and 11: channel {q}.", a.total),
-            None => write!(l, "{} access points.", a.total),
+            Some(q) => write!(l, "{} access point{s}. Quietest of 1, 6 and 11: channel {q}.", a.total),
+            None => write!(l, "{} access point{s}.", a.total),
         }
     };
     l

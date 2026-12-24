@@ -74,7 +74,8 @@ fn rows_say_in_words_what_the_bars_show() {
     let c = |aps, strongest, near| Channel { aps, strongest, near };
     assert_eq!(channel_value(&c(0, None, 0)).as_str(), "free");
     assert_eq!(channel_value(&c(0, None, 3)).as_str(), "none here, 3 near");
-    assert_eq!(channel_value(&c(2, Some(-48), 5)).as_str(), "2 here, 5 near, -48 dBm");
+    assert_eq!(channel_value(&c(2, Some(-48), 5)).as_str(), "2 here, 3 near, -48 dBm", "the two are not counted twice");
+    assert_eq!(channel_value(&c(1, Some(-74), 1)).as_str(), "1 here, -74 dBm", "alone on the air");
     assert_eq!(channel_label(11).as_str(), "Channel 11");
 }
 
@@ -83,7 +84,7 @@ fn rows_say_in_words_what_the_bars_show() {
 fn the_longest_row_fits_the_panel() {
     let label = channel_label(14);
     assert!(Surface::text_width(label.as_str(), TextSize::Body) <= COLS.0 - 8, "label");
-    let worst = channel_value(&Channel { aps: 36, strongest: Some(-100), near: 36 });
+    let worst = channel_value(&Channel { aps: 18, strongest: Some(-100), near: 36 });
     let room = N as i32 - 2 * MARGIN - COLS.0 - COLS.1 - 12;
     assert!(Surface::text_width(worst.as_str(), TextSize::Body) <= room, "{}", worst.as_str());
     let summary = "36 access points. Quietest of 1, 6 and 11: channel 11.";
@@ -129,6 +130,20 @@ fn an_empty_scan_says_what_to_do() {
     let mut page = AnalyserScreen::new();
     page.open(&mut r, 0);
     assert_eq!(summary_text(page.analyser()).as_str(), "No access points yet: press Enter to scan.");
+}
+
+#[test]
+fn one_access_point_is_one() {
+    for (n, line) in [
+        (1, "1 access point. Quietest of 1, 6 and 11: channel 1."),
+        (2, "2 access points. Quietest of 1, 6 and 11: channel 1."),
+    ] {
+        let mut r = Radio { done: true, aps: vec![ap(-74, 10); n], ..Radio::default() };
+        let mut page = AnalyserScreen::new();
+        page.open(&mut r, 0);
+        page.poll(&mut r, SCAN_GAP_MS);
+        assert_eq!(summary_text(page.analyser()).as_str(), line);
+    }
 }
 
 /// The panel word of the bars' hue, read back from a one-pixel surface.
