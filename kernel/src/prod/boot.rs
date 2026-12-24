@@ -14,6 +14,14 @@ const UP_MS: u64 = 2000;
 
 /// kmain's prod path: boot, start the apps, then serve them for good.
 pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, handoff: gate::Handoff) -> ! {
+    let mut l = start(hart, boot_info, writes, handoff);
+    super::serve::serve(&mut l)
+}
+
+/// Everything before core 0 serves. A function of its own, so that its 1.3 KB of stack end with it: `serve` never
+/// returns, and what lies above it on the 16 KB stack is lost to every deep path for as long as the badge runs.
+#[inline(never)]
+fn start(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, handoff: gate::Handoff) -> Link {
     platform::init();
     hw::uart::spin(2_000_000); // under load-ram esptool is still reading the MEM_END reply
     kprintln!("");
@@ -98,7 +106,7 @@ pub fn run(hart: usize, boot_info: *const u8, writes: crate::bootstate::Boot, ha
     ready_perf();
     crate::health::ready();
     platform::flush();
-    super::serve::serve(&mut l)
+    l
 }
 
 /// Core 0's PMA: the kernel's entries (`kcore::pma::kernel_entries`: L2MEM, flash, PSRAM cacheable RWX, two fences,
