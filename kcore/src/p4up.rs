@@ -139,14 +139,15 @@ pub fn precheck(b: &[u8]) -> bool {
         && b[23] == 1
 }
 
-/// The state of the other slot as a person may count on it (#861). The boot record keeps the slot's old GOOD while an
-/// update that failed or was cut off has erased its header already, and the stage skips such a slot: it is empty then,
-/// whatever the record says. `head` is the slot's first bytes, None when the flash did not answer.
-pub fn slot_shown(recorded: SlotState, head: Option<&[u8; HEADER_LEN as usize]>) -> SlotState {
-    match head {
-        Some(h) if precheck(h) => recorded,
-        Some(_) => SlotState::Empty,
-        None => SlotState::Unknown,
+/// The state of the other slot as a person may count on it (#861). The boot record speaks of the image whose digest
+/// begins with `sha8`, and keeps its old GOOD while an update writes over that image. `found` is the digest of the image
+/// that lies there now: None, there is none and the slot is empty; another one, and the record says nothing about it. An
+/// Err is a flash that did not answer.
+pub fn slot_shown(recorded: SlotState, sha8: &[u8; 8], found: Result<Option<[u8; 32]>, ()>) -> SlotState {
+    match found {
+        Ok(None) => SlotState::Empty,
+        Ok(Some(d)) if d[..8] == sha8[..] => recorded,
+        Ok(Some(_)) | Err(()) => SlotState::Unknown,
     }
 }
 

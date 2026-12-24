@@ -25,10 +25,11 @@ pub fn state_name(s: SlotState) -> &'static str {
 }
 
 /// The other slot as a way back. It is empty from the first moment of an update until its image is complete, so after an
-/// update that failed there is nothing to go back to.
+/// update that failed there is nothing to go back to. Unknown: it holds an image that was never chosen for a start.
 pub fn other_slot(s: SlotState) -> &'static str {
     match s {
         SlotState::Empty => "Empty, nothing to go back to",
+        SlotState::Unknown => "Not known",
         s => state_name(s),
     }
 }
@@ -148,13 +149,13 @@ pub const REASONS: &[(&[&str], &str, &str)] = &[
         "Copy it to /update/ again.",
     ),
     (
-        &["c6_pair", "stage_major"],
+        &["c6_pair", "stage_major", "fw_id", "stage", "kernel"],
         "The files on the card are from different updates.",
         "Copy all three files of one update to /update/.",
     ),
     (
-        &["flash", "arm", "flash_busy", "readback", "bootstate", "changed"],
-        "The badge could not write its memory.",
+        &["flash", "arm", "flash_busy", "flash_read", "readback", "bootstate", "changed"],
+        "The badge could not read or write its memory.",
         "Try again. If it stays, report it.",
     ),
     (
@@ -176,6 +177,8 @@ pub const REASONS: &[(&[&str], &str, &str)] = &[
             "rom_rejected",
             "rom_stray",
             "rom_bad_reply",
+            "rom_unexpected",
+            "uart",
         ],
         "The radio chip did not take its new software.",
         "The running system is unchanged. Try again.",

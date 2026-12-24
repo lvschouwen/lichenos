@@ -17,7 +17,7 @@ const SOURCES: &[(&str, &str)] = &[
     (include_str!("../../../kcore/src/c6upcmd.rs"), "pub fn refusal("),
     (include_str!("../../../boot/boot-core/src/slotwrite.rs"), "pub const fn name("),
     (include_str!("../../../kernel/src/c6/mgr/cold.rs"), "fn start("),
-    (include_str!("../../../kernel/src/c6/mgr/ops.rs"), "fn reason("),
+    (include_str!("../../../kernel/src/c6/mgr/ops.rs"), ""),
     (include_str!("../../../kcore/src/c6mgr/plan.rs"), "pub const fn name("),
     (include_str!("../../../kcore/src/c6mgr/machine/install.rs"), ""),
 ];
@@ -25,16 +25,17 @@ const SOURCES: &[(&str, &str)] = &[
 /// Only a fault in the software gives these, or only a console word gets them: the page shows such a reason by its name.
 #[rustfmt::skip]
 const UNTOLD: &[&str] = &[
-    "active_slot", "bad_path", "check_window", "idle", "install", "length", "no_install", "no_manager", "no_manifest",
-    "no_plan", "no_target", "no_writer", "not_paired", "not_written", "order", "part_changed", "part_crc", "part_length",
-    "path", "plan_slot", "record_clear", "rom_bad_arg", "rom_busy", "rom_not_verified", "sink", "size", "source",
+    "active_slot", "bad_job", "bad_path", "check", "check_window", "idle", "install", "length", "no_install",
+    "no_manager", "no_manifest", "no_plan", "no_rescue", "no_target", "no_writer", "not_paired", "not_written",
+    "order", "part_changed", "part_crc", "part_length", "path", "plan_slot", "record_clear", "rescue_crc",
+    "rom_bad_arg", "rom_busy", "rom_idle", "rom_not_verified", "sink", "size", "source", "stage_len",
     "upload_timeout",
 ];
 
 /// Quoted words of the same files that are no reasons: the names of phases and steps, a list of digits, a field.
 #[rustfmt::skip]
 const OTHER: &[&str] = &[
-    "0123456789abcdef", "check", "fw_id", "header", "kernel", "manifest", "pairing", "scan", "stage", "stream", "verify",
+    "0123456789abcdef", "header", "manifest", "pairing", "scan", "stream", "verify",
     "writing", "written",
 ];
 

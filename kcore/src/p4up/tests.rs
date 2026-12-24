@@ -259,25 +259,16 @@ fn an_abort_blanks_a_slot_only_when_this_update_wrote_to_it() {
     assert_eq!(abort_plan(Stage::Pairing), Abort::Refuse("c6_installing"));
 }
 
-/// #861: an update that failed or was cut off erased the header first; the record's old GOOD is no way back then.
+/// #861: an update writes over the image that the boot record still calls GOOD. That one is no way back any more.
 #[test]
-fn a_slot_that_does_not_begin_with_an_image_is_shown_empty_whatever_the_record_says() {
+fn the_record_counts_only_for_the_image_that_it_speaks_of() {
     use lichen_abi::svc::updater::SlotState::{Bad, Empty, Good, Trial, Unknown};
-    let mut head = [0u8; HEADER_LEN as usize];
-    head.copy_from_slice(&image(5000)[..HEADER_LEN as usize]);
+    let digest: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let sha8 = [0, 1, 2, 3, 4, 5, 6, 7];
     for recorded in [Empty, Trial, Good, Bad, Unknown] {
-        assert_eq!(slot_shown(recorded, Some(&head)), recorded);
-        assert_eq!(slot_shown(recorded, Some(&[0xFF; HEADER_LEN as usize])), Empty, "an erased header");
-        assert_eq!(slot_shown(recorded, None), Unknown, "the flash did not answer");
+        assert_eq!(slot_shown(recorded, &sha8, Ok(Some(digest))), recorded);
+        assert_eq!(slot_shown(recorded, &sha8, Ok(None)), Empty, "its header is erased first and written last");
+        assert_eq!(slot_shown(recorded, &[9; 8], Ok(Some(digest))), Unknown, "a new image that nothing chose yet");
+        assert_eq!(slot_shown(recorded, &sha8, Err(())), Unknown, "the flash did not answer");
     }
-    // the header an update leaves when it fails after its first erase
-    let img = image(9000);
-    let (mut w, mut io) = (Writer::new(expect(&img), SLOT).unwrap(), Nor::new(0));
-    let mut copy = [0u8; SECTOR as usize];
-    io.mem[..img.len()].copy_from_slice(&img);
-    while !w.touched() {
-        assert_eq!(w.step(&mut io, Some((0, &img[..])), &mut copy), Step::Busy);
-    }
-    head.copy_from_slice(&io.mem[..HEADER_LEN as usize]);
-    assert_eq!(slot_shown(Good, Some(&head)), Empty);
 }

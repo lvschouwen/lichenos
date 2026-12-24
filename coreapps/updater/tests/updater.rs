@@ -123,6 +123,7 @@ fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
     // an update that failed has erased the header of the other slot: there is no way back, and the row says so
     assert_eq!(text::other_slot(SlotState::Empty), "Empty, nothing to go back to");
     assert_eq!(text::other_slot(SlotState::Good), "Confirmed");
+    assert_eq!(text::other_slot(SlotState::Unknown), "Not known");
     let failed = UpdaterStatus { reason: Label::new("sig_rollback"), ..st(Phase::Failed) };
     assert!(text::notice(&failed)[0].as_str().contains("older"));
     // Restart, never Reboot (R9)
