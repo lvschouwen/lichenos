@@ -21,8 +21,8 @@ WARNINGS = (
 )
 # named in the guide, made by the owner or by an app's maker
 OWN = {"backup.bin", "calc.pkg", "PORT", "esptool", "pip install esptool"}
-# comes with #985; that issue's change takes the name from here into the check against the Apps page
-COMING = {"packages"}
+# the folder on the card that the badge installs from (#985)
+APPS_FROM = "packages"
 
 
 def flat(text):
@@ -69,8 +69,13 @@ class Guide(unittest.TestCase):
         for name in made:
             self.assertRegex(release.__doc__, rf"\b{re.escape(name)}\b", "the release tool says what it makes")
         commands = [c for c in code() if c.startswith("esptool ")]
-        names = set(code()) - set(commands) - OWN - COMING
+        names = set(code()) - set(commands) - OWN - {APPS_FROM}
         self.assertEqual(names, made)
+
+    def test_apps_come_from_the_folder_that_the_badge_reads(self):
+        self.assertIn(APPS_FROM, code())
+        self.assertIn(f" in a folder named {APPS_FROM} on ", " ".join(screen_words()))
+        self.assertIn(f'"/{APPS_FROM}/"', (ROOT / "kcore/src/appinstall.rs").read_text())
 
     def test_the_updater_asks_for_the_same_files(self):
         said = " ".join(screen_words())
