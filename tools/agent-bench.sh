@@ -50,6 +50,7 @@ rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'
 # the --send words that hold a dot or a slash (#850): a console line, never a file. Only these exact shapes; any other
 # value after --send keeps the path rule
 send_re='^(setting (get [A-Za-z0-9._-]{1,32}|set [A-Za-z0-9._-]{1,32} [A-Za-z0-9._-]{1,64})( caps=0x[0-9a-fA-F]{1,8})?|(fs (sum|upload|rm)|c6up sd|p4up sd|p4up c6 sd) /[a-z0-9._/-]{1,79})$'
+hours_re='^[0-9]{1,3}\.[0-9]{1,3}$'
 
 usage() { sed -n '6,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 refuse() { echo "agent-bench: refused: $*" >&2; exit 3; }
@@ -276,6 +277,8 @@ run_verb() {
             [[ $val =~ $rowid_re && $val != .* ]] && rowid=1
         fi
         [[ $prev == --send && $a =~ $send_re ]] && rowid=1
+        # a part of an hour (`soak --hours 0.17`) is a number, not a file
+        if [ "$verb" = soak ] && [[ $prev == --hours || $a == --hours=* ]] && [[ $val =~ $hours_re ]]; then rowid=1; fi
         outdir=''
         [ "$verb" = soak ] && [[ $prev == --out || $a == --out=* ]] && outdir=1
         prev=$a
