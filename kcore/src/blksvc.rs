@@ -10,6 +10,10 @@
 //! - **Runs (#830):** the kernel copies between that buffer and a block the request names in fs's own data memory. The address is
 //!   judged by the kernel's own books (`Host::owns`): aligned, and wholly inside one data block of the fs process that runs now.
 //!   It is used within that one call and never kept, so nothing is ever copied into a successor's memory.
+//! - **The card's own time is not the kernel's (#830):** after a write the card programs, for milliseconds and at worst
+//!   `BUSY_MS`. RUN_WRITE is held and answered from `poll`, one look at the card per serve pass (`Host::written`). Until
+//!   the card is done it takes no other transfer (EAGAIN), whoever waits for the answer: a call that was cancelled ends only the
+//!   answer. The other writes (a sector in parts, `wipe`) wait for the card in their call, as before.
 //! - **Bounds:** every request names the card generation it was made for (ESTALE otherwise), the sector must be inside the
 //!   card (ERANGE), a write needs a writable card (EROFS), and no hardware is touched unless the request is in order.
 //! - **A bad card never wedges the kernel.** Each transfer is bounded by the host core's deadlines (the platform: at most
@@ -27,7 +31,7 @@
 use crate::ingress::Ingress;
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
-use lichen_abi::msg::{decode, encode_at};
+use lichen_abi::msg::{decode, encode_at, encode_error, Header};
 use lichen_abi::svc::blk::{
     Info, Job, Reply, Request, State, APP_MAX, ESTALE, PARTS, PART_BYTES, RUN_ALIGN, RUN_MAX, SECTOR,
 };
@@ -47,6 +51,9 @@ pub const FAULT_LIMIT: u32 = 2;
 /// The least time between two resets, and the most resets in a boot.
 pub const RESET_MIN_MS: u64 = 5_000;
 pub const RESET_MAX: u32 = 16;
+
+/// How long the card may program what it was sent (the specification's bound for SDXC, platform `sdmmc::BUSY_US`).
+pub const BUSY_MS: u64 = 500;
 
 /// A transfer the host could not do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +86,13 @@ pub trait Host {
     fn buffer(&mut self) -> &mut [u8; SECTOR];
     /// Read `count` sectors (1 to `RUN_MAX`) from `lba` (all inside the card) into that buffer.
     fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError>;
-    /// Write the buffer's first `count` sectors to `lba` (all inside the card, the card writable) and wait for the card to finish.
+    /// Send the buffer's first `count` sectors to `lba` (all inside the card, the card writable). The buffer is free after it,
+    /// the card is not: it takes no transfer until `written`.
     fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError>;
+    /// One look: is the card done with what `write` sent, and did it go well?
+    fn written(&mut self) -> Result<bool, IoError>;
+    /// The buffer that the answer to the held call of place `p` goes into.
+    fn reply_buf(&mut self, p: usize) -> &mut [u8; MSG_MAX];
     /// Do `len` bytes at `addr` lie wholly inside one data block that the fs process (`is_fs`) owns itself (the allocator's
     /// book)?
     fn owns(&self, addr: u32, len: u32) -> bool;
@@ -126,8 +138,18 @@ enum Staged {
     },
 }
 
+/// The card programs what it was sent.
+#[derive(Clone, Copy, Debug)]
+struct Busy {
+    /// When it was sent (`Host::now_ms`).
+    since: u64,
+    /// The place whose RUN_WRITE waits for the end, and its header; None once that call was cancelled.
+    held: Option<(u8, Header)>,
+}
+
 pub struct BlkSvc<H: Host> {
     host: H,
+    busy: Option<Busy>,
     staged: Staged,
     /// The pid whose requests staged `staged`: only its connection's end drops it.
     owner: u32,
@@ -143,7 +165,16 @@ pub struct BlkSvc<H: Host> {
 
 impl<H: Host> BlkSvc<H> {
     pub const fn new(host: H) -> Self {
-        BlkSvc { host, staged: Staged::Nothing, owner: 0, faults: 0, last_reset: None, resets: 0, touched: false }
+        BlkSvc {
+            host,
+            busy: None,
+            staged: Staged::Nothing,
+            owner: 0,
+            faults: 0,
+            last_reset: None,
+            resets: 0,
+            touched: false,
+        }
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -157,6 +188,11 @@ impl<H: Host> BlkSvc<H> {
         core::mem::take(&mut self.touched)
     }
 
+    /// Whether the card still programs: `poll` has something to look at.
+    pub fn busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
     /// The card, and `Err` with the answer for a request that needs it `Ready` and of `generation`.
     fn ready(&mut self, generation: u32) -> Result<Info, isize> {
         let i = self.host.card();
@@ -165,6 +201,7 @@ impl<H: Host> BlkSvc<H> {
             State::Probing => Err(err::EAGAIN),
             State::Failed => Err(err::EIO),
             State::Ready if i.generation != generation => Err(ESTALE),
+            State::Ready if self.busy() => Err(err::EAGAIN),
             State::Ready => Ok(i),
         }
     }
@@ -181,16 +218,51 @@ impl<H: Host> BlkSvc<H> {
         }
     }
 
-    /// One transfer of a card that is up, and what it says of the card.
+    /// The outcome of the write that the card programs, once there is one: `poll`'s look, and the end of `busy`.
+    fn outcome(&mut self) -> Option<Result<(), isize>> {
+        let since = self.busy?.since;
+        let r = match self.host.written() {
+            Ok(false) if self.host.now_ms().saturating_sub(since) <= BUSY_MS => return None,
+            Ok(true) => Ok(()),
+            // it failed, or its time is over
+            Ok(false) | Err(IoError::Fault) => Err(self.fault()),
+        };
+        self.busy = None;
+        if r.is_ok() {
+            self.faults = 0;
+        }
+        Some(r)
+    }
+
+    /// Send `count` sectors of the buffer; the card programs them from here on.
+    fn send(&mut self, lba: u64, count: u32) -> Result<(), isize> {
+        self.host.write(lba, count).map_err(|IoError::Fault| self.fault())?;
+        self.busy = Some(Busy { since: self.host.now_ms(), held: None });
+        Ok(())
+    }
+
+    /// Wait for the card here and now, for the callers that cannot be answered later: at most `BUSY_MS`.
+    fn settle(&mut self) -> Result<(), isize> {
+        while self.busy() {
+            if let Some(r) = self.outcome() {
+                return r;
+            }
+        }
+        Ok(())
+    }
+
+    /// One transfer of a card that is up, and what it says of the card. A write is sent, not finished.
     fn transfer(&mut self, lba: u64, count: u32, write: bool) -> Result<(), isize> {
         self.touched = true;
-        let r = if write { self.host.write(lba, count) } else { self.host.read(lba, count) };
-        r.map_err(|IoError::Fault| self.fault())?;
+        if write {
+            return self.send(lba, count);
+        }
+        self.host.read(lba, count).map_err(|IoError::Fault| self.fault())?;
         self.faults = 0;
         Ok(())
     }
 
-    /// RUN_READ and RUN_WRITE.
+    /// RUN_READ and RUN_WRITE. After a write the card is `busy`, and the answer waits for it.
     fn run(&mut self, generation: u32, lba: u64, count: u8, addr: u32, write: bool) -> Result<Reply<'static>, isize> {
         let n = u32::from(count);
         self.range(generation, lba, n, write)?;
@@ -259,6 +331,7 @@ impl<H: Host> BlkSvc<H> {
         }
         self.staged = Staged::Nothing;
         self.transfer(lba, 1, true)?;
+        self.settle()?;
         Ok(Reply::Written)
     }
 
@@ -302,7 +375,8 @@ impl<H: Host> BlkSvc<H> {
             return Err(err::ERANGE);
         }
         self.host.buffer().fill(byte);
-        self.host.write(lba, 1).map_err(|IoError::Fault| self.fault())
+        self.send(lba, 1)?;
+        self.settle()
     }
 
     /// Damages the card on purpose (#836, the `sys-dev` console's `fs wipe`), so that the bench can show that each
@@ -350,6 +424,8 @@ impl<H: Host> BlkSvc<H> {
     fn shutdown(&mut self, done: bool) -> Reply<'static> {
         // a `done` nobody asked for changes nothing: the next power-off asks again
         if done && self.host.shutdown() == Shutdown::Wanted {
+            // a write that fs gave up on may still be in the card, which must not lose its power now
+            let _ = self.settle();
             self.host.synced();
         }
         Reply::Shutdown { wanted: self.host.shutdown() == Shutdown::Wanted }
@@ -425,7 +501,14 @@ impl<H: Host> Services for BlkSvc<H> {
         }
         // A write's data borrows `buf`: it is copied into the host's staging buffer before the reply is written over it.
         let r = match req {
-            Request::Info => Ok(Reply::Info(self.host.card())),
+            Request::Info => {
+                let mut i = self.host.card();
+                // a new fs, whose predecessor's write is still in the card: a card that is coming up, for a moment
+                if self.busy() && i.state == State::Ready {
+                    i.state = State::Probing;
+                }
+                Ok(Reply::Info(i))
+            }
             Request::Flush { generation } => self.ready(generation).map(|_| Reply::Flushed),
             Request::Reset { generation } => self.reset(generation),
             Request::Shutdown { done } => Ok(self.shutdown(done)),
@@ -434,7 +517,18 @@ impl<H: Host> Services for BlkSvc<H> {
             Request::JobDone { status, text } => self.job_done(status, text),
             Request::JobWrite { offset, data } => self.job_write(offset, data),
             Request::RunRead { generation, lba, count, addr } => self.run(generation, lba, count, addr, false),
-            Request::RunWrite { generation, lba, count, addr } => self.run(generation, lba, count, addr, true),
+            Request::RunWrite { generation, lba, count, addr } => {
+                match self.run(generation, lba, count, addr, true) {
+                    // (`run` made it busy)
+                    Ok(_) => {
+                        if let Some(b) = self.busy.as_mut() {
+                            b.held = Some((c.client, h));
+                        }
+                        return SvcOut::Hold;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Request::Job | Request::JobRead { .. } | Request::Whois { .. } => Err(err::EINVAL),
             // the reply borrows the host's buffer, not `buf`: the request is dead by now
             Request::Read { generation, lba, part } => {
@@ -450,7 +544,11 @@ impl<H: Host> Services for BlkSvc<H> {
         }
     }
 
-    fn cancel(&mut self, _svc: u16, _p: usize) -> Moved {
+    /// The answer has nobody to go to any more. The card goes on, and so does the look at it.
+    fn cancel(&mut self, _svc: u16, p: usize) -> Moved {
+        if let Some(b) = self.busy.as_mut().filter(|b| b.held.is_some_and(|(q, _)| usize::from(q) == p)) {
+            b.held = None;
+        }
         Moved::NONE
     }
 
@@ -470,7 +568,21 @@ impl<H: Host> Services for BlkSvc<H> {
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}
 
-    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+    /// One look at a card that programs, and the answer to who waits for it.
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
+        let held = self.busy.and_then(|b| b.held);
+        let Some(r) = self.outcome() else { return };
+        let Some((p, h)) = held else { return };
+        let p = usize::from(p);
+        let buf = self.host.reply_buf(p);
+        let n = match r {
+            Ok(()) => encode_at(&Reply::RunWritten, h.version, h.txn, buf),
+            Err(e) => encode_error(&h, e, buf),
+        };
+        // both fit any message buffer
+        let len = n.unwrap_or(0) as u32;
+        each(id::BLK, SvcEvent::Reply { p, len, give: Moved::NONE });
+    }
 }
 
 #[cfg(test)]

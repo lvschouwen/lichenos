@@ -12,7 +12,9 @@
 //!
 //! One transfer is bounded by the host core's own deadlines (platform `sdmmc`: a command 50 ms, a data phase at least 250
 //! ms, a busy wait 500 ms), so a card that stops answering stalls core 0's serve loop for at most about 0.8 s per
-//! transfer of one sector, and the service gives the card up after `FAULT_LIMIT` such faults in a row.
+//! transfer, and for up to half a second more when a run breaks off in the middle. The service gives the card up after
+//! `FAULT_LIMIT` such faults in a row. While the card programs a run it was sent, the serve loop goes on
+//! (`blksvc::BlkSvc::poll` looks once per pass, #830).
 //!
 //! The linker puts every function whose path names `sdmmc`, `sdcard`, `blksvc` or this module (`prod::blkdrv`) into KCOLD (kernel/build.rs);
 //! the resident shims are in `prod::blk`, whose path matches none of those, so a compiler that stops inlining them cannot move them.
@@ -27,7 +29,8 @@ use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
 use core::sync::atomic::Ordering::*;
 use lichen_abi::svc::blk::{Info, State, RUN_ALIGN, RUN_MAX, SECTOR};
-use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
+use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown, BUSY_MS};
+use lichen_kcore::ipc::MSG_MAX;
 
 /// A card that is absent or failed to come up is probed again this often.
 const RETRY_MS: u64 = 2_000;
@@ -38,6 +41,7 @@ const _: () = assert!(
     sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK.is_multiple_of(sdmmc::DMA_ALIGN) && sdcard::BLOCK as usize == SECTOR
 );
 const _: () = assert!(sdcard::RUN_MAX as usize == RUN_MAX && RUN_ALIGN == 64);
+const _: () = assert!(sdmmc::BUSY_US == BUSY_MS * 1000);
 
 /// What the card's DMA reads and writes. Nothing holds a reference into it while a transfer runs: `buffer`'s ends with the
 /// service call that asked for it, and the transfers are calls of their own.
@@ -116,7 +120,7 @@ pub(super) fn poll_driver() {
 
 // the RAM disk image has no card: nothing is claimed, powered or probed
 #[cfg(feature = "sd-image")]
-use ramdisk::{info as card_info, poll as poll_card, read as card_read, write as card_write};
+use ramdisk::{info as card_info, poll as poll_card, read as card_read, write as card_write, written as card_written};
 
 #[cfg(not(feature = "sd-image"))]
 fn poll_card() {
@@ -268,6 +272,13 @@ impl Host for Board {
     fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
         card_write(lba, count)
     }
+    fn written(&mut self) -> Result<bool, IoError> {
+        card_written()
+    }
+    fn reply_buf(&mut self, p: usize) -> &mut [u8; MSG_MAX] {
+        // SAFETY: place `p` has a call held by this service, so core 0 owns its buffer until the answer (`ipc::bounce`).
+        unsafe { &mut crate::ipc::bounce(p).buf }
+    }
     fn owns(&self, addr: u32, len: u32) -> bool {
         // a process's index is its owner number in the allocator's book
         let index = super::blk::FS_INDEX.load(Relaxed) as usize;
@@ -392,7 +403,13 @@ fn card_write(lba: u64, count: u32) -> Result<(), IoError> {
     let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
     };
-    sdcard::write_run(h, &c, lba, count, b).and_then(|()| sdcard::settle(h, &c)).map_err(|_| IoError::Fault)
+    sdcard::write_run(h, &c, lba, count, b).map_err(|_| IoError::Fault)
+}
+
+#[cfg(not(feature = "sd-image"))]
+fn card_written() -> Result<bool, IoError> {
+    let (Phase::Up(c), Ok(h)) = (drv().phase, crate::sdhost::host()) else { return Err(IoError::Fault) };
+    sdcard::ready(h, &c).map_err(|_| IoError::Fault)
 }
 
 /// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).
@@ -513,6 +530,11 @@ mod ramdisk {
         unsafe { &mut super::BOUNCE.get().0.as_flattened_mut()[..len] }
             .copy_from_slice(unsafe { core::slice::from_raw_parts(p, len) });
         Ok(())
+    }
+
+    /// Memory is written at once.
+    pub(super) fn written() -> Result<bool, IoError> {
+        Ok(true)
     }
 
     /// The bounce buffer into the run.

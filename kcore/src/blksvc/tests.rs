@@ -11,6 +11,8 @@ const SECTORS: u64 = 64;
 const MEM: u32 = 0x4810_0000;
 const MEM_LEN: usize = RUN_MAX * SECTOR + 4096;
 const CANARY: u8 = 0xC5;
+/// The place fs's calls come from.
+const PLACE: usize = 5;
 
 struct Fake {
     disk: Vec<u8>,
@@ -18,6 +20,14 @@ struct Fake {
     /// fs's memory, and every copy to or from it: (address, length)
     mem: Vec<u8>,
     copies: Vec<(u32, u32)>,
+    /// How many looks a written card programs for, whether that fails, and the looks so far. `None`: it is not programming.
+    programs: Option<u32>,
+    lasts: u32,
+    spoils: bool,
+    looks: u32,
+    /// Milliseconds that pass per look.
+    pace: u64,
+    replies: [u8; MSG_MAX],
     info: Info,
     /// transfers fail while this is set
     broken: bool,
@@ -43,6 +53,12 @@ impl Fake {
             buf: [[0; SECTOR]; RUN_MAX],
             mem: std::vec![CANARY; MEM_LEN],
             copies: Vec::new(),
+            programs: None,
+            lasts: 0,
+            spoils: false,
+            looks: 0,
+            pace: 1,
+            replies: [0; MSG_MAX],
             info: Info { state: State::Ready, generation: 1, sectors: SECTORS, read_only: false },
             broken: false,
             io: 0,
@@ -73,6 +89,7 @@ impl Host for Fake {
         &mut self.buf[0]
     }
     fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        assert_eq!(self.programs, None, "a card that programs takes no transfer");
         self.io += 1;
         if self.broken {
             return Err(IoError::Fault);
@@ -82,13 +99,36 @@ impl Host for Fake {
         Ok(())
     }
     fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        assert_eq!(self.programs, None, "a card that programs takes no transfer");
         self.io += 1;
         if self.broken {
             return Err(IoError::Fault);
         }
         let (at, len) = (lba as usize * SECTOR, count as usize * SECTOR);
         self.disk[at..at + len].copy_from_slice(&self.buf.as_flattened()[..len]);
+        self.programs = Some(self.lasts);
         Ok(())
+    }
+    fn written(&mut self) -> Result<bool, IoError> {
+        (self.looks, self.now) = (self.looks + 1, self.now + self.pace);
+        match self.programs.expect("nothing was written") {
+            0 => {
+                self.programs = None;
+                if self.spoils {
+                    Err(IoError::Fault)
+                } else {
+                    Ok(true)
+                }
+            }
+            n => {
+                self.programs = Some(n - 1);
+                Ok(false)
+            }
+        }
+    }
+    fn reply_buf(&mut self, p: usize) -> &mut [u8; MSG_MAX] {
+        assert_eq!(p, PLACE);
+        &mut self.replies
     }
     fn owns(&self, addr: u32, len: u32) -> bool {
         addr >= MEM && u64::from(addr) + u64::from(len) <= u64::from(MEM) + MEM_LEN as u64
@@ -127,17 +167,37 @@ impl Host for Fake {
 }
 
 fn conn(pid: u32) -> ConnInfo {
-    ConnInfo { conn: 0, client: 0, pid, badge: 1, caps: 0 }
+    ConnInfo { conn: 0, client: PLACE as u8, pid, badge: 1, caps: 0 }
 }
 
-/// One call as `pid`: the reply as a decoded value is checked by the caller through `rep`.
+/// One serve pass: the answer to the held call, if it came.
+fn pass(s: &mut BlkSvc<Fake>) -> Option<Result<Vec<u8>, isize>> {
+    let mut got = None;
+    s.poll(&mut |svc, e| match e {
+        SvcEvent::Reply { p, len, give } => {
+            assert_eq!((svc, p, give), (id::BLK, PLACE, Moved::NONE));
+            assert!(got.replace(len as usize).is_none(), "one answer");
+        }
+        e => panic!("{e:?}"),
+    });
+    let m = s.host().replies[..got?].to_vec();
+    let status = decode::<Reply>(&m).unwrap().1.map(|_| ());
+    Some(status.map(|()| m).map_err(|e| e as isize))
+}
+
+/// One call as `pid`, and as many serve passes as its answer takes: the reply as a decoded value is checked by the caller
+/// through `rep`.
 fn call(s: &mut BlkSvc<Fake>, pid: u32, req: &Request<'_>) -> Result<Vec<u8>, isize> {
     let mut buf = [0u8; MSG_MAX];
     let n = encode(req, 1, &mut buf).expect("encodes");
     match s.call(id::BLK, &conn(pid), &mut buf, n, Moved::NONE, false) {
         SvcOut::Reply { len, .. } => Ok(buf[..len as usize].to_vec()),
         SvcOut::Fail(e) => Err(e),
-        SvcOut::Hold => panic!("held"),
+        SvcOut::Hold => loop {
+            if let Some(r) = pass(s) {
+                return r;
+            }
+        },
     }
 }
 
@@ -548,6 +608,100 @@ fn a_run_that_fails_copies_nothing_and_counts_as_a_fault() {
     assert_eq!(s.host().info.state, State::Failed, "runs and parts share one count");
     assert_eq!(run(&mut s, false, 1, 0, 8, MEM), Err(err::EIO));
     assert_eq!(s.host().io, 2, "a failed card is not asked again");
+}
+
+/// RUN_WRITE without the passes: it is held.
+fn held(s: &mut BlkSvc<Fake>, lba: u64, txn: u32) {
+    let mut buf = [0u8; MSG_MAX];
+    let n = encode(&Request::RunWrite { generation: 1, lba, count: 2, addr: MEM }, txn, &mut buf).unwrap();
+    assert_eq!(s.call(id::BLK, &conn(FS), &mut buf, n, Moved::NONE, false), SvcOut::Hold);
+    assert!(s.busy());
+}
+
+#[test]
+fn the_card_programs_while_the_kernel_goes_on() {
+    let mut s = svc();
+    s.host().lasts = 3;
+    held(&mut s, 8, 77);
+    assert_eq!(s.host().looks, 0, "the call itself does not wait");
+    for look in 1..=3 {
+        assert!(pass(&mut s).is_none());
+        assert_eq!(s.host().looks, look, "one look per pass");
+    }
+    let m = pass(&mut s).unwrap().unwrap();
+    let (h, r) = decode::<Reply>(&m).unwrap();
+    assert_eq!((h.txn, r), (77, Ok(Reply::RunWritten)));
+    assert!(!s.busy() && pass(&mut s).is_none());
+    assert_eq!(s.host().looks, 4, "and none without a write");
+}
+
+#[test]
+fn a_write_that_fails_in_the_card_or_never_ends_is_a_fault_of_the_call() {
+    let mut s = svc();
+    s.host().spoils = true;
+    held(&mut s, 8, 1);
+    assert_eq!(pass(&mut s), Some(Err(err::EIO)));
+    assert_eq!(s.host().info.state, State::Ready);
+    // busy past its bound, whatever the clock's steps are
+    (s.host().spoils, s.host().lasts, s.host().pace) = (false, u32::MAX, 7);
+    held(&mut s, 8, 2);
+    let start = s.host().now;
+    let r = loop {
+        if let Some(r) = pass(&mut s) {
+            break r;
+        }
+        assert!(s.host().now - start <= BUSY_MS);
+    };
+    assert_eq!(r, Err(err::EIO));
+    assert_eq!(s.host().info.state, State::Failed, "two in a row");
+    assert!(!s.busy());
+}
+
+#[test]
+fn a_cancelled_write_is_answered_to_nobody_and_the_card_is_let_finish() {
+    let mut s = svc();
+    s.host().lasts = 2;
+    held(&mut s, 8, 1);
+    s.cancel(id::BLK, PLACE + 1);
+    assert!(s.busy.unwrap().held.is_some(), "another place's call");
+    s.cancel(id::BLK, PLACE);
+    s.closed(id::BLK, &conn(FS));
+    // the next fs process: the card is on its way, and takes nothing yet
+    let info = |s: &mut BlkSvc<Fake>| match decode::<Reply>(&call(s, FS, &Request::Info).unwrap()).unwrap().1.unwrap() {
+        Reply::Info(i) => i.state,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(info(&mut s), State::Probing);
+    let io = s.host().io;
+    for write in [false, true] {
+        assert_eq!(run(&mut s, write, 1, 0, 1, MEM), Err(err::EAGAIN));
+    }
+    assert_eq!(call(&mut s, FS, &Request::Read { generation: 1, lba: 0, part: 0 }).unwrap_err(), err::EAGAIN);
+    assert_eq!(call(&mut s, FS, &Request::Flush { generation: 1 }).unwrap_err(), err::EAGAIN);
+    assert_eq!(s.wipe(Volume::Blank), Err(err::EAGAIN));
+    assert_eq!(s.host().io, io);
+    for _ in 0..3 {
+        assert_eq!(pass(&mut s), None);
+    }
+    assert_eq!(info(&mut s), State::Ready);
+    run(&mut s, false, 1, 8, 2, MEM).unwrap();
+    // its failure still counts for the card
+    (s.host().spoils, s.host().lasts) = (true, 0);
+    held(&mut s, 8, 1);
+    s.cancel(id::BLK, PLACE);
+    assert_eq!(pass(&mut s), None);
+    assert_eq!(s.faults, 1);
+}
+
+#[test]
+fn the_power_goes_only_when_the_card_is_done() {
+    let mut s = svc();
+    s.host().lasts = 9;
+    held(&mut s, 8, 1);
+    s.cancel(id::BLK, PLACE);
+    s.host().shutdown = Shutdown::Wanted;
+    call(&mut s, FS, &Request::Shutdown { done: true }).unwrap();
+    assert_eq!((s.host().shutdown, s.host().programs), (Shutdown::Synced, None));
 }
 
 #[test]

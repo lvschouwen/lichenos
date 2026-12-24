@@ -53,6 +53,12 @@ impl Host for Fake {
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
         &mut self.1
     }
+    fn written(&mut self) -> Result<bool, IoError> {
+        Ok(true)
+    }
+    fn reply_buf(&mut self, _: usize) -> &mut [u8; MSG_MAX] {
+        unreachable!()
+    }
     fn owns(&self, _: u32, _: u32) -> bool {
         false
     }

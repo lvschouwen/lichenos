@@ -41,6 +41,11 @@ pub(super) fn synced() -> bool {
 /// other process's memory; `process_ended` clears it.
 pub(super) static AUDIO_PID: AtomicU32 = AtomicU32::new(0);
 pub(super) static AUDIO_INDEX: AtomicU8 = AtomicU8::new(0);
+/// The card programs what it was sent (`BlkSvc::busy`, #830), and whether this serve pass has looked at it already: the router
+/// polls its services after every call as well, and each look is a command on the card's bus.
+static CARD_BUSY: AtomicBool = AtomicBool::new(false);
+static MAY_LOOK: AtomicBool = AtomicBool::new(false);
+
 /// The connection the sound output wants signalled, plus one; 0: none.
 static SND_SIGNAL: AtomicU8 = AtomicU8::new(0);
 
@@ -67,6 +72,10 @@ const OP_SND_CLOSED: u32 = 9;
 const OP_SND_ENDED: u32 = 10;
 /// The sensor service (#771): a call, or with a null buffer the end of a connection.
 const OP_SENSOR: u32 = 11;
+/// The block service's held write (#830): the look at the card, whose answer goes to `out` as an `Option<SvcEvent>`, and the end of
+/// the call that place `len` had held.
+const OP_LOOK: u32 = 12;
+const OP_CANCEL: u32 = 13;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -77,6 +86,14 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
                 if svc().take_touched() {
                     FS_TOUCHED.store(true, Release);
                 }
+                CARD_BUSY.store(svc().busy(), Relaxed);
+            }
+            OP_LOOK => {
+                svc().poll(&mut |_, e| *out.cast::<Option<SvcEvent>>() = Some(e));
+                CARD_BUSY.store(svc().busy(), Relaxed);
+            }
+            OP_CANCEL => {
+                svc().cancel(id::BLK, len);
             }
             OP_CLOSED => svc().closed(id::BLK, &*c),
             OP_ENTROPY => *out = entropydrv::svc().call(id::ENTROPY, &*c, &mut *buf, len, Moved::NONE, false),
@@ -106,6 +123,7 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
 
 /// One serve pass: the card's next bring-up step when it is due (cold code; `NotReady` before the install: no card yet).
 pub(super) fn poll() {
+    MAY_LOOK.store(true, Relaxed);
     let _ = cold(OP_POLL, core::ptr::null(), core::ptr::null_mut(), 0, core::ptr::null_mut());
 }
 
@@ -168,6 +186,8 @@ impl Services for ColdBlk {
     fn cancel(&mut self, s: u16, p: usize) -> Moved {
         if s == id::PROC {
             super::plaunch::cancel(p);
+        } else if s == id::BLK {
+            let _ = cold(OP_CANCEL, core::ptr::null(), core::ptr::null_mut(), p, core::ptr::null_mut());
         }
         Moved::NONE
     }
@@ -195,6 +215,13 @@ impl Services for ColdBlk {
     fn rejected(&mut self, _s: u16, _give: Moved) {}
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
         super::plaunch::poll(each);
+        if CARD_BUSY.load(Relaxed) && MAY_LOOK.swap(false, Relaxed) {
+            let mut e: Option<SvcEvent> = None;
+            let _ = cold(OP_LOOK, core::ptr::null(), core::ptr::null_mut(), 0, (&raw mut e).cast());
+            if let Some(e) = e {
+                each(id::BLK, e);
+            }
+        }
         if let Some(conn) = SND_SIGNAL.swap(0, Relaxed).checked_sub(1) {
             each(id::SNDOUT, SvcEvent::Signal { conn });
         }
