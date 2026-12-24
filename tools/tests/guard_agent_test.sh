@@ -200,6 +200,10 @@ expect deny "$B 735 load-ram PORT $slot/k.bin --send \"c6 log 5\"; ls"
 expect pass "$B 809 scenario c6-link PORT --image $slot/k.bin --slot kernel_b --ram-image $slot/r.elf --log $slot/s.log"
 expect deny "$slot/bench/target/release/lichen-bench scenario c6-link /dev/ttyACM0"
 expect deny "lichen-bench scenario c6-link /dev/ttyACM0"
+# #663: the endurance run, for hours and through the wrapper only
+expect pass "$B 861 soak PORT --hours 0.17 --no-app --out $slot/soak-1 --limits $slot/perf/soak.toml --report $slot/soak-1.md"
+expect deny "$slot/bench/target/release/lichen-bench soak /dev/ttyACM0 --hours 1 --no-app --out $slot/soak-1"
+expect deny "cargo run --release -p lichen-bench -- soak /dev/ttyACM0 --hours 1 --no-app --out x"
 expect deny "cargo run --release -- scenario c6-link /dev/ttyACM0"
 # #794 (owner 12-09): c6-link-bench `c6link <verb> <numbers>` and dev-image `svckill <n>`, quoted, only as --send values
 expect pass "$B 794 load-ram PORT $slot/k.bin --send \"c6link start\" --send \"c6link status\" --send \"c6link reset\""

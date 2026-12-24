@@ -8,7 +8,7 @@
 #   agent-bench.sh release <issue>             give it back
 #   agent-bench.sh <issue> <verb> [args...]    run one lichen-bench badge verb under your claim
 #
-# Verbs: write-region read-region run load-ram deploy recover loop diag set-trial scenario screenshot (`recover --image` only). The literal argument
+# Verbs: write-region read-region run load-ram deploy recover loop soak diag set-trial scenario screenshot (`recover --image` only). The literal argument
 # PORT stands for the badge's port (first line of ~/.config/why2025-badge/port). Host-only lichen-bench verbs
 # (report, perf, check-image, c6img) need no badge: run them from your own build.
 #
@@ -24,7 +24,8 @@
 # refused. Every path argument (one holding / or .) must resolve, symlinks followed, inside a slot
 # (<main>/.claude/worktrees/) or /tmp: images come from there and outputs (read-region's file, --log, --json,
 # --md) go there, never over the bench lock, the installed binary, a hook or config. An existing path must be a regular
-# file; one with several links (a hard link into a slot could reach the binary or a hook; cargo links its release
+# file (`soak --out` is a directory: a stopped run goes on in it, #663); one with several links (a hard link into a slot could
+# reach the binary or a hook; cargo links its release
 # outputs) reaches the binary as a private copy in the run dir. A copy that the run wrote to replaces the name the caller
 # gave, and the file's other names keep what they had (#728). The binary must match
 # the sha256 its installer recorded (it is installed 0555). Exit: lichen-bench's own codes; 2 usage, 3 refused.
@@ -42,7 +43,7 @@ common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev
 case $common in /*/.git) main_root=${common%/.git} ;; *) main_root=$(cd "$here/.." && pwd) ;; esac
 # shellcheck source=tools/yard-lib.sh
 . "$here/yard-lib.sh"
-verbs=' write-region read-region run load-ram deploy recover loop diag set-trial scenario screenshot '
+verbs=' write-region read-region run load-ram deploy recover loop soak diag set-trial scenario screenshot '
 # flags whose value is a CHECK row id (lichen-bench cli.rs: only --require), not a path (#747)
 rowflags=' --require '
 rowid_re='^[a-z0-9_]+(\.[a-z0-9_-]+)+$'
@@ -236,7 +237,7 @@ run_verb() {
     [ "$who" = "$issue" ] || refuse "the badge is held by $who (not #$issue)"
     [ "$exp" -gt "$(now)" ] || refuse "your claim expired: claim again"
     [ -x "$bin" ] || refuse "main has not installed the agents' lichen-bench (tools/agent-bench-install.sh)"
-    local a args=() port='' val real ok root want run rc prev='' rowid i new
+    local a args=() port='' val real ok root want run rc prev='' rowid outdir f i new
     local -A linked=() sums=()
     # the run dir: bare names land here, never next to the caller's files; hard-linked inputs are copied here
     run=$(mktemp -d /tmp/agent-bench.XXXXXX) && [ -n "$run" ] || refuse "no temp dir"
@@ -275,8 +276,11 @@ run_verb() {
             [[ $val =~ $rowid_re && $val != .* ]] && rowid=1
         fi
         [[ $prev == --send && $a =~ $send_re ]] && rowid=1
+        outdir=''
+        [ "$verb" = soak ] && [[ $prev == --out || $a == --out=* ]] && outdir=1
         prev=$a
-        if [ -z "$rowid" ] && [ "$a" != "$port" ] && [[ $val == */* || ( $val == *.* && $val != *=* ) ]]; then
+        # a bare name for soak's directory too: the run dir is a new one every time, and a stopped run would never go on
+        if [ -z "$rowid" ] && [ "$a" != "$port" ] && [[ -n $outdir || $val == */* || ( $val == *.* && $val != *=* ) ]]; then
             real=$(realpath -m -- "$val") ok=''
             for root in "${roots[@]}"; do [[ $real/ == "$root"* ]] && ok=1; done
             for root in "${banned[@]}"; do [[ $real/ == "$root"* ]] && ok=''; done
@@ -286,7 +290,13 @@ run_verb() {
             # M3/M4: realpath leaves a hard link alone, so the binary never opens a multi-link file itself: it gets
             # a private copy (cargo hard-links release outputs, so inputs are often linked; a write to the copy
             # reaches nothing). Anything existing but not a regular file is refused.
-            if [ -e "$real" ] || [ -L "$real" ]; then
+            if [ -n "$outdir" ] && [ -d "$real" ]; then
+                # soak writes one file in there: like any other path it must not be a second name of something else
+                f=$real/samples.jsonl
+                if [ -L "$f" ] || { [ -e "$f" ] && { [ ! -f "$f" ] || [ "$(stat -c %h -- "$f")" != 1 ]; }; }; then
+                    refuse "'$f' is not a file of its own"
+                fi
+            elif [ -e "$real" ] || [ -L "$real" ]; then
                 [ -f "$real" ] || refuse "path '$val' is not a regular file"
                 if [ "$(stat -c %h -- "$real")" != 1 ]; then
                     mkdir -p "$run/linked.${#args[@]}"

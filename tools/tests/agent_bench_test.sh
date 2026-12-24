@@ -182,6 +182,19 @@ kept=$(sed -n 's/.* wrote is in //p' <<<"$out")
 cp "$tmp/fake.keep" "$fake"; seal
 cmp -s "$fake" "$tmp/fake.before" || { echo "FAIL: the binary changed" >&2; fail=1; }
 rm -f "$tmp/hard.bin" "$tmp/fake.before"
+# soak (#663): its --out is a directory, there again when a stopped run goes on; nowhere else is a directory a path
+check 0 "soak into a new directory" 726 soak PORT --hours 1 --no-app --out "$tmp/soak/1"; has "--out $tmp/soak/1"
+mkdir -p "$tmp/soak/1" && : >"$tmp/soak/1/samples.jsonl"
+check 0 "soak goes on in its directory" 726 soak PORT --hours 1 --no-app --out "$tmp/soak/1"; has "--out $tmp/soak/1"
+check 0 "the same with an equals sign" 726 soak PORT --hours 1 "--out=$tmp/soak/1"; has "--out=$tmp/soak/1"
+check 0 "a bare name is a directory here, not in the run dir" 726 soak PORT --hours 1 --out soak1; has "--out $tmp/soak1"
+check 3 "soak into the home dir" 726 soak PORT --hours 1 --out /home/x/soak; has outside
+check 3 "soak with a directory for its limits" 726 soak PORT --hours 1 --limits "$tmp/soak/1" --out "$tmp/soak/2"; has "not a regular file"
+check 3 "a directory for another verb" 726 run PORT k.bin --log "$tmp/soak/1"; has "not a regular file"
+ln "$tmp/soak/1/samples.jsonl" "$tmp/soak/second-name"
+check 3 "soak into a file with a second name" 726 soak PORT --hours 1 --out "$tmp/soak/1"; has "file of its own"
+rm "$tmp/soak/1/samples.jsonl" && ln -s "$fake" "$tmp/soak/1/samples.jsonl"
+check 3 "soak through a link" 726 soak PORT --hours 1 --out "$tmp/soak/1"; has "file of its own"
 mkfifo "$tmp/fifo.bin"
 check 3 "a fifo as output" 726 read-region PORT 0x0 0x1000 "$tmp/fifo.bin"; has "not a regular file"
 printf 'x' >"$tmp/plain.bin"

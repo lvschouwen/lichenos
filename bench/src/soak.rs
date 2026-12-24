@@ -15,6 +15,7 @@ use crate::transport::Transport;
 use crate::{benchlog, deploy, report};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The records of a run in `--out`.
@@ -70,10 +71,20 @@ pub fn load(dir: &Path) -> Result<Vec<Json>> {
     }
 }
 
+/// The file is opened by its name for every sample, for hours: never through a link, and never a second name of another file.
 fn append(dir: &Path, records: &mut Vec<Json>, record: Json) -> Result<()> {
+    const O_NOFOLLOW: i32 = 0o400_000;
     let path = dir.join(SAMPLES);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| io(SAMPLES, e))?;
+    if f.metadata().map_err(|e| io(SAMPLES, e))?.nlink() != 1 {
+        return usage("samples.jsonl has a second name: give the run a directory of its own");
+    }
     let torn = std::fs::read(&path).is_ok_and(|d| d.last().is_some_and(|&b| b != b'\n'));
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io(SAMPLES, e))?;
     let line = format!("{}{}\n", if torn { "\n" } else { "" }, record.render_line());
     f.write_all(line.as_bytes()).map_err(|e| io(SAMPLES, e))?;
     records.push(record);
@@ -754,6 +765,24 @@ mod tests {
         let (_, v) = r.go(&mut sim);
         assert_eq!(v.outcome(), Outcome::Incomplete, "{:?}", v.problems());
         assert!(v.problems().iter().any(|p| p.contains("samples missed")), "{:?}", v.problems());
+    }
+
+    #[test]
+    fn a_sample_never_goes_through_a_link_or_into_a_file_with_a_second_name() {
+        let (mut r, _) = Run::new("linked", 3600, None);
+        let (own, other) = (r.dir.join(SAMPLES), r.dir.join("other"));
+        let line = || Json::obj(vec![("kind", Json::str("test"))]);
+        std::fs::rename(&own, &other).unwrap();
+        let before = std::fs::read(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &own).unwrap();
+        assert!(append(&r.dir, &mut r.records, line()).is_err());
+        std::fs::remove_file(&own).unwrap();
+        std::fs::hard_link(&other, &own).unwrap();
+        assert!(append(&r.dir, &mut r.records, line()).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+        std::fs::remove_file(&other).unwrap();
+        append(&r.dir, &mut r.records, line()).unwrap();
+        assert!(std::fs::read(&own).unwrap().len() > before.len(), "a file of its own goes on");
     }
 
     #[test]
