@@ -89,6 +89,8 @@ pub enum Dir {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeError {
     ReadOnly,
+    /// The radio chip stays on its recovery image: there is nothing to switch.
+    NoRadio,
     Store(StoreError),
     /// The store accepted the write but answers with something else: the value shown stays the stored one.
     NotApplied,
@@ -163,11 +165,13 @@ pub struct Settings<S: Store> {
     pending: Option<(usize, u16)>,
     /// False once a read found the store not answering; the values are then the defaults.
     available: bool,
+    /// False when the radio chip stayed on its recovery image at the last reload.
+    radio: bool,
 }
 
 impl<S: Store> Settings<S> {
     pub fn new(store: S) -> Self {
-        let mut s = Settings { store, values: [0; DEFS.len()], pending: None, available: true };
+        let mut s = Settings { store, values: [0; DEFS.len()], pending: None, available: true, radio: true };
         s.reload();
         s
     }
@@ -176,6 +180,7 @@ impl<S: Store> Settings<S> {
     pub fn reload(&mut self) {
         self.available = true;
         self.pending = None;
+        self.radio = self.store.radio();
         for (i, d) in DEFS.iter().enumerate() {
             if d.kind == Kind::Storage {
                 continue;
@@ -200,6 +205,10 @@ impl<S: Store> Settings<S> {
     pub fn available(&self) -> bool {
         self.available
     }
+    /// Whether row `i` can do what it says: not a radio's own switch while its chip runs the recovery image.
+    pub fn works(&self, i: usize) -> bool {
+        self.radio || DEFS[i].kind != (Kind::Switch { fail: 0 })
+    }
     pub fn value(&self, i: usize) -> u16 {
         self.values[i]
     }
@@ -218,6 +227,9 @@ impl<S: Store> Settings<S> {
         let d = DEFS[i];
         if matches!(d.kind, Kind::ReadOnlyFlag | Kind::Page | Kind::Storage) {
             return Err(ChangeError::ReadOnly);
+        }
+        if !self.works(i) {
+            return Err(ChangeError::NoRadio);
         }
         if self.pending.is_some_and(|(other, _)| other != i) {
             self.commit()?;

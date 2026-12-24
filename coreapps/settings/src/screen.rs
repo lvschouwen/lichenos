@@ -11,6 +11,8 @@ const MARGIN: i32 = 36;
 const ROW_H: i32 = 48;
 /// Where the trusted publishers are (Settings has no page for them: one place to revoke).
 pub const PUBLISHERS_NOTE: &str = "Trusted publishers: open Apps from Home.";
+/// The answer to a radio switch while the radio chip has no Wi-Fi and LoRa (#984).
+pub const NO_RADIO: &str = "The radio chip is on its recovery image: see Status.";
 pub const HINT: &str = "Up and Down: choose. Left and Right: change. Back: close.";
 
 /// A value in words, as the row shows it.
@@ -43,8 +45,14 @@ pub fn value_text(i: usize, v: u16) -> Line {
     l
 }
 
-/// A row's value as the list shows it: a radio that is allowed but held off by airplane mode says both (#952).
-pub fn row_value(i: usize, v: u16, airplane: bool) -> Line {
+/// A row's value as the list shows it: one that cannot work says so (#984), and a radio that is allowed but held off by
+/// airplane mode says both (#952).
+pub fn row_value(i: usize, v: u16, airplane: bool, works: bool) -> Line {
+    if !works {
+        let mut l = Line::new();
+        let _ = l.write_str("Not available");
+        return l;
+    }
     if airplane && v == 1 && DEFS[i].kind == (Kind::Switch { fail: 0 }) {
         let mut l = Line::new();
         let _ = l.write_str("On, off in airplane mode");
@@ -58,6 +66,7 @@ pub fn change_failure(e: ChangeError) -> Line {
     let mut l = Line::new();
     let _ = l.write_str(match e {
         ChangeError::ReadOnly => "This one is set by the radio, not here.",
+        ChangeError::NoRadio => NO_RADIO,
         ChangeError::Store(StoreError::Unavailable) => "Could not save: settings are not available right now.",
         ChangeError::Store(StoreError::Denied) => "Could not save: Settings is not allowed to change this.",
         ChangeError::Store(StoreError::ReadOnly) => "This one is set by the radio, not here.",
@@ -213,7 +222,7 @@ impl<S: Store> SettingsScreen<S> {
         Ui::frame(s, &mut self.ui, key, |ui| {
             ui.heading(Rect::new(MARGIN, MARGIN, b.w - 2 * MARGIN, 60), "Lichen OS", "Settings");
             ui.list(area, scroll, 0, DEFS.len(), ROW_H, |ui, i, r| {
-                ui.row(i as u16, r, DEFS[i].label, row_value(i, st.value(i), airplane).as_str());
+                ui.row(i as u16, r, DEFS[i].label, row_value(i, st.value(i), airplane, st.works(i)).as_str());
             });
             ui.label(Rect::new(MARGIN, b.h - 90, b.w - 2 * MARGIN, 20), notice.as_str(), TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);

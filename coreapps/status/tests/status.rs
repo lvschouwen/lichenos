@@ -5,7 +5,7 @@ use lichen_sdk::abi::svc::fs::{self, Card};
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::abi::svc::system::{self, Health, Net, Radio, SysInfo};
 use lichen_sdk::mock::{Answer, MockOs};
-use lichen_sdk::system::{LinkState, RadioState, WifiState};
+use lichen_sdk::system::{C6Status, Label, LinkState, RadioState, WifiState};
 use lichen_status::rows::{self, COUNT, LABELS};
 use lichen_status::{Platform, SdkPlatform, Snapshot, Status, Storage};
 use lichen_ui::Key;
@@ -194,6 +194,35 @@ fn storage_states_and_a_changed_value_damages_only_its_row() {
     status.refresh();
     let r = render_with(&mut px, N as u16, N as u16, |s| status.frame(s, None).damage).expect("a figure changed");
     assert!((r.h as usize) < N / 4, "only the changed row repaints: {r:?}");
+}
+
+/// #984: the link of a chip on its recovery image is up, but "up" would be wrong: the rows say what is missing, and a line
+/// says what to do about it.
+#[test]
+fn a_radio_chip_on_its_recovery_image_is_said_in_plain_words() {
+    struct Chip(LinkState, &'static str);
+    impl Platform for Chip {
+        fn snapshot(&mut self) -> Snapshot {
+            let c6 = C6Status { state: self.0, fw: Label::new(self.1), resets: 0 };
+            let net = Net { wifi: WifiState::Off, rssi: 0, has_ip: false };
+            let radio = Radio { lora: RadioState::Off, freq_khz: 0, airplane: false };
+            Snapshot { c6: Some(c6), net: Some(net), radio: Some(radio), ..Snapshot::default() }
+        }
+    }
+    let draw = |c: Chip| {
+        let mut px = vec![0u16; N * N];
+        let mut s = Status::new(c);
+        render_with(&mut px, N as u16, N as u16, |f| s.frame(f, None).damage);
+        px[(N - 90) * N..(N - 64) * N].to_vec()
+    };
+    let rows = |mut c: Chip| {
+        let t = text(&c.snapshot());
+        ["C6 radio chip", "Wi-Fi", "LoRa"].map(|l| find(&t, l).to_string())
+    };
+    let recovery = || Chip(LinkState::Fault, system::C6_RECOVERY);
+    assert_eq!(rows(recovery()), ["recovery only, no Wi-Fi or LoRa", "not available", "not available"]);
+    assert_eq!(rows(Chip(LinkState::Fault, "")), ["fault", "off", "off"]);
+    assert_ne!(draw(recovery()), draw(Chip(LinkState::Up, "")), "the line says what to do");
 }
 
 #[test]

@@ -163,6 +163,8 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(_) => l.write_str("not reported"),
             None => l.write_str(NA),
         },
+        11 if s.recovery() => l.write_str("recovery only, no Wi-Fi or LoRa"),
+        12 | 13 if s.recovery() => l.write_str("not available"),
         11 => match &s.c6 {
             Some(c) => c6(l, c.state, c.fw.as_str(), c.resets),
             None => l.write_str(NA),

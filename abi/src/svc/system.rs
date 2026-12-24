@@ -417,6 +417,10 @@ pub struct Update<'a> {
     pub staged: &'a str,
 }
 
+/// `C6::fw` while the radio chip stays on its recovery image (#984): the state is then `Fault`, because the link works
+/// and Wi-Fi and LoRa do not. A name and not a state of its own: a client may be older than this.
+pub const C6_RECOVERY: &str = "recovery";
+
 /// Wire: state u8, fw (str), resets u32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct C6<'a> {

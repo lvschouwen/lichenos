@@ -42,6 +42,10 @@ pub trait Store {
     fn get(&mut self, key: &str, out: &mut [u8]) -> Result<usize, StoreError>;
     /// Replaces the value of `key`. An empty value deletes it (the system service's rule).
     fn set(&mut self, key: &str, value: &[u8]) -> Result<(), StoreError>;
+    /// False while the radio chip stays on its recovery image (#984): its switches then switch nothing.
+    fn radio(&mut self) -> bool {
+        true
+    }
 }
 
 /// The system service's store, and the sensor service's for the one value that is its own (`SENSOR_OFFSET`). `connect`
@@ -103,6 +107,9 @@ impl<O: Os> Store for SystemStore<O> {
         }
         self.system.as_mut().ok_or(StoreError::Unavailable)?.setting_set(key, value).map_err(Into::into)
     }
+    fn radio(&mut self) -> bool {
+        !self.system.as_mut().and_then(|s| s.c6_status().ok()).is_some_and(|c| c.recovery())
+    }
 }
 
 const MEM_KEYS: usize = 16;
@@ -114,6 +121,7 @@ pub struct MemStore {
     items: [Option<(heapless_key::Key, heapless_key::Value)>; MEM_KEYS],
     pub fail: Option<StoreError>,
     pub sets: usize,
+    pub no_radio: bool,
 }
 
 mod heapless_key {
@@ -168,5 +176,8 @@ impl Store for MemStore {
         self.items[at] = Some((k, v));
         self.sets += 1;
         Ok(())
+    }
+    fn radio(&mut self) -> bool {
+        !self.no_radio
     }
 }

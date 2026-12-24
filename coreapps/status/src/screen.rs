@@ -6,6 +6,8 @@ use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
+/// What to do about a radio chip that stays on its recovery image (#984).
+pub const RECOVERY: &str = "Radio chip: copy the update files to the card and restart.";
 pub const HINT: &str = "Up and Down: scroll. Enter: open a page. Back: close.";
 
 /// The pages a row opens (the app shows them in place of the list).
@@ -59,6 +61,8 @@ impl<P: Platform> Status<P> {
             ui.list(area, scroll, 0, COUNT, ROW_H, |ui, i, r| {
                 ui.row(i as u16, r, LABELS[i], rows::value(i, snap).as_str());
             });
+            let note = if snap.recovery() { RECOVERY } else { "" };
+            ui.label(Rect::new(MARGIN, b.h - 88, b.w - 2 * MARGIN, 20), note, TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
         });
         self.page = match out.activated.map(usize::from) {

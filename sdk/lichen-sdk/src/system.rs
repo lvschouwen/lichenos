@@ -174,6 +174,13 @@ pub struct C6Status {
     pub resets: u32,
 }
 
+impl C6Status {
+    /// The chip stays on its recovery image: no Wi-Fi and no LoRa until it gets its own image back.
+    pub fn recovery(&self) -> bool {
+        self.state == LinkState::Fault && self.fw.as_str() == system::C6_RECOVERY
+    }
+}
+
 #[derive(Debug)]
 pub struct System<O: Os = Sys> {
     c: Client<O>,

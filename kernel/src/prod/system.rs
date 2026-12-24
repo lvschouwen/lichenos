@@ -135,12 +135,10 @@ impl Host for Badge {
         platform::log_history(from, out)
     }
     fn c6(&self) -> C6<'static> {
-        // The link only (#794): the C6 manager (#734), which will know its firmware and resets, is not in prod yet.
         #[cfg(feature = "c6-link")]
-        let state = crate::c6::prodlink::state();
+        return crate::c6::status();
         #[cfg(not(feature = "c6-link"))]
-        let state = lichen_abi::svc::system::LinkState::Off;
-        C6 { state, fw: "", resets: 0 }
+        C6 { state: lichen_abi::svc::system::LinkState::Off, fw: "", resets: 0 }
     }
     // Cold with the rest of the service: only the cold entry reaches it (#770).
     #[cfg(feature = "c6-link")]

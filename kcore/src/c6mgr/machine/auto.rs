@@ -134,6 +134,11 @@ impl Manager {
         };
     }
 
+    /// At rest on c6rec: whether the repair is still to come or runs (Some(false): the C6 stays there). None elsewhere.
+    pub fn on_recovery(&self) -> Option<bool> {
+        (self.phase == Phase::Running && self.diag.rescue).then(|| self.auto_waits())
+    }
+
     /// The GOOD gate waits: on c6rec with the repair still to come (and allowed) or running.
     pub(super) fn auto_waits(&self) -> bool {
         let allowed = || self.target.is_some_and(|t| self.auto_refusal(&t).is_none());

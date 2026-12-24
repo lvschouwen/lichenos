@@ -406,11 +406,61 @@ fn a_radio_switch_is_stored_at_the_key_press_and_airplane_mode_says_it_overrides
     assert!(!sc.pending(), "no quiet moment first");
     assert_eq!(get(sc.settings().store(), "radio.airplane").as_deref(), Some("1"));
     use lichen_settings::screen::row_value;
-    assert_eq!(row_value(WIFI, 1, true).as_str(), "On, off in airplane mode");
-    assert_eq!(row_value(LORA, 1, true).as_str(), "On, off in airplane mode");
-    assert_eq!(row_value(LORA, 0, true).as_str(), "Off");
-    assert_eq!(row_value(LORA, 1, false).as_str(), "On");
-    assert_eq!(row_value(AIRPLANE, 1, true).as_str(), "On");
+    assert_eq!(row_value(WIFI, 1, true, true).as_str(), "On, off in airplane mode");
+    assert_eq!(row_value(LORA, 1, true, true).as_str(), "On, off in airplane mode");
+    assert_eq!(row_value(LORA, 0, true, true).as_str(), "Off");
+    assert_eq!(row_value(LORA, 1, false, true).as_str(), "On");
+    assert_eq!(row_value(AIRPLANE, 1, true, true).as_str(), "On");
+}
+
+/// #984: a radio chip that stays on its recovery image has no Wi-Fi and no LoRa, so their rows offer nothing; what the
+/// owner chose stays stored, and airplane mode still switches.
+#[test]
+fn a_radio_chip_on_its_recovery_image_takes_the_switches_away() {
+    let mut store = MemStore::new();
+    store.set("radio.lora", b"0").unwrap();
+    store.no_radio = true;
+    let mut sc = SettingsScreen::new(Settings::new(store));
+    let mut p = px();
+    draw(&mut sc, &mut p, None);
+    for _ in 0..WIFI {
+        draw(&mut sc, &mut p, Some(Key::Down));
+    }
+    for key in [Key::Left, Key::Right, Key::Enter] {
+        draw(&mut sc, &mut p, Some(key));
+        assert_eq!(sc.notice(), lichen_settings::screen::NO_RADIO, "{key:?}");
+    }
+    let s = sc.settings();
+    let works: Vec<_> = (0..DEFS.len()).filter(|&i| !s.works(i)).collect();
+    assert_eq!(works, [WIFI, LORA]);
+    assert_eq!((s.value(WIFI), s.value(LORA), s.store().sets), (1, 0, 1), "nothing was changed or stored");
+    assert_eq!(lichen_settings::screen::row_value(WIFI, 1, false, false).as_str(), "Not available");
+    assert_eq!(s.change(AIRPLANE, Dir::Up, false), Ok(1));
+    s.store().no_radio = false;
+    sc.refocus();
+    assert!(sc.settings().works(WIFI), "the chip has its image back");
+    assert_eq!(sc.settings().change(WIFI, Dir::Down, false), Ok(0));
+}
+
+#[test]
+fn the_system_store_knows_the_recovery_image_from_a_fault_and_from_silence() {
+    for (state, fw, works) in [
+        (system::LinkState::Fault, system::C6_RECOVERY, false),
+        (system::LinkState::Fault, "", true),
+        (system::LinkState::Up, "", true),
+        (system::LinkState::Booting, "", true),
+    ] {
+        let os = MockOs::new();
+        os.serve(id::SYSTEM, move |_, bytes| {
+            let (h, req) = msg::decode::<system::Request>(bytes).unwrap();
+            match req.unwrap() {
+                system::Request::C6Status => reply(&h, &system::Reply::C6(system::C6 { state, fw, resets: 0 })),
+                _ => error(&h, lichen_sdk::abi::err::ENOENT),
+            }
+        });
+        assert_eq!(SystemStore::connect(&os).radio(), works, "{state:?} {fw:?}");
+    }
+    assert!(SystemStore::connect(&MockOs::new()).radio(), "no answer takes nothing away");
 }
 
 #[test]

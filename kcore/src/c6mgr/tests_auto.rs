@@ -34,7 +34,7 @@ fn on_c6rec_the_repair_comes_once_and_puts_the_pair_back() {
     m.auto_over();
     assert_eq!(s.slots, [Cell::Whole(T), Cell::Whole(O)]);
     let d = m.diag();
-    assert_eq!((d.up, d.rescue, d.state), (Up::Done, false, State::Running));
+    assert_eq!((d.up, d.rescue, d.state, m.on_recovery()), (Up::Done, false, State::Running, None));
     assert_eq!(m.gate(), Gate::Open, "the pair proved itself after the repair");
     assert_eq!(m.auto_repair(), None);
 }
@@ -46,12 +46,12 @@ fn a_repair_that_never_began_leaves_c6rec_and_does_not_retry() {
     let (mut s, mut m) = on_rescue(true, true);
     let writes = s.boot_writes.len();
     for from in [RepairSource::Slot, RepairSource::System, RepairSource::Update] {
-        assert_eq!((m.auto_due(), m.gate()), (Some(from), Gate::Wait));
+        assert_eq!((m.auto_due(), m.gate(), m.on_recovery()), (Some(from), Gate::Wait, Some(true)));
         assert!(matches!(m.auto_repair(), Some(Ok(_))));
         assert_eq!((m.auto_repair(), m.auto_due(), m.gate()), (None, None, Gate::Wait), "one at a time");
         m.auto_over(); // the kernel's end: `sd_read`, `fw_id`, `kernel`, ...
     }
-    assert_eq!(m.gate(), Gate::Closed(Closed::Rescue));
+    assert_eq!((m.gate(), m.on_recovery()), (Gate::Closed(Closed::Rescue), Some(false)));
     assert_eq!(m.auto_repair(), None, "no second try this boot");
     assert_eq!((s.boot_writes.len(), m.diag().rescue), (writes, true));
     // the next boot tries once more

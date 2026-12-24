@@ -7,6 +7,7 @@ const AVAILABLE: i32 = 720 - 2 * 36;
 fn every_hint_fits_the_screen() {
     let hints: &[(&str, &str)] = &[
         ("lichen_status::screen::HINT", lichen_status::screen::HINT),
+        ("lichen_status::screen::RECOVERY", lichen_status::screen::RECOVERY),
         ("lichen_status::power::HINT", lichen_status::power::HINT),
         ("lichen_status::info::HINT", lichen_status::info::HINT),
     ];

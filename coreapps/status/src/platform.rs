@@ -32,6 +32,13 @@ pub struct Snapshot {
     pub sync: Option<SyncInfo>,
 }
 
+impl Snapshot {
+    /// The radio chip stays on its recovery image (#984): Wi-Fi and LoRa are not there.
+    pub fn recovery(&self) -> bool {
+        self.c6.is_some_and(|c| c.recovery())
+    }
+}
+
 pub trait Platform {
     /// Reads everything once. Never blocks beyond the service calls, never fails.
     fn snapshot(&mut self) -> Snapshot;

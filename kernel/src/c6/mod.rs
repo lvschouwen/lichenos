@@ -71,6 +71,23 @@ pub(crate) fn writing() -> bool {
     WRITING.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The C6 at rest on its recovery image (#984), set by the cold step: 0 no, 1 with the repair to come, 2 it stays there.
+#[cfg(feature = "c6-mgr")]
+static RECOVERY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// What the system service says of the C6: the link's state, but on the recovery image the link alone says too much.
+#[cfg(feature = "c6-link")]
+pub(crate) fn status() -> lichen_abi::svc::system::C6<'static> {
+    use lichen_abi::svc::system as sys;
+    #[cfg(feature = "c6-mgr")]
+    match RECOVERY.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        1 => return sys::C6 { state: sys::LinkState::Booting, fw: "", resets: 0 },
+        _ => return sys::C6 { state: sys::LinkState::Fault, fw: sys::C6_RECOVERY, resets: 0 },
+    }
+    sys::C6 { state: prodlink::state(), fw: "", resets: 0 }
+}
+
 // The manager's one cold entry. Defined here, not in `mgr`: the link script sends all of `c6::mgr` to KCOLD, and the
 // trampoline must stay resident.
 #[cfg(feature = "c6-mgr")]
