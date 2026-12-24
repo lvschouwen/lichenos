@@ -12,6 +12,10 @@ bench = false
 [dependencies]
 boot-core = { path = "../boot-core" }
 
+# build.rs makes the release key record from release-keys.txt (#886)
+[build-dependencies]
+boot-core = { path = "../boot-core", default-features = false }
+
 [features]
 # Bench aid: print every ROM flash read (pack.sh --trace).
 trace = []

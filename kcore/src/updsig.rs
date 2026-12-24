@@ -18,7 +18,7 @@
 //!
 //! The signature (64 bytes) covers `sigdomain::Domain::Firmware.tag() || manifest`, the manifest bytes exactly as received, key id included, so a verifier never
 //! re-serialises. The key id picks one of two trusted keys (rotation: the old and the new key are both accepted until a
-//! kernel drops one). An empty slot is `None`, never an all-zero key.
+//! kernel refuses one, `trusted`). An empty slot is `None`, never an all-zero key.
 //!
 //! # Versions
 //! `version >= installed` (no rollback) and `installed >= min_version` (a release may demand an intermediate step).
@@ -37,13 +37,36 @@ const FORMAT: u8 = 1;
 /// The trusted public keys; `None` is an empty slot.
 pub type TrustedKeys = [Option<FirmwareKey>; KEY_SLOTS];
 
+/// The keys this kernel trusts (#886). They come from the boot stage's record (`stage`, both None when it has none or it
+/// is damaged: boot-core `fwkeys::parse`); the kernel itself can only take trust away. A stage key that is no usable public
+/// key (zeros, small order, no curve point) makes the whole record a damaged one. A key in `refused` leaves its slot empty:
+/// how an update signed with the other key retires a leaked one. `dev`, compiled only into sys-dev images, has slot 1.
+pub fn trusted(
+    stage: [Option<&[u8; 32]>; KEY_SLOTS],
+    refused: &[FirmwareKey],
+    dev: Option<FirmwareKey>,
+) -> TrustedKeys {
+    let mut keys = [None, dev];
+    if stage.iter().flatten().any(|k| ed25519_compact::PublicKey::new(**k).validate().is_err()) {
+        return keys;
+    }
+    for (slot, key) in keys.iter_mut().zip(stage) {
+        if let (None, Some(k)) = (&slot, key)
+            && !refused.iter().any(|r| r.0 == *k)
+        {
+            *slot = Some(FirmwareKey(*k));
+        }
+    }
+    keys
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Not `MANIFEST_LEN` bytes (too short, or trailing bytes), or the signature is not `SIG_LEN`.
     Length,
     /// Wrong magic or format.
     Format,
-    /// The key id names no trusted key (out of range, or an empty slot).
+    /// The key id names no trusted key (out of range, or an empty slot: no key in the boot stage, or a refused one).
     UnknownKey,
     /// The signature does not verify under the named key.
     BadSignature,

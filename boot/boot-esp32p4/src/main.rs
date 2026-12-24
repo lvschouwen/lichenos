@@ -20,6 +20,12 @@ const VERBOSE: bool = cfg!(feature = "verbose");
 
 core::arch::global_asm!(include_str!("boot.S"));
 
+/// The public release keys (#886), for the kernel, which reads them from flash: nothing in the stage uses them. link.ld
+/// puts the record first in the image, at `boot_core::fwkeys::FLASH_OFFSET`.
+#[used]
+#[unsafe(link_section = ".fwkeys")]
+static FW_KEYS: [u8; boot_core::fwkeys::RECORD_LEN] = *include_bytes!(concat!(env!("OUT_DIR"), "/fwkeys.bin"));
+
 /// Entry contract: a0 = hart id, a1 = junk under load-ram (the ROM leaves 0x14) and not used by this stage. The kernel
 /// gets the same a0 and the BootInfo in a1. a2/a3 = RST_EN0 and core 1's boot word as `stage_core1_hold` found them.
 #[unsafe(no_mangle)]

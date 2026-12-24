@@ -584,6 +584,22 @@ mod tests {
         }
     }
 
+    /// #886: the boot area holds the stage and its release keys. No armed slot opens a byte of it, so neither an update
+    /// nor anything else that goes through this driver can bring a key.
+    #[test]
+    fn the_stage_and_its_keys_are_never_writable() {
+        const { assert!(layout::STAGE_OFFSET == 0x2000 && layout::STAGE_OFFSET + layout::STAGE_SIZE == 0x8000) };
+        for slot in [None, Some(layout::KERNEL_A), Some(layout::KERNEL_B)] {
+            for o in 0..layout::BOOTSTATE.offset {
+                assert!(!allowed_with(o, 1, slot), "{o:#x}");
+            }
+            // a range that starts below, inside or ends past it
+            for (o, l) in [(0, 0x9000), (0x1000, 0x1000), (0x2020, 80), (0x7000, 0x3000), (0, layout::FLASH_SIZE)] {
+                assert!(!allowed_with(o, l, slot), "{o:#x}+{l:#x}");
+            }
+        }
+    }
+
     #[test]
     fn erase_and_program_shapes() {
         assert!(erase_allowed(0x9000) && erase_allowed(0xA000));

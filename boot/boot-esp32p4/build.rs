@@ -16,6 +16,11 @@ fn main() {
         "LICHEN_BOOT_BASE outside 0x4FF10000..0x4FF28ED0"
     );
     std::fs::write(format!("{out}/region.ld"), format!("STAGE_BASE = {base:#x};\nSTAGE_LEN = 0x11D00;\n")).unwrap();
+    // The public release keys (#886): the record the kernel reads at boot_core::fwkeys::FLASH_OFFSET.
+    println!("cargo:rerun-if-changed=release-keys.txt");
+    let keys = std::fs::read_to_string(format!("{dir}/release-keys.txt")).unwrap();
+    let slots = boot_core::fwkeys::parse_source(&keys).unwrap_or_else(|e| panic!("release-keys.txt: {e}"));
+    std::fs::write(format!("{out}/fwkeys.bin"), boot_core::fwkeys::record(&slots)).unwrap();
     println!("cargo:rustc-link-search={out}");
     println!("cargo:rustc-link-arg=-T{dir}/link.ld");
 }

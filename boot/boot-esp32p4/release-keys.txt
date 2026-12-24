@@ -1,0 +1,8 @@
+# The public release keys this boot stage gives the kernel (#886). How to fill them in: docs/release-key.md, step 4.
+# Replace `empty` by the two lines that `release_key.py public FILE` prints. Public halves only.
+
+slot 0
+empty
+
+slot 1
+empty

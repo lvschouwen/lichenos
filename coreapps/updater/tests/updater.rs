@@ -100,7 +100,7 @@ fn every_row_reads_in_words_and_an_absent_service_reads_unavailable() {
 #[test]
 fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
     for (reason, word) in [
-        ("sig_unknown_key", "no key"),
+        ("sig_unknown_key", "no release key"),
         ("sig_bad", "signature is wrong"),
         ("sig_rollback", "older than the system running"),
         ("not_confirmed", "not been confirmed"),
@@ -112,10 +112,9 @@ fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
     ] {
         let l = text::reason(reason);
         let all = format!("{} {}", l[0].as_str(), l[1].as_str());
-        assert!(all.to_lowercase().contains(&word.to_lowercase()) || reason == "sig_unknown_key", "{reason}: {all}");
+        assert!(all.to_lowercase().contains(&word.to_lowercase()), "{reason}: {all}");
         assert!(!l[1].as_str().is_empty(), "{reason}: what to do next");
     }
-    assert!(text::reason("sig_unknown_key")[0].as_str().contains("no key"));
     // a reason the table lacks is shown, never dropped
     assert!(text::reason("c6_odd_thing")[1].as_str().contains("c6_odd_thing"));
     // #861, seen on the badge: a damaged image read "Reason: digest"

@@ -362,3 +362,73 @@ fn the_signed_version_must_be_the_compiled_one() {
     // an image compiled as 1 signed as 10 would accept any older manifest once installed
     assert_eq!(v.check_image_version(1), Err(Error::VersionMismatch));
 }
+
+// ---- where the keys come from (#886) ----
+
+/// Whether a manifest signed by `seed` for slot `id` verifies under `keys`.
+fn accepts(keys: &TrustedKeys, id: u8, seed: u8) -> Result<(), Error> {
+    let m = manifest(&Spec { key_id: id, ..OK });
+    verify(&m, &sign(&pair(seed), &m), keys, 0).map(|_| ())
+}
+
+#[test]
+fn the_stages_keys_verify_and_no_record_verifies_nothing() {
+    let (a, b) = (*pair(1).pk, *pair(2).pk);
+    let both = trusted([Some(&a), Some(&b)], &[], None);
+    assert_eq!((accepts(&both, 0, 1), accepts(&both, 1, 2)), (Ok(()), Ok(())));
+    assert_eq!(accepts(&both, 1, 1), Err(Error::BadSignature), "each key in its own slot only");
+    let keys = trusted([None, None], &[], None);
+    assert_eq!(keys, [None, None]);
+    assert_eq!((accepts(&keys, 0, 1), accepts(&keys, 1, 2)), (Err(Error::UnknownKey), Err(Error::UnknownKey)));
+}
+
+#[test]
+fn a_refused_key_verifies_nothing_in_either_slot_and_the_other_goes_on() {
+    let (a, b) = (*pair(1).pk, *pair(2).pk);
+    let refused = [pk(&pair(9)), pk(&pair(1))];
+    let first = trusted([Some(&a), Some(&b)], &refused, None);
+    assert_eq!((accepts(&first, 0, 1), accepts(&first, 1, 2)), (Err(Error::UnknownKey), Ok(())));
+    let second = trusted([Some(&b), Some(&a)], &refused, None);
+    assert_eq!((accepts(&second, 0, 2), accepts(&second, 1, 1)), (Ok(()), Err(Error::UnknownKey)));
+    // the whole key counts: one that differs in its last byte is another key
+    let mut near = a;
+    near[31] ^= 1;
+    assert_eq!(trusted([Some(&a), None], &[FirmwareKey(near)], None), [Some(FirmwareKey(a)), None]);
+}
+
+#[test]
+fn the_development_key_has_slot_1_whatever_the_stage_and_the_list_say() {
+    let (a, b, dev) = (*pair(1).pk, *pair(2).pk, pk(&pair(3)));
+    for stage in [[None, None], [Some(&a), Some(&b)], [Some(&a), Some(&[0; 32])]] {
+        for refused in [&[][..], &[dev], &[FirmwareKey(b)]] {
+            let keys = trusted(stage, refused, Some(dev));
+            assert_eq!(accepts(&keys, 1, 3), Ok(()));
+            assert_eq!(accepts(&keys, 1, 2), Err(Error::BadSignature));
+        }
+    }
+    assert_eq!(accepts(&trusted([Some(&a), Some(&b)], &[], Some(dev)), 0, 1), Ok(()));
+}
+
+#[test]
+fn an_unusable_stage_key_makes_the_whole_record_damaged() {
+    let a = *pair(1).pk;
+    let mut order2 = [0xff; 32]; // y = -1
+    (order2[0], order2[31]) = (0xec, 0x7f);
+    let mut neutral = [0; 32]; // y = 1
+    neutral[0] = 1;
+    let mut off_curve = [0; 32];
+    off_curve[0] = 2;
+    for bad in [[0; 32], neutral, order2, off_curve, [0xff; 32]] {
+        assert_eq!(trusted([Some(&a), Some(&bad)], &[], None), [None, None], "{bad:02x?}");
+        assert_eq!(trusted([Some(&bad), Some(&a)], &[], None), [None, None], "{bad:02x?}");
+    }
+}
+
+#[test]
+fn a_key_constant_is_written_as_its_hex_digits() {
+    const K: FirmwareKey = FirmwareKey::hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    assert_eq!(K.0[..], hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")[..]);
+    for bad in ["", "d75a", "D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"] {
+        assert!(std::panic::catch_unwind(|| FirmwareKey::hex(bad)).is_err(), "{bad}");
+    }
+}

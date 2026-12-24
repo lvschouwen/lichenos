@@ -11,7 +11,9 @@ MEMORY {
 }
 SECTIONS {
   _stage_start = ORIGIN(STAGE);
-  .text : { KEEP(*(.text.boot)) *(.text.trap) *(.text .text.*) } > STAGE
+  /* First: the release key record (#886), so it lies at flash 0x2020 (boot-core fwkeys::FLASH_OFFSET; the gate checks
+   * the packed image). 80 bytes, so _start behind it is aligned. */
+  .text : { KEEP(*(.fwkeys)) KEEP(*(.text.boot)) *(.text.trap) *(.text .text.*) } > STAGE
   /* Position-independent; its bytes are the same at any link address (check.sh compares two builds). */
   .tramp : ALIGN(256) { lboot_tramp_start = .; KEEP(*(.lboot_tramp)) lboot_tramp_end = .; } > STAGE
   .rodata : ALIGN(4) { *(.rodata .rodata.*) *(.srodata .srodata.*) } > STAGE

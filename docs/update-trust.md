@@ -14,16 +14,29 @@ A release is signed on a machine without a network, in three steps (#886): `sign
 `release_key.py sign` shows what they say and signs them, `sign_update.py --attach` checks the signature and the images.
 
 ## Keys and rotation
-The kernel holds two trusted public keys (`TRUSTED_KEYS` in `kernel/src/p4up/cold.rs`); the manifest's key id picks the
-one that must verify it, so the old and the new key are both accepted during a rotation, and a kernel drops one by
-emptying its slot. An empty slot (`None`) verifies nothing.
-- Slot 0: the release key. A **placeholder** (None) until the owner generates the pair offline and replaces it. The
-  private half never enters the repository or a build host. How the owner makes, copies, uses and replaces it:
-  `docs/release-key.md` (`tools/release_key.py`).
-- Slot 1: the development key, compiled only into `sys-dev` images. Its private seed lives outside the repository
-  (the owner's and the bench's); a production image has no key in slot 1.
+Two public release keys live in the P4 boot stage, in flash that no app and no update can write (#886): the kernel's flash
+driver opens only bootstate, sysdata places and the armed kernel slot, and a host test pins that no armed slot opens a
+byte below 0x9000. A key comes with a stage, and a stage comes over a cable.
+- **The record**: 80 bytes at flash 0x2020, the first in the stage's first segment (boot-core `fwkeys`: magic, format, a
+  filled bit per slot, two keys, CRC). The stage's build makes it from `boot/boot-esp32p4/release-keys.txt`, which the owner
+  fills in. Both slots are **empty** today. The stage itself never uses it, and BootInfo does not carry it.
+- **The kernel** (`trusted_keys` in `kernel/src/p4up/cold.rs`, `updsig::trusted`) reads the record from flash at every check
+  of a manifest and keeps nothing. No record (an older stage), a bad CRC, a failed read, a filled slot of zeros, one key
+  twice, or a key that is no usable curve point: no key at all, `sig_unknown_key`, nothing erased. An older kernel on a new
+  stage has no release key of its own and refuses too.
+- **The manifest's key id** picks the slot that must verify it, so both keys are accepted at any time.
+- **Refused keys**: `REFUSED_KEYS` in `kernel/src/p4up/cold.rs`, empty today, lists whole public keys. A stage key on it
+  counts as an empty slot. So an update signed with the other key retires a leaked one without a cable. The list only takes
+  trust away. A third key needs a new stage.
+- **The development key** is compiled only into `sys-dev` images, where it takes slot 1 in place of the stage's second key,
+  whatever the list says. Its seed is outside the repository; a production image does not have the key.
+- **The gate** (`tools/check_update_images.py`, also from `boot/check.sh`) prints each slot as EMPTY or with its fingerprint. It
+  fails on the development key, one key twice, zeros, a key of small order or no curve point in a slot, a fingerprint of
+  another key, a packed stage that does not hold the keys of the file at that place, and a list that refuses every key of
+  the stage.
 
-Keys are a kernel constant, not yet in the P4 stage's read-only flash as the decision intended; moving them is a follow-up.
+The private half never enters the repository or a build host. How the owner makes, copies, uses and replaces a key:
+`docs/release-key.md` (`tools/release_key.py`).
 
 ## Versions (anti-rollback)
 `INSTALLED_VERSION` (same file) is `updsig::IMAGE_VERSION`, the running image's version, raised by hand with each release (no
@@ -47,6 +60,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
    ends the install with nothing erased, so TRIAL is never set.
 
 ## Known limits (for the reviewer)
+- A refused key counts from the moment the image with the list runs. The other slot still holds the older image, and a
+  fallback to it trusts the leaked key again until the next update.
 - A signed C6 install reads its kernel part twice (the check before the erase, then the stream); bytes that change on
   the card between the two fail the stream's CRC or the ROM's MD5 after the erase, and never become the pair's TRIAL.
   The signed SHA-256 covers the first read only; the second is held by CRC-32 and the ROM's MD5 against the C6 manifest
@@ -63,8 +78,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 - Signature domain `lichen/app-pkg/v1`; firmware is `lichen/fw-update/v1`. Key types differ too (`PublisherKey`,
   `FirmwareKey`), and no function takes both. Tests: a publisher key's signature is no firmware manifest, a firmware-domain
   signature is no package, a firmware-only key publishes nothing.
-- Publishers are the owner's, confirmed at the badge (option A, #864, below): `TrustStore` (up to 8 keys). The kernel's
-  firmware keys are constants and nobody can add one.
+- Publishers are the owner's, confirmed at the badge (option A, #864, below): `TrustStore` (up to 8 keys). The firmware
+  keys come from the boot stage, and nothing on the badge can add one.
 - A package grants nothing: capabilities come from the ELF's own manifest (format 1) cut to the SD ceiling, and the
   signed package name must equal the ELF manifest's (`Verified::check_elf_name`).
 - The package manifest is a separate format from the ELF's (the kernel's manifest decoder and its users are
@@ -74,15 +89,15 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 ## Review notes (security review of 1e490e1d..7dc6611e)
 - The signature check refuses a non-canonical S and low-order keys (KATs in `updsig/tests.rs`).
 - A retried or reordered block of the C6 image poisons its hash (`StreamCheck`): the install fails and TRIAL is not set.
-- `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes, and when release key
-  slot 0 holds that key, zeros, a key of small order or no key at all by the curve. An empty slot 0 passes and is said aloud.
+- `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes. What it checks of the
+  release keys is under "Keys and rotation".
 - `apppkg::verify` also loads the ELF as the installer would (`elf::load_installed`) and compares its manifest name with
   the signed one; `verify_signature` is the signature-and-hash part alone (the packer's self-check).
 - (Superseded 2026-12-18.) The store used to live on the card, so the card holder chose the publishers. It does not:
   the store is in the kernel's own settings keys (below) and nothing read from the card can add to it. A package still
   grants no capability: an SD app stays under the SD ceiling whoever signed it. The store never decides firmware trust.
-- Keys in the P4 stage's read-only flash instead of a kernel constant stay deferred until slot 0 is filled; so does revisiting
-  the erase-before-hash behaviour of the C6 image before network ingress.
+- Settled since: the release keys are in the P4 stage's read-only flash (#886, above), and the C6 image is hashed before the
+  first erase (#938, "Order of checks").
 
 ## Publisher trust, option A (#864, owner decisions 2026-12-17 and 2026-12-18)
 A publisher is trusted only by an explicit confirmation on the badge. Never automatically: not at install, not by a

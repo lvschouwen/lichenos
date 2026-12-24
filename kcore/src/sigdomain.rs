@@ -2,7 +2,7 @@
 //! is `tag || message`, the tag naming what the signature may authorise, so a signature made for an app package can
 //! never verify as a firmware update manifest or the reverse, even when the same key made both (a mistake the key
 //! custody rules forbid, and one the format survives). The keys also live in different types: a `FirmwareKey` is in the
-//! kernel's constants, a `PublisherKey` in the user's trust store, and no function takes the other.
+//! boot stage's record, a `PublisherKey` in the user's trust store, and no function takes the other.
 use ed25519_compact::{PublicKey, Signature};
 
 /// The longest message (tag included) a verify handles: a stack buffer, no allocation.
@@ -28,6 +28,28 @@ impl Domain {
 /// A key the kernel trusts for firmware updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareKey(pub [u8; 32]);
+
+impl FirmwareKey {
+    /// A key constant from its 64 hex digits, as `release_key.py public` prints them. Anything else stops the build.
+    pub const fn hex(s: &str) -> Self {
+        const fn digit(c: u8) -> u8 {
+            match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                _ => panic!("a public key is 64 lower-case hex digits"),
+            }
+        }
+        let b = s.as_bytes();
+        assert!(b.len() == 64, "a public key is 64 lower-case hex digits");
+        let mut k = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            k[i] = digit(b[2 * i]) << 4 | digit(b[2 * i + 1]);
+            i += 1;
+        }
+        Self(k)
+    }
+}
 
 /// A key a user trusts as an app publisher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

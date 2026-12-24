@@ -142,6 +142,9 @@ step_stage_guards() {
   [ "$HDR" = 024f ] || { echo "stage header bytes 2-3 are $HDR, want 024f" >&2; exit 1; }
   echo "header bytes 2-3: $HDR"
 
+  step "the release keys (#886): the stage and the slice hold those of release-keys.txt, where the kernel reads them"
+  python3 -I ../tools/check_update_images.py --stage "$OUT" target/stage/stage-slice.bin
+
   step "the slice image: exactly $STAGE_LIMIT B, same header, and what each build keeps"
   [ "$(stat -c %s target/stage/stage-slice.bin)" -eq "$STAGE_LIMIT" ] || { echo "slice image is not $STAGE_LIMIT B" >&2; exit 1; }
   [ "$(od -An -tx1 -j2 -N2 target/stage/stage-slice.bin | tr -d ' ')" = 024f ] || { echo "slice header" >&2; exit 1; }

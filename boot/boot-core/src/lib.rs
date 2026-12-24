@@ -37,6 +37,8 @@ pub mod crc;
 #[cfg(feature = "loader")]
 pub mod esp32p4;
 pub mod flash;
+// The public release keys in the P4 stage (#886): the record, its place, and the owner's file it is built from.
+pub mod fwkeys;
 #[cfg(feature = "loader")]
 pub mod handoff;
 #[cfg(feature = "loader")]

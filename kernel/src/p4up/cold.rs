@@ -3,7 +3,7 @@
 //! and the cold console dispatch.
 //!
 //! 0. **Trust** (#866): `p4up put <hex>`... and `p4up verify` gather the signed manifest and check its Ed25519
-//!    signature against `TRUSTED_KEYS` and `INSTALLED_VERSION` (`lichen_kcore::updsig`). Nothing below starts without
+//!    signature against `trusted_keys` and `INSTALLED_VERSION` (`lichen_kcore::updsig`). Nothing below starts without
 //!    one, and the slot's length and SHA-256, the C6 stage's and the C6 image's all come from it.
 //! 1. **Start** (`p4up sd <path>` / `p4up usb`, after a verified manifest): only when this boot is behind
 //!    its GOOD (`health::good_settled`), the bootstate record holds the booted slot GOOD for this image and the boot
@@ -29,7 +29,7 @@ use boot_core::bootstate::State as SlotState;
 use boot_core::bootstate_write::{self as bw, Change, FlashWrite};
 use boot_core::flash::FlashRead;
 use boot_core::image::{self, VerifyOpts, CHIP_ID_ESP32P4};
-use boot_core::{c6man, layout, slotwrite};
+use boot_core::{c6man, fwkeys, layout, slotwrite};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
@@ -43,10 +43,8 @@ use lichen_kcore::updsig::{self, Gather, TrustedKeys, Verified};
 /// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
 /// is fed every pass. A bench row tunes it.
 const PASS_US: u64 = 8_000;
-/// The trusted update keys (#866). Slot 0 is the release key: a placeholder (None) until the owner generates the pair
-/// and replaces it (docs/update-trust.md); an empty slot verifies nothing. Slot 1 holds the sys-dev images' development
-/// key, whose private half is not in the repository; a production image has no key in it, so it accepts nothing until
-/// the release key is set.
+/// The sys-dev images' development key, in slot 1 in place of the stage's second key. Its private half is not in the
+/// repository; a production image has no such key.
 #[cfg(feature = "sys-dev")]
 const DEV_KEY: Option<FirmwareKey> = Some(FirmwareKey([
     0xaa, 0x9a, 0xda, 0xf4, 0x12, 0x98, 0xc2, 0x22, 0x42, 0x3d, 0x8c, 0x04, 0x61, 0xc6, 0xe7, 0xfa, 0xcc, 0xa1, 0xb8,
@@ -54,7 +52,10 @@ const DEV_KEY: Option<FirmwareKey> = Some(FirmwareKey([
 ]));
 #[cfg(not(feature = "sys-dev"))]
 const DEV_KEY: Option<FirmwareKey> = None;
-const TRUSTED_KEYS: TrustedKeys = [None, DEV_KEY];
+/// Release keys this kernel refuses although the boot stage holds them (#886): a leaked key goes here, whole, as
+/// `FirmwareKey::hex("<64 hex digits>")`, in an update signed with the other key. The list never adds trust. The gate
+/// refuses a list that leaves the stage no key (docs/release-key.md, step 7).
+const REFUSED_KEYS: &[FirmwareKey] = &[];
 /// The version of the running image, for the anti-rollback rule (manifest version >= this): `updsig::IMAGE_VERSION`, the
 /// same number the image carries as its version record (`p4up::VERSION_RECORD`), which an update's signed version must
 /// equal (#886).
@@ -152,6 +153,16 @@ fn up() -> Option<&'static mut Up> {
     }
 }
 
+/// The update keys as they are now: the boot stage's release keys, read from its flash each time, less the refused ones
+/// (docs/update-trust.md). No record (an older stage), a damaged one or a failed read is no key: every update is refused.
+#[inline(never)]
+fn trusted_keys() -> TrustedKeys {
+    let mut rec = [0u8; fwkeys::RECORD_LEN];
+    let read = SpiFlash::take().is_some_and(|mut f| f.read(fwkeys::FLASH_OFFSET, &mut rec).is_ok());
+    let stage = if read { fwkeys::parse(&rec) } else { None };
+    updsig::trusted(stage.unwrap_or_default(), REFUSED_KEYS, DEV_KEY)
+}
+
 /// The block on the first word.
 fn alloc() -> Result<&'static mut Up, &'static str> {
     if let Some(u) = up() {
@@ -222,7 +233,7 @@ fn run(line: &str) -> Result<(), &'static str> {
                 return Err("busy");
             }
             u.s.verified = None;
-            let v = u.s.gather.take_verified(&TRUSTED_KEYS, INSTALLED_VERSION).map_err(|e| e.name())?;
+            let v = u.s.gather.take_verified(&trusted_keys(), INSTALLED_VERSION).map_err(|e| e.name())?;
             let e = v.p4_expect();
             let mut sha8 = [0u8; 8];
             sha8.copy_from_slice(&e.sha256[..8]);
@@ -404,7 +415,7 @@ fn verify_manifest(u: &mut Up, bytes: &[u8]) -> Result<(), &'static str> {
     let auto = u.s.auto.ok_or("no_plan")?;
     u.s.gather.clear();
     u.s.gather.push(bytes).map_err(|e| e.name())?;
-    let v = u.s.gather.take_verified(&TRUSTED_KEYS, INSTALLED_VERSION).map_err(|e| e.name())?;
+    let v = u.s.gather.take_verified(&trusted_keys(), INSTALLED_VERSION).map_err(|e| e.name())?;
     kreplyln!("p4up verified key={} version={} link={}", v.key_id(), v.version(), v.link_major());
     u.s.verified = Some(v);
     let path = core::str::from_utf8(&auto.image[..usize::from(auto.image_len)]).map_err(|_| "bad_path")?;

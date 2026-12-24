@@ -110,8 +110,8 @@ pub fn notice(st: &UpdaterStatus) -> [Line; 2] {
 pub const REASONS: &[(&[&str], &str, &str)] = &[
     (
         &["sig_unknown_key"],
-        "This build has no key for updates yet.",
-        "It accepts no update until the owner's key is installed.",
+        "This badge has no release key for this update.",
+        "The key comes with the boot stage, over the USB cable.",
     ),
     (&["sig_bad"], "The update's signature is wrong.", "It was not installed. Get the update again."),
     (&["sig_rollback"], "This update is older than the system running.", "Updates only go forward. Use a newer one."),
