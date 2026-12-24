@@ -32,6 +32,12 @@ SDK_WORKSPACE = ("sdk/Cargo.", "sdk/check.sh")  # its manifest, lock file and ch
 BUILD_EXAMPLES = ["bash", "-c", "cd sdk/examples && cargo build --locked -q --release"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
 IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
+# The images `./build.sh esp32p4` writes (prod and the check halves), with the gate's own check of each: a second an image. It
+# finds what builds and boots nowhere, a pointer to cold code in resident data for one.
+_OUT, _CHECK = "target/lichen/esp32p4/kernel", ["python3", "-I", "tools/check_image.py"]
+IMAGE_CHECKS = [[*_CHECK, "--prod", "--flash-only", "--kcold", f"{_OUT}.elf", f"{_OUT}.slot.bin"],
+                *([*_CHECK, "--ram-run", f"{_OUT}-check-{h}.elf", f"{_OUT}-check-{h}.bin"] for h in "abc"),
+                *([*_CHECK, "--ram-text", f"{_OUT}{k}.elf"] for k in ("", "-check-a", "-check-b", "-check-c"))]
 # The list of functions built for speed reads these sources (#976).
 HOT_SOURCES = ("kernel/src/", "kcore/src/")
 HOT_TEST = ["python3", "-I", "tools/test_hot_functions.py"]
@@ -124,8 +130,9 @@ def plan(files, pkgs):
     if affected & IMAGE_CRATES:
         cmds.append(["./build.sh", "qemu-virt"])
         cmds.append(["./build.sh", "esp32p4"])
+        cmds += IMAGE_CHECKS
         cmds += [["./build.sh", "esp32p4", profile] for profile, services in service_profiles() if services & affected]
-        notes.append("images: prod, check and changed services' profiles only; the other bench/probe profiles, the stays-out guards, image/stack checks and the QEMU harness are the full gate's")
+        notes.append("images: prod, check and changed services' profiles only; the other bench/probe profiles and their image checks, the stays-out guards, the kernel's stack and the QEMU harness are the full gate's")
     # after the builds: the app and service lines lint against the linker scripts the builds write
     root = [n for n in sorted(affected) if by_name[n]["ws"] == "."]
     if root:

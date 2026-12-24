@@ -72,6 +72,13 @@ class Plan(unittest.TestCase):
             self.assertTrue(any("discover" in c for c in both))
         self.assertNotIn(ca.HOT_TEST, ca.plan(["abi/src/lib.rs", "kernel/build.rs"], PKGS)["commands"])
 
+    def test_the_images_it_builds_are_checked_after_the_build(self):
+        c = ca.plan(["kernel/src/main.rs"], PKGS)["commands"]
+        self.assertEqual(len(ca.IMAGE_CHECKS), 8)
+        for check in ca.IMAGE_CHECKS:
+            self.assertLess(c.index(["./build.sh", "esp32p4"]), c.index(check))
+        self.assertFalse(any(check in ca.plan(["bench/src/a.rs"], PKGS)["commands"] for check in ca.IMAGE_CHECKS))
+
     def test_littlefs_change_runs_its_tests_and_its_users(self):
         fs = pkg("lichen-fs", "fs", deps=["littlefs"])
         pkgs = [p for p in PKGS if p["name"] != "lichen-fs"] + [fs, pkg("littlefs", "third_party/littlefs", ws="third_party/littlefs")]
@@ -134,6 +141,14 @@ class SharedWithTheGate(unittest.TestCase):
         self.assertTrue(all("-p fs-svc" in line and line in every for line in one))
         self.assertTrue(all("riscv32imac" in line and "-D warnings" in line for line in one))
         self.assertEqual(self.clippy_calls("boot-core"), [])
+
+    def test_the_image_checks_carry_the_gates_flags(self):
+        gate = read("check.sh")
+        self.assertIn(" ".join(ca.IMAGE_CHECKS[0]) + "\n", gate)  # prod's slot image, the whole line
+        ram_run = re.search(r"^  ram_run=\((.*)\)$", gate, re.M)[1].split()
+        for check in ca.IMAGE_CHECKS[1:4]:
+            self.assertEqual(check[3], "--ram-run")
+            self.assertIn(os.path.basename(check[4])[: -len(".elf")], ram_run)
 
     def steps(self):
         """{label: (labels it waits for, command)} of the plan check.sh really runs."""
