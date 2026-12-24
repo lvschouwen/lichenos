@@ -148,7 +148,8 @@ impl<O: Os> Gfx<O> {
     }
     /// Asks for (or stops) `Event::PresentDone` for each present of `s` (#876): the frame is composed and queued to the
     /// panel, so the app may draw its next one. Off by default. After `connect_with` it ends the hub's wait; a late
-    /// `drain` sees the newest frame only. A service older than this op answers an error and the app keeps pacing on a timer.
+    /// `drain` sees the newest frame only. While another surface covers all of this one it comes once a second. A service
+    /// older than this op answers an error and the app keeps pacing on a timer.
     pub fn subscribe_present_done(&mut self, s: &Surface<O>, on: bool) -> Result<()> {
         let mut b = [0; MSG_MAX];
         match self.c.call_plain::<_, Reply>(&Request::Subscribe { surface: s.id(), done: on }, &mut b)? {

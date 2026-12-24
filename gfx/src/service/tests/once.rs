@@ -143,6 +143,73 @@ fn an_empty_present_is_reported_while_the_last_flip_is_pending() {
     assert!(matches!(poll(&mut s, A), Some(Event::PresentDone { .. })), "its picture is queued already");
 }
 
+/// A game that waits behind Home (#987): its pictures cost no compose and no flip, it hears of them once a second, and the
+/// newest one is there when it comes back.
+#[test]
+fn a_covered_app_paints_nothing_and_is_told_once_a_second() {
+    const HOME: Caller = CALLERS[3];
+    let mut s = service();
+    let (home, _) = create(&mut s, HOME, 720, 720);
+    paint(&mut s, HOME, home, 0x1111);
+    let (game, _) = create(&mut s, A, 720, 560);
+    subscribe(&mut s, A, game, true).unwrap();
+    s.call(HOME, Request::Focus { pid: A.pid }).unwrap();
+    paint(&mut s, A, game, 1);
+    show(&mut s);
+    poll(&mut s, A).expect("in front it hears at once");
+    s.system_raise().unwrap();
+    show(&mut s);
+    // sixteen passes a second, a new picture whenever the app hears that the last one is done
+    let flips = s.out.flips.len();
+    let mut pictures = 1;
+    paint(&mut s, A, game, 2);
+    for now in (0..10_000_000).step_by(62_500) {
+        s.tick(5_000_000 + now);
+        assert_eq!(checked_step(&mut s), (Step::Idle, 0));
+        if poll(&mut s, A).is_some() {
+            pictures += 1;
+            paint(&mut s, A, game, 1 + pictures);
+        }
+    }
+    assert_eq!((s.out.flips.len() - flips, pictures), (0, 11));
+    // back in front: its newest picture, and the answer that was still due
+    s.call(HOME, Request::Focus { pid: A.pid }).unwrap();
+    show(&mut s);
+    assert_eq!(at(&s.out, s.out.front, 10, 10), 1 + pictures);
+    assert!(poll(&mut s, A).is_some());
+    paint(&mut s, A, game, 99);
+    assert_eq!(show(&mut s).0, 1);
+    assert!(poll(&mut s, A).is_some(), "and at full speed again");
+}
+
+/// Covered means covered by one surface that is shown: a part that sticks out is painted, and so is all of it under a surface
+/// that nobody has presented yet.
+#[test]
+fn an_app_that_is_seen_in_part_is_painted_as_before() {
+    let mut s = service();
+    let (under, _) = create(&mut s, A, 300, 200);
+    subscribe(&mut s, A, under, true).unwrap();
+    paint(&mut s, A, under, 1);
+    let (over, _) = create(&mut s, B, 300, 200);
+    s.call(CALLERS[3], Request::Focus { pid: B.pid }).unwrap();
+    show(&mut s);
+    poll(&mut s, A).expect("the first picture");
+    let told_and_flips = |s: &mut Service<Mem, Out>, c| {
+        paint(s, A, under, c);
+        let flips = show(s).0;
+        (poll(s, A).is_some(), flips)
+    };
+    assert_eq!(told_and_flips(&mut s, 2), (true, 1), "nothing of the other one is shown yet");
+    paint(&mut s, B, over, 7);
+    show(&mut s);
+    assert_eq!(told_and_flips(&mut s, 3), (false, 0), "exactly covered");
+    let top = s.slots.iter().flatten().find(|t| t.id == over).copied().unwrap();
+    s.comp.place(top.comp, top.conn, 1, 0).unwrap();
+    show(&mut s);
+    while poll(&mut s, A).is_some() {}
+    assert_eq!(told_and_flips(&mut s, 4), (true, 1), "one column of it can be seen");
+}
+
 #[test]
 fn a_failed_flip_is_tried_again_though_nothing_new_came() {
     for fail in [Fail::Refused, Fail::LandsAnyway] {
@@ -189,7 +256,10 @@ fn change(s: &mut Service<Mem, Out>, r: &mut Noise) {
         (0..=1, _) | (_, None) => {
             let who = CALLERS[r.next(4)];
             let (w, h) = if r.next(3) == 0 { (720, 720) } else { (1 + r.next(720) as u16, 1 + r.next(720) as u16) };
-            let _ = s.call(who, Request::SurfaceCreate { width: w, height: h, format: PixelFormat::Rgb565Panel });
+            let new = s.call(who, Request::SurfaceCreate { width: w, height: h, format: PixelFormat::Rgb565Panel });
+            if let Ok((Reply::Surface(i), _)) = new {
+                subscribe(s, who, i.surface, r.next(4) != 0).unwrap();
+            }
         }
         (2..=9, Some((who, t))) => {
             // more pieces than the damage list holds, at times
@@ -239,7 +309,8 @@ fn restart(s: Service<Mem, Out>, r: &mut Noise) -> Service<Mem, Out> {
 }
 
 /// Whatever comes, in whatever order, with flips and mappings that fail: each buffer that goes to the glass is a full
-/// repaint, everything is on the glass once nothing is left to do, and there are never more flips than changes.
+/// repaint, everything is on the glass once nothing is left to do, and there are never more flips than changes. No app that
+/// asked is left without the answer to its present, seen or covered.
 #[test]
 fn the_glass_is_always_a_full_repaint() {
     let mut half_painted = 0;
@@ -248,6 +319,7 @@ fn the_glass_is_always_a_full_repaint() {
         let mut s = service();
         // a new service has one thing to show: the empty screen
         let mut changes = 1;
+        let mut now = 0;
         for i in 0..220 {
             if r.next(60) == 0 {
                 s = restart(s, &mut r);
@@ -279,6 +351,10 @@ fn the_glass_is_always_a_full_repaint() {
                 s.out.land();
                 show(&mut s);
                 assert_eq!(show(&mut s), (0, 0), "seed {seed}, round {i}: at rest nothing is painted");
+                now += UNSEEN_US;
+                s.tick(now);
+                let waits = s.slots.iter().flatten().any(|t| t.notify && t.pending.is_some());
+                assert!(!waits, "seed {seed}, round {i}: a present without an answer");
             }
         }
         assert!(s.out.flips.len() <= changes, "seed {seed}: {} flips for {changes} changes", s.out.flips.len());

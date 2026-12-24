@@ -150,8 +150,9 @@ pub enum Event {
     /// The shell closes the surface; the client releases it.
     Close { surface: u32 },
     /// The frame `frame` (the number PRESENT answered with, #876) of the surface reached the panel: the client may draw
-    /// its next frame into the buffer without tearing and paces itself on this instead of a timer. Wire kind 3, surface u32,
-    /// frame u32. Appended: a service sends it only to a client that asked for it, so an older client never meets it.
+    /// its next frame into the buffer without tearing and paces itself on this instead of a timer. A surface that another one
+    /// covers completely gets it once a second instead (#987). Wire kind 3, surface u32, frame u32. Appended: a service sends
+    /// it only to a client that asked for it, so an older client never meets it.
     PresentDone { surface: u32, frame: u32 },
 }
 
@@ -183,8 +184,9 @@ pub enum Request {
         pid: u32,
     },
     /// `done`: the service queues `Event::PresentDone` for each present of `surface` once the frame is composed and
-    /// queued to the panel (at most one pending per surface: a client that polls late sees the newest frame). Off by
-    /// default; a surface that is released takes the setting with it.
+    /// queued to the panel, or once a second while another surface covers this one completely (at most one pending per
+    /// surface: a client that polls late sees the newest frame). Off by default; a surface that is released takes the
+    /// setting with it.
     Subscribe {
         surface: u32,
         done: bool,

@@ -431,16 +431,18 @@ impl Compositor {
     }
 
     /// Show what was damaged since the last present (the first present shows the whole surface). The answer is the
-    /// present's sequence number.
+    /// present's sequence number. Under a surface that covers all of it nothing changes on the screen (#987): whatever
+    /// uncovers it repaints that place from the picture it then has.
     pub fn present(&mut self, id: u32, owner: u32) -> Result<u32, Error> {
         let slot = self.find(id, owner).ok_or(Error::NoSurface)?;
         let s = self.slots[slot].as_mut().ok_or(Error::NoSurface)?;
         let (at, first) = (s.at, !s.shown);
         s.shown = true;
         let pending = core::mem::replace(&mut s.pending, Damage::EMPTY);
-        if first {
+        let seen = !self.covered(id);
+        if seen && first {
             self.book(at);
-        } else {
+        } else if seen {
             for r in pending.rects() {
                 self.book(r.offset(at.x, at.y));
             }
@@ -526,6 +528,13 @@ impl Compositor {
         self.lift(slot)?;
         self.focused = Some(id);
         Ok(())
+    }
+
+    /// Whether nothing of the shown surface `id` can be seen because one shown surface over it covers all of it.
+    pub fn covered(&self, id: u32) -> bool {
+        let mut over = self.stack().skip_while(|s| s.id != id).filter(|s| s.shown);
+        let Some(at) = over.next().filter(|s| s.id == id).map(|s| s.at.intersect(&Rect::SCREEN)) else { return false };
+        over.any(|s| s.at.intersect(&at) == at)
     }
 
     /// The live surfaces, bottom to top.

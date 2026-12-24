@@ -184,8 +184,9 @@ is the frame-done event: the number PRESENT answered with is composed and queued
 per surface with `Gfx::subscribe_present_done(&surface, true)` (gfx op 8 SUBSCRIBE, no capability: an app only gets events of its own
 surfaces); with `Gfx::connect_with(os, &mut hub)` the event ends the hub's wait (`ready`, then `drain`), and where `Gfx::signals()` is false
 the app polls on a timer. The compositor keeps at most one pending PresentDone per surface (a late poll sees the newest frame, and
-never pushes another client's event out of the queue), and reports a present that needed no compose too. Off by default, so older clients never
-meet it.
+never pushes another client's event out of the queue), and reports a present that needed no compose too. While another surface covers
+the app's completely (it waits behind Home), its pictures are not composed and the event comes once a second (#987): a game that draws its
+next picture on it slows down by itself, and goes on at full speed when it is seen again. Off by default, so older clients never meet it.
 
 After its PresentDone the compositor is finished with that frame, so the app can draw the next one into the same surface. It reads
 the surface again only when something else on the screen changes (a banner, another surface): what is drawn but not presented yet can

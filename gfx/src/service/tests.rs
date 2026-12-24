@@ -625,7 +625,7 @@ fn poll(s: &mut Service<Mem, Out>, who: Caller) -> Option<Event> {
 fn present_done_comes_only_to_a_subscriber_once_the_frame_is_composed_and_queued() {
     let mut s = service();
     let (a, _) = create(&mut s, A, 100, 80);
-    let (b, _) = create(&mut s, B, 100, 80);
+    let (b, _) = create(&mut s, B, 100, 40);
     assert_eq!(subscribe(&mut s, A, a, true), Ok((Reply::Subscribed, None)));
     paint(&mut s, A, a, 1);
     paint(&mut s, B, b, 2);

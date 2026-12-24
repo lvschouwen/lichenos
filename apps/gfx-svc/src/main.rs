@@ -450,6 +450,9 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
             abi::yield_now();
             continue;
         }
+        if let Ok(now) = abi::time_mono() {
+            svc.tick(now);
+        }
         // before the raise below, which may put the lock's cover on the screen: no banner lies over that
         kept.poll();
         show_banner(&mut svc, &kept);

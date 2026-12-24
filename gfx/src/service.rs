@@ -114,9 +114,14 @@ struct Slot {
     notify: bool,
     /// The newest frame presented and not yet reported done.
     pending: Option<u32>,
+    /// When a present that nobody could see was last reported (`tick`), microseconds.
+    unseen_us: u64,
     /// An event of this surface was queued and its client not yet told (`signal`).
     signal: bool,
 }
+
+/// How often an app that nobody can see hears that its picture is done, microseconds.
+pub const UNSEEN_US: u64 = 1_000_000;
 
 /// What a compose step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +310,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             h,
             notify: false,
             pending: None,
+            unseen_us: 0,
             signal: false,
         });
         Ok((Reply::Surface(SurfaceInfo { surface: id, stride, bytes }), Some(handle)))
@@ -446,25 +452,47 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
     /// Queue `PresentDone` for every subscribed surface with a present waiting: the frame is composed and queued to the
     /// panel (it shows one refresh later). One pending event per surface, updated in place, and never in place of
     /// another client's event: a client that does not poll costs one slot per surface, and when the queue is full the
-    /// notice is dropped (the next present reports a newer frame).
+    /// notice is dropped (the next present reports a newer frame). A surface that is covered waits for `tick`, or for the
+    /// frame that shows it again.
     fn report_presents(&mut self) {
         for i in 0..SLOTS {
-            let Some(s) = self.slots[i] else { continue };
-            let Some(frame) = s.pending.filter(|_| s.notify) else { continue };
-            let ev = Event::PresentDone { surface: s.id, frame };
-            let same = |e: &Option<(u32, Event)>| {
-                e.is_some_and(|(c, old)| {
-                    c == s.conn && matches!(old, Event::PresentDone { surface, .. } if surface == s.id)
-                })
-            };
-            let at = self.events.iter().position(same).or_else(|| self.events.iter().position(Option::is_none));
-            if let Some(at) = at {
-                self.events[at] = Some((s.conn, ev));
+            if self.slots[i].is_some_and(|s| s.pending.is_some() && !self.comp.covered(s.comp)) {
+                self.report_present(i);
             }
-            if let Some(t) = self.slots[i].as_mut() {
-                t.pending = None;
-                t.signal |= at.is_some();
+        }
+    }
+
+    /// The presents that nobody can see (#987): an app that waits for its picture before it draws the next one draws one
+    /// every [`UNSEEN_US`] while another surface covers it, not one after the other. It is never left without an answer: it
+    /// may have other work in the same loop. `now` is the monotonic clock in microseconds; called a few times a second.
+    pub fn tick(&mut self, now: u64) {
+        for i in 0..SLOTS {
+            let Some(s) = self.slots[i].filter(|s| s.notify && s.pending.is_some()) else { continue };
+            if self.comp.covered(s.comp) && now.saturating_sub(s.unseen_us) >= UNSEEN_US {
+                self.report_present(i);
+                if let Some(t) = self.slots[i].as_mut() {
+                    t.unseen_us = now;
+                }
             }
+        }
+    }
+
+    fn report_present(&mut self, i: usize) {
+        let Some(s) = self.slots[i] else { return };
+        let Some(frame) = s.pending.filter(|_| s.notify) else { return };
+        let ev = Event::PresentDone { surface: s.id, frame };
+        let same = |e: &Option<(u32, Event)>| {
+            e.is_some_and(|(c, old)| {
+                c == s.conn && matches!(old, Event::PresentDone { surface, .. } if surface == s.id)
+            })
+        };
+        let at = self.events.iter().position(same).or_else(|| self.events.iter().position(Option::is_none));
+        if let Some(at) = at {
+            self.events[at] = Some((s.conn, ev));
+        }
+        if let Some(t) = self.slots[i].as_mut() {
+            t.pending = None;
+            t.signal |= at.is_some();
         }
     }
 
