@@ -29,8 +29,8 @@ will do with them, and how the badge is used, is in the guide for its owner, [`d
   come up well is left again without anybody's help.
 - **Sensors**: temperature, air pressure and humidity.
 
-Not there yet: Bluetooth (its radio side runs in a test image only), sound (the service runs, the amplifier stays off until the
-loudspeaker's connection is known) and the vibration motor.
+Not there yet: Bluetooth (its radio side runs in a test image only), sound (the service runs, but the amplifier stays off as
+long as nobody has tried it on a badge with a loudspeaker) and the vibration motor.
 
 ## How it is built
 
