@@ -5,6 +5,9 @@
 //! names a notification bit; when events wait, the service signals it, and the app pulls them one per NEXT_EVENT call
 //! until the reply says none is left. The service never needs a handle to the app or a message the app did not ask
 //! for, and a slow app only delays its own queue.
+//!
+//! Esc is the one key that comes late: held for two seconds it is the system's (back to Home), and no app sees anything
+//! of such a hold. A shorter press reaches the app when the key is let go, as press and release together (#880).
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{wire_enum, Reader, WireEnum, WireError, WireResult, Writer};

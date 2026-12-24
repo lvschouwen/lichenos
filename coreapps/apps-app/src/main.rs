@@ -37,6 +37,8 @@ manifest!(SPEC);
 
 /// How often an install's state is read while one is followed, and the idle tick (a question can end by its timeout).
 const BUSY_US: u64 = 300_000;
+/// While the kernel asks: a look costs one call and draws nothing.
+const ASKING_US: u64 = 60_000;
 const IDLE_US: u64 = 5_000_000;
 
 fn main(_: Args) -> Result<()> {
@@ -54,7 +56,11 @@ fn main(_: Args) -> Result<()> {
         if show(&mut app, &mut gfx, &mut surface, None)? {
             return Ok(());
         }
-        let every = if app.busy() { BUSY_US } else { IDLE_US };
+        let every = match (app.asking(), app.busy()) {
+            (true, _) => ASKING_US,
+            (_, true) => BUSY_US,
+            _ => IDLE_US,
+        };
         timer.set(clock.now()?.as_micros() + every, 0)?;
         let bits = hub.wait_forever()?;
         let mut keys = Presses::new();

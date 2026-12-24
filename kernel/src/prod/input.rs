@@ -69,11 +69,9 @@ pub(super) fn poll() {
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
         if let Some(Raw::Key(edge)) = key {
-            if !super::light::activity(now_ms, &edge) {
+            // the install's trust question (#864): only this scan can answer it, and the press that refuses is no app's
+            if !super::light::activity(now_ms, &edge) || super::pkginstall::on_key(&edge, focus) {
                 key = None;
-            } else {
-                // the install's trust question (#864): only this scan can answer it
-                super::pkginstall::on_key(&edge, focus);
             }
         }
         key

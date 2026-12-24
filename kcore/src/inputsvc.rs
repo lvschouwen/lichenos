@@ -12,7 +12,9 @@
 //! - an unfocused app gets no key, and a key pressed before an app gained focus never reaches it (nor its release);
 //! - raw-key consumers get press AND release: every key an app saw go down is released before it loses focus, on
 //!   every kind of reclaim, and after an overflow of its own queue;
-//! - Esc held `HOLD_ESC_MS` is the OS's, so a hung app cannot trap the user; a short Esc reaches the app, and an Esc
+//! - Esc held `HOLD_ESC_MS` is the OS's, so a hung app cannot trap the user, and no app sees anything of such a hold:
+//!   the press waits here until the key is let go (#880: an app that acts on the press closed or lost its input when the
+//!   user only wanted it behind Home). A short Esc reaches the app as press and release together, at the release; an Esc
 //!   within `ESC_QUIET_MS` of the app gaining focus is dropped;
 //! - the key's origin stays below this layer: the wire `Key` has none, so no app can tell (or forge) a hand.
 //!
@@ -81,6 +83,8 @@ struct Client {
     len: usize,
     /// Chip codes whose press this client has been queued and whose release it has not.
     down: u128,
+    /// The press of an Esc that is still down: the client's only when it is let go before `HOLD_ESC_MS`.
+    esc: Option<Key>,
     /// The queue lost an event: when it drains, every key still down is released.
     resync: bool,
     /// Events waited since the last signal.
@@ -105,6 +109,7 @@ impl Client {
             head: 0,
             len: 0,
             down: 0,
+            esc: None,
             resync: false,
             signal: false,
             tag: 0,
@@ -292,6 +297,10 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         let held_long = self.esc_since.is_some_and(|t| now_ms.wrapping_sub(t) >= HOLD_ESC_MS);
         let reclaim = held_long && !self.esc_fired;
         self.esc_fired |= reclaim;
+        if reclaim {
+            // the hold is the OS's: Home itself, when it had the keys, gets no Esc at the release either
+            self.clients.iter_mut().flatten().for_each(|c| c.esc = None);
+        }
         Outcome { reclaim }
     }
 
@@ -343,9 +352,21 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             self.unfocused = self.unfocused.saturating_add(1);
             return;
         };
-        // The press that opened the app is not the app's.
-        // (A press stamped before the gain was fed late: it is the opening one too.)
-        if m.code == HID_ESC && k.pressed && (k.t_ms.wrapping_sub(c.gained_ms) as i32) < ESC_QUIET_MS as i32 {
+        if m.code == HID_ESC {
+            let edge = |action| Key { code: m.code, mods, action, text: 0, time_us: k.t_ms as u64 * 1000 };
+            if k.pressed {
+                // The press that opened the app is not the app's.
+                // (A press stamped before the gain was fed late: it is the opening one too.)
+                let opening = (k.t_ms.wrapping_sub(c.gained_ms) as i32) < ESC_QUIET_MS as i32;
+                if !was_down && !opening {
+                    c.esc = Some(edge(KeyAction::Down));
+                }
+            } else if let Some(press) = c.esc.take() {
+                // As below: a press the queue lost was never seen, a release it lost stays owed.
+                if c.push(Event::Key(press)) && !c.push(Event::Key(edge(KeyAction::Up))) {
+                    c.down |= bit;
+                }
+            }
             return;
         }
         let action = match (k.pressed, c.down & bit != 0) {
@@ -366,8 +387,10 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
     }
 }
 
-/// Every key the client saw go down is released, so no consumer keeps one held across a focus change.
+/// Every key the client saw go down is released, so no consumer keeps one held across a focus change. An Esc still down
+/// was not seen and never will be.
 fn release_all<K: Keymap>(c: &mut Client, keymap: &K) {
+    c.esc = None;
     let mut d = c.down;
     while d != 0 {
         let n = d.trailing_zeros() as u8;
@@ -549,6 +572,8 @@ mod tests {
         focus(&mut s, A, Some(A));
         s.feed(k(1, true, 5000), 5000, Some(A));
         assert!(!s.poll(5100, Some(A)).reclaim);
+        assert_eq!(pull(&mut s, A, Some(A)), [], "not yet: it may become a hold");
+        assert_eq!(s.take_ready(), None, "and nothing to wake the app for");
         s.feed(k(1, false, 5200), 5200, Some(A));
         assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
         s.feed(k(1, true, 9000), 9000, Some(A));
@@ -568,7 +593,69 @@ mod tests {
         s.feed(k(1, false, 400), 400, Some(A));
         assert_eq!(pull(&mut s, A, Some(A)), []);
         s.feed(k(1, true, 800), 800, Some(A));
-        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down)]);
+        s.feed(k(1, false, 900), 900, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
+    }
+
+    #[test]
+    fn a_held_esc_never_reaches_the_app_that_goes_behind_nor_the_one_that_comes() {
+        // #880, seen on the badge: the calculator took the press of the hold as "clear" or "quit"
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(1, true, 5000), 5000, Some(A));
+        assert!(s.poll(7000, Some(A)).reclaim);
+        s.poll(7001, Some(B)); // the shell has the screen
+        s.feed(k(1, false, 7600), 7600, Some(B));
+        assert_eq!(pull(&mut s, A, Some(B)), [Event::FocusLost]);
+        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained]);
+        // and Home, held with nothing in front of it, keeps the focus and sees nothing either
+        s.feed(k(1, true, 9000), 9000, Some(B));
+        assert!(s.poll(11_000, Some(B)).reclaim);
+        s.feed(k(1, false, 11_500), 11_500, Some(B));
+        assert_eq!(pull(&mut s, B, Some(B)), []);
+    }
+
+    #[test]
+    fn an_esc_that_was_down_over_a_focus_change_is_nobodys() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        focus(&mut s, B, Some(A));
+        s.feed(k(1, true, 5000), 5000, Some(A));
+        s.poll(5100, Some(B));
+        s.poll(5200, Some(A)); // back again while the key is still down
+        s.feed(k(1, false, 5300), 5300, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), []);
+        assert_eq!(keys(&pull(&mut s, B, Some(A))), []);
+    }
+
+    #[test]
+    fn a_short_esc_keeps_the_time_and_the_modifiers_of_its_press() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(2, true, 1000), 1000, Some(A));
+        s.feed(k(1, true, 1010), 1010, Some(A));
+        s.feed(k(2, false, 1020), 1020, Some(A));
+        s.feed(k(1, false, 1090), 1090, Some(A));
+        let v = pull(&mut s, A, Some(A));
+        let esc: Vec<_> = v.iter().filter_map(|e| if let Event::Key(k) = e { Some(*k) } else { None }).collect();
+        let esc: Vec<_> = esc.iter().filter(|k| k.code == HID_ESC).map(|k| (k.action, k.mods, k.time_us)).collect();
+        assert_eq!(esc, [(KeyAction::Down, mods::SHIFT, 1_010_000), (KeyAction::Up, 0, 1_090_000)]);
+    }
+
+    #[test]
+    fn an_esc_whose_release_finds_the_queue_full_is_paid_after_the_drain() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed(k(1, true, 900), 900, Some(A));
+        // all but one place taken, and nothing left held
+        fill(&mut s, QUEUE - 4, Some(A));
+        s.feed(k(6, true, 1990), 1990, Some(A));
+        s.feed(k(6, true, 1991), 1991, Some(A));
+        s.feed(k(6, false, 1992), 1992, Some(A));
+        s.feed(k(1, false, 1995), 1995, Some(A));
+        let v = keys(&pull(&mut s, A, Some(A)));
+        assert_eq!(v[QUEUE - 1..], [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)], "{v:?}");
     }
 
     #[test]
@@ -612,7 +699,7 @@ mod tests {
         focus(&mut s, B, Some(A));
         s.poll(1000, Some(B)); // the compositor named B at the launch
         assert_eq!(pull(&mut s, A, Some(B)), [Event::FocusLost], "Home lost the keys to the child");
-        // the user holds Esc; B (hung) never answers. A short Esc reached B at its press.
+        // the user holds Esc; B (hung) never answers
         s.feed(k(1, true, 5000), 5000, Some(B));
         assert_eq!(s.poll(6900, Some(B)), Outcome { reclaim: false });
         assert_eq!(s.poll(7000, Some(B)), Outcome { reclaim: true }, "2 s: the OS acts, once");
@@ -625,7 +712,7 @@ mod tests {
         assert_eq!(keys(&pull(&mut s, A, Some(A))), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
         let b = pull(&mut s, B, Some(A));
         assert!(b.contains(&Event::FocusLost) && !keys(&b).contains(&(0x04, KeyAction::Down)), "{b:?}");
-        assert!(keys(&b).contains(&(HID_ESC, KeyAction::Up)), "B's held Esc is released, not left down");
+        assert_eq!(keys(&b), [], "and B sees nothing of the hold");
     }
 
     #[test]
@@ -712,16 +799,18 @@ mod tests {
     }
 
     #[test]
-    fn the_app_holding_esc_is_released_on_reclaim_and_the_next_owner_sees_nothing_of_it() {
+    fn a_key_the_app_held_at_a_reclaim_is_released_and_the_next_owner_sees_nothing_of_it() {
         let mut s = svc();
         focus(&mut s, A, Some(A));
         focus(&mut s, B, Some(A));
+        s.feed(k(3, true, 4900), 4900, Some(A));
         s.feed(k(1, true, 5000), 5000, Some(A));
         assert!(s.poll(7000, Some(A)).reclaim);
         s.poll(7001, Some(B));
-        assert_eq!(keys(&pull(&mut s, A, Some(B))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
+        assert_eq!(keys(&pull(&mut s, A, Some(B))), [(0x04, KeyAction::Down), (0x04, KeyAction::Up)]);
+        s.feed(k(3, false, 7050), 7050, Some(B));
         s.feed(k(1, false, 7100), 7100, Some(B));
-        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained], "B never saw Esc go down");
+        assert_eq!(pull(&mut s, B, Some(B)), [Event::FocusGained], "B never saw either go down");
     }
 
     #[test]
@@ -798,6 +887,8 @@ mod tests {
                     }
                 }
             }
+            // Esc comes as press and release together (#880): once drained, nobody believes it is down
+            prop_assert!(!down[who].get(&HID_ESC).copied().unwrap_or(false));
             Ok(())
         }
 

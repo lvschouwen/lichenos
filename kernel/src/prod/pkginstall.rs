@@ -436,15 +436,21 @@ pub(super) fn tick() {
 }
 
 /// A key edge of the scan, with whether `owner` (the compositor's focus owner) is the process that asked. The only
-/// path that can trust a publisher, and a cheap exit unless a question is open.
-pub(super) fn on_key(edge: &KeyEvent, owner: Option<u32>) {
+/// path that can trust a publisher, and a cheap exit unless a question is open. True when this press ended the question
+/// with a no: no app gets it as a key too (#880: an Esc reaches its app at the release, when the page has the refusal
+/// already and would take it for "back"). Never true for a release (the yes is one, of an Enter whose press the page
+/// had): the input service has to see every key go up.
+pub(super) fn on_key(edge: &KeyEvent, owner: Option<u32>) -> bool {
     // SAFETY: core 0's key scan; the serve loop runs the jobs on the same core, never inside this call.
     let run = unsafe { RUN.get() };
-    if run.stage == Stage::Asking {
-        let focus = owner == Some(run.pid) || run.dev;
-        // through the call table: the resident key scan never names cold code (`check_image`)
-        let _ = cold(KEY, usize::from(focus), edge as *const KeyEvent as *mut ());
+    if run.stage != Stage::Asking {
+        return false;
     }
+    let focus = owner == Some(run.pid) || run.dev;
+    // through the call table: the resident key scan never names cold code (`check_image`)
+    let _ = cold(KEY, usize::from(focus), edge as *const KeyEvent as *mut ());
+    // SAFETY: as above, and the cold call's own reference has ended.
+    edge.pressed && unsafe { RUN.get() }.stage != Stage::Asking
 }
 
 const KEY: u32 = 0;

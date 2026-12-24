@@ -94,6 +94,12 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 10. (#626, closed) SHM_MAP returns the object's mapped length in a1 on success (the address stays in a0). `Shm::map` refuses a `Shm` whose `len` is larger and undoes the mapping; `Shm::from_handle` stays `unsafe` for the callers written before that.
 11. (#764) `system::System::time()` returns a `WallTime` whose `utc_us()` is `None` while the clock is unknown (every boot until set); `set_time(utc_us, source, uncertainty_us)` needs the `TIME_SET` capability and answers the clock as it reads afterwards. The monotonic `time::Clock` is unaffected by corrections.
 
+## Keys: Esc comes when it is let go (#880)
+
+An app gets every key at its press and at its release, with one exception. Esc held for two seconds takes the person back to Home,
+and the app sees nothing of that hold: no press, only `FocusLost`. So a short Esc reaches the app when the key is let go, press and
+release together. Do not use Esc as a key to hold (in a game, for example); every other key can be held.
+
 ## Waiting on sockets, keys and timers (#766)
 
 One `Hub` wait serves keys (`Input::connect`), graphics (`Gfx::connect_with`, #876), sockets (`Net::connect_with`), other service

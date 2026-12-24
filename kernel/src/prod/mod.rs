@@ -189,7 +189,9 @@ pub(crate) mod pkginstall;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 )))]
 pub(crate) mod pkginstall {
-    pub(super) fn on_key(_: &lichen_kcore::input::KeyEvent, _: Option<u32>) {}
+    pub(super) fn on_key(_: &lichen_kcore::input::KeyEvent, _: Option<u32>) -> bool {
+        false
+    }
     pub(super) fn process_ended(_: usize) {}
     pub(super) fn asking() -> bool {
         false

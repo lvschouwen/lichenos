@@ -187,8 +187,8 @@ impl<I: Installer> InstallScreen<I> {
     pub fn frame(&mut self, s: &mut Surface, key: Option<Key>) -> Frame {
         let mut key = key;
         if key.is_some() && self.run.is_some() {
-            // the kernel has seen this key before we did: it may have answered the question. If that ended the install,
-            // the key was the kernel's and is not ours: the page shows what came of it.
+            // the press that refuses at the kernel's question never comes here (`pkginstall::on_key`), but the install may
+            // have ended since the last look: then this key was meant for the page that is on the screen, not the list.
             self.refresh();
             key = key.filter(|_| self.run.is_some());
         }

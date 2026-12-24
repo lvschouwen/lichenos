@@ -105,7 +105,8 @@ package's own claim, not from the card. No publisher key is built into any image
   for them. An app copied to the card by hand has no install and is never asked about.
 - **The answer** is a fresh Enter press (down and up, both after the question was posted) from the keyboard matrix,
   while the process that started the install holds the input focus, within 30 s. Any other key or silence cancels
-  (`not_confirmed`). Only the kernel's own key scan (`prod::pkginstall::on_key`) can answer; no system op, console word,
+  (`not_confirmed`). Only the kernel's own key scan (`prod::pkginstall::on_key`) can answer, and the press
+  that says no reaches no app; no system op, console word,
   app or network path exists that confirms or adds a publisher (`tools/test_publisher_trust_paths.py` and the system
   service's test pin it). A key press from a dev image's injected keys (`sys-dev`) stands in for the finger on the bench;
   a production image ignores injected keys here.

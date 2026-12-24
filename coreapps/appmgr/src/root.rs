@@ -44,6 +44,12 @@ impl<M: Make> Root<M> {
         }
     }
 
+    /// Whether the kernel's question is on the screen. Its answer is a key that only the kernel sees, so the app looks
+    /// soon enough for the page to follow it at once.
+    pub fn asking(&self) -> bool {
+        matches!(&self.page, Page::Install(p) if p.question().is_some())
+    }
+
     /// Whether an install is being followed: the app reads its state often.
     pub fn busy(&self) -> bool {
         matches!(&self.page, Page::Install(p) if p.busy())
