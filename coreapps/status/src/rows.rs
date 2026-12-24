@@ -2,6 +2,7 @@
 use crate::platform::{Snapshot, Storage};
 use core::fmt::{self, Write};
 use lichen_home::home::Line;
+use lichen_sdk::abi::svc::system::C6_RECOVERY_HELD;
 use lichen_sdk::system::{
     LinkState, RadioState, SyncInfo, SyncOutcome, TimeSource, UpdateState, WallTime, WifiState, NO_SLOT,
 };
@@ -163,7 +164,10 @@ fn fill(l: &mut Line, i: usize, s: &Snapshot) -> fmt::Result {
             Some(_) => l.write_str("not reported"),
             None => l.write_str(NA),
         },
-        11 if s.recovery() => l.write_str("recovery only, no Wi-Fi or LoRa"),
+        11 if s.recovery() => l.write_str(match &s.c6 {
+            Some(c) if c.fw.as_str() == C6_RECOVERY_HELD => "stopped, no Wi-Fi or LoRa",
+            _ => "recovery only, no Wi-Fi or LoRa",
+        }),
         12 | 13 if s.recovery() => l.write_str("not available"),
         11 => match &s.c6 {
             Some(c) => c6(l, c.state, c.fw.as_str(), c.resets),

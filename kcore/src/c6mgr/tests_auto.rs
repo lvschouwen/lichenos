@@ -46,12 +46,12 @@ fn a_repair_that_never_began_leaves_c6rec_and_does_not_retry() {
     let (mut s, mut m) = on_rescue(true, true);
     let writes = s.boot_writes.len();
     for from in [RepairSource::Slot, RepairSource::System, RepairSource::Update] {
-        assert_eq!((m.auto_due(), m.gate(), m.on_recovery()), (Some(from), Gate::Wait, Some(true)));
+        assert_eq!((m.auto_due(), m.gate(), m.on_recovery()), (Some(from), Gate::Wait, Some(Recovery::Repairing)));
         assert!(matches!(m.auto_repair(), Some(Ok(_))));
         assert_eq!((m.auto_repair(), m.auto_due(), m.gate()), (None, None, Gate::Wait), "one at a time");
         m.auto_over(); // the kernel's end: `sd_read`, `fw_id`, `kernel`, ...
     }
-    assert_eq!((m.gate(), m.on_recovery()), (Gate::Closed(Closed::Rescue), Some(false)));
+    assert_eq!((m.gate(), m.on_recovery()), (Gate::Closed(Closed::Rescue), Some(Recovery::Stays)));
     assert_eq!(m.auto_repair(), None, "no second try this boot");
     assert_eq!((s.boot_writes.len(), m.diag().rescue), (writes, true));
     // the next boot tries once more
@@ -111,6 +111,7 @@ fn a_card_repair_that_used_up_its_tries_is_not_tried_again() {
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Hold);
     m.auto_over();
     assert_eq!((m.diag().state, s.slots[0]), (State::Held, Cell::Torn));
+    assert_eq!(m.on_recovery(), Some(Recovery::Held), "a person is told to restart");
     assert_eq!(tries(&s), Some((T, 1)), "counted before the erase");
     for _ in 1..SESSIONS_PER_FW {
         assert!(boot_repair(&mut s, Card::Fails("md5")));
@@ -124,8 +125,9 @@ fn a_card_repair_that_used_up_its_tries_is_not_tried_again() {
     assert_eq!((running(&s), m.diag().rescue), (Some((R, 0)), true), "released onto c6rec");
     assert_eq!(tries(&s), Some((T, SESSIONS_PER_FW)), "the boot's c6rec session keeps the mark");
     assert_eq!(m.gate(), Gate::Closed(Closed::Rescue), "nothing to wait for");
+    assert_eq!(m.on_recovery(), Some(Recovery::Spent), "files on the card do not help any more");
     assert_eq!(m.auto_repair(), Some(Err("card_failed")));
-    assert_eq!(m.auto_repair(), None, "said once");
+    assert_eq!((m.auto_repair(), m.on_recovery()), (None, Some(Recovery::Spent)), "said once");
     // a repair by hand that verifies clears the mark, and a later boot may use the card again
     let a = m.install(t).unwrap();
     assert_eq!(drive(&mut m, &mut s, a, MAX), Action::Idle);

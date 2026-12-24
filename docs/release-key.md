@@ -96,9 +96,11 @@ for keys in the stage. Without a key, a badge refuses every update.
 **On the build machine**, in the repository. Raise `IMAGE_VERSION` in `kcore/src/updsig.rs` and commit; `git status` must
 show nothing left. Then make the release. `--key-id 0` is the first key, `--key-id 1` the second:
 
-    python3 -I tools/release.py build target/release --key-id 0
+    python3 -I tools/release.py build target/lichen-release --key-id 0
 
-It builds everything from this commit, checks it, and writes the folder `target/release`. It stops when no badge
+It builds everything from this commit, checks it, and writes the folder `target/lichen-release`. (`release.py check` looks at such
+a folder again. It finds files that do not belong together or to this commit, but cannot prove every byte of the boot stage. If
+you doubt where a folder came from, make a new one with `build`.) It stops when no badge
 could install the update. Leave the summary on the screen. Empty the carry stick, then copy `release.req` and
 `release.req.txt` from that folder to it.
 
@@ -119,9 +121,9 @@ and compare the hashes.
 
 **On the build machine again**, with the same commit, copy `release.sig` to `target/`. Then:
 
-    python3 -I tools/release.py attach target/release target/release.sig
+    python3 -I tools/release.py attach target/lichen-release target/release.sig
 
-It refuses a signature of another key or another request, and a folder that changed. The files in `target/release/update/`
+It refuses a signature of another key or another request, and a folder that changed. The files in `target/lichen-release/update/`
 go into `/update/` on the card.
 
 ## 6. One key is lost

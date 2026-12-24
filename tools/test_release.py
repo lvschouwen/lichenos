@@ -46,10 +46,21 @@ def table(kernel_size=0x600000, c6rec_size=0x80000):
     return out.ljust(0xC00, b"\xff")
 
 
-def stage(slots):
+def code(build, reg=10):
+    """The stage's own way to load a constant: lui, another instruction, addi."""
+    high, low = build + 0x800 >> 12 & 0xFFFFF, build & 0xFFF
+    return struct.pack("<IHI", high << 12 | reg << 7 | 0x37, 0x0001, low << 20 | reg << 15 | reg << 7 | 0x13)
+
+
+def stage(slots, build=FW_ID, tail=b""):
+    """A stage as the build packs it: one segment (the key record first), the checksum byte, the image's SHA-256."""
     rec = b"LKEY\x01" + bytes([sum(1 << i for i, k in enumerate(slots) if k), 0, 0])
     rec += b"".join(k or bytes(32) for k in slots) + bytes(4)
-    return (b"\xe9" + bytes(31) + rec + struct.pack("<I", zlib.crc32(rec))).ljust(0x6000, b"\xff")
+    body = rec + struct.pack("<I", zlib.crc32(rec)) + code(build) + tail
+    body += bytes(-len(body) % 4)
+    out = b"\xe9\x01" + bytes(21) + b"\x01" + struct.pack("<II", 0x4FF00000, len(body)) + body
+    out = out.ljust((len(out) // 16 + 1) * 16, b"\0")
+    return (out + hashlib.sha256(out).digest()).ljust(0x6000, b"\xff")
 
 
 def kernel(fw_id=FW_ID, build=COMMIT[:8]):
@@ -65,7 +76,7 @@ class Folder(t.Bench):
         _, public = self.new_key()
         self.public = bytes.fromhex(public)
         self.tree = r.Tree(COMMIT, "2026-12-24", s.VERSION, 2, [self.public, None], DEV, ["bad_fs_cmd", "LICHEN-C6-[A-Z]+-BUILD"],
-                           {n: n.encode() for n in r.TEXTS})
+                           {n: n.encode() for n in r.TEXTS}, table())
         for name, value in (("tree_keys", (self.tree.slots, [], DEV, [])), ("tree_version", s.VERSION)):
             p = mock.patch.object(check_update_images, name, lambda value=value: value)
             p.start()
@@ -79,13 +90,13 @@ class Folder(t.Bench):
         return {r.STAGE: stage(self.tree.slots), r.TABLE: table(), r.KERNEL: kernel(),
                 r.BUNDLE: bundle(COMMIT[:8]), r.C6REC: bundle(f"{FW_ID ^ 0xFFFFFFFF:08x}", kernel=C6_REC)}
 
-    def make(self, request=True, **install):
+    def make(self, request=True, link=2, **install):
         """A folder as `build` leaves it; `install` replaces images (stage=, table=, kernel=, bundled=, c6rec=)."""
         files = self.images()
         for name, data in install.items():
             files[{"stage": r.STAGE, "table": r.TABLE, "kernel": r.KERNEL, "bundled": r.BUNDLE, "c6rec": r.C6REC}[name]] = data
         out = self.dir / f"r{len(list(self.dir.iterdir()))}"
-        req = r.sign_update.build_manifest(0, 2, 3, files[r.KERNEL], C6, C6_STAGE) if request else None
+        req = r.sign_update.build_manifest(0, link, 3, files[r.KERNEL], C6, C6_STAGE) if request else None
         r.assemble(out, self.tree, files, req)
         return out
 
@@ -220,6 +231,26 @@ class Folder(t.Bench):
     def test_a_stage_with_other_keys(self):
         self.bad(self.make(stage=stage([None, None])), "does not hold the keys")
 
+    def test_a_stage_or_table_of_another_commit(self):
+        # fresh sums do not help: `make` writes them over the wrong file
+        self.bad(self.make(stage=stage(self.tree.slots, build=FW_ID + 1)), "does not name the commit 1a2b3c4d")
+        changed = bytearray(stage(self.tree.slots, tail=b"some code"))
+        changed[changed.index(b"some code")] ^= 1
+        self.bad(self.make(stage=bytes(changed)), "does not match its own hash")
+        moved = bytearray(table())
+        moved[32 + 6] ^= 0x10  # c6rec elsewhere, with a right MD5
+        moved[64 + 16:96] = hashlib.md5(moved[:64], usedforsecurity=False).digest()
+        self.bad(self.make(table=bytes(moved)), "is not the layout of this commit")
+
+    def test_the_commit_is_found_in_every_form_the_code_has(self):
+        for build in (0x00000800, 0xFFFFFFFF, 0x12345FFF, 0x12345000, 0x12345678):
+            self.assertTrue(r.names_build(b"\1\0" + code(build, 15), build), hex(build))
+            self.assertFalse(r.names_build(code(build ^ 0x1000), build))
+        self.assertFalse(r.names_build(code(0x12345678, 10)[:4] + code(0x12345678, 11)[4:], 0x12345678), "two registers")
+
+    def test_a_request_with_another_link(self):
+        self.bad(self.make(link=9), "names link major 9, this commit has 2")
+
     def test_a_build_does_not_touch_a_folder_that_exists(self):
         self.out.mkdir()
         self.refused(self.call(r.main, ["build", self.out, "--no-request"]), "exists already")
@@ -244,11 +275,14 @@ class Folder(t.Bench):
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["key", "release"])
 
     def test_the_callers_variables_do_not_reach_the_build(self):
-        env = {"LICHEN_WIFI_FILE": "x", "LICHEN_PIN_BUILD_ID": "y", "LICHEN_C6_BUILD": "z", "LICHEN_LOCK_DIR": "d", "HOME": "h"}
+        env = {"LICHEN_WIFI_FILE": "x", "LICHEN_PIN_BUILD_ID": "y", "LICHEN_C6_BUILD": "z", "LICHEN_LOCK_DIR": "d", "HOME": "h",
+               "SLINK_FEATURES": "bench", "KERNEL_RUSTFLAGS": "-g", "RUSTFLAGS": "-g", "CARGO_TARGET_DIR": "t",
+               "CARGO_PROFILE_RELEASE_DEBUG": "1", "CARGO_HOME": "c", "RUSTC": "r"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(r.subprocess, "run") as step:
             step.return_value.returncode = 0
             self.call(lambda _: r.run(["true"], LICHEN_C6_MANIFEST="m"), [])
-        self.assertEqual(step.call_args.kwargs["env"], {"LICHEN_LOCK_DIR": "d", "HOME": "h", "LICHEN_C6_MANIFEST": "m"})
+        self.assertEqual(step.call_args.kwargs["env"],
+                         {"LICHEN_LOCK_DIR": "d", "HOME": "h", "CARGO_HOME": "c", "LICHEN_C6_MANIFEST": "m"})
 
 
 class Sources(unittest.TestCase):
@@ -263,6 +297,10 @@ class Sources(unittest.TestCase):
         path = r.one(r'^pub const UPDATE_BUNDLE: &str = "([^"]+)";', "kcore/src/c6mgr/machine/auto.rs")
         self.assertEqual(path, r.one(r'^pub const C6_BUNDLE: &str = "([^"]+)";', "coreapps/updater/src/platform.rs"))
         self.assertEqual(path, "/update/c6.bundle")
+
+    def test_the_table_comes_from_the_layout(self):
+        self.assertEqual(r.partitions(r.layout_table())["c6rec"], (0xCD0000, 0x80000))
+        self.assertEqual(r.partitions(r.layout_table())["kernel_b"], (0x610000, 0x600000))
 
     def test_a_tree_with_changes_makes_no_release(self):
         with mock.patch.object(r, "git", lambda *a: " M build.sh"), self.assertRaisesRegex(r.Refused, "clean commit"):

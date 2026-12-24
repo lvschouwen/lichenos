@@ -52,7 +52,7 @@ mod plan;
 pub mod record;
 
 pub use machine::{
-    card_path, drive, exec, Action, Diag, Edges, Event, Ident, Manager, RepairSource, Sel, State, Up, Via,
+    card_path, drive, exec, Action, Diag, Edges, Event, Ident, Manager, Recovery, RepairSource, Sel, State, Up, Via,
     CARD_PATH_LEN, UPDATE_BUNDLE,
 };
 pub use plan::{matches, PlanError, Rescue, Target, NO_MANIFEST, SLOT_AT, SLOT_LEN, STAGE_LEN};

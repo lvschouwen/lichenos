@@ -227,6 +227,7 @@ fn failed_writes_are_tried_again_then_held_and_bounded_across_boots() {
     }
     let (m, rest) = boot(&mut s, true);
     assert_eq!((rest, m.diag().reason), (Action::Hold, Some("exhausted")));
+    assert_eq!(m.on_recovery(), Some(Recovery::Spent), "another restart ends the same way");
     assert_eq!(s.slots[0], Cell::Whole(O), "never the other slot, however often it failed");
 }
 

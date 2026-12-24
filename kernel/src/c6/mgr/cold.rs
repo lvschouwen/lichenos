@@ -284,8 +284,9 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     if !stage_ready() {
         return Err("notready");
     }
-    // an install that reads the card keeps every writer off it until `end` (#951)
-    if matches!(src, Source::Sd { .. }) && queue().hold_card().is_err() {
+    // an install that reads the card keeps every writer off it until `end` (#951); one from the slot's tail too, so
+    // that no app install takes the job slot for its question between two windows (#984)
+    if !matches!(src, Source::Usb { .. }) && queue().hold_card().is_err() {
         return Err("fs_busy");
     }
     let auto = core::mem::take(&mut w.s.inst.auto);
@@ -328,7 +329,7 @@ pub(super) fn auto(w: &mut Work, now: u64) {
         return;
     }
     let Some(from) = w.s.mgr.auto_due() else { return };
-    if from.on_card() && !card_ready(w, now) {
+    if !source_ready(w, from, now) {
         return;
     }
     let Some(r) = w.s.mgr.auto_repair() else { return };
@@ -364,12 +365,12 @@ fn auto_source(w: &Work, from: RepairSource, fw: u32) -> Result<Source, &'static
     sd_source(path)
 }
 
-/// Whether a repair may read the card now: fs is there and nobody writes.
+/// Whether a repair may read `from` now: fs is there for a file, and the job slot is quiet.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn card_ready(w: &mut Work, now: u64) -> bool {
+fn source_ready(w: &mut Work, from: RepairSource, now: u64) -> bool {
     // without the fs service by `AUTO_FS_US` the start ends at once (`nofs`)
     let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
-    if !fs_up && now < AUTO_FS_US {
+    if from.on_card() && !fs_up && now < AUTO_FS_US {
         return false;
     }
     // not into an upload: the source's one try waits until the slot has been quiet (#951)

@@ -175,9 +175,10 @@ pub struct C6Status {
 }
 
 impl C6Status {
-    /// The chip stays on its recovery image: no Wi-Fi and no LoRa until it gets its own image back.
+    /// The chip does not run its own image: no Wi-Fi and no LoRa until it gets that back. What helps is in `fw`
+    /// (`system::C6_RECOVERY`, `C6_RECOVERY_HELD`, `C6_RECOVERY_SPENT`).
     pub fn recovery(&self) -> bool {
-        self.state == LinkState::Fault && self.fw.as_str() == system::C6_RECOVERY
+        self.state == LinkState::Fault && self.fw.as_str().starts_with(system::C6_RECOVERY)
     }
 }
 

@@ -2,12 +2,16 @@
 //! a heading, one scrolling list of read-only rows, a hint line. Up and Down scroll; Back closes (`Output::back`).
 use crate::platform::{Platform, Snapshot};
 use crate::rows::{self, COUNT, LABELS};
+use lichen_sdk::abi::svc::system;
 use lichen_ui::{Key, Output, Rect, Scroll, State, Surface, TextSize, Ui};
 
 const MARGIN: i32 = 36;
 const ROW_H: i32 = 40;
-/// What to do about a radio chip that stays on its recovery image (#984).
-pub const RECOVERY: &str = "Radio chip: copy the update files to the card and restart.";
+/// What to do about a radio chip that does not run its own image (#984): no source had it, the write failed, or the tries
+/// are used up. Only the files of the version that runs help: an update to another one needs a working radio chip.
+pub const RECOVERY: &str = "Radio chip: copy this version's files to the card and restart.";
+pub const RECOVERY_HELD: &str = "Radio chip: the repair did not finish. Restart the badge.";
+pub const RECOVERY_SPENT: &str = "Radio chip: the repair failed. Install again with the USB cable.";
 pub const HINT: &str = "Up and Down: scroll. Enter: open a page. Back: close.";
 
 /// The pages a row opens (the app shows them in place of the list).
@@ -61,7 +65,12 @@ impl<P: Platform> Status<P> {
             ui.list(area, scroll, 0, COUNT, ROW_H, |ui, i, r| {
                 ui.row(i as u16, r, LABELS[i], rows::value(i, snap).as_str());
             });
-            let note = if snap.recovery() { RECOVERY } else { "" };
+            let note = match snap.c6.as_ref().filter(|c| c.recovery()).map(|c| c.fw.as_str()) {
+                None => "",
+                Some(system::C6_RECOVERY_HELD) => RECOVERY_HELD,
+                Some(system::C6_RECOVERY_SPENT) => RECOVERY_SPENT,
+                Some(_) => RECOVERY,
+            };
             ui.label(Rect::new(MARGIN, b.h - 88, b.w - 2 * MARGIN, 20), note, TextSize::Body, false);
             ui.label(Rect::new(MARGIN, b.h - 60, b.w - 2 * MARGIN, 20), HINT, TextSize::Body, true);
         });

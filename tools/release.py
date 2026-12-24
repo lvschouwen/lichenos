@@ -14,10 +14,12 @@ OUT holds:
   RELEASE.md, LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt, SHA256SUMS
 
 Everything comes from one clean commit, and `check` wants that commit checked out: it compares the files with the sources.
+It cannot prove every byte of an image without building it again: a set whose origin is in doubt is made again with `build`.
 No key is made, read or looked for here. Nothing here talks to a badge.
 """
 import argparse
 import dataclasses
+import fnmatch
 import hashlib
 import os
 import pathlib
@@ -43,8 +45,11 @@ STAGE, TABLE, KERNEL, BUNDLE, C6REC = "stage.bin", "partition-table.bin", "kerne
 STAGE_AT, STAGE_LEN, TABLE_AT, TABLE_LEN = 0x2000, 0x6000, 0x8000, 0xC00
 PARTITION = {KERNEL: "kernel_a", BUNDLE: "kernel_a", C6REC: "c6rec"}
 SLOT_C6_AT = 0x400000  # the bundle's place inside the kernel's slot (boot-core `layout::SLOT_C6_OFFSET`)
-# the build variables that steer how a build runs; every other LICHEN_ variable changes what is in an image
-RUN_ONLY = ("LOCK_", "MIN_", "RAM_", "HEAVY_", "ELF_", "PREFLIGHT")
+# what of the caller's environment a build step gets: who and where, the place of the tools, and how a build runs (queue,
+# limits, logs). Everything else could change an image: SLINK_FEATURES, KERNEL_RUSTFLAGS, RUSTFLAGS, CARGO_*, LICHEN_*
+PASSED = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "TERM", "LANG", "LC_*", "TMPDIR", "XDG_*", "DBUS_SESSION_BUS_ADDRESS",
+          "CARGO_HOME", "RUSTUP_HOME", "IDF_PATH", "BADGE_IDF_PATH", "ESPTOOL",
+          *(f"LICHEN_{x}" for x in ("LOCK_*", "MIN_*", "RAM_*", "HEAVY_*", "ELF_*", "PREFLIGHT*")))
 
 
 @dataclasses.dataclass
@@ -58,6 +63,7 @@ class Tree:
     dev_key: bytes
     forbidden: list
     texts: dict
+    table: bytes
 
     @property
     def id(self):
@@ -76,6 +82,23 @@ def one(pattern, path):
     return found[0]
 
 
+def layout_table():
+    """The partition table of boot-core's `layout` (`table_bytes`), from its source."""
+    src = (ROOT / "boot/boot-core/src/layout.rs").read_text()
+    const = {n: int(v, 0) for n, v in re.findall(r"^pub const ((?:SUB)?TYPE_\w+): u8 = (\w+);", src, re.M)}
+    parts = {}
+    for name, *fields in re.findall(
+            r'^pub const (\w+): Part = part\("(\w+)", (\w+), (\w+), (\w+), (\w+)\);', src, re.M):
+        parts[name] = fields
+    listed = [n.strip() for n in one(r"^pub const PARTS: \[Part; \d+\] = \[([^\]]+)\];", "boot/boot-core/src/layout.rs").split(",")]
+    if set(listed) != set(parts) or not all(k in const and s in const for _, k, s, _, _ in parts.values()):
+        raise Refused("the partitions could not be read from layout.rs")
+    out = b"".join(struct.pack("<2sBBII16sI", b"\xaa\x50", const[kind], const[sub], int(at, 0), int(size, 0), name.encode(), 0)
+                   for name, kind, sub, at, size in (parts[n] for n in listed))
+    out += b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(out, usedforsecurity=False).digest()
+    return out.ljust(TABLE_LEN, b"\xff")
+
+
 def read_tree():
     dirty = git("status", "--porcelain")
     if dirty:
@@ -87,7 +110,7 @@ def read_tree():
     forbidden = [one(rf"^  {name}='([^']+)'$", "check.sh") for name in ("sd_text", "wb_text")]
     return Tree(git("rev-parse", "HEAD"), git("show", "-s", "--format=%cs", "HEAD"), check_update_images.tree_version(),
                 int(one(r"^pub const VERSION_MAJOR: u8 = (\d+);", "link/src/frame.rs")), slots, dev,
-                [*forbidden, r"LICHEN-C6-[A-Z0-9-]+-BUILD"], {n: (ROOT / n).read_bytes() for n in TEXTS})
+                [*forbidden, r"LICHEN-C6-[A-Z0-9-]+-BUILD"], {n: (ROOT / n).read_bytes() for n in TEXTS}, layout_table())
 
 
 # ---- the formats, as far as a check needs them ----
@@ -181,6 +204,33 @@ def check_kernel(data, tree):
         raise Refused(f"{KERNEL} is not version {tree.version}")
 
 
+def names_build(code, build):
+    """Whether RISC-V code loads the constant `build` (`lui`, then `addi` on the same register within a few instructions)."""
+    low, high = build & 0xFFF, (build + 0x800) >> 12 & 0xFFFFF
+    words = [int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code) - 3, 2)]
+    for i, w in enumerate(words):
+        if w & 0x7F == 0x37 and w >> 12 == high:
+            rd = w >> 7 & 31
+            if low == 0 or low << 20 | rd << 15 | rd << 7 | 0x13 in words[i + 2:i + 32]:
+                return True
+    return False
+
+
+def check_stage(data, tree):
+    """The stage is a whole image, holds the keys of release-keys.txt and names this commit (its BootInfo `stage_build`).
+    That tells a stage of another build. It does not prove every byte: for that the stage has to be built again."""
+    if check_update_images.stage_record(data) != tree.slots:
+        raise Refused(f"{STAGE} does not hold the keys of release-keys.txt")
+    end = 24
+    for _ in range(data[1]):
+        end += 8 + int.from_bytes(data[end + 4:end + 8], "little")
+    end = (end // 16 + 1) * 16  # the checksum byte ends a 16-byte block, the image's SHA-256 follows
+    if data[23] != 1 or hashlib.sha256(data[:end]).digest() != data[end:end + 32]:
+        raise Refused(f"{STAGE} is damaged: it does not match its own hash")
+    if not names_build(data[:end], int(tree.id, 16)):
+        raise Refused(f"{STAGE} does not name the commit {tree.id}")
+
+
 def check_forbidden(name, data, tree):
     for pattern in tree.forbidden:
         found = re.search(pattern.encode(), data)
@@ -204,7 +254,7 @@ def check_pairs(kernel, bundle, rescue, tree):
     return c6, stage
 
 
-def check_request(out, have, kernel, c6, stage):
+def check_request(out, have, kernel, c6, stage, tree):
     """The request, its words and the signature, as far as they are there, are for exactly these images."""
     if "release.req" not in have:
         if have & {"release.req.txt", "update/manifest.sig"}:
@@ -214,6 +264,8 @@ def check_request(out, have, kernel, c6, stage):
     if (out / "release.req.txt").read_text() != release_key.summary(request):
         raise Refused("release.req.txt says something else than release.req")
     r = release_key.parse_request(request)
+    if r["link"] != tree.link_major:
+        raise Refused(f"release.req names link major {r['link']}, this commit has {tree.link_major}")
     if request != sign_update.build_manifest(r["key_id"], r["link"], r["min_version"], kernel, c6, stage):
         raise Refused("release.req is not a request for these images")
     if "update/manifest.sig" not in have:
@@ -240,14 +292,15 @@ def check(out, tree):
     for name, data in install.items():
         check_forbidden(name, data, tree)
     c6, stage = check_pairs(install[KERNEL], bundle, install[C6REC], tree)
-    if check_update_images.stage_record(install[STAGE]) != tree.slots:
-        raise Refused(f"{STAGE} does not hold the keys of release-keys.txt")
+    check_stage(install[STAGE], tree)
+    if install[TABLE] != tree.table:
+        raise Refused(f"{TABLE} is not the layout of this commit")
     if (out / "install/flash_args").read_text() != flash_args(install_places(install)):
         raise Refused("flash_args does not write these files to their places")
     for name, data in tree.texts.items():
         if (out / name).read_bytes() != data:
             raise Refused(f"{name} is not the one of this commit")
-    state = check_request(out, have, install[KERNEL], c6, stage)
+    state = check_request(out, have, install[KERNEL], c6, stage, tree)
     if (out / "RELEASE.md").read_text() != release_text(out, tree, state):
         raise Refused("RELEASE.md does not describe these files")
     return state
@@ -296,9 +349,8 @@ def assemble(out, tree, install, request):
 
 
 def run(cmd, **env):
-    """One build step, without a variable of the caller's shell that changes an image."""
-    clean = {k: v for k, v in os.environ.items()
-             if not k.startswith("LICHEN_") or k.removeprefix("LICHEN_").startswith(RUN_ONLY)}
+    """One build step, with only the variables of the caller's shell that `PASSED` names."""
+    clean = {k: v for k, v in os.environ.items() if any(fnmatch.fnmatchcase(k, p) for p in PASSED)}
     print("release:", " ".join(str(c) for c in cmd), flush=True)
     r = subprocess.run([str(c) for c in cmd], cwd=ROOT, env={**clean, **{k: str(v) for k, v in env.items()}})
     if r.returncode:
@@ -397,6 +449,7 @@ def main(argv=None):
             attach(o)
         else:
             print(f"release: {o.out}: {check(pathlib.Path(o.out), read_tree())}")
+            print("release: the stage names this commit and holds its keys; only `build` proves its other bytes")
     except (Refused, ValueError, OSError, subprocess.CalledProcessError) as e:
         print(f"release: {e}", file=sys.stderr)
         return 1

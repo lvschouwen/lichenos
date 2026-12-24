@@ -18,7 +18,10 @@
 //! The held card (#951): an install that reads a file from the card window by window leaves the slot idle between two
 //! windows. While it holds the card (`hold_card`), no job that changes the card opens, so the file stays the one it
 //! checked. It takes the card only after the slot has been quiet (`settled`): a file uploaded in pieces leaves the slot
-//! idle between them too. Only writes restart that wait. Apps cannot change what the kernel installs from (`/sys`, `server::CoreRoles`).
+//! idle between them too. Only writes restart that wait. The hold covers
+//! jobs alone, not what an app asks fs for. No app can change `/sys` (`server::CoreRoles`), but Files can delete
+//! `/update/c6.bundle` while the C6 is repaired from it (#984): that costs the repair one try, and the C6 stays held until
+//! the next start. fs does not know of the hold, so it cannot refuse.
 //!
 //! The erased card (#836): fs formats a card for Settings on its own, not as a job, so it asks first (`claim_erase`). It
 //! gets the card only when the slot is free and nobody holds it; until `erase_done` no job that changes the card opens

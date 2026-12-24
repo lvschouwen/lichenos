@@ -135,7 +135,7 @@ pub(super) fn step() {
         runtime(w, now);
     }
     show(w);
-    super::RECOVERY.store(w.s.mgr.on_recovery().map_or(0, |repairing| 1 + u8::from(!repairing)), Relaxed);
+    super::RECOVERY.store(w.s.mgr.on_recovery().map_or(0, |r| r as u8), Relaxed);
     if super::GATE.load(Relaxed) == Gate::Wait.code() {
         publish(w.s.mgr.gate());
     }

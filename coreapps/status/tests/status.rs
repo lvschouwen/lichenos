@@ -212,7 +212,8 @@ fn a_radio_chip_on_its_recovery_image_is_said_in_plain_words() {
     let draw = |c: Chip| {
         let mut px = vec![0u16; N * N];
         let mut s = Status::new(c);
-        render_with(&mut px, N as u16, N as u16, |f| s.frame(f, None).damage);
+        // upright, not in the panel's order: a slice of rows is then the line over the hint
+        s.frame(&mut lichen_ui::Surface::new(&mut px, N as u32, N as u32, N).unwrap(), None);
         px[(N - 90) * N..(N - 64) * N].to_vec()
     };
     let rows = |mut c: Chip| {
@@ -223,6 +224,13 @@ fn a_radio_chip_on_its_recovery_image_is_said_in_plain_words() {
     assert_eq!(rows(recovery()), ["recovery only, no Wi-Fi or LoRa", "not available", "not available"]);
     assert_eq!(rows(Chip(LinkState::Fault, "")), ["fault", "off", "off"]);
     assert_ne!(draw(recovery()), draw(Chip(LinkState::Up, "")), "the line says what to do");
+    // each case has its own advice, because only one thing helps in each
+    let held = || Chip(LinkState::Fault, system::C6_RECOVERY_HELD);
+    let spent = || Chip(LinkState::Fault, system::C6_RECOVERY_SPENT);
+    assert_eq!(rows(held()), ["stopped, no Wi-Fi or LoRa", "not available", "not available"]);
+    assert_eq!(rows(spent()), ["recovery only, no Wi-Fi or LoRa", "not available", "not available"]);
+    assert!(draw(held()) != draw(recovery()) && draw(spent()) != draw(recovery()) && draw(held()) != draw(spent()));
+    assert_eq!(draw(Chip(LinkState::Fault, "")), draw(Chip(LinkState::Up, "")), "no line without a reason");
 }
 
 #[test]

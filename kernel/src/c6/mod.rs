@@ -71,7 +71,7 @@ pub(crate) fn writing() -> bool {
     WRITING.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The C6 at rest on its recovery image (#984), set by the cold step: 0 no, 1 with the repair to come, 2 it stays there.
+/// Why the C6 does not run its full image (#984), set by the cold step: 0 it does, else `c6mgr::Recovery`.
 #[cfg(feature = "c6-mgr")]
 static RECOVERY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
@@ -80,10 +80,20 @@ static RECOVERY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::ne
 pub(crate) fn status() -> lichen_abi::svc::system::C6<'static> {
     use lichen_abi::svc::system as sys;
     #[cfg(feature = "c6-mgr")]
-    match RECOVERY.load(core::sync::atomic::Ordering::Relaxed) {
-        0 => {}
-        1 => return sys::C6 { state: sys::LinkState::Booting, fw: "", resets: 0 },
-        _ => return sys::C6 { state: sys::LinkState::Fault, fw: sys::C6_RECOVERY, resets: 0 },
+    {
+        use lichen_kcore::c6mgr::Recovery;
+        let r = RECOVERY.load(core::sync::atomic::Ordering::Relaxed);
+        if r == Recovery::Repairing as u8 {
+            return sys::C6 { state: sys::LinkState::Booting, fw: "", resets: 0 };
+        }
+        if r != 0 {
+            let fw = match r {
+                r if r == Recovery::Held as u8 => sys::C6_RECOVERY_HELD,
+                r if r == Recovery::Spent as u8 => sys::C6_RECOVERY_SPENT,
+                _ => sys::C6_RECOVERY,
+            };
+            return sys::C6 { state: sys::LinkState::Fault, fw, resets: 0 };
+        }
     }
     sys::C6 { state: prodlink::state(), fw: "", resets: 0 }
 }
