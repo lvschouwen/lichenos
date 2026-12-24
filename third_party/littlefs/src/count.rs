@@ -78,7 +78,7 @@ impl Known {
 }
 
 /// Blocks in the chain of a file of `size` bytes.
-fn chain<S: Storage>(size: u32) -> u32 {
+pub(crate) fn chain<S: Storage>(size: u32) -> u32 {
     if size == 0 { 0 } else { crate::ctz::index::<S>(&mut (size - 1)) + 1 }
 }
 

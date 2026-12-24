@@ -149,6 +149,36 @@ fn an_entry_that_moves_during_a_count_is_counted() {
     }
 }
 
+/// The same with a file so long that the pointers in its blocks take blocks of their own: the number is right as soon as
+/// the count is through, before another one.
+#[test]
+fn a_very_long_file_that_moves_during_a_count_is_counted_whole() {
+    let dev = Sparse::default();
+    crate::format_lfs(dev.clone()).unwrap();
+    let mut token = LfsToken::new();
+    let mut b = B::mount(dev.clone(), &mut token).unwrap();
+    // the count takes the newest folder first
+    for d in ["/late", "/between", "/early"] {
+        b.mkdir(d).unwrap();
+    }
+    put(&mut b, "/late/f", 64 << 20);
+    for steps in 1..5 {
+        b.recount();
+        // enough for a new count
+        put(&mut b, "/early/other", 2 << 20);
+        (0..steps).for_each(|_| assert!(b.idle_step().unwrap()));
+        b.rename("/late/f", "/early/f").unwrap();
+        while b.idle_step().unwrap() {
+            assert!(
+                b.counted().unwrap() <= b.walked(),
+                "{steps} steps: {} too much",
+                b.counted().unwrap() - b.walked()
+            );
+        }
+        b.rename("/early/f", "/late/f").unwrap();
+    }
+}
+
 /// A file that was written before a count began and is published while it runs: neither place of the count sees it.
 #[test]
 fn a_file_that_is_published_during_a_count_is_counted() {
@@ -360,4 +390,32 @@ fn a_count_does_not_lose_its_place() {
         }
         assert!(b.counted().unwrap() <= b.walked());
     }
+}
+
+/// Two handles on one file. One was opened to append and has changed nothing yet; the other gives the file ten bytes, and
+/// the first then puts its own long data back. No block of that is handed out, and a count may have seen the ten bytes.
+#[test]
+fn data_that_another_handle_brings_back_is_counted() {
+    let mut told = std::vec::Vec::new();
+    for (before, between) in (0..6).flat_map(|b| (0..6).map(move |n| (b, n))) {
+        let dev = Sparse::default();
+        crate::format_lfs(dev.clone()).unwrap();
+        let mut token = LfsToken::new();
+        let mut b = B::mount(dev.clone(), &mut token).unwrap();
+        (0..3).for_each(|i| b.mkdir(&format!("/d{i}")).unwrap());
+        put(&mut b, "/d1/long", 8 << 20);
+        let long = b.open("/d1/long", OpenMode::Append).unwrap();
+        (0..before).for_each(|_| _ = b.idle_step().unwrap());
+        put(&mut b, "/d1/long", 10);
+        (0..between).for_each(|_| _ = b.idle_step().unwrap());
+        b.write(&long, &[1; 10]).unwrap();
+        b.sync_file(&long).unwrap();
+        while b.counted().is_none() {
+            b.idle_step().unwrap();
+        }
+        if b.counted().unwrap() > b.walked() {
+            told.push((before, between, b.counted().unwrap() - b.walked()));
+        }
+    }
+    assert!(told.is_empty(), "(steps before, steps between, too much): {told:?}");
 }

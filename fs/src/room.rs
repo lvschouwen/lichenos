@@ -3,8 +3,9 @@
 //! LittleFS keeps no count of its free blocks. The engine counts them from its directories, one step at a time
 //! (`littlefs::BlockCount`), and says how many blocks it has handed out. So between two counts the room is what the last
 //! one found, less everything handed out since. That is never too much: a block in use now was either in use when the
-//! count began, or was handed out after that. What is given back shows at the next count, which starts once enough has
-//! changed to matter.
+//! count began, or was handed out after that. What was in use but may have escaped the count, because names or open files
+//! changed while it ran, is added to what it found (`finish`). What is given back shows at the next count, which starts
+//! once enough has changed to matter.
 //!
 //! Too little would refuse somebody who has room. So with less room than an app can ask for at once (`TELL`) only a count
 //! that nothing has changed since is told, and asking for another one starts it.
@@ -28,7 +29,7 @@ struct Running {
     count: BlockCount,
     /// What the engine had handed out when it began.
     mark: u32,
-    /// Blocks of files whose entries moved meanwhile: the count may have missed them, or not.
+    /// Blocks of files whose entries moved or were published meanwhile: the count may have missed them, or not.
     moved: u32,
     /// Files were published, closed, moved or removed meanwhile, and gave back this much as far as known.
     events: Option<u32>,
@@ -135,9 +136,11 @@ impl Room {
         }
     }
 
-    /// Open files were synced or closed.
-    pub fn published(&mut self) {
+    /// Before open files that hold `now` blocks are synced or closed. A count under way may have passed their entries and
+    /// not seen those blocks, and nothing hands them out again: a file whose entry another handle has changed meanwhile
+    /// gets back the data it had.
+    pub fn published(&mut self, now: u32) {
         let held = core::mem::take(&mut self.held);
-        self.renamed(held, 0);
+        self.renamed(held, now);
     }
 }

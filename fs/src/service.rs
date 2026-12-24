@@ -247,7 +247,8 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         first.and(self.vol.flush())
     }
 
-    /// Makes what is closed durable: names, and the data behind them. A file that is open stays as its last sync left it.
+    /// Makes what is closed durable: names, and the data behind them. On LittleFS a file that is open stays as its last
+    /// sync left it; FAT writes in place, so there an open file is finished along with the rest, with nothing to copy.
     pub fn flush(&mut self) -> Result<(), FsError> {
         self.vol.flush()
     }
@@ -324,7 +325,10 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     }
 
     /// Gives the device back after writing everything.
-    pub fn unmount(self) -> Result<B::Dev, FsError> {
+    pub fn unmount(mut self) -> Result<B::Dev, FsError> {
+        // The volume's own sync stops at the first file that fails, so every file gets its turn here. Its answer counts: it
+        // tries again what failed.
+        let _ = self.sync();
         self.vol.unmount()
     }
 

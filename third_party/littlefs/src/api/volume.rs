@@ -33,13 +33,20 @@ struct Open<'s, S: Storage + 's, const N: usize> {
     barrier: FileBarrier<'s, S, N>,
     /// See `Volume::emptied`.
     emptied: u32,
-    /// The last failure, which a close of a file that lost data answers again.
-    failure: Error,
+    /// The failure that lost data of this file (`F_ERRED`), for the close to answer again.
+    failure: Option<Error>,
 }
 
 impl<'s, S: Storage + 's, const N: usize> Open<'s, S, N> {
-    fn note<T>(&mut self, r: Result<T>) -> Result<T> {
-        r.inspect_err(|e| self.failure = *e)
+    /// After a request that ended with `r` and left the file with `flags`. What is refused later does not replace the
+    /// failure that did the harm.
+    fn note<T>(&mut self, r: Result<T>, flags: u16) -> Result<T> {
+        if flags & F_ERRED == 0 {
+            self.failure = None;
+        } else if self.failure.is_none() {
+            self.failure = r.as_ref().err().copied();
+        }
+        r
     }
 }
 
@@ -154,6 +161,11 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         self.fs.count_open_files()
     }
 
+    /// Blocks that the data of a file of `size` bytes takes, their pointers included.
+    pub fn blocks_of(size: u32) -> u32 {
+        crate::count::chain::<S>(size)
+    }
+
     /// Blocks the allocator has handed out since the mount, wrapping.
     pub fn blocks_taken(&self) -> u32 {
         self.fs.counting.taken
@@ -233,7 +245,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             let mut entry = crate::file::OpenEntry::EMPTY;
             self.fs.open_entry(path, bits, &mut entry)?;
             let emptied = if flags.bits() & OpenFlags::TRUNC.bits() != 0 { self.fs.emptied_by(&entry) } else { 0 };
-            self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied, failure: Error::Io });
+            self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied, failure: None });
             let open = self.files[idx].as_mut().ok_or(Error::Other)?;
             if let Err(e) = self.fs.open_contents(&mut open.st, &entry, &mut []) {
                 self.files[idx] = None;
@@ -241,7 +253,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             }
             return Ok(FileId(idx as u8));
         }
-        self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied: 0, failure: Error::Io });
+        self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied: 0, failure: None });
         let open = self.files[idx].as_mut().ok_or(Error::Other)?;
         if let Err(e) = self.fs.file_open(&mut open.st, path, bits, &mut []) {
             self.files[idx] = None;
@@ -252,32 +264,33 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
 
     pub fn read(&mut self, id: FileId, buf: &mut [u8]) -> Result<usize> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_read(&mut o.st, buf, o.barrier)
+        let r = self.fs.file_read(&mut o.st, buf, o.barrier);
+        o.note(r, self.fs.sl(o.st.slot).flags)
     }
 
     pub fn write(&mut self, id: FileId, data: &[u8]) -> Result<usize> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
         let r = self.fs.file_write(&mut o.st, data);
-        o.note(r).map(|()| data.len())
+        o.note(r, self.fs.sl(o.st.slot).flags).map(|()| data.len())
     }
 
     pub fn seek(&mut self, id: FileId, to: SeekFrom) -> Result<u32> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
         let r = self.fs.file_seek(&mut o.st, to, o.barrier);
-        o.note(r)
+        o.note(r, self.fs.sl(o.st.slot).flags)
     }
 
     pub fn set_len(&mut self, id: FileId, len: u32) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
         let r = self.fs.file_truncate(&mut o.st, len);
-        o.note(r)
+        o.note(r, self.fs.sl(o.st.slot).flags)
     }
 
     /// Makes one file's written data durable.
     pub fn sync_file(&mut self, id: FileId) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
         let r = self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Sync);
-        o.note(r)
+        o.note(r, self.fs.sl(o.st.slot).flags)
     }
 
     /// Bytes behind the last write that a sync, seek, read or close of `id` would copy first (see `file_settle`).
@@ -290,7 +303,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
     pub fn settle(&mut self, id: FileId, max: u32) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
         let r = self.fs.file_settle(&mut o.st, max);
-        o.note(r)
+        o.note(r, self.fs.sl(o.st.slot).flags)
     }
 
     /// Closes without writing anything more: the file stays as its last sync left it.
@@ -310,7 +323,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
     /// last write or sync failed is not written any more: that error is the answer, where upstream says all is well.
     pub fn close(&mut self, id: FileId) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        let lost = (self.fs.sl(o.st.slot).flags & F_ERRED != 0).then_some(o.failure);
+        let lost = (self.fs.sl(o.st.slot).flags & F_ERRED != 0).then_some(o.failure.unwrap_or(Error::Io));
         let r = self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Close);
         self.files[usize::from(id.0)] = None;
         lost.map_or(r, Err)

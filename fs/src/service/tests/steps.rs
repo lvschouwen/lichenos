@@ -268,6 +268,26 @@ fn a_sync_of_everything_goes_on_after_an_error() {
     });
 }
 
+/// Nor does it when the volume is given back.
+#[test]
+fn an_unmount_goes_on_after_an_error() {
+    let disk = volume(4096);
+    let mut token = LfsToken::new();
+    let mut v = Lfs::mount(disk.clone(), &mut token).unwrap();
+    let cap = v.grant("/", Rights::READ_WRITE).unwrap();
+    for p in ["/a", "/b"] {
+        put(&mut v, &cap, p, &pattern(9000, 1));
+        let h = v.open(&cap, p, OpenMode::Update).unwrap();
+        v.write(&cap, h, b"new").unwrap();
+    }
+    disk.fail_read(disk.reads() + 1);
+    let a = if v.unmount().is_ok() { *b"new" } else { pattern(3, 1).try_into().unwrap() };
+    with(&disk.fork(), |v, cap| {
+        assert_eq!(get(v, cap, "/b")[..3], *b"new", "the one that could be written");
+        assert_eq!(get(v, cap, "/a")[..3], a, "as the unmount said");
+    });
+}
+
 /// The power goes at any write of a copy in parts, or after any of its requests: the file is the old one or the new one.
 #[test]
 fn a_power_cut_between_or_inside_the_parts_leaves_the_old_file_or_the_new_one() {

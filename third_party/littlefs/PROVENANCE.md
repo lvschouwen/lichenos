@@ -36,13 +36,13 @@
    `file_rest` says how much is left and `file_settle` copies a part of it, keeping the place in the `FileCheckpoint` that
    upstream keeps after a copy that failed. `file_abandon` releases a handle as a close of an erred one does.
    `Volume::rest/settle/abandon/sync_device` hand them out. A caller that uses none of these gets the old behaviour.
-9. `Volume::close` answers the last error of a file whose write or sync failed and that was not synced since (#968).
+9. `Volume::close` answers the error that lost data of a file (the first one since its last good sync, #968).
    Upstream's `File::close` answers `Ok` there and leaves the file as its last sync left it; so do we, but we say so.
 10. The blocks in use, one directory pair at a time (#981): `src/count.rs` (new) takes a file's block count from its size, so
    it reads the directories only, where `fs_size` reads a pointer in every block. `BlockCount` and
    `Volume::count_start/count_step` hand it out. `Fs::counting` holds the blocks the allocator has handed out
    (`Volume::blocks_taken`) and the pair to count next; `src/dir.rs` and `src/ops.rs` move that place along
-   (`Counting::follow`) where a pair is dropped or replaced. `Volume::held_blocks` is what only open files hold,
+   (`Counting::follow`) where a pair is dropped or replaced. `Volume::held_blocks` is what only open files hold, `Volume::blocks_of` what a size takes,
    `Volume::visit_blocks` LittleFS's own walk (for tests), `Volume::emptied` how much an open with `TRUNC` threw away;
    `previous_tag` and the fields of `OpenEntry` are `pub(crate)`.
 

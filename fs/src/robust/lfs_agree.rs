@@ -152,7 +152,7 @@ fn change<D: BlockDevice + 'static>(
 ) -> Result<(), FsError> {
     let new = format!("/d{}/f{n}", next(6));
     let any = (!files.is_empty()).then(|| next(files.len().max(1)));
-    match (next(11), any) {
+    match (next(12), any) {
         (0..=2, _) => {
             // short ones lie in the directory itself
             files.push(new.clone());
@@ -209,6 +209,15 @@ fn change<D: BlockDevice + 'static>(
             }
             filled.and(b.remove(&dir))?;
         }
+        (10, Some(i)) => {
+            // one handle empties the file, and another that has it open puts its own data back
+            let h = b.open(&files[i], OpenMode::Append)?;
+            (0..next(6)).try_for_each(|_| b.idle_step().map(drop))?;
+            let emptied = put(b, &files[i], 10);
+            let steps = (0..next(6)).try_for_each(|_| b.idle_step().map(drop));
+            let w = b.write(&h, &[1; 10]).map(drop);
+            emptied.and(w).and(b.close(h)).and(steps)?;
+        }
         _ => (0..next(6)).try_for_each(|_| b.idle_step().map(drop))?,
     }
     Ok(())
@@ -225,7 +234,8 @@ fn mix<D: BlockDevice + 'static>(dev: D, seed: u64, changes: usize) -> (u32, u32
     for n in 0..changes {
         match change(&mut b, n, &mut next, &mut files, &mut open) {
             Ok(()) => {}
-            Err(FsError::NoSpace) => {
+            // LittleFS says "name too long" when it has no room for a new entry
+            Err(FsError::NoSpace | FsError::NameTooLong) => {
                 refused += 1;
                 files.retain(|f| b.stat(f).is_ok());
                 let gone = files.len() / 2;

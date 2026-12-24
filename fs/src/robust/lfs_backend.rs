@@ -242,6 +242,7 @@ fn closing_a_file_that_lost_a_write_is_an_error() {
     put(&mut b, "/f", b"old");
     let h = b.open("/f", OpenMode::Update).unwrap();
     while b.write(&h, &[2; 4096]).is_ok() {}
+    assert_eq!(b.seek(&h, SeekFrom::Current(-(1 << 30))), Err(FsError::Invalid), "refused, and nothing lost by it");
     b.remove("/room").unwrap();
     assert_eq!(b.close(h), Err(FsError::NoSpace), "what went wrong, once more");
     assert_eq!(b.stat("/f").unwrap().size, 3);

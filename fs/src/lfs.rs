@@ -226,7 +226,8 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> 
 
     /// Before open files are synced or closed.
     fn published(&mut self) {
-        self.vol.storage_mut().room.published();
+        let held = self.vol.held_blocks();
+        self.vol.storage_mut().room.published(held);
     }
 
     /// Before entries come, go or move (see `Room::renamed`).
@@ -251,7 +252,7 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> 
     fn blocks_of(&mut self, path: &[u8]) -> u32 {
         let mut info = Info::default();
         match self.vol.stat(path, &mut info) {
-            Ok(()) => info.size() / BLOCK + NAMES,
+            Ok(()) => Volume::<Store<D>, FILES>::blocks_of(info.size()) + NAMES,
             Err(Error::NoEntry) => 0,
             Err(_) => {
                 self.vol.storage_mut().room.step_failed();
