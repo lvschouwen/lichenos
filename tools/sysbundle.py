@@ -271,7 +271,23 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
         if im["place"] != CORE_PLACE_LIST[n]:
             raise PackError(f"{im['m']['name']}: core app {n} must be linked for app place {CORE_PLACE_LIST[n]}, "
                             f"not {im['place']}")
+    check_distinct(out)
     return out
+
+
+def check_distinct(images: list) -> None:
+    """kcore SysTable::parse answers Duplicate for the whole table, so such an image would boot without any service: no two
+    images share a name, no two services a system place or a service id. Core apps may share an app place."""
+    names, places, ids = {}, {}, {}
+    for im in images:
+        name = im["m"]["name"]
+        keys = [(names, name, "the name")]
+        if im["role"] == 1:
+            keys += [(places, im["place"], "system place"), (ids, im["service"], "service id")]
+        for seen, key, what in keys:
+            if key in seen:
+                raise PackError(f"{name} and {seen[key]} both have {what} {key}")
+            seen[key] = name
 
 
 def load_one(e: dict, elf: bytes) -> dict:

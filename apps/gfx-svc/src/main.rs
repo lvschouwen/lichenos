@@ -163,7 +163,8 @@ struct Sys {
 
 impl Sys {
     /// One NOTE to the audio service. A call with a deadline, not IPC_SEND: that has none, and a service that hangs would
-    /// hold the screen.
+    /// hold the screen. The deadline is the call's, not a bound on the wait: core 0 has to answer the withdrawal, so a long
+    /// pass of core 0 (a flash erase, a card that does not answer) comes on top.
     fn note(&mut self, level: notice::Level) -> Result<(), isize> {
         let ep = match self.audio {
             Some(ep) => ep,

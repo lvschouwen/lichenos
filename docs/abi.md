@@ -241,7 +241,9 @@ An app that loses the keyboard focus **keeps running** at a reduced share; it is
   After the tag a post may carry a **level** (one byte, #874; the length tells which of the two are there): 1 is quiet, absent is
   normal, any other number counts as normal, a written 0 is EINVAL. A normal notice comes with one short tone when it is taken, not
   when its banner shows: also with a dark or locked screen or behind a game. Silent when it is quiet, `ui.alerts` or `ui.alert_sound`
-  is off, or the volume is 0. The gfx service asks the audio service for it (NOTE) and waits 8 ms at most.
+  is off, or the volume is 0. The gfx service asks the audio service for it (NOTE) in a call with a deadline of 8 ms. The
+  wait can last longer: core 0 has to answer the withdrawal of a call whose time is over, so a long pass of core 0 (a flash erase,
+  a card that does not answer) comes on top.
   **NOTICE_OPEN** (op 13, `cap::NOTICES`, `id`; #956) says the person chose that notice: it is read, and the sender's name kept with it
   waits 5 s for the shell, which takes it once with **NOTICE_TAKE_OPEN** (op 14, `cap::SHELL`) and raises or starts that app. ENOENT:
   the notice is gone, its sender is not known, or nothing was chosen. No request names an app and no app from the card can hold

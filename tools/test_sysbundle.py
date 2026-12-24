@@ -1,5 +1,6 @@
 """Host tests for sysbundle.py (#782): synthetic system images, the table and the bundle layout."""
 import hashlib
+import itertools
 import json
 import re
 import sys
@@ -139,10 +140,34 @@ class Tables(unittest.TestCase):
         with self.assertRaisesRegex(sb.PackError, "process indices"):
             load(sb.SERVICE_SLOTS + 1)
 
+    def test_no_two_images_share_what_the_kernel_tells_them_apart_by(self):
+        # #874: SysTable::parse answers Duplicate for the whole table. (name, system place, service id) of two services
+        def load(a, b):
+            d = spec_dir([(f"f{i}", elf(place, manifest(name)), dict(place=place, service=service))
+                          for i, (name, place, service) in enumerate((a, b))])
+            return sb.load_images(d / "spec.json", d)
+
+        self.assertEqual(len(load(("a-svc", 0, 6), ("b-svc", 1, 7))), 2)
+        for b, what in ((("b-svc", 0, 7), "system place 0"), (("b-svc", 1, 6), "service id 6"), (("a-svc", 1, 7), "the name a-svc")):
+            with self.assertRaisesRegex(sb.PackError, what):
+                load(("a-svc", 0, 6), b)
+
+        def app(place, name):
+            return (f"c{name}", elf(place, manifest(name), core=True), dict(role="coreapp", restart="never", window="app", place=place, service=0))
+
+        d = spec_dir([("s", elf(0, manifest("same")), {}), app(0, "same")])  # a service and a core app
+        with self.assertRaisesRegex(sb.PackError, "the name same"):
+            sb.load_images(d / "spec.json", d)
+        d = spec_dir([("s", elf(0, manifest("a-svc")), {}), app(0, "Home")])  # place 0 of either window
+        self.assertEqual(len(sb.load_images(d / "spec.json", d)), 2)
+
     def test_core_apps_take_their_table_place_and_no_more_than_five(self):
         # kcore SysTable::parse (#814): the n-th core app is linked for app place n
+        count = itertools.count()
+
         def core(place):
-            return ("c%d" % place, elf(place, core=True), dict(role="coreapp", restart="never", window="app", place=place))
+            n = next(count)
+            return (f"c{n}", elf(place, manifest(f"app{n}"), core=True), dict(role="coreapp", restart="never", window="app", place=place))
 
         def load(images):
             d = spec_dir(images)
