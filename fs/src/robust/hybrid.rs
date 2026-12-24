@@ -161,9 +161,12 @@ fn the_idle_steps_find_both_free_counts_one_at_a_time_and_never_write() {
     let root = fs.grant("/", crate::Rights::READ).unwrap();
     assert_eq!(fs.known_space(&root, "/data/x").unwrap(), None, "unknown before the idle steps; a request never scans");
     assert_eq!(fs.known_space(&root, "/bulk/x").unwrap(), None);
-    assert!(fs.idle_step().unwrap(), "the system volume's pre-walk");
-    assert!(fs.known_space(&root, "/data/x").unwrap().is_some());
+    while fs.known_space(&root, "/data/x").unwrap().is_none() {
+        assert!(fs.idle_step().unwrap(), "a step of the system volume's count");
+    }
     assert_eq!(fs.known_space(&root, "/bulk/x").unwrap(), None, "the FAT is still uncounted");
+    assert!(fs.idle_step().unwrap(), "the system volume's scan for free blocks");
+    assert_eq!(fs.known_space(&root, "/bulk/x").unwrap(), None);
     assert!(fs.idle_step().unwrap(), "the bulk volume's one scan");
     assert!(!fs.idle_step().unwrap());
     assert_eq!(d.writes(), w0);

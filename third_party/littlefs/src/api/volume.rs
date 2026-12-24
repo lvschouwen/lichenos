@@ -7,6 +7,7 @@
 //! (`open` follows `Filesystem::open`'s two branches); only the bookkeeping around them differs.
 
 use super::free_slot;
+use crate::blocks::BlockView;
 use crate::fs::Slot;
 use crate::file::{FileBarrier, FileEnd, FileState, F_ERRED};
 use crate::fs::Fs;
@@ -18,9 +19,20 @@ use crate::dir::Bit;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId(u8);
 
+/// What a count of the blocks in use found so far (`Volume::count_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockCount {
+    /// Blocks of the directories, and of the files as their entries say.
+    pub entries: u32,
+    /// Blocks that open files held besides when it started.
+    pub held: u32,
+}
+
 struct Open<'s, S: Storage + 's, const N: usize> {
     st: FileState<S::Cache>,
     barrier: FileBarrier<'s, S, N>,
+    /// See `Volume::emptied`.
+    emptied: u32,
     /// The last failure, which a close of a file that lost data answers again.
     failure: Error,
 }
@@ -115,6 +127,44 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         Ok((used, self.fs.dev.block_count))
     }
 
+    /// Starts a count, one at a time: at its end the two numbers together are what `used_blocks` says. It takes them from
+    /// the files' sizes, with no read for their data.
+    pub fn count_start(&mut self) -> BlockCount {
+        (self.fs.counting.next, self.fs.counting.pairs) = ([0, 1], 0);
+        BlockCount { entries: 0, held: self.held_blocks() }
+    }
+
+    /// Counts one directory pair, about 20 reads of 512 bytes. True: that was the last one. Changes between two steps do
+    /// not lose the place. A file whose entry moves meanwhile may be missed, and so may what an open file alone still holds
+    /// after its entry got other data or went: both are for the caller to add.
+    pub fn count_step(&mut self, count: &mut BlockCount) -> Result<bool> {
+        if !crate::tag::pair_null(self.fs.counting.next) {
+            self.fs.count_pair(&mut count.entries)?;
+        }
+        Ok(crate::tag::pair_null(self.fs.counting.next))
+    }
+
+    /// Every block in use, one that an open file shares with its entry more than once. To check a count with.
+    pub fn visit_blocks(&mut self, visit: &mut dyn FnMut(u32)) -> Result<()> {
+        self.fs.traverse_blocks(&mut |block| { visit(block); Ok(()) }, true)
+    }
+
+    /// Blocks that open files hold and no entry names yet, or any more.
+    pub fn held_blocks(&self) -> u32 {
+        self.fs.count_open_files()
+    }
+
+    /// Blocks the allocator has handed out since the mount, wrapping.
+    pub fn blocks_taken(&self) -> u32 {
+        self.fs.counting.taken
+    }
+
+    /// Blocks of the old content that the open of `id` threw away, which its next sync gives back. A hint: 0 where the
+    /// read for it failed, and with a cache under 512 bytes.
+    pub fn emptied(&self, id: FileId) -> u32 {
+        self.files.get(usize::from(id.0)).and_then(Option::as_ref).map_or(0, |o| o.emptied)
+    }
+
     /// Runs the allocator's whole-tree scan now (reads only), so the first write after a mount does not pay for it.
     /// Not resumable: one call is one full walk (about one device read per used block).
     pub fn prewarm(&mut self) -> Result<()> {
@@ -182,7 +232,8 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         if core::mem::size_of::<S::Cache>() >= 512 && !core::mem::needs_drop::<S::Cache>() {
             let mut entry = crate::file::OpenEntry::EMPTY;
             self.fs.open_entry(path, bits, &mut entry)?;
-            self.files[idx] = Some(Open { st: FileState::new(slot), barrier, failure: Error::Io });
+            let emptied = if flags.bits() & OpenFlags::TRUNC.bits() != 0 { self.fs.emptied_by(&entry) } else { 0 };
+            self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied, failure: Error::Io });
             let open = self.files[idx].as_mut().ok_or(Error::Other)?;
             if let Err(e) = self.fs.open_contents(&mut open.st, &entry, &mut []) {
                 self.files[idx] = None;
@@ -190,7 +241,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             }
             return Ok(FileId(idx as u8));
         }
-        self.files[idx] = Some(Open { st: FileState::new(slot), barrier, failure: Error::Io });
+        self.files[idx] = Some(Open { st: FileState::new(slot), barrier, emptied: 0, failure: Error::Io });
         let open = self.files[idx].as_mut().ok_or(Error::Other)?;
         if let Err(e) = self.fs.file_open(&mut open.st, path, bits, &mut []) {
             self.files[idx] = None;

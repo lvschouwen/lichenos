@@ -13,19 +13,34 @@ use std::vec;
 /// A 1 GiB device that stores only the sectors that are not all zero (the fill is zeros: the allocator's cost depends
 /// on the tree, not on the bytes), with read and write counters.
 #[derive(Clone, Default)]
-struct Sparse {
+pub(super) struct Sparse {
     sectors: Rc<std::cell::RefCell<HashMap<u64, [u8; SECTOR]>>>,
     reads: Rc<Cell<u64>>,
     writes: Rc<Cell<u64>>,
+    calls: Rc<Cell<u64>>,
+    /// Sectors that it is smaller than 1 GiB.
+    less: u64,
 }
 
 const GIB_SECTORS: u64 = (1 << 30) / SECTOR as u64;
 
+impl Sparse {
+    pub(super) fn small(sectors: u64) -> Self {
+        Self { less: GIB_SECTORS - sectors, ..Self::default() }
+    }
+
+    /// Read calls so far, however many sectors each one took.
+    pub(super) fn calls(&self) -> u64 {
+        self.calls.get()
+    }
+}
+
 impl BlockDevice for Sparse {
     fn sector_count(&self) -> u64 {
-        GIB_SECTORS
+        GIB_SECTORS - self.less
     }
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.calls.set(self.calls.get() + 1);
         let m = self.sectors.borrow();
         for (i, c) in buf.chunks_mut(SECTOR).enumerate() {
             self.reads.set(self.reads.get() + 1);
@@ -51,7 +66,7 @@ impl BlockDevice for Sparse {
     }
 }
 
-type Svc<'m, D> = FsService<'m, LfsBackend<'m, D, 4>, 4>;
+pub(super) type Svc<'m, D> = FsService<'m, LfsBackend<'m, D, 4>, 4>;
 
 /// Capabilities gate on LittleFS names byte-exactly: a grant for /data/a is not a grant for /DATA/A, a different
 /// directory there (FAT folds ASCII case, so on FAT the same spelling is the same directory).
@@ -198,22 +213,15 @@ fn an_idle_step_after_the_mount_takes_the_scan_off_the_first_write() {
         let w0 = dev.writes.get();
         if idle {
             let r0 = dev.reads.get();
-            assert!(fs.idle_step().unwrap(), "the first idle step has work");
-            assert!(dev.reads.get() - r0 > 1000, "the step walks the tree");
+            while fs.idle_step().unwrap() {}
+            assert!(dev.reads.get() - r0 > 1000, "one of the steps walks the tree");
             assert_eq!(dev.writes.get(), w0, "an idle step never writes");
-            assert!(!fs.idle_step().unwrap(), "and then there is nothing to do");
         }
         let r0 = dev.reads.get();
         let h = fs.open(&root, "/probe", OpenMode::Create).unwrap();
         fs.write(&root, h, &[1u8; 4096]).unwrap();
         fs.close(&root, h).unwrap();
-        let cost = dev.reads.get() - r0;
-        let free = fs.free_space().unwrap();
-        // a write made the cached free count stale: one idle step refreshes it, and only then
-        assert!(fs.idle_step().unwrap());
-        assert!(!fs.idle_step().unwrap());
-        assert!(fs.free_space().unwrap() <= free);
-        cost
+        dev.reads.get() - r0
     };
     let cold = first_create(false);
     let warm = first_create(true);

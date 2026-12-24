@@ -163,6 +163,8 @@ pub(crate) struct Fs<'s, S: Storage, const N: usize> {
     pub gdisk: GState,
     pub gdelta: GState,
     pub la: Lookahead,
+    /// LOCAL, `count.rs`.
+    pub counting: crate::count::Counting,
     pub slots: [Slot; N],
     pub rcache: Cache<S::Cache>,
 }
@@ -171,7 +173,7 @@ pub(crate) struct Fs<'s, S: Storage, const N: usize> {
 /// here until the in-place initialiser writes it too (a field left unwritten would be read uninitialised).
 #[allow(dead_code)]
 fn init_owned_at_names_every_field<S: Storage, const N: usize>(f: Fs<'_, S, N>) {
-    let Fs { dev: _, root: _, file_max: _, name_max: _, flags: _, attr_max: _, gstate: _, gdisk: _, gdelta: _, la: _, slots: _, rcache: _ } = f;
+    let Fs { dev: _, root: _, file_max: _, name_max: _, flags: _, attr_max: _, gstate: _, gdisk: _, gdelta: _, la: _, counting: _, slots: _, rcache: _ } = f;
 }
 
 /// Volume state discovered before any handles open or writes begin.
@@ -472,6 +474,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             dev: bd::Media::new(dev),
             rcache: Cache::new(),
             la: Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 },
+            counting: crate::count::Counting::NONE,
             root: [NULL; 2],
             gstate: GState::ZERO,
             gdisk: GState::ZERO,
@@ -492,6 +495,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             dev: bd::Media::owned(dev),
             rcache: Cache::new(),
             la: Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 },
+            counting: crate::count::Counting::NONE,
             root: [NULL; 2],
             gstate: GState::ZERO,
             gdisk: GState::ZERO,
@@ -524,6 +528,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             addr_of_mut!((*p).gdisk).write(GState::ZERO);
             addr_of_mut!((*p).gdelta).write(GState::ZERO);
             addr_of_mut!((*p).la).write(Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 });
+            addr_of_mut!((*p).counting).write(crate::count::Counting::NONE);
             addr_of_mut!((*p).slots).write(Self::FREE_SLOTS);
             Cache::<S::Cache>::init_at(addr_of_mut!((*p).rcache));
         }
@@ -537,6 +542,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         self.dev.block_count = self.dev.inner.block_count();
         self.rcache.drop();
         self.la = Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 };
+        self.counting = crate::count::Counting::NONE;
         self.root = [NULL; 2];
         self.gstate = GState::ZERO;
         self.gdisk = GState::ZERO;
@@ -584,6 +590,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
                 next: 0,
                 ckpoint: if Self::WRITABLE { block_count } else { 0 },
             },
+            counting: crate::count::Counting::NONE,
             slots: Self::FREE_SLOTS,
             rcache: Cache::new(),
         }
@@ -847,6 +854,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
                 slot.flags = 0;
             }
         }
+        self.counting.taken = self.counting.taken.wrapping_add(1);
         // Put the cursor on the next free block before renewing a checkpoint.
         while self.consume(1) {}
         Ok(block)

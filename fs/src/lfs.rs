@@ -14,6 +14,7 @@ use crate::backend::{Backend, MountError};
 use crate::block::{BlockDevice, BlockError, SECTOR};
 use crate::error::FsError;
 use crate::path::components;
+use crate::room::{Room, DRIFT, NAMES};
 use crate::service::{DirEntry, FileKind, OpenMode, ReadDir, SeekFrom, Stat};
 use core::mem::MaybeUninit;
 use littlefs::{DiskVersion, Error, FileId, Filesystem, Info, OpenFlags, Storage, Volume};
@@ -30,17 +31,12 @@ pub struct Store<D: BlockDevice> {
     refused_write: bool,
     /// The allocator scan ran since the mount.
     warm: bool,
-    /// Free bytes as of the last walk, and whether a change since makes it stale. A walk reads the whole tree (about
-    /// one read per used block), so `free_space` answers from here and `idle_step` refreshes it.
-    free: Option<u64>,
-    free_stale: bool,
-    /// The volume's size in bytes, from the same walk.
-    total: u64,
+    room: Room,
 }
 
 impl<D: BlockDevice> Store<D> {
     fn attached(dev: D) -> Self {
-        Self { dev: Some(dev), refused_write: false, warm: false, free: None, free_stale: false, total: 0 }
+        Self { dev: Some(dev), refused_write: false, warm: false, room: Room::default() }
     }
 
     fn dev(&mut self) -> Result<&mut D, Error> {
@@ -169,17 +165,99 @@ pub struct LfsBackend<'m, D: BlockDevice + 'static, const FILES: usize> {
 }
 
 impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> {
-    fn walk_free(&mut self) -> Result<u64, FsError> {
-        let (used, total) = self.run(|v| v.used_blocks())?;
-        let free = u64::from(total.saturating_sub(used)) * u64::from(BLOCK);
-        let store = self.vol.storage_mut();
-        (store.free, store.free_stale, store.total) = (Some(free), false, u64::from(total) * u64::from(BLOCK));
-        Ok(free)
+    /// One step of a count of the blocks in use.
+    fn count_step(&mut self) -> Result<(), FsError> {
+        let mut count = match self.vol.storage().room.running() {
+            Some(count) => count,
+            None => {
+                let (count, taken) = (self.vol.count_start(), self.vol.blocks_taken());
+                self.vol.storage_mut().room.start(count, taken);
+                count
+            }
+        };
+        let r = self.run(|v| v.count_step(&mut count));
+        let held = self.vol.held_blocks();
+        let room = &mut self.vol.storage_mut().room;
+        match r {
+            Ok(done) => {
+                room.stepped(count);
+                if done {
+                    room.finish(held);
+                }
+            }
+            Err(_) => room.step_failed(),
+        }
+        r.map(drop)
     }
 
-    /// A change that can move the free count: the cached value stays (an estimate) until an idle step walks again.
-    fn changed(&mut self) {
-        self.vol.storage_mut().free_stale = true;
+    /// Free blocks, from the last count.
+    fn free_blocks(&self) -> Option<u32> {
+        let store = self.vol.storage();
+        store.room.free(store.block_count(), self.vol.blocks_taken())
+    }
+
+    /// The free bytes as a walk through every block finds them, to compare with.
+    #[cfg(test)]
+    pub(crate) fn walked(&mut self) -> u64 {
+        let mut seen = std::collections::HashSet::new();
+        self.vol.visit_blocks(&mut |block| _ = seen.insert(block)).unwrap();
+        (u64::from(self.vol.storage().block_count()) - seen.len() as u64) * u64::from(BLOCK)
+    }
+
+    /// The same as LittleFS itself counts: a block that an open file shares with its entry counts twice.
+    #[cfg(test)]
+    pub(crate) fn walked_twice(&mut self) -> u64 {
+        let (used, total) = self.vol.used_blocks().unwrap();
+        u64::from(total.saturating_sub(used)) * u64::from(BLOCK)
+    }
+
+    /// Counts now, whether it is due or not.
+    #[cfg(test)]
+    pub(crate) fn recount(&mut self) -> u64 {
+        self.vol.storage_mut().room = Room::default();
+        self.free_space().unwrap()
+    }
+
+    /// The free bytes from the last count, whoever may be refused by it.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> Option<u64> {
+        self.free_blocks().map(|n| u64::from(n) * u64::from(BLOCK))
+    }
+
+    /// Before open files are synced or closed.
+    fn published(&mut self) {
+        self.vol.storage_mut().room.published();
+    }
+
+    /// Before entries come, go or move (see `Room::renamed`).
+    fn renamed(&mut self, given: u32, moved: u32) {
+        self.vol.storage_mut().room.renamed(given, moved);
+    }
+
+    /// `run` for a change.
+    fn change<T>(
+        &mut self,
+        f: impl FnOnce(&mut Volume<'static, Store<D>, FILES>) -> Result<T, Error>,
+    ) -> Result<T, FsError> {
+        self.vol.storage_mut().room.written();
+        let r = f(self.vol);
+        if matches!(r, Err(Error::Io | Error::Corrupt)) {
+            self.vol.storage_mut().room.change_failed();
+        }
+        r.map_err(|e| self.err(e))
+    }
+
+    /// The blocks of the file at `path`. One that cannot be read ends a count under way.
+    fn blocks_of(&mut self, path: &[u8]) -> u32 {
+        let mut info = Info::default();
+        match self.vol.stat(path, &mut info) {
+            Ok(()) => info.size() / BLOCK + NAMES,
+            Err(Error::NoEntry) => 0,
+            Err(_) => {
+                self.vol.storage_mut().room.step_failed();
+                0
+            }
+        }
     }
 
     fn err(&self, e: Error) -> FsError {
@@ -244,11 +322,13 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
     }
 
     fn sync(&mut self) -> Result<(), FsError> {
-        self.run(|v| v.sync())
+        self.published();
+        self.change(|v| v.sync())
     }
 
     fn sync_file(&mut self, file: &LfsFile) -> Result<(), FsError> {
-        self.run(|v| v.sync_file(file.0))
+        self.published();
+        self.change(|v| v.sync_file(file.0))
     }
 
     fn flush(&mut self) -> Result<(), FsError> {
@@ -260,38 +340,41 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
     }
 
     fn settle(&mut self, file: &LfsFile, max: u64) -> Result<(), FsError> {
-        self.changed();
-        self.run(|v| v.settle(file.0, u32::try_from(max).unwrap_or(u32::MAX)))
+        self.change(|v| v.settle(file.0, u32::try_from(max).unwrap_or(u32::MAX)))
     }
 
     fn abandon(&mut self, file: LfsFile) -> Result<(), FsError> {
-        self.changed();
-        self.run(|v| v.abandon(file.0))
+        self.published();
+        self.change(|v| v.abandon(file.0))
     }
 
-    /// The last walk's count, possibly stale after writes (refreshed when idle); the first call walks.
+    /// From the last count (`room`), never too much; only before the first one is through does this call count.
     fn free_space(&mut self) -> Result<u64, FsError> {
-        if let Some(free) = self.vol.storage().free {
-            return Ok(free);
+        loop {
+            if let Some(free) = self.free_blocks() {
+                return Ok(u64::from(free) * u64::from(BLOCK));
+            }
+            self.count_step()?;
         }
-        self.walk_free()
     }
 
     fn known_space(&mut self, _path: &str) -> Result<Option<(u64, u64)>, FsError> {
-        let store = self.vol.storage();
-        Ok(store.free.map(|free| (free, store.total)))
+        let (total, taken) = (self.vol.storage().block_count(), self.vol.blocks_taken());
+        let free = self.vol.storage_mut().room.tell(total, taken);
+        Ok(free.map(|free| (u64::from(free) * u64::from(BLOCK), u64::from(total) * u64::from(BLOCK))))
     }
 
+    /// A step of the count when one is due, then once after the mount the allocator's scan, which is one whole walk.
     fn idle_step(&mut self) -> Result<bool, FsError> {
-        if !self.vol.storage().warm {
+        let store = self.vol.storage();
+        if store.room.due(store.block_count(), self.vol.blocks_taken()) {
+            self.count_step()?;
+            return Ok(true);
+        }
+        if !store.warm {
             // marked first: a scan that fails is not retried in a loop, the first write retries it
             self.vol.storage_mut().warm = true;
             self.run(|v| v.prewarm())?;
-            self.walk_free()?;
-            return Ok(true);
-        }
-        if self.vol.storage().free_stale {
-            self.walk_free()?;
             return Ok(true);
         }
         Ok(false)
@@ -330,20 +413,23 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
         let path = lfs_path(path)?;
-        self.changed();
-        self.run(|v| v.mkdir(path))
+        self.renamed(NAMES, 0);
+        self.change(|v| v.mkdir(path))
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FsError> {
         let path = lfs_path(path)?;
-        self.changed();
-        self.run(|v| v.remove(path))
+        let blocks = self.blocks_of(path);
+        self.renamed(blocks, 0);
+        self.change(|v| v.remove(path))
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
         let (from, to) = (lfs_path(from)?, lfs_path(to)?);
-        self.changed();
-        self.run(|v| v.rename(from, to))
+        // a count under way may have passed the new place and not reached the old one
+        let moved = if self.vol.storage().room.running().is_some() { self.blocks_of(from) } else { 0 };
+        self.renamed(NAMES, moved);
+        self.change(|v| v.rename(from, to))
     }
 
     fn open(&mut self, path: &str, mode: OpenMode) -> Result<LfsFile, FsError> {
@@ -354,7 +440,16 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
             OpenMode::Create => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNC,
             OpenMode::Append => OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND,
         };
-        self.run(|v| v.open(path, flags)).map(LfsFile)
+        if mode != OpenMode::Read {
+            // it may make an entry, and finish an update that was cut
+            self.renamed(NAMES, 0);
+        }
+        let file = self.change(|v| v.open(path, flags))?;
+        let emptied = self.vol.emptied(file);
+        if emptied > 0 {
+            self.renamed(emptied, 0);
+        }
+        Ok(LfsFile(file))
     }
 
     fn read(&mut self, file: &LfsFile, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -362,8 +457,7 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
     }
 
     fn write(&mut self, file: &LfsFile, data: &[u8]) -> Result<usize, FsError> {
-        self.changed();
-        self.run(|v| v.write(file.0, data))
+        self.change(|v| v.write(file.0, data))
     }
 
     fn seek(&mut self, file: &LfsFile, to: SeekFrom) -> Result<u64, FsError> {
@@ -377,12 +471,13 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
 
     fn truncate(&mut self, file: &LfsFile, len: u64) -> Result<(), FsError> {
         let len = u32::try_from(len).map_err(|_| FsError::NoSpace)?;
-        self.changed();
-        self.run(|v| v.set_len(file.0, len))
+        self.renamed(DRIFT, 0);
+        self.change(|v| v.set_len(file.0, len))
     }
 
     fn close(&mut self, file: LfsFile) -> Result<(), FsError> {
-        self.run(|v| v.close(file.0))
+        self.published();
+        self.change(|v| v.close(file.0))
     }
 }
 

@@ -230,7 +230,7 @@ impl<O: Os> Fs<O> {
         let _ = self.close(f);
         r
     }
-    /// What the volume holding `path` has left (`FsStat` in bytes).
+    /// What the volume holding `path` has left (`FsStat` in bytes). `AGAIN`: not known for certain now, ask again later.
     pub fn space(&mut self, path: &str) -> Result<Space> {
         let s = self.statfs(path)?;
         let bs = u64::from(s.block_size);
@@ -249,8 +249,8 @@ impl<O: Os> Fs<O> {
     pub fn save_atomic(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let mut tmp = [0u8; PATH_MAX];
         let tmp = temp_path(path, &mut tmp)?;
-        // EAGAIN: the service has not counted the volume yet (it does so when idle): proceed, the write itself still fails
-        // cleanly with NOSPC on a full volume and the old file stays
+        // EAGAIN: the service has no certain number (not counted yet, or little is left and it has changed since; it counts
+        // when idle): proceed, the write itself still fails cleanly with NOSPC on a full volume and the old file stays
         match self.space(path) {
             Ok(room) => {
                 if room.free_bytes < (data.len() as u64).saturating_add(u64::from(room.block_size)) {

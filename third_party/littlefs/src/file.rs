@@ -110,9 +110,9 @@ impl<B: Buffer> FileState<B> {
 
 /// Resolve the entry and record its initial state before allocating a file cache.
 pub(crate) struct OpenEntry {
-    dir: ReadDir,
-    id: u16,
-    state: u16,
+    pub(crate) dir: ReadDir,
+    pub(crate) id: u16,
+    pub(crate) state: u16,
 }
 
 impl OpenEntry {

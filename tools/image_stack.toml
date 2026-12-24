@@ -143,11 +143,6 @@ empty = "no service gives a file user attributes, so the linker drops AttributeB
 reason = "the step of a list of user attributes in a commit"
 
 [[call]]
-from = ["<littlefs::fs::Fs<*> as littlefs::blocks::BlockView<*>>::visit_block"]
-to = ["<* as littlefs::blocks::BlockVisitor>::visit"]
-reason = "the walk over the blocks in use: the count and the map of free blocks"
-
-[[call]]
 from = ["lichen_fs::server::maint::stream_mode::<*>", "lichen_fs::server::maint::read_file::<*>"]
 to = ["<lichen_fs::server::Server<*>>::run_job::<*>::{closure#*}", "lichen_fs::server::maint::sum_file::<*>::{closure#0}"]
 reason = "where a storage job's bytes come from and go to: the kernel's job calls, or nowhere for a checksum"

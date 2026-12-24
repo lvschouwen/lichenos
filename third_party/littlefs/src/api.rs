@@ -3,7 +3,7 @@
 mod readonly;
 pub use readonly::{ReadOnlyDir, ReadOnlyFile, ReadOnlyFilesystem};
 mod volume;
-pub use volume::{FileId, Volume};
+pub use volume::{BlockCount, FileId, Volume};
 
 use crate::blocks::BlockView;
 use crate::dir::{Bit, MDir, RecordKey};

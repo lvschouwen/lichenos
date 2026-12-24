@@ -159,7 +159,7 @@ fails (`AGAIN`) instead of producing a key from anything weaker. The SDK defines
 
 ## Saving files (#877)
 `Fs::save_atomic(path, data)` keeps a file whole across a power cut or a full card: it checks the room first (`Fs::space`,
-the free bytes of the volume the path is on; too little is `NOSPC` before anything is written; EAGAIN, the volume not counted yet, lets the save go on), writes `<path>.tmp`, syncs, then renames it over
+the free bytes of the volume the path is on; too little is `NOSPC` before anything is written; EAGAIN, no certain number yet, lets the save go on), writes `<path>.tmp`, syncs, then renames it over
 `path` (on a volume that refuses to replace, it removes the old file and renames; `Fs::recover_atomic(path)` at the app's start
 finishes a cut in that gap). A failed write removes its temp. This is the way to keep a file: the owner can have the card checked in Files at any moment (#960). Every request is `BUSY` for as long as that takes, an estimated half a minute on a large card, and every open file is closed when it starts, so one that was being written stays as far as it got and its id is `BADF` afterwards. Open the file again then.
 

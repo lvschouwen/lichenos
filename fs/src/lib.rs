@@ -23,6 +23,7 @@ mod hybrid;
 mod lfs;
 mod mbr;
 mod path;
+mod room;
 pub mod server;
 mod service;
 

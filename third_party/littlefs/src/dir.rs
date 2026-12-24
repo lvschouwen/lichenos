@@ -731,7 +731,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
 
     // ---- lookup ------------------------------------------------------------
 
-    fn previous_tag(&mut self, block: u32, off: u32, tag: Tag) -> Result<Tag> {
+    pub(crate) fn previous_tag(&mut self, block: u32, off: u32, tag: Tag) -> Result<Tag> {
         let encoded = self.read_le32(bd::reverse_word_hint::<S>(), block, off)?;
         Ok(Tag::decode(encoded, tag).with_valid_cleared())
     }
@@ -1405,7 +1405,9 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
 
     pub fn dir_drop(&mut self, dir: &mut MDir, tail: &MDir) -> Result<()> {
         self.steal_gstate(tail)?;
-        self.commit(dir, &[Attr::new(Tag::new(TAIL + tail.split as u32, 0x3ff, 8), Src::Pair(tail.tail))])
+        self.commit(dir, &[Attr::new(Tag::new(TAIL + tail.split as u32, 0x3ff, 8), Src::Pair(tail.tail))])?;
+        self.counting.follow(tail.pair, tail.tail);
+        Ok(())
     }
 
     /// Write the first commit of an unlinked child. Its final pair can be
@@ -1790,6 +1792,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     }
 
     fn relocate_handles(&mut self, from: [u32; 2], to: [u32; 2]) {
+        self.counting.follow(from, to);
         // Opening a free slot overwrites its pair. Only a live directory
         // interprets its head and size words as a second pair.
         for s in self.slots.iter_mut() {
@@ -1829,7 +1832,9 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
                 self.steal_gstate(dir)?;
                 source = pdir.cursor;
                 let tag = Tag::new(TAIL + dir.split as u32, 0x3ff, 8);
-                match self.redirect(&mut pdir, tag, dir.tail, Tag::NO_MOVE_DELETE)? {
+                let redirected = self.redirect(&mut pdir, tag, dir.tail, Tag::NO_MOVE_DELETE)?;
+                self.counting.follow(dir.pair, dir.tail);
+                match redirected {
                     Outcome::Relocated => self.follow_relocation(&source, pdir.pair[0], &mut pdir),
                     _ => Ok(Reach::Thread),
                 }

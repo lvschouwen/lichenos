@@ -68,14 +68,14 @@ fn free_space_falls_with_data_and_returns_with_removal() {
     let mut b = B::mount(volume(), &mut token).unwrap();
     let empty = b.free_space().unwrap();
     assert!(empty > 3 * 1024 * 1024 && empty <= (SECTORS * 512) as u64, "{empty}");
-    put(&mut b, "/big", &vec![7u8; 100_000]);
-    assert_eq!(b.free_space().unwrap(), empty, "the cached count stays until an idle step refreshes it");
-    while b.idle_step().unwrap() {}
+    put(&mut b, "/big", &vec![7u8; 1_200_000]);
     let used = b.free_space().unwrap();
-    assert!(used + 100_000 <= empty, "{used} vs {empty}");
+    assert!(used + 1_200_000 <= empty, "{used} vs {empty}: at once, without an idle step");
+    while b.idle_step().unwrap() {}
+    assert!(b.free_space().unwrap() + 1_200_000 <= empty);
     b.remove("/big").unwrap();
     while b.idle_step().unwrap() {}
-    assert!(b.free_space().unwrap() > used);
+    assert!(b.free_space().unwrap() >= used + 1_200_000);
 }
 
 #[test]
@@ -182,10 +182,9 @@ fn readdir_and_stat_work_with_every_file_slot_in_use_and_failed_opens_leak_nothi
     assert!(b.open("/a", OpenMode::Read).is_ok());
 }
 
-/// The block walk behind `free_space` reads the whole tree on every call; its cost in device reads is part of the
-/// backend's price (the fs client waits 8 s per call). Printed, and bounded for the small volume of the suite.
+/// Before the first count is through, `free_space` counts: the directories, not the files' blocks (#981).
 #[test]
-fn free_space_costs_a_walk_of_the_tree() {
+fn free_space_costs_a_walk_of_the_directories() {
     let d = volume();
     let mut token = LfsToken::new();
     let mut b = B::mount(d.clone(), &mut token).unwrap();
@@ -196,8 +195,9 @@ fn free_space_costs_a_walk_of_the_tree() {
     let before = d.reads();
     b.free_space().unwrap();
     let reads = d.reads() - before;
-    std::println!("free_space on 30 files of 6000 B: {reads} sector reads");
-    assert!(reads > 0 && reads < 5000, "{reads}");
+    assert!((1..60).contains(&reads), "{reads}");
+    b.free_space().unwrap();
+    assert_eq!(d.reads(), before + reads, "and then it is known");
 }
 
 /// One token serves every mount of the process: a mount that is dropped without an unmount (open files, unsynced

@@ -414,6 +414,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
                     let attrs = [Attr::tag(deletion),
                                  Attr::new(Tag::new(TAIL + split as u32, 0x3ff, 8), Src::Pair(pair))];
                     if self.orphaning_commit(&mut pdir, &attrs)? == Reach::Orphans { more = Bit::Yes; }
+                    self.counting.follow(t, pair);
                     continue;
                 }
                 pdir = dir;

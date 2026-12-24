@@ -225,7 +225,7 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
     }
 
     /// Flushes file sizes and volume state; call before the card can be removed or power cut. Files with a long copy
-    /// ahead (`COPY_MAX`) come last, when all others are durable: a power-off does not wait for ever. An error
+    /// ahead (`COPY_MAX`) come last, when all others are durable: a power-off does not wait for ever (#981). An error
     /// of one file does not hold back the others; the first one is the answer.
     pub fn sync(&mut self) -> Result<(), FsError> {
         let (mut long, mut first) = ([false; FILES], Ok(()));

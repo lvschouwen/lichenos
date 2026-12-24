@@ -38,6 +38,13 @@
    `Volume::rest/settle/abandon/sync_device` hand them out. A caller that uses none of these gets the old behaviour.
 9. `Volume::close` answers the last error of a file whose write or sync failed and that was not synced since (#968).
    Upstream's `File::close` answers `Ok` there and leaves the file as its last sync left it; so do we, but we say so.
+10. The blocks in use, one directory pair at a time (#981): `src/count.rs` (new) takes a file's block count from its size, so
+   it reads the directories only, where `fs_size` reads a pointer in every block. `BlockCount` and
+   `Volume::count_start/count_step` hand it out. `Fs::counting` holds the blocks the allocator has handed out
+   (`Volume::blocks_taken`) and the pair to count next; `src/dir.rs` and `src/ops.rs` move that place along
+   (`Counting::follow`) where a pair is dropped or replaced. `Volume::held_blocks` is what only open files hold,
+   `Volume::visit_blocks` LittleFS's own walk (for tests), `Volume::emptied` how much an open with `TRUNC` threw away;
+   `previous_tag` and the fields of `OpenEntry` are `pub(crate)`.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).
