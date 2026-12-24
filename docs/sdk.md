@@ -166,7 +166,8 @@ Not yet: SHM-backed bulk reads (`IO_MAX` is 224 bytes a call).
 ## Graphics for fast apps (#876)
 `PanelPixels::blit_l8_scaled` draws an 8-bit indexed picture through a `Palette` (RGB565 words; `Palette::from_rgb888`) at an integer
 scale, with an optional transparent index, clipped on every side (a 320x200 game at scale 2 is 640x400 on the 720x720 panel);
-`blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
+`blit_keyed_scaled` does the same for an RGB565 sprite with a colour key. Without a key a source column is drawn once and copied to the
+rest of its block, so an opaque picture is much cheaper than one with a key. `gfx::Event::PresentDone { surface, frame }` (wire kind 3)
 is the frame-done event: the number PRESENT answered with is composed and queued to the panel (it shows one refresh later). A client asks
 per surface with `Gfx::subscribe_present_done(&surface, true)` (gfx op 8 SUBSCRIBE, no capability: an app only gets events of its own
 surfaces); with `Gfx::connect_with(os, &mut hub)` the event ends the hub's wait (`ready`, then `drain`), and where `Gfx::signals()` is false
@@ -174,9 +175,13 @@ the app polls on a timer. The compositor keeps at most one pending PresentDone p
 never pushes another client's event out of the queue), and reports a present that needed no compose too. Off by default, so older clients never
 meet it.
 
+After its PresentDone the compositor is finished with that frame, so the app can draw the next one into the same surface. It reads
+the surface again only when something else on the screen changes (a banner, another surface): what is drawn but not presented yet can
+then show early, until its own present.
+
 `sdk/examples/src/bin/framerate.rs` is the measuring app (no capability): a moving 320x200 palette picture at scale 2, the next one drawn
-when the last one's PresentDone ends the wait. Every 5 s it prints `PERF gfx.game_fps fps=.. draw_us=.. frames=..` (`perf/targets.toml`:
-milestone 30, target 60); any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
+when the last one's PresentDone ends the wait. Every 5 s it prints `PERF gfx.game_fps fps=.. draw_us=.. wait_us=.. frames=..` (`perf/targets.toml`:
+milestone 30, target 60): what one picture cost the app, and how long the app then waited for its PresentDone. Any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
 
 ## utc (#764): the wall clock in userspace
 

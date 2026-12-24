@@ -227,7 +227,7 @@ ratchet = false
 ["gfx.game_fps"]
 # An app from the card (#876, sdk/examples `framerate`): a moving 320x200 palette picture drawn at twice its size into
 # a 640x400 surface and paced by PresentDone, so through the compositor and with half of core 1 at most. No game logic
-# in it. `draw_us` is the app's own time for one picture.
+# in it. `draw_us` is the app's own time for one picture, `wait_us` its wait from there to PresentDone.
 key = "fps"
 direction = "higher"
 v2 = 53

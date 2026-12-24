@@ -1,6 +1,7 @@
 //! The bench app for games (#876): a moving 320x200 palette picture, drawn at twice its size and paced by `PresentDone`,
-//! as a game does it. Every 5 s it prints how many frames a second reached the panel and what a frame cost the app; any
-//! key quits. The picture moves by its palette, so the figures hold the way to the panel and no game logic.
+//! as a game does it. Every 5 s it prints how many frames a second reached the panel, what a frame cost the app
+//! (`draw_us`) and how long it then waited for it to be done (`wait_us`: the compositor's part and the panel's); any key
+//! quits. The picture moves by its palette, so the figures hold the way to the panel and no game logic.
 //!
 //! One wait serves the frames, the keys and the report: nothing here asks on a timer. A frame that never comes back
 //! shows as `fps=0.00`. When the graphics service ends, the app goes on without a surface and makes a new one as soon as
@@ -43,13 +44,17 @@ const REPORT_US: u32 = 5_000_000;
 struct Stats {
     frames: u64,
     draw_us: u64,
+    /// From a picture drawn to its `PresentDone`.
+    wait_us: u64,
 }
 
 impl Stats {
     fn report(&self, elapsed_us: u64) {
         let fps = self.frames * 100_000_000 / elapsed_us.max(1);
-        let draw = self.draw_us / self.frames.max(1);
-        println!("PERF gfx.game_fps fps={}.{:02} draw_us={draw} frames={}", fps / 100, fps % 100, self.frames);
+        let each = |us: u64| us / self.frames.max(1);
+        let (draw, wait) = (each(self.draw_us), each(self.wait_us));
+        let (whole, cents) = (fps / 100, fps % 100);
+        println!("PERF gfx.game_fps fps={whole}.{cents:02} draw_us={draw} wait_us={wait} frames={}", self.frames);
     }
 }
 
@@ -109,6 +114,7 @@ fn main(_: Args) -> Result<()> {
     timer.set(since + u64::from(REPORT_US), REPORT_US)?;
     let (mut stats, mut n) = (Stats::default(), 0u8);
     let (mut next, mut quit) = (false, false);
+    let mut drawn = since;
     let mut surface = None;
     while !quit {
         if surface.is_none() {
@@ -119,7 +125,8 @@ fn main(_: Args) -> Result<()> {
         if let Some(s) = surface.as_mut().filter(|_| next) {
             let start = clock.now()?.as_micros();
             draw(s, &picture, n)?;
-            stats.draw_us += clock.now()?.as_micros() - start;
+            drawn = clock.now()?.as_micros();
+            stats.draw_us += drawn - start;
             let shown = gfx.damage(s, s.rect()).and_then(|()| gfx.present(s));
             (n, next) = (n.wrapping_add(1), false);
             if unless_lost(&gfx, shown)?.is_none() {
@@ -135,6 +142,9 @@ fn main(_: Args) -> Result<()> {
             });
             if unless_lost(&gfx, pulled)?.is_none() {
                 surface = None;
+            }
+            if next {
+                stats.wait_us += clock.now()?.as_micros() - drawn;
             }
         }
         if input.ready(bits) {
