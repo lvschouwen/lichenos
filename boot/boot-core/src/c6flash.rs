@@ -25,6 +25,11 @@
 //! The write itself (`quad_enable`) is a fixed sequence over a command closure, host-tested: the guard against a
 //! misread status is the allowlisted RDID plus the stage only trying at a working 80 MHz clock (rev-735 M1); the
 //! three agreeing reads equal to the ID step's read catch an unstable bus, not a stable bit shift.
+//!
+//! **XMC start-up (#774).** A supply that dips while an XMC part starts or writes can leave it with a wrong ID, and it
+//! stays that way until its supply goes away, which a reset of the C6 does not do. XMC's way out is a trip through its two
+//! power-down states (`XMC_START`), commands only: no status write, no erase. The order, the waits and the condition are
+//! IDF v6.1's `bootloader_flash_xmc_startup`: only a part whose ID is wrong and whose SFDP table still names XMC gets it.
 
 /// How the QE bit is read and written. The status word is SR1 | SR2 << 8 in either case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,10 +196,95 @@ pub fn quad_enable(m: QeMethod, before: u32, allow_write: bool, cmd: Command) ->
     QeOutcome::Failed
 }
 
+/// Read the part's own parameter table (JESD216): opcode, a 24-bit address, 8 dummy clocks.
+pub const OP_RDSFDP: u8 = 0x5A;
+/// Where that table repeats the manufacturer (the ID byte of its second parameter header).
+pub const SFDP_MFG: u32 = 0x10;
+/// XMC, in the JEDEC ID and in the parameter table.
+pub const MFG_XMC: u8 = 0x20;
+
+/// One step of the XMC start-up flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A command without data.
+    Op(u8),
+    WaitUs(u32),
+}
+
+/// Deep power-down, ultra-deep power-down, out of it, the time that takes, release from power-down.
+pub const XMC_START: [Step; 6] =
+    [Step::Op(0xB9), Step::Op(0x79), Step::Op(0xFF), Step::WaitUs(2000), Step::Op(0xAB), Step::WaitUs(20)];
+
+/// An ID that an XMC part gives when it started well (IDF `is_xmc_chip_strict`).
+pub fn is_xmc(jedec: u32) -> bool {
+    let (mfg, kind, capacity) = ((jedec >> 16) as u8, (jedec >> 8) as u8, jedec as u8);
+    mfg == MFG_XMC
+        && match kind {
+            0x40 => (0x13..=0x20).contains(&capacity),
+            0x41 => (0x17..=0x20).contains(&capacity),
+            0x50 => (0x15..=0x16).contains(&capacity),
+            _ => false,
+        }
+}
+
+/// The part is XMC's by its own table and does not say so in its ID: it did not start well.
+pub fn xmc_lost(jedec: Option<u32>, sfdp_mfg: Option<u8>) -> bool {
+    !jedec.is_some_and(is_xmc) && sfdp_mfg == Some(MFG_XMC)
+}
+
+/// Runs `XMC_START`. False when a command did not finish (no further one is sent then). Read the ID again afterwards.
+pub fn xmc_start(cmd: Command, wait_us: &mut dyn FnMut(u32)) -> bool {
+    for step in XMC_START {
+        match step {
+            Step::Op(op) if cmd(op, 0, 0, 0).is_none() => return false,
+            Step::Op(_) => {}
+            Step::WaitUs(us) => wait_us(us),
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::c6::FlashReason;
+
+    #[test]
+    fn only_an_xmc_part_with_a_wrong_id_gets_the_start_up_flow() {
+        // the badge's part, and the other families of the list
+        for id in [0x20_4017, 0x20_4013, 0x20_4020, 0x20_4117, 0x20_5015, 0x20_5016] {
+            assert!(is_xmc(id), "{id:#x}");
+            assert!(!xmc_lost(Some(id), Some(MFG_XMC)), "{id:#x} started well");
+        }
+        // an ID that no healthy XMC part gives, or none at all, while the table says XMC
+        for id in [None, Some(0), Some(0xFF_FFFF), Some(0x20_4012), Some(0x20_4116), Some(0x20_5017), Some(0x10_2008)] {
+            assert!(xmc_lost(id, Some(MFG_XMC)), "{id:x?}");
+        }
+        // another maker's part is left alone whatever its ID, and so is one whose table cannot be read
+        for sfdp in [None, Some(0), Some(0xFF), Some(0xEF)] {
+            assert!(!xmc_lost(None, sfdp) && !xmc_lost(Some(0xEF_4017), sfdp), "{sfdp:x?}");
+        }
+    }
+
+    #[test]
+    fn the_start_up_flow_sends_its_commands_in_order_and_waits_between_them() {
+        let log = core::cell::RefCell::new(std::vec::Vec::new());
+        let run = |fails: Option<u8>| {
+            log.borrow_mut().clear();
+            let mut cmd = |op: u8, out: u32, data: u32, back: u32| {
+                assert_eq!((out, data, back), (0, 0, 0), "a command without data");
+                log.borrow_mut().push(Step::Op(op));
+                (Some(op) != fails).then_some(0)
+            };
+            xmc_start(&mut cmd, &mut |us| log.borrow_mut().push(Step::WaitUs(us)))
+        };
+        assert!(run(None));
+        use Step::{Op, WaitUs};
+        assert_eq!(*log.borrow(), [Op(0xB9), Op(0x79), Op(0xFF), WaitUs(2000), Op(0xAB), WaitUs(20)]);
+        // a controller that hangs gets no further command
+        assert!(!run(Some(0x79)));
+        assert_eq!(*log.borrow(), [Op(0xB9), Op(0x79)]);
+    }
 
     #[test]
     fn listed_parts_are_found_and_nothing_else() {

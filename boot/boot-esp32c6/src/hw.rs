@@ -187,6 +187,7 @@ pub fn now_us() -> u32 {
 
 // ---- ROM ----
 const ROM_RTC_GET_RESET_REASON: usize = 0x4000_0018;
+const ROM_ETS_DELAY_US: usize = 0x4000_0040;
 const ROM_ETS_UPDATE_CPU_FREQUENCY: usize = 0x4000_0048;
 
 /// ROM `rtc_get_reset_reason(0)`: soc/reset_reasons.h numbering (1 power-on, 3 software, 7/8 MWDT, 9 RWDT, ...).
@@ -204,6 +205,15 @@ pub fn rom_set_cpu_mhz(mhz: u32) {
     unsafe {
         let f: extern "C" fn(u32) = core::mem::transmute(ROM_ETS_UPDATE_CPU_FREQUENCY);
         f(mhz)
+    }
+}
+
+/// ROM `ets_delay_us`: a busy wait on the CPU's cycle counter, right once `rom_set_cpu_mhz` named the clock.
+pub fn wait_us(us: u32) {
+    // SAFETY: a ROM function that only counts cycles.
+    unsafe {
+        let f: extern "C" fn(u32) = core::mem::transmute(ROM_ETS_DELAY_US);
+        f(us)
     }
 }
 

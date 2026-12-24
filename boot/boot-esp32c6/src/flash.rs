@@ -9,6 +9,7 @@ use boot_core::flash::{FlashError, FlashRead};
 
 const SPI1: usize = 0x6000_3000;
 const CMD: usize = SPI1;
+const ADDR: usize = SPI1 + 0x04;
 const CTRL: usize = SPI1 + 0x08;
 const USER: usize = SPI1 + 0x18;
 const USER1: usize = SPI1 + 0x1C;
@@ -58,9 +59,14 @@ fn dummy_plus() -> u32 {
 }
 
 /// One single-line command: 8-bit opcode, then `mosi_bits` of `mosi` (LSB first byte first), then `miso_bits` read
-/// back. No address phase. Returns None when SPI1 is busy before or the command does not finish; every register the
-/// command changed is restored once it finished (the ROM's own reads use SPI1 afterwards).
+/// back. Returns None when SPI1 is busy before or the command does not finish.
 pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32> {
+    transact(op, None, (mosi_bits, mosi), miso_bits)
+}
+
+/// `command`, with a 24-bit address and that many dummy clocks after the opcode when `address` gives them. Every register
+/// that changes is restored once it finished (the ROM's own reads use SPI1 afterwards).
+fn transact(op: u8, address: Option<(u32, u32)>, (mosi_bits, mosi): (u32, u32), miso_bits: u32) -> Option<u32> {
     // SAFETY: SPI1 registers only, while nothing else uses SPI1 (the stage is the only code running and no ROM read is
     // in progress). After a timeout the stage waits once more, then restores the registers either way (rev-735 L1):
     // a bus that never finishes is lost anyhow, and the ROM's reads need their own setup back.
@@ -68,9 +74,9 @@ pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32>
         if rd(CMD) != 0 {
             return None;
         }
-        let regs = [CTRL, USER, USER1, USER2, MOSI_DLEN, MISO_DLEN];
+        let regs = [CTRL, USER, USER1, USER2, MOSI_DLEN, MISO_DLEN, ADDR];
         let saved = regs.map(|r| rd(r));
-        let dummy = if miso_bits > 0 { dummy_plus() } else { 0 };
+        let dummy = address.map_or(0, |(_, clocks)| clocks) + if miso_bits > 0 { dummy_plus() } else { 0 };
         wr(CTRL, CTRL_WP); // single line, no fast-read mode bits (IDF: ctrl = 0, then WP)
         let mut user = saved[1] & !(USER_ADDR | USER_DUMMY | USER_MOSI | USER_MISO | USER_FWRITE) | USER_COMMAND;
         if mosi_bits > 0 {
@@ -79,10 +85,17 @@ pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32>
         if miso_bits > 0 {
             user |= USER_MISO;
         }
+        let mut user1 = saved[2];
+        if let Some((at, _)) = address {
+            user |= USER_ADDR;
+            user1 = (user1 & !(0x3F << 26)) | (23 << 26); // SPI_MEM_USR_ADDR_BITLEN: 24 bits
+            wr(ADDR, at);
+        }
         if dummy > 0 {
             user |= USER_DUMMY;
-            wr(USER1, (saved[2] & !0x3F) | (dummy - 1));
+            user1 = (user1 & !0x3F) | (dummy - 1);
         }
+        wr(USER1, user1);
         wr(USER, user);
         wr(USER2, (7 << 28) | op as u32);
         wr(MOSI_DLEN, mosi_bits.saturating_sub(1));
@@ -117,6 +130,11 @@ pub fn command(op: u8, mosi_bits: u32, mosi: u32, miso_bits: u32) -> Option<u32>
 pub fn jedec_id() -> Option<u32> {
     let w = command(boot_core::c6flash::OP_RDID, 0, 0, 24)?;
     Some((w & 0xFF) << 16 | (w & 0xFF00) | (w >> 16) & 0xFF)
+}
+
+/// The manufacturer byte of the part's own parameter table; a part without the table answers junk or 0xFF.
+pub fn sfdp_mfg() -> Option<u8> {
+    transact(boot_core::c6flash::OP_RDSFDP, Some((boot_core::c6flash::SFDP_MFG, 8)), (0, 0), 8).map(|w| w as u8)
 }
 
 /// SR1 | SR2 << 8 | SR3 << 16. Reading 35h/15h is harmless on a part without them (it returns junk, never writes).

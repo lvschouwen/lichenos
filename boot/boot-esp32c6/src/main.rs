@@ -217,11 +217,21 @@ fn clock_fail(con: &mut Uart, e: clock::ClockError) {
     con.line(", cpu stays on the ROM clock");
 }
 
-/// Three agreeing RDIDs (boot_core::boot::jedec_agreed) and the status registers, read before anything is written.
-/// The reason is `Qio` when the part may be switched.
+/// Three agreeing RDIDs (boot_core::boot::jedec_agreed) and the status registers, read before anything is written. An XMC
+/// part that lost its ID is started again first (#774). The reason is `Qio` when the part may be switched.
 fn flash_id(con: &mut Uart) -> (Option<u32>, Option<u32>, FlashReason) {
+    use boot_core::c6flash::{xmc_lost, xmc_start};
     con.line("step: flash id (dio 80)");
-    let jedec = boot_core::boot::jedec_agreed(&mut flash::jedec_id);
+    let mut jedec = boot_core::boot::jedec_agreed(&mut flash::jedec_id);
+    let table = flash::sfdp_mfg();
+    con.puts("flash: table mfg ");
+    con.hex32(table.map_or(0xFFFF_FFFF, u32::from));
+    con.put(b'\n');
+    if xmc_lost(jedec, table) {
+        let sent = xmc_start(&mut flash::command, &mut hw::wait_us);
+        con.line(if sent { "flash: xmc part without its id, started again" } else { "flash: xmc start broken off" });
+        jedec = boot_core::boot::jedec_agreed(&mut flash::jedec_id);
+    }
     let status = flash::status();
     con.puts("flash: jedec ");
     match jedec {
