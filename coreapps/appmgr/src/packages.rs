@@ -3,6 +3,7 @@
 use crate::platform::{app_path, Short, APPS_DIR, MAX_APPS, PATH_CAP};
 use alloc::vec::Vec;
 use lichen_home::platform::launchable_name;
+use lichen_sdk::abi::err;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::{FileId, Fs};
@@ -81,7 +82,8 @@ pub(crate) fn read<O: Os>(fs: &mut Fs<O>) -> Result<Packages, Error> {
     for (path, beside_apps) in [(FOLDER, false), (APPS_DIR, true)] {
         let dir = match fs.open(path, open::READ | open::DIR) {
             Ok(d) => d,
-            Err(Error::NOENT) => continue,
+            // no such folder, or a file with its name
+            Err(Error::NOENT | Error(err::ENOTDIR)) => continue,
             Err(e) => return Err(e),
         };
         // closed on every way out

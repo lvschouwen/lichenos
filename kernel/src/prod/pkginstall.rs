@@ -276,7 +276,7 @@ fn old_record(run: &Run) -> Result<Option<AppRecord<'_>>, ()> {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn package_read(job: &mut InstallJob, run: &mut Run, status: i32) {
-    if status as isize == err::ENOENT && job.absent() {
+    if job.absent(status) {
         return read_package(job, run);
     }
     let held = queue().held_record().filter(|_| status == 0).map(|n| n as usize);

@@ -86,7 +86,7 @@ fn installed_from(s: &Badge, app: &str) -> Result<Vec<u8>, isize> {
         };
         match s.borrow_mut().load(core::str::from_utf8(&p[..n]).unwrap(), &mut sink) {
             Ok(_) => return Ok(got),
-            Err(err::ENOENT) if job.absent() => {}
+            Err(e) if job.absent(e as i32) => {}
             Err(e) => return Err(e),
         }
     }
@@ -129,6 +129,14 @@ fn a_card_without_the_folder_has_what_the_console_left() {
     assert_eq!(listed(&s), Ok(vec![("doom".into(), true)]));
     assert_eq!(installed_from(&s, "doom").as_deref(), Ok(&b"doom"[..]));
     assert_eq!(listed(&badge(true, &[])), Ok(vec![]));
+}
+
+/// The owner has a file named `packages` on the card.
+#[test]
+fn a_file_with_the_folders_name_hides_nothing() {
+    let s = badge(true, &[("/packages", b"a list"), ("/apps/doom/app.pkg", b"doom")]);
+    assert_eq!(listed(&s), Ok(vec![("doom".into(), true)]));
+    assert_eq!(installed_from(&s, "doom").as_deref(), Ok(&b"doom"[..]));
 }
 
 /// 126 packages among 1,002 other files are all on the page.

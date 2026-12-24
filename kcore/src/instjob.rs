@@ -18,6 +18,7 @@ use lichen_abi::svc::blk::JOB_PATH_MAX;
 use lichen_abi::svc::pkginstall::Question;
 use lichen_abi::svc::proc::NAME_MAX;
 use lichen_abi::words::{glyph, Glyph};
+use lichen_abi::{err, Errno};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -296,11 +297,15 @@ impl InstallJob {
         appinstall::pkg_path(self.place, self.id(), out)
     }
 
-    /// The card has no file at `pkg_path`: true when there is another place to read, which `pkg_path` then names. Never
-    /// for the read after the question: a file that is gone by then is not replaced by another one. Any other failure of
-    /// a read is the install's end (`arrived_with`), not a reason to take what lies elsewhere.
-    pub fn absent(&mut self) -> bool {
-        let more = self.phase == Phase::Reading && !self.orphan && self.place == Place::Folder;
+    /// The read of `pkg_path` ended with `status`. True when the card has no file there (`packages` may be missing, or be
+    /// a file itself) and there is another place to read, which `pkg_path` then names. Never for the read after the
+    /// question: a file that is gone by then is not replaced by another one. Any other failure of a read is the
+    /// install's end (`arrived_with`), not a reason to take what lies elsewhere.
+    pub fn absent(&mut self, status: i32) -> bool {
+        let more = matches!(status as Errno, err::ENOENT | err::ENOTDIR)
+            && self.phase == Phase::Reading
+            && !self.orphan
+            && self.place == Place::Folder;
         if more {
             self.place = Place::App;
         }

@@ -56,7 +56,7 @@ impl Badge {
             let mut p = [0; JOB_PATH_MAX];
             let n = self.job.pkg_path(&mut p).unwrap();
             match self.read(core::str::from_utf8(&p[..n]).unwrap()) {
-                Err(err::ENOENT) if self.job.absent() => {}
+                Err(e) if self.job.absent(e as i32) => {}
                 r => break r,
             }
         };
@@ -174,6 +174,17 @@ fn a_file_that_cannot_be_read_is_not_replaced_by_the_other_one() {
     assert_eq!((b.job.reason(), b.looked_at()), ("pkg_read", std::vec![FOLDER, APP]));
 }
 
+/// The owner has a file named `packages`: that is no folder with this package, as one that is missing.
+#[test]
+fn a_file_in_the_folders_place_leaves_the_other_place() {
+    let p = pkg(&pair(3), "hello", 2);
+    let mut b = Badge::new(&[(FOLDER, Err(err::ENOTDIR)), (APP, Ok(&p))]);
+    assert_eq!(b.start(), Step::Wait);
+    assert_eq!(b.allow(), Step::Write);
+    b.write();
+    assert_eq!(b.looked_at(), [FOLDER, APP, APP]);
+}
+
 /// The name of the file is not the name inside the package.
 #[test]
 fn a_file_with_another_apps_name_is_refused_before_anything_is_asked() {
@@ -211,7 +222,7 @@ fn an_install_nobody_follows_does_not_go_on_to_the_second_place() {
     let mut j = InstallJob::new();
     j.begin("hello").unwrap();
     assert_eq!(j.asker_ended(), Step::Wait);
-    assert!(!j.absent());
+    assert!(!j.absent(err::ENOENT as i32));
     assert_eq!(j.arrived(None, None, 2, 0), Step::Ended);
     assert_eq!(j.reason(), "asker_ended");
 }
