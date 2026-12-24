@@ -12,6 +12,8 @@ min-version (u32), then length (u32) + SHA-256 for the P4 slot image, the C6 ima
 C6 stage. The 64-byte signature covers `Domain::Firmware.tag() || manifest`, the manifest bytes exactly as received (`sigdomain`: the tag is why an app-package signature is never a firmware signature). `tools/sign_update.py` builds and signs one.
 A release is signed on a machine without a network, in three steps (#886): `sign_update.py --prepare` writes the 124 bytes,
 `release_key.py sign` shows what they say and signs them, `sign_update.py --attach` checks the signature and the images.
+Both steps of `sign_update.py` refuse a release for an empty key slot, one that refuses its own signing key, and a P4 image
+without the C6 manifest of exactly the signed C6 images.
 
 ## Keys and rotation
 Two public release keys live in the P4 boot stage, in flash that no app and no update can write (#886): the kernel's flash
@@ -20,10 +22,10 @@ byte below 0x9000. A key comes with a stage, and a stage comes over a cable.
 - **The record**: 80 bytes at flash 0x2020, the first in the stage's first segment (boot-core `fwkeys`: magic, format, a
   filled bit per slot, two keys, CRC). The stage's build makes it from `boot/boot-esp32p4/release-keys.txt`, which the owner
   fills in. Both slots are **empty** today. The stage itself never uses it, and BootInfo does not carry it.
-- **The kernel** (`trusted_keys` in `kernel/src/p4up/cold.rs`, `updsig::trusted`) reads the record from flash at every check
-  of a manifest and keeps nothing. No record (an older stage), a bad CRC, a failed read, a filled slot of zeros, one key
-  twice, or a key that is no usable curve point: no key at all, `sig_unknown_key`, nothing erased. An older kernel on a new
-  stage has no release key of its own and refuses too.
+- **The kernel** (`take_verified` in `kernel/src/p4up/cold.rs`, `updsig::trusted`) reads the record from flash at every check
+  of a manifest and keeps nothing. No record (an older stage), a bad CRC, a filled slot of zeros, one key twice, or a
+  key that is no usable curve point: no key at all, `sig_unknown_key`. A failed read: `keys_read`. Nothing is erased either
+  way. An older kernel on a new stage has no release key of its own and refuses too.
 - **The manifest's key id** picks the slot that must verify it, so both keys are accepted at any time.
 - **Refused keys**: `REFUSED_KEYS` in `kernel/src/p4up/cold.rs`, empty today, lists whole public keys. A stage key on it
   counts as an empty slot. So an update signed with the other key retires a leaked one without a cable. The list only takes
@@ -33,7 +35,8 @@ byte below 0x9000. A key comes with a stage, and a stage comes over a cable.
 - **The gate** (`tools/check_update_images.py`, also from `boot/check.sh`) prints each slot as EMPTY or with its fingerprint. It
   fails on the development key, one key twice, zeros, a key of small order or no curve point in a slot, a fingerprint of
   another key, a packed stage that does not hold the keys of the file at that place, and a list that refuses every key of
-  the stage.
+  the stage. It prints the fingerprint of each refused key and its slot, or that it is in none (no error: an old key stays
+  on the list after a new stage replaced it).
 
 The private half never enters the repository or a build host. How the owner makes, copies, uses and replaces a key:
 `docs/release-key.md` (`tools/release_key.py`).
@@ -62,6 +65,9 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 ## Known limits (for the reviewer)
 - A refused key counts from the moment the image with the list runs. The other slot still holds the older image, and a
   fallback to it trusts the leaked key again until the next update.
+- Whoever controls the build machine while the stage is made or written can put their own keys in it, and `boot/check.sh` on
+  that machine cannot show it. Only a comparison of `stage-slice.bin` with a build of the same commit on a second machine
+  does (same folder and user name: the images contain paths).
 - A signed C6 install reads its kernel part twice (the check before the erase, then the stream); bytes that change on
   the card between the two fail the stream's CRC or the ROM's MD5 after the erase, and never become the pair's TRIAL.
   The signed SHA-256 covers the first read only; the second is held by CRC-32 and the ROM's MD5 against the C6 manifest
