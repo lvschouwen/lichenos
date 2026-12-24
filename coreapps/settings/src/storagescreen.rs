@@ -45,10 +45,10 @@ pub struct StorageScreen<P: CardPort> {
 }
 
 /// What the card's box says: its title, its colour and two lines.
-type Words = (&'static str, Option<Hue>, [&'static str; 2]);
+pub type Words = (&'static str, Option<Hue>, [&'static str; 2]);
 
 /// A card's state in words.
-fn words(shown: Shown) -> Words {
+pub fn words(shown: Shown) -> Words {
     let Shown::Card(c) = shown else {
         return match shown {
             Shown::NoCard => ("No card", None, ["Put an SD card in the badge.", ""]),
@@ -63,6 +63,12 @@ fn words(shown: Shown) -> Words {
     match c.volume {
         Volume::Failed => ("Card failing", Some(Hue::Coral), ["It cannot be read.", "It is not erased from here."]),
         _ if c.read_only => ("Write protected", Some(Hue::Sun), ["Nothing on this card can be changed.", ""]),
+        Volume::Ok if c.plain && c.bytes < CARD_MIN_BYTES => {
+            ("Files only", Some(Hue::Sun), ["Too small for apps:", "they need a card of 4 GB or more."])
+        }
+        Volume::Ok if c.plain => {
+            ("Files only", Some(Hue::Sun), ["Apps need a prepared card.", "Preparing it erases what is on it."])
+        }
         Volume::Ok => ("Ready", Some(Hue::Sky), ["Apps and files are on this card.", ""]),
         v => {
             let (title, hue, about) = match v {
@@ -149,7 +155,7 @@ fn card_body(ui: &mut Ui, b: Rect, shown: Shown) {
     }
     match shown.erasable() {
         // nothing is wrong with this card: a quiet row, low on the page, with the danger's colour as its stripe
-        Some(Volume::Ok) => {
+        Some(_) if shown.whole() => {
             let r = col(b, 540, BUTTON_H);
             ui.button(NONE, Rect::new(r.x, r.y, STRIPE, r.h), "", Hue::Coral);
             ui.row(0, Rect::new(r.x + STRIPE, r.y, r.w - STRIPE, r.h), "Erase everything", "");
@@ -160,8 +166,7 @@ fn card_body(ui: &mut Ui, b: Rect, shown: Shown) {
 }
 
 fn warn_body(ui: &mut Ui, b: Rect, shown: Shown) {
-    let ready = shown.erasable() == Some(Volume::Ok);
-    let lost = if ready {
+    let lost = if shown.whole() {
         "All apps, files and saved data on this card are lost."
     } else {
         "Whatever is on this card now is lost."
@@ -323,7 +328,7 @@ impl<P: CardPort> StorageScreen<P> {
         let b = s.bounds();
         let (page, shown, notice) = (self.page, self.seen, self.notice);
         let typed = &self.typed[..self.len];
-        let ready = shown.erasable() == Some(Volume::Ok);
+        let ready = shown.whole();
         let (subject, hint) = match page {
             Page::Card if shown.erasable().is_some() => ("Storage", ACTION_HINT),
             Page::Card => ("Storage", CARD_HINT),

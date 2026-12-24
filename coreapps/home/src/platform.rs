@@ -35,6 +35,8 @@ pub enum Sd {
     Missing,
     /// A card is there but Lichen cannot mount it (blank, damaged or from another device).
     Unreadable,
+    /// A card with files only: it has no system volume, so no place for apps (#985). Settings, Storage prepares it.
+    Unprepared,
     /// The storage service did not answer.
     Unavailable,
 }
@@ -211,11 +213,14 @@ impl<O: Os> SdkPlatform<O> {
     }
 
     fn card_state(&mut self) -> Sd {
-        match self.fs.as_mut().map(|f| f.card()) {
-            Some(Ok(c)) if !c.present => Sd::Missing,
-            Some(Ok(c)) if c.mounted => Sd::Ready,
-            Some(Ok(_)) => Sd::Unreadable,
-            _ => Sd::Unavailable,
+        let Some(fs) = self.fs.as_mut() else { return Sd::Unavailable };
+        match fs.card() {
+            Ok(c) if !c.present => Sd::Missing,
+            Ok(c) if !c.mounted => Sd::Unreadable,
+            // preparing a card makes `/apps`, and nothing removes it
+            Ok(_) if fs.stat(APPS_DIR).is_err_and(|e| e == Error::NOENT) => Sd::Unprepared,
+            Ok(_) => Sd::Ready,
+            Err(_) => Sd::Unavailable,
         }
     }
 
@@ -311,7 +316,7 @@ impl<O: Os> Platform for SdkPlatform<O> {
         }
         match (self.card_state(), self.fs.as_mut()) {
             (Sd::Ready, Some(fs)) => Self::list_installed(fs, out),
-            (Sd::Missing | Sd::Unreadable, _) => true,
+            (Sd::Missing | Sd::Unreadable | Sd::Unprepared, _) => true,
             _ => false,
         }
     }

@@ -3,7 +3,7 @@
 use lichen_sdk::fs::{Card, Volume};
 use lichen_sdk::Error;
 use lichen_settings::storage::{size_text, CardPort, Shown};
-use lichen_settings::storagescreen::{failure, Page, StorageScreen, CHANGED};
+use lichen_settings::storagescreen::{failure, words, Page, StorageScreen, CHANGED};
 use lichen_settings::storagescreen::{ACTION_HINT, CARD_HINT, CHECK_LINE, DONE_HINT, TYPE_HINT, WARN_HINT};
 use lichen_settings::wifiscreen::Press;
 use lichen_ui::{Key, Surface, TextSize};
@@ -26,6 +26,8 @@ struct Slot {
     busy: bool,
     /// The card went after CARD answered.
     pulled: bool,
+    /// Whether the card has a place for apps.
+    apps: Result<bool, Error>,
     answer: Result<(), Error>,
 }
 
@@ -38,6 +40,7 @@ const SLOT: Slot = Slot {
     generation: 1,
     busy: false,
     pulled: false,
+    apps: Ok(true),
     answer: Ok(()),
 };
 
@@ -85,13 +88,16 @@ impl CardPort for Fake {
         }
         Ok(Some((s.bytes / 2, s.bytes)))
     }
+    fn apps(&mut self) -> Result<bool, Error> {
+        self.0.borrow().0.apps
+    }
     fn prepare(&mut self, expect: Volume, generation: u32) -> Result<(), Error> {
         let mut c = self.0.borrow_mut();
         assert_eq!(generation, c.0.generation, "the card that was shown");
         c.1.push(expect);
         let answer = c.0.answer;
         if answer.is_ok() {
-            c.0.volume = Volume::Ok;
+            (c.0.volume, c.0.apps) = (Volume::Ok, Ok(true));
         }
         answer
     }
@@ -258,6 +264,31 @@ fn a_card_that_changes_between_the_page_and_the_check_is_not_erased() {
     assert!(CHANGED.contains("nothing was erased"));
 }
 
+/// #985: a card from the shop holds files and no apps. It is not "Ready": the page offers to prepare it, and does.
+#[test]
+fn a_card_with_files_only_is_offered_for_preparing() {
+    let plain = Slot { volume: Volume::Ok, apps: Ok(false), ..SLOT };
+    let card = Fake::new(plain);
+    let seen = Shown::read(&mut card.clone());
+    let (title, _, lines) = words(seen);
+    assert_eq!((title, lines), ("Files only", ["Apps need a prepared card.", "Preparing it erases what is on it."]));
+    assert!(!seen.whole() && seen.erasable() == Some(Volume::Ok));
+    let mut p = Screen::open(&card);
+    p.type_page();
+    p.typed("ERASE");
+    p.key(Key::Enter);
+    p.finish();
+    assert_eq!((p.s.page(), card.prepared()), (Page::Done(Ok(())), vec![Volume::Ok]));
+    let seen = Shown::read(&mut card.clone());
+    assert!(seen.whole() && words(seen).0 == "Ready");
+    // too small to prepare: said, and not offered
+    let small = Shown::read(&mut Fake::new(Slot { bytes: 1 << 30, ..plain }));
+    assert_eq!((words(small).2[0], small.erasable()), ("Too small for apps:", None));
+    // no answer about it is no claim, and a service that is busy has said nothing of the card
+    assert!(Shown::read(&mut Fake::new(Slot { apps: Err(Error::BUSY), ..plain })).whole());
+    assert_eq!(Shown::read(&mut Fake::new(Slot { apps: Err(Error::TIMEDOUT), ..plain })), Shown::NoAnswer);
+}
+
 /// The service does not answer while it formats: that is no failed card, and nothing to erase.
 #[test]
 fn a_busy_service_is_not_a_failing_card() {
@@ -345,6 +376,7 @@ fn a_ready_card_shows_no_loud_button() {
 fn the_pages_draw() {
     let cards = [
         ("ready", Slot { volume: Volume::Ok, ..SLOT }),
+        ("filesonly", Slot { volume: Volume::Ok, apps: Ok(false), ..SLOT }),
         ("blank", Slot { volume: Volume::Blank, ..SLOT }),
         ("foreign", SLOT),
         ("damaged", Slot { volume: Volume::Corrupt, ..SLOT }),

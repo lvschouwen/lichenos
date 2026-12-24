@@ -16,6 +16,8 @@ pub trait CardPort {
     fn volume(&mut self) -> Result<Volume, Error>;
     /// (free, total) bytes for files; None while the service is still counting.
     fn space(&mut self) -> Result<Option<(u64, u64)>, Error>;
+    /// Whether a mounted card has a place for apps (its system volume, #985).
+    fn apps(&mut self) -> Result<bool, Error>;
     /// Erases the card of `generation` that holds `expect`, and returns when it is ready.
     fn prepare(&mut self, expect: Volume, generation: u32) -> Result<(), Error>;
 }
@@ -29,6 +31,8 @@ pub struct Seen {
     /// `Failed` also for a mounted card that does not answer a read.
     pub volume: Volume,
     pub space: Option<(u64, u64)>,
+    /// A mounted card with files only: apps have no place on it until it is prepared.
+    pub plain: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,15 +60,20 @@ impl Shown {
             Err(Error::TIMEDOUT) => return Shown::NoAnswer,
             v => v.unwrap_or(Volume::Failed),
         };
-        let mut space = None;
+        let (mut space, mut plain) = (None, false);
         if volume == Volume::Ok {
             match port.space() {
                 Ok(s) => space = s,
                 Err(Error::TIMEDOUT) => return Shown::NoAnswer,
                 Err(_) => volume = Volume::Failed,
             }
+            plain = match port.apps() {
+                Err(Error::TIMEDOUT) => return Shown::NoAnswer,
+                // nothing is claimed that was not answered
+                there => there == Ok(false),
+            };
         }
-        Shown::Card(Seen { bytes: c.capacity, generation, read_only: c.read_only, volume, space })
+        Shown::Card(Seen { bytes: c.capacity, generation, read_only: c.read_only, volume, space, plain })
     }
 
     /// What may be erased, as the service is to find it: None for a card that is never offered.
@@ -75,11 +84,17 @@ impl Shown {
         }
     }
 
+    /// The card works as it is, apps included: erasing it is a loss, not what it needs.
+    pub fn whole(self) -> bool {
+        matches!(self, Shown::Card(Seen { volume: Volume::Ok, plain: false, .. }))
+    }
+
     /// Whether the person who saw `self` would still be erasing the same card (free space may move).
     pub fn same_card(self, other: Shown) -> bool {
         match (self, other) {
             (Shown::Card(a), Shown::Card(b)) => {
-                (a.generation, a.bytes, a.read_only, a.volume) == (b.generation, b.bytes, b.read_only, b.volume)
+                let of = |s: Seen| (s.generation, s.bytes, s.read_only, s.volume, s.plain);
+                of(a) == of(b)
             }
             _ => self == other,
         }
@@ -129,6 +144,14 @@ impl<O: Os> CardPort for SystemCard<O> {
         match self.fs()?.space("/sd") {
             Ok(s) => Ok(Some((s.free_bytes, s.total_bytes))),
             Err(Error::AGAIN) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn apps(&mut self) -> Result<bool, Error> {
+        // this app may ask for the room and nothing else; a volume the card does not have has none
+        match self.fs()?.space("/sd/apps") {
+            Ok(_) | Err(Error::AGAIN) => Ok(true),
+            Err(Error::NOENT) => Ok(false),
             Err(e) => Err(e),
         }
     }

@@ -71,6 +71,9 @@ fn serve_fs(os: &MockOs, card: Card, dirs: &'static [&'static str]) {
             fs::Request::Stat { path } if path.ends_with("/app.elf") && app_of(path).is_some_and(|a| a != "gone") => {
                 reply(&h, &fs::Reply::Stat(fs::Stat { kind: FileKind::File, size: 100, mtime: 0 }))
             }
+            fs::Request::Stat { path: "/sd/apps" } if card != PLAIN => {
+                reply(&h, &fs::Reply::Stat(fs::Stat { kind: FileKind::Dir, size: 0, mtime: 0 }))
+            }
             fs::Request::Stat { .. } => error(&h, lichen_sdk::abi::err::ENOENT),
             fs::Request::Open { path, flags } if flags & fs::open::DIR != 0 => {
                 open_files.push((path.to_string(), 0));
@@ -137,6 +140,8 @@ fn serve_proc(os: &MockOs, result: Result<u32, isize>) {
 }
 
 const READY: Card = Card { present: true, mounted: true, read_only: false, capacity: 1 << 30 };
+/// A card from the shop: it mounts, and has no system volume.
+const PLAIN: Card = Card { capacity: 2 << 30, ..READY };
 
 #[test]
 fn core_apps_plus_sd_apps_and_a_core_name_cannot_be_shadowed() {
@@ -199,6 +204,18 @@ fn a_card_that_is_there_but_not_mounted_is_unreadable_not_missing() {
     assert!(p.list_apps(&mut l));
     assert_eq!(l.len(), CORE_APPS.len(), "an unmounted card lists no card apps");
     assert_eq!(p.status().sd, Sd::Unreadable);
+}
+
+/// #985: "ready" would send the owner looking for what they did wrong.
+#[test]
+fn a_card_with_files_only_is_not_ready_for_apps() {
+    let os = MockOs::new();
+    serve_fs(&os, PLAIN, &[]);
+    let mut p = SdkPlatform::connect(&os);
+    let mut l = AppList::new();
+    assert!(p.list_apps(&mut l), "a whole answer: it has none");
+    assert_eq!(l.len(), CORE_APPS.len());
+    assert_eq!(p.status().sd, Sd::Unprepared);
 }
 
 #[test]

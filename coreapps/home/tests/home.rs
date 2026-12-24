@@ -576,8 +576,10 @@ fn card_states_are_told_apart_and_an_empty_list_explains_itself() {
     assert!(words(Sd::Missing).starts_with("No SD card"));
     // the line points to the page that can prepare the card (#836)
     assert!(words(Sd::Unreadable).ends_with("Settings, Storage"));
+    assert_eq!(words(Sd::Unprepared), "SD card not prepared for apps: Settings, Storage");
     assert!(words(Sd::Unavailable).starts_with("Storage is busy: wait"));
-    assert!(lichen_home::home::empty_note(true, 0).unwrap().contains("in Apps"));
+    let note = lichen_home::home::empty_note(true, 0).unwrap();
+    assert!(note.contains("in Apps") && Surface::text_width(note, lichen_ui::TextSize::Body) <= 720 - 2 * 36);
     assert_eq!(lichen_home::home::empty_note(true, 1), None);
     assert_eq!(lichen_home::home::empty_note(false, 0), None, "no card: the strip says so");
 }
@@ -958,7 +960,7 @@ fn the_strip_is_cut_down_to_the_screen_never_through_the_page_marker() {
     assert!(ok, "{} px: {:?}", width(&l), l.as_str());
     assert_eq!(l.as_str(), strip(&few, 1, 3).as_str(), "nothing is dropped while it fits");
     // every card state, with a long running-behind name: it fits, ends with the marker, and keeps what matters most
-    for sd in [Sd::Ready, Sd::Missing, Sd::Unreadable, Sd::Unavailable] {
+    for sd in [Sd::Ready, Sd::Missing, Sd::Unreadable, Sd::Unprepared, Sd::Unavailable] {
         let l = strip_fit(&full(sd), 11, 12, Some(("a-long-app-name", 12)), AVAIL);
         assert!(width(&l) <= AVAIL, "{sd:?}: {} px, {:?}", width(&l), l.as_str());
         assert!(l.as_str().ends_with("Page 12 of 12"), "{:?}", l.as_str());
