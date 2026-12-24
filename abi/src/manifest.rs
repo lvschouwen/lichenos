@@ -110,6 +110,9 @@ pub mod cap {
 
 /// Services through which an app gets something while holding no capability for it: LoRa frames, the sensors, the
 /// network's addresses. The others give nothing beyond what every app has, or need a capability for all they do.
+///
+/// Audio is not here because it works for the app in front only, like the screen (#874). A sound from behind another app
+/// would be something the person is to be asked about: whoever adds that decides here again.
 pub const UNGATED_SERVICES: u32 = 1 << id::LORA | 1 << id::SENSOR | 1 << id::NET;
 
 /// Those of `services` an install tells the owner about (#968): with `cap::NET` the network service is the "network"

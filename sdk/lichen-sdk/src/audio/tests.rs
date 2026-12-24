@@ -205,6 +205,11 @@ fn a_restarted_service_ends_the_old_streams() {
         let old = a.open(16_000, 80).unwrap();
         w.os().fail_next_ipc(Error(err::EPIPE));
         assert_eq!(a.stop(&old), Err(Error(err::EPIPE)));
+        assert_eq!(w.os().open_count(), 1, "the app holds nothing any more: what is left is the service's own handle");
+        let calls = w.os().call_timeouts().len();
+        assert_eq!(a.write(&old, &[1]), Err(Error::BADF));
+        assert_eq!(a.finish(&old), Err(Error::BADF));
+        assert_eq!(w.os().call_timeouts().len(), calls, "an old stream's number never reaches the new connection");
     });
     // a new service on the same id: it knows none of the streams and gives a new block
     let os = kernel();

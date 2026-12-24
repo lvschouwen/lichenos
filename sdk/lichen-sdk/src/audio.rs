@@ -106,7 +106,18 @@ impl<O: Os> Audio<O> {
 
     #[inline(always)]
     fn call(&mut self, req: &Request) -> Result<Reply> {
-        self.c.call_plain::<_, Reply>(req, &mut [0; MSG_MAX])
+        let r = self.c.call_plain::<_, Reply>(req, &mut [0; MSG_MAX]);
+        self.keep_up();
+        r
+    }
+
+    /// The connection was lost: the block of the service that ended is given back now, not at the next `open`, and its
+    /// streams are no longer known.
+    #[inline(never)]
+    fn keep_up(&mut self) {
+        if !self.c.is_connected() && self.block.take().is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
     }
 
     pub fn info(&mut self) -> Result<Info> {
@@ -123,7 +134,9 @@ impl<O: Os> Audio<O> {
             return Err(Error::INVAL);
         }
         let mut buf = [0; MSG_MAX];
-        let (rep, r) = self.c.call::<_, Reply>(&Request::Open { rate, volume }, &mut buf)?;
+        let r = self.c.call::<_, Reply>(&Request::Open { rate, volume }, &mut buf);
+        self.keep_up();
+        let (rep, r) = r?;
         let handle = Handle::from_received(self.c.os(), &r)?;
         let Reply::Opened { stream: slot, block } = rep else { return Err(Error::PROTO) };
         if block {
