@@ -241,6 +241,9 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         st.failed(0, ms());
         return;
     }
+    if !strongest_first() {
+        say(format_args!("c6 wifi: the first access point heard is taken, not the strongest"));
+    }
     // after set_config: it may have restarted the driver, so the country and the limit are set and read back again
     if !set_country() {
         leave(ctl);
@@ -262,7 +265,12 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
             let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
             st.joined(info.channel, rssi);
         }
-        Ok(Err(ConnectionError::Failed(d))) => st.failed(reason_code(d.reason), ms()),
+        Ok(Err(ConnectionError::Failed(d))) => {
+            let reason = reason_code(d.reason);
+            // how well we heard the one that refused or did not answer: far away, or something else
+            say(format_args!("c6 wifi: join failed, reason {reason}, heard at {} dBm", d.rssi));
+            st.failed(reason, ms());
+        }
         Ok(Err(e)) => {
             say(format_args!("c6 wifi: connect FAIL {e:?}"));
             st.failed(0, ms());
@@ -352,6 +360,30 @@ fn apply_tx_power(level: i8) -> i8 {
             && esp_wifi_get_max_tx_power(&mut got) == 0
     };
     if ok { got } else { 0 }
+}
+
+/// Of several access points with the network's name the strongest is joined, and the next one when that does not answer
+/// (#770). esp-radio asks the driver for the first one it hears, and its setting is unstable API: in a house with several that
+/// was now and then the farthest, which our quiet start level does not reach. The look at every channel takes about 1.5 s, a
+/// failed attempt up to 10 s. False: the driver refused, and joins as before.
+fn strongest_first() -> bool {
+    use esp_wifi_sys_esp32c6::include::{
+        esp_wifi_get_config, esp_wifi_set_config, wifi_config_t, wifi_interface_t_WIFI_IF_STA,
+        wifi_scan_method_t_WIFI_ALL_CHANNEL_SCAN,
+    };
+    // SAFETY: a C union of structs of integers and byte arrays, of which all zeros is a value.
+    let mut cfg: wifi_config_t = unsafe { core::mem::zeroed() };
+    // SAFETY: the driver is started and holds a station's configuration, so `sta` is the union's live side; both calls take a
+    // pointer to a caller-owned value and copy it.
+    let ok = unsafe {
+        esp_wifi_get_config(wifi_interface_t_WIFI_IF_STA, &mut cfg) == 0 && {
+            cfg.sta.scan_method = wifi_scan_method_t_WIFI_ALL_CHANNEL_SCAN;
+            esp_wifi_set_config(wifi_interface_t_WIFI_IF_STA, &mut cfg) == 0
+        }
+    };
+    // SAFETY: as above; volatile, so that the passphrase in this copy does not stay behind on the stack.
+    unsafe { core::ptr::write_volatile(&mut cfg, core::mem::zeroed()) };
+    ok
 }
 
 /// The regulatory domain (#637: set NL explicitly at every start and read it back, not the default "01"/802.11d that
