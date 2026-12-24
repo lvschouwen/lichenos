@@ -65,7 +65,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 - A package grants nothing: capabilities come from the ELF's own manifest (format 1) cut to the SD ceiling, and the
   signed package name must equal the ELF manifest's (`Verified::check_elf_name`).
 - The package manifest is a separate format from the ELF's (the kernel's manifest decoder and its users are
-  unchanged: ABI append-only). Open: the install path (#640) calling `apppkg::verify`, the store's file and its console or UI words.
+  unchanged: ABI append-only). The install (`kcore::instjob`, #864) checks the signature with `apppkg::signed`, plans with
+  `kcore::appinstall` and asks the trust store itself; `apppkg::verify`, the same in one call, serves the tests.
 
 ## Review notes (security review of 1e490e1d..7dc6611e)
 - The signature check refuses a non-canonical S and low-order keys (KATs in `updsig/tests.rs`).
