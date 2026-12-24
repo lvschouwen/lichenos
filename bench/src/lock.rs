@@ -96,15 +96,37 @@ fn create(bench_path: &Path, dir: &Path) -> Result<(File, Option<Created>)> {
     }
 }
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The claim that `tools/agent-bench.sh` writes into `bench.lock` (`agent <issue> <end, epoch seconds>`), in words (#728).
+/// The way past it is that script, so the words do not name `--i-hold-bench`, which would run right over the agent.
+fn agents_claim(text: &str, now: u64) -> Option<String> {
+    let mut words = text.strip_prefix("agent ")?.split_whitespace();
+    let (issue, end) = (words.next()?, words.next()?.parse::<u64>().ok()?);
+    Some(match end.saturating_sub(now) {
+        0 => format!(
+            "the claim of agent #{issue} has run out but still stands: tools/agent-bench.sh claim takes it over"
+        ),
+        left => format!(
+            "agent #{issue} holds the badge for another {} min (tools/agent-bench.sh status)",
+            left.div_ceil(60)
+        ),
+    })
+}
+
 /// An existing bench.lock: main's (refused unless `i_hold_bench`), or a stale one of ours (taken over).
 fn existing(bench_path: &Path, dir: &Path, i_hold_bench: bool) -> Result<(File, Option<Created>)> {
     let text = std::fs::read_to_string(bench_path).unwrap_or_default();
     let ours = text.starts_with(MARKER);
     if !ours && !i_hold_bench {
-        return refused(format!(
-            "main holds the bench ({} exists); if you are main and created it, add --i-hold-bench",
-            bench_path.display()
-        ));
+        return refused(agents_claim(&text, epoch_secs()).unwrap_or_else(|| {
+            format!(
+                "main holds the bench ({} exists); if you are main and created it, add --i-hold-bench",
+                bench_path.display()
+            )
+        }));
     }
     let f = File::open(bench_path).map_err(|e| crate::error::io("bench.lock", e))?;
     try_flock(&f, "bench.lock", dir)?;
@@ -234,6 +256,23 @@ pub mod tests {
             assert!(!g.created_lock());
         }
         assert!(d.join(BENCH_LOCK).exists(), "main's own bench.lock is never removed");
+    }
+
+    /// The message must not lead main to run over an agent that has the badge (#728).
+    #[test]
+    fn an_agents_claim_is_named_and_no_way_over_it_is_suggested() {
+        let d = tmpdir("claim");
+        std::fs::write(d.join(BENCH_LOCK), format!("agent 861 {}\n", epoch_secs() + 600)).unwrap();
+        let said = acquire(&d, false).map(|_| ()).unwrap_err().to_string();
+        assert!(said.contains("agent #861 holds the badge for another 10 min"), "{said}");
+        assert!(!said.contains("--i-hold-bench"), "{said}");
+        // the agent's own wrapper runs lichen-bench under its claim
+        assert!(!acquire(&d, true).unwrap().created_lock());
+
+        let said = agents_claim("agent 861 1000\n", 1000).unwrap();
+        assert!(said.contains("has run out"), "{said}");
+        assert_eq!(agents_claim("held by main", 0), None);
+        assert_eq!(agents_claim("agent 861 soon", 0), None);
     }
 
     #[test]
