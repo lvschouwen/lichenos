@@ -28,18 +28,20 @@ struct Running {
     asked: Option<Question>,
     /// The last read failed: the page goes on following, and Back may leave it.
     lost: bool,
+    /// A Back came while the state could not be read and the last thing known was an open question.
+    back: bool,
 }
 
 impl Running {
     fn new(id: Line, update: bool) -> Self {
-        Running { id, update, status: None, asked: None, lost: false }
+        Running { id, update, status: None, asked: None, lost: false, back: false }
     }
 
     fn read(&mut self, st: PkgStatus) {
         if st.phase == Phase::Asking {
             self.asked = Some(st.question);
         }
-        (self.status, self.lost) = (Some(st), false);
+        (self.status, self.lost, self.back) = (Some(st), false, false);
     }
 }
 
@@ -196,7 +198,14 @@ impl<I: Installer> InstallScreen<I> {
             // Back leaves the page only once the install is past the question (writing): before that the kernel may still
             // ask, and a question that nobody was shown must never be answerable (the page follows it to its end).
             let writing = run.status.is_some_and(|st| st.phase == Phase::Writing);
-            // with the status lost too: the kernel has had this Back, and it says no to an open question
+            // With the status lost too, once no question can be open any more. The press of a Back at an open question is
+            // the kernel's (it says no) and never comes here, so a Back that comes was pressed with none open; but the
+            // key comes when it is let go, and a question may have come up in between. The second Back is past that.
+            let doubt = run.lost && !run.back && run.status.is_some_and(|st| st.phase == Phase::Asking);
+            if key == Some(Key::Back) && doubt {
+                self.run = Some(Running { back: true, ..run });
+                return Frame { damage: self.draw_run(s), exit: false };
+            }
             if key == Some(Key::Back) && (writing || run.lost) {
                 self.run = None;
                 // of a lost one nothing is known: that Back may have been the "no" to its question

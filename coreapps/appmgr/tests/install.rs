@@ -478,7 +478,10 @@ fn a_status_that_cannot_be_read_does_not_drop_the_question() {
     assert!(s.busy() && s.question().is_some(), "the kernel may still be asking: no list under the next Enter");
     inst(&mut s, &mut px, Some(Key::Enter));
     assert_eq!(w.0.borrow().started.len(), 1);
-    // Back was the kernel's "no" already, so it may leave
+    // The press that says no is the kernel's and never comes here, but a Back comes when it is let go: this one may have
+    // been pressed before the question came up. The next one was pressed with none open, so it may leave.
+    inst(&mut s, &mut px, Some(Key::Back));
+    assert!(s.busy() && s.question().is_some(), "an Enter meant for the list could answer it");
     inst(&mut s, &mut px, Some(Key::Back));
     assert!(!s.busy());
     assert_eq!(s.notice(), "The install could not be followed.");

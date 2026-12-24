@@ -589,7 +589,7 @@ pub mod serve {
     pub fn input_pump(
         now_ms: u32,
         owner: Option<u32>,
-        mut next: impl FnMut() -> Option<lichen_kcore::input::Raw>,
+        mut next: impl FnMut() -> Option<(lichen_kcore::input::Raw, bool)>,
     ) -> bool {
         if !HUB_READY.load(core::sync::atomic::Ordering::Relaxed) {
             return false;
@@ -597,8 +597,12 @@ pub mod serve {
         // SAFETY: as `request`.
         let hub = unsafe { hub() };
         let reclaim = hub.svc.a.update(now_ms, owner).reclaim;
-        while let Some(e) = next() {
-            hub.svc.a.feed(e);
+        while let Some((e, used)) = next() {
+            if used {
+                hub.svc.a.feed_used(e);
+            } else {
+                hub.svc.a.feed(e);
+            }
         }
         // The driver's queue was full at some point: a release may have been lost with the events it dropped.
         if crate::input::take_overflow() {

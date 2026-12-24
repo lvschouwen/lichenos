@@ -33,9 +33,10 @@ pub const SAVER_NEVER_MS: u32 = 300_000;
 
 /// A screen that changes at least `BUSY_FLIPS` times in a window of `BUSY_WINDOW_MS` is busy (a game, a video): that
 /// counts as use for the clock, which never covers it. A change is one flip (#876), so this is two and a half changes a
-/// second: a screen that updates once or twice a second stays below it.
-pub const BUSY_WINDOW_MS: u32 = 2_000;
-pub const BUSY_FLIPS: u32 = 5;
+/// second: a screen that updates once or twice a second stays below it. The window ends with a step of the serve pass, so
+/// it runs a little longer, and it may begin just before a change: two a second make nine at most, three at least eleven.
+pub const BUSY_WINDOW_MS: u32 = 4_000;
+pub const BUSY_FLIPS: u32 = 10;
 
 /// How long without use until the clock comes on, for a timeout of `limit_ms` (0: never). None: the timeout is too
 /// short for a clock.
@@ -413,7 +414,7 @@ mod tests {
         assert_eq!(comes_on(b"120", 1), Some(60_000));
         assert_eq!(comes_on(b"0", 1), Some(300_000), "never: after 5 min");
         // asked only now and then, as the kernel does, it is late by less than a window and never skipped for it
-        assert_eq!(comes_on(b"40", BUSY_WINDOW_MS - 1), Some(31_984));
+        assert_eq!(comes_on(b"40", BUSY_WINDOW_MS - 1), Some(31_992));
     }
 
     #[test]
@@ -499,6 +500,23 @@ mod tests {
             assert!(!paused.saver_step(i * 1000, false, i.min(100) * 30), "{i} s");
         }
         assert!(paused.saver_step(402_000, false, 3000));
+    }
+
+    #[test]
+    fn a_screen_that_changes_twice_a_second_gets_its_clock_whatever_the_phase() {
+        // the kernel steps every 20 ms, late by up to a step; and a pass that came late once (review 305)
+        for every in [20, 27, 2010, 4010] {
+            for phase in (0..500).step_by(10) {
+                let mut twice = saver(b"60");
+                let mut thrice = saver(b"60");
+                for t in (every..50_000).step_by(every as usize) {
+                    twice.saver_step(t, false, (t + phase) / 500);
+                    thrice.saver_step(t, false, (t + phase) / 333);
+                }
+                assert!(twice.saving(), "two a second, a step every {every} ms, phase {phase}");
+                assert!(!thrice.saving(), "three a second are use, a step every {every} ms, phase {phase}");
+            }
+        }
     }
 
     #[test]

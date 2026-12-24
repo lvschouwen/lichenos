@@ -66,15 +66,14 @@ pub(super) fn poll() {
         {
             key = key.or_else(crate::sysdev::inject_pop);
         }
+        let Some(Raw::Key(edge)) = key else { return key.map(|k| (k, false)) };
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
-        if let Some(Raw::Key(edge)) = key {
-            // the install's trust question (#864): only this scan can answer it, and the press that refuses is no app's
-            if !super::light::activity(now_ms, &edge) || super::pkginstall::on_key(&edge, focus) {
-                key = None;
-            }
+        if !super::light::activity(now_ms, &edge) {
+            return None;
         }
-        key
+        // the install's trust question (#864): only this scan can answer it, and the press that refuses is no app's
+        Some((Raw::Key(edge), super::pkginstall::on_key(&edge, focus)))
     };
     let owner = focus_owner();
     #[cfg(feature = "sys-dev")]

@@ -312,6 +312,15 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         }
     }
 
+    /// An edge the kernel has used itself (the press that refuses at its question): the keys down and the Esc hold go on
+    /// with it, so an Esc kept down from there still goes Home, but no client gets it, nor the release that follows.
+    pub fn feed_used(&mut self, e: Raw, now_ms: u32, owner: Option<ClientId>) {
+        self.sync(now_ms, owner);
+        if let Raw::Key(k) = e {
+            self.track(k);
+        }
+    }
+
     /// Losers first (they get their releases and FOCUS_LOST), then the gainer (FOCUS_GAINED).
     fn sync(&mut self, now_ms: u32, owner: Option<ClientId>) {
         for c in self.clients.iter_mut().flatten() {
@@ -334,10 +343,11 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         (1..=80u8).filter(|c| self.held >> (c - 1) & 1 != 0).fold(0, |m, c| m | self.keymap.map(c).modifier) & mods::ALL
     }
 
-    fn key(&mut self, k: KeyEvent, now_ms: u32, owner: Option<ClientId>) {
-        self.sync(now_ms, owner);
+    /// What an edge does to the keyboard's own state: what the key means, its bit, and whether it was down already. None
+    /// for a code the chip does not have.
+    fn track(&mut self, k: KeyEvent) -> Option<(Mapped, u128, bool)> {
         if k.code == 0 || k.code > 80 {
-            return;
+            return None;
         }
         let bit = 1u128 << (k.code - 1);
         let was_down = self.held & bit != 0;
@@ -347,6 +357,12 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             self.esc_since = if k.pressed { self.esc_since.or(Some(k.t_ms)) } else { None };
             self.esc_fired &= k.pressed;
         }
+        Some((m, bit, was_down))
+    }
+
+    fn key(&mut self, k: KeyEvent, now_ms: u32, owner: Option<ClientId>) {
+        self.sync(now_ms, owner);
+        let Some((m, bit, was_down)) = self.track(k) else { return };
         let mods = self.mods();
         let Some(c) = self.clients.iter_mut().flatten().find(|c| c.focused && c.announced) else {
             self.unfocused = self.unfocused.saturating_add(1);
@@ -614,6 +630,23 @@ mod tests {
         assert!(s.poll(11_000, Some(B)).reclaim);
         s.feed(k(1, false, 11_500), 11_500, Some(B));
         assert_eq!(pull(&mut s, B, Some(B)), []);
+    }
+
+    #[test]
+    fn an_esc_the_kernel_used_is_no_apps_but_still_goes_home_when_it_stays_down() {
+        let mut s = svc();
+        focus(&mut s, A, Some(A));
+        s.feed_used(k(1, true, 5000), 5000, Some(A));
+        s.feed(k(1, false, 5100), 5100, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), [], "neither the press nor the release");
+        s.feed_used(k(1, true, 6000), 6000, Some(A));
+        assert!(s.poll(8000, Some(A)).reclaim, "kept down: Home");
+        s.feed(k(1, false, 8500), 8500, Some(A));
+        assert_eq!(pull(&mut s, A, Some(A)), []);
+        // the next one is the app's again
+        s.feed(k(1, true, 20_000), 20_000, Some(A));
+        s.feed(k(1, false, 20_100), 20_100, Some(A));
+        assert_eq!(keys(&pull(&mut s, A, Some(A))), [(HID_ESC, KeyAction::Down), (HID_ESC, KeyAction::Up)]);
     }
 
     #[test]

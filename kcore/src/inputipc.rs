@@ -53,6 +53,11 @@ impl<K: Keymap, const C: usize> InputIpc<K, C> {
     pub fn feed(&mut self, e: Raw) {
         self.svc.feed(e, self.now_ms, self.owner);
     }
+
+    /// An event the kernel has used itself: no client gets it.
+    pub fn feed_used(&mut self, e: Raw) {
+        self.svc.feed_used(e, self.now_ms, self.owner);
+    }
 }
 
 impl<K: Keymap, const C: usize> Services for InputIpc<K, C> {
