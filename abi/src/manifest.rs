@@ -336,6 +336,7 @@ const SERVICES_ALL: u32 = 1 << id::SYSTEM
     | 1 << id::ENTROPY
     | 1 << id::RNG
     | 1 << id::NET
+    | 1 << id::AUDIO
     | 1 << id::NETLINK
     | 1 << id::SECRET
     | 1 << id::SENSOR
@@ -495,7 +496,7 @@ mod tests {
             Manifest { cpu_permille: 0, ..M },
             Manifest { cpu_permille: 1001, ..M },
             Manifest { caps: cap::ALL + 1, ..M },
-            Manifest { services: 1 << 12, ..M },
+            Manifest { services: 1 << 30, ..M },
             Manifest { services: 1, ..M }, // id 0 is never a service
         ] {
             assert!(bad.encode(&mut b).is_err(), "{bad:?}");

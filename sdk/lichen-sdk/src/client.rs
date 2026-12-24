@@ -60,7 +60,7 @@ const fn lost(e: Error) -> bool {
 pub const fn default_timeout_us(service: u16) -> u32 {
     use crate::abi::svc::id;
     match service {
-        id::INPUT => 1_000_000,
+        id::INPUT | id::AUDIO => 1_000_000,
         id::SYSTEM | id::GFX => 2_000_000,
         // a card transfer is bounded by the kernel at about 0.8 s and the service answers in order, but an SD card
         // mounts and reads slowly

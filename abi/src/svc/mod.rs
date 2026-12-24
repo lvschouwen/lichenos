@@ -5,6 +5,7 @@
 //!
 //! Ops are numbered from 1 per service; a reply carries its request's op. Numbers are never reused: a removed op
 //! leaves a hole, a changed layout is a new op or a new protocol version.
+pub mod audio;
 pub mod blk;
 pub mod display;
 pub mod echo;
@@ -48,8 +49,11 @@ pub mod id {
     /// The net system process (#770): TCP and UDP sockets and DNS over IPv4 and IPv6 (`svc::net`, SDK `net`). Ops need
     /// `cap::NET` (`manifest::op_needs`); incoming sockets also `cap::NET_LISTEN`.
     pub const NET: u16 = 11;
+    /// The audio system process (#874): sound for the app in front (`svc::audio`, SDK `audio`). Needs no capability, and is
+    /// not in `manifest::UNGATED_SERVICES`: like the screen it works only for the app the person is looking at.
+    pub const AUDIO: u16 = 12;
     /// The kernel's Ethernet frame side (link channel 7), served to the net system process only (#770): no app manifest can
-    /// name it. (12 is the audio service.)
+    /// name it.
     pub const NETLINK: u16 = 13;
     /// The app secret service (#772): per-app credentials, session only (`svc::secret`, SDK `secret`). Ops need
     /// `cap::APP_SECRETS` (`manifest::op_needs`).
@@ -81,6 +85,7 @@ pub const fn versions(service: u16) -> Option<(u8, u8)> {
         id::ENTROPY => Some((entropy::VERSION_MIN, entropy::VERSION)),
         id::RNG => Some((rng::VERSION_MIN, rng::VERSION)),
         id::NET => Some((net::VERSION_MIN, net::VERSION)),
+        id::AUDIO => Some((audio::VERSION_MIN, audio::VERSION)),
         id::NETLINK => Some((netlink::VERSION_MIN, netlink::VERSION)),
         id::SECRET => Some((secret::VERSION_MIN, secret::VERSION)),
         id::SENSOR => Some((sensor::VERSION_MIN, sensor::VERSION)),
@@ -145,6 +150,7 @@ mod tests {
             id::ENTROPY,
             id::RNG,
             id::NET,
+            id::AUDIO,
             id::SECRET,
             id::NETLINK,
             id::SENSOR,
@@ -155,17 +161,16 @@ mod tests {
             assert!(ids[i + 1..].iter().all(|b| b != a));
         }
         assert_eq!(versions(0), None);
-        assert_eq!(versions(12), None, "audio's");
         assert_eq!(versions(17), None);
         // the bench id is no real role: no protocol, and below the 32 bits of a services mask
         assert!(ids.iter().all(|&r| r != id::TEST) && id::TEST < 32 && versions(id::TEST).is_none());
     }
 
     /// The registry of service ids: a clash between branches (two services claiming one number) fails here, before a
-    /// merge. Reserved numbers are listed with their holder; 14 is the secret service (#866), 12 the audio service.
+    /// merge. Reserved numbers are listed with their holder; 14 is the secret service (#866).
     #[test]
     fn the_id_registry_is_unique_and_the_reserved_numbers_hold() {
-        let table: [(u16, &str); 15] = [
+        let table: [(u16, &str); 16] = [
             (id::SYSTEM, "system"),
             (id::PROC, "proc"),
             (id::FS, "fs"),
@@ -177,6 +182,7 @@ mod tests {
             (id::ENTROPY, "entropy"),
             (id::RNG, "rng"),
             (id::NET, "net"),
+            (id::AUDIO, "audio"),
             (id::NETLINK, "netlink"),
             (id::SECRET, "secret"),
             (id::SENSOR, "sensor"),
@@ -189,7 +195,7 @@ mod tests {
         let held = |n: u16| table.iter().find(|(i, _)| *i == n).map(|(_, name)| *name);
         assert_eq!(held(6), Some("echo"));
         assert_eq!(held(11), Some("net"));
-        assert_eq!(held(12), None, "12 is reserved for audio");
+        assert_eq!(held(12), Some("audio"));
         assert_eq!(held(13), Some("netlink"));
         assert_eq!(held(14), Some("secret"));
         assert_eq!(held(15), Some("sensor"));
