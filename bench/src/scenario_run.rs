@@ -611,6 +611,26 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_was_cut_where_it_asked_for_it_passes() {
+        // #734: the badge is reset in the middle of the word, so the word has no reply of its own
+        let steps = "[step.01]\nkind = \"reset\"\nsecs = 20\nsend = \"cut 150 c6mgr: > stage;fs check\"\n";
+        let cut = format!(
+            "{BOOT}\n--- pace cut 150 c6mgr: > stage\n\n--- send fs check\nc6mgr: > stage\n\
+             \n--- cut 150 ms after c6mgr: > stage\n\n--- reply fs check cut\n"
+        );
+        let (o, _) = run_with(&sc(steps), &[&cut], &Inputs::default());
+        assert!(o.pass(), "{:?}", o.failures);
+
+        let missed = format!(
+            "{BOOT}\n--- send fs check\n\n--- pace cut 150 c6mgr: > stage never\n\
+             \n--- got fs check ok\n\n--- reply fs check ok\n"
+        );
+        let (o, _) = run_with(&sc(steps), &[&missed], &Inputs::default());
+        assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
+        assert!(o.failures[0].contains("cut 150 c6mgr: > stage: the text was not printed"), "{:?}", o.failures);
+    }
+
+    #[test]
     fn every_builtin_scenario_checks_its_own_example_log() {
         // the first-interactive-boot row passes on the lines the issue names, and fails without gfx-svc
         let s = scenario::builtin("first-interactive-boot").unwrap();

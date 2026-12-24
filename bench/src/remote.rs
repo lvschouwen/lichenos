@@ -326,13 +326,15 @@ pub const PACE_TEXT_MAX: usize = 64;
 
 /// A pacing word (#816), host-side only: `wait <1..60>` holds the next word that many seconds after the reply before
 /// it, `until <text>` holds it until `text` (1..64 bytes of log text, words joined by single spaces) has been printed.
+/// `cut <0..9999> <text>` (#734) is a power cut at a line: that many milliseconds after `text` was printed the badge is
+/// reset through EN, in the middle of what the word after it does ([`cut_place_ok`]).
 /// Never written to the badge: capture.py takes these words off the list, and only [`send_word_ok`] words reach the UART.
 pub fn pace_word_ok(w: &str) -> bool {
     let (kind, arg) = w.split_once(' ').unwrap_or((w, ""));
     let log_text = |t: &str| {
         (1..=PACE_TEXT_MAX).contains(&t.len())
             && t.split(' ')
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_=.:,()[]-".contains(&b)))
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_=.:,()[]>-".contains(&b)))
     };
     match kind {
         "wait" => {
@@ -342,13 +344,26 @@ pub fn pace_word_ok(w: &str) -> bool {
                 && arg.parse::<u32>().is_ok_and(|s| (1..=PACE_WAIT_MAX_S).contains(&s))
         }
         "until" => log_text(arg),
+        "cut" => arg.split_once(' ').is_some_and(|(ms, t)| {
+            (1..=4).contains(&ms.len())
+                && ms.bytes().all(|b| b.is_ascii_digit())
+                && (ms == "0" || !ms.starts_with('0'))
+                && log_text(t)
+        }),
         _ => false,
     }
 }
 
 /// Whether a scenario or `--send` word is a pacing word (#816), not a console word.
 pub fn is_pace_word(w: &str) -> bool {
-    matches!(w.split(' ').next(), Some("wait" | "until"))
+    matches!(w.split(' ').next(), Some("wait" | "until" | "cut"))
+}
+
+/// A `cut` (#734) stands right before the run's last word, and the run ends at the cut. The last word may be an `until`,
+/// for what the badge does by itself (the install at its start), but no `c6` one: a `c6 write` is never cut (#732).
+pub fn cut_place_ok(words: &[String]) -> bool {
+    let Some(at) = words.iter().position(|w| w.starts_with("cut ")) else { return true };
+    at + 2 == words.len() && !words[at + 1].starts_with("cut ") && !crate::loadram::is_c6(&words[at + 1])
 }
 
 /// At most [`SEND_MAX`] words, each a console word ([`send_word_ok`]) or a pacing word ([`pace_word_ok`]), or why not.
@@ -358,8 +373,11 @@ pub fn send_words_ok(words: &[String], reply_secs: u32) -> std::result::Result<(
     }
     let ok = |w: &String| if is_pace_word(w) { pace_word_ok(w) } else { send_word_ok(w) };
     match words.iter().find(|w| !ok(w)) {
-        Some(w) => {
-            Err(format!("--send {w:?}: a word is 1..32 of [a-z0-9 ], or a pacing word (wait <s>, until <text>)"))
+        Some(w) => Err(format!(
+            "--send {w:?}: a word is 1..32 of [a-z0-9 ], or a pacing word (wait <s>, until <text>, cut <ms> <text>)"
+        )),
+        None if !cut_place_ok(words) => {
+            Err("cut <ms> <text> stands right before the last --send word, which is no c6 word".into())
         }
         None => send_time_ok(words, reply_secs),
     }
@@ -494,6 +512,7 @@ pub fn capture_secs(c: &Capture) -> u32 {
 pub fn word_secs(w: &str, reply_secs: u32) -> u32 {
     match w.split_once(' ') {
         Some(("wait", s)) if is_pace_word(w) => s.parse().unwrap_or(0),
+        Some(("cut", _)) => 10,
         _ if is_pace_word(w) => reply_secs,
         _ => c6_wait(w, reply_secs),
     }
@@ -1085,6 +1104,23 @@ mod tests {
         for bad in ["wait 0", "wait 61", "wait 05", "wait", "until", "until a;b", "until 'x'", "until  x", "until x "] {
             assert!(!pace_word_ok(bad), "{bad}");
             assert!(send_words_ok(&[bad.into()], 5).is_err(), "{bad}");
+        }
+        // #734: a cut stands before the last word, and that one may be cut
+        for ok in ["cut 0 c6mgr: > stage", "cut 9999 kernel ready"] {
+            assert!(pace_word_ok(ok) && send_words_ok(&[ok.into(), "c6up upload".into()], 5).is_ok(), "{ok}");
+            assert!(send_words_ok(&[ok.into(), "until c6mgr: good gate open".into()], 5).is_ok(), "{ok}");
+        }
+        for bad in ["cut", "cut 5", "cut x stage", "cut 05 stage", "cut 10000 stage", "cut -1 stage", "cut 5  stage"] {
+            assert!(!pace_word_ok(bad), "{bad}");
+        }
+        for bad in [
+            &["cut 5 stage"][..],
+            &["cut 5 stage", "c6 write c6img"],
+            &["cut 5 stage", "ver", "ver"],
+            &["cut 5 stage", "cut 5 stage", "ver"],
+        ] {
+            let words: Vec<String> = bad.iter().map(|w| (*w).into()).collect();
+            assert!(send_words_ok(&words, 5).is_err(), "{bad:?}");
         }
         let send = Capture {
             send: vec!["wait 5".into(), "until kernel ready".into(), "ver".into()],

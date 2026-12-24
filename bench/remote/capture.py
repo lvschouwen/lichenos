@@ -195,15 +195,23 @@ def take_upload(path=None):
 # reply before it; `until <text>` holds it until <text> has been printed since the chunk the previous word was
 # answered in (its reply_secs bound: a timeout writes nothing after it, like a silent word). The text is printed log
 # text (a log line, not a console word), so it may carry '=' and the other punctuation of the device's lines.
+# `cut <ms> <text>` (#734) is a power cut at a line: it stands right before the run's last word, and <ms> milliseconds
+# after <text> was printed (counted from that word on) the badge is reset through EN. The run ends there, with a write half
+# done; the next start shows how the badge gets over it. The last word is what writes (`fs format`, `c6up upload`), or
+# an `until <text>` while the badge writes by itself. If that word ends first, nothing was cut and the run fails.
 PACE_WAIT_MAX_S = 60
 PACE_TEXT_MAX = 64
-PACE_TEXT = re.compile(r"[A-Za-z0-9_=.:,()\[\]-]+( [A-Za-z0-9_=.:,()\[\]-]+)*")
+PACE_TEXT = re.compile(r"[A-Za-z0-9_=.:,()\[\]>-]+( [A-Za-z0-9_=.:,()\[\]>-]+)*")
 PACE_WAIT = re.compile(r"[1-9][0-9]?")
+PACE_CUT = re.compile(r"(0|[1-9][0-9]{0,3}) (.+)")
 
 
 def pace_ok(w):
-    """A pacing word (see PACE_*): `wait <1..60>` or `until <1..64 bytes of log text>`."""
+    """A pacing word (see PACE_*): `wait <1..60>`, `until <1..64 bytes of log text>` or `cut <0..9999> <the same>`."""
     kind, _, arg = w.partition(" ")
+    if kind == "cut":
+        cut = PACE_CUT.fullmatch(arg)
+        return cut is not None and pace_ok("until " + cut[2])
     if kind == "wait":
         return PACE_WAIT.fullmatch(arg) is not None and int(arg) <= PACE_WAIT_MAX_S
     if kind == "until":
@@ -212,7 +220,15 @@ def pace_ok(w):
 
 
 def is_pace(w):
-    return w.partition(" ")[0] in ("wait", "until")
+    return w.partition(" ")[0] in ("wait", "until", "cut")
+
+
+def cut_place_ok(words):
+    """A `cut` is the last word but one. The last may be any but a `c6` word (a `c6 write` is never cut, #732): a gate
+    (`until ...`) for what the badge does by itself, such as the install at its start."""
+    at = [i for i, w in enumerate(words) if w.startswith("cut ")]
+    return not at or (at == [len(words) - 2] and not is_c6(words[-1]))
+
 
 # no 'kernel ready' this long after the banner: send anyway (a kernel that does not print it). Longer than a full boot:
 # a sys-dev kernel announces its console only about 3.6 s after the banner, and until then it looks like any other (#850)
@@ -240,6 +256,8 @@ def split_send(argv):
         return None
     words = rest[1:]
     if len(words) > MAX_WORDS or not all(pace_ok(w) if is_pace(w) else word_ok(w) for w in words):
+        return None
+    if not cut_place_ok(words):
         return None
     return fixed, (int(rest[0]), words)
 
@@ -538,8 +556,10 @@ class Sender:
     next word, so the answer to the first try cannot reach the next word either. A word silent twice is no_reply and
     ends the sending: the words after it are never written (lichen-bench reports them not_sent, the run fails)."""
 
-    def __init__(self, ser, words, reply_secs, out, clock=time.monotonic):
+    def __init__(self, ser, words, reply_secs, out, clock=time.monotonic, reset=None, pause=time.sleep):
         self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
+        self.reset, self.pause = reset, pause  # a `cut` word's EN reset, and its wait before it (#734)
+        self.cut, self.cut_from, self.was_cut = None, 0, False  # (ms, text) armed for the word that is out
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
         self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
@@ -607,6 +627,11 @@ class Sender:
 
     def send_next(self):
         word = self.words.pop(0)
+        if word.startswith("cut "):  # armed for the word after it, which goes out at once
+            self.note(f"pace {word}")
+            ms, _, text = word[4:].partition(" ")
+            self.cut, self.cut_from = (int(ms), text.encode()), len(self.all)
+            word = self.words.pop(0)
         if is_pace(word):  # host-side only: the next word waits for the pacing word's end (#816)
             self.start_pace(word)
             return
@@ -732,15 +757,40 @@ class Sender:
                     return
                 self.note(f"pace until {arg} timeout")
                 self.words, self.pace = [], None  # nothing after a gate that never opened is written
+                self.missed_cut()
                 return
             self.note(f"pace until {arg} ok")
         elif now < deadline:
             return
         self.pace = None
+        self.missed_cut()
         if self.words:
             self.send_next()
 
+    def step_cut(self):
+        """The armed cut (#734): True when its text came and the badge was reset, which ends the run."""
+        ms, text = self.cut
+        at = self.all.find(text, self.cut_from)
+        if at < 0:
+            self.cut_from = max(self.cut_from, len(self.all) - len(text))
+            return False
+        self.pause(ms / 1000)
+        self.reset()
+        self.note(f"cut {ms} ms after {text.decode()}")
+        if self.cur is not None:
+            self.note(f"reply {self.cur} cut")
+        self.cut, self.was_cut, self.words = None, True, []
+        self.cur = self.upload = self.c6up = self.take = self.pace = None
+        return True
+
+    def missed_cut(self):
+        """The word after a `cut` ended and the text had not come."""
+        if self.cut is not None:
+            self.note(f"pace cut {self.cut[0]} {self.cut[1].decode()} never")
+            self.cut = None
+
     def finish(self, how):
+        self.missed_cut()
         if how == "no_reply" and self.take is not None and self.take.begin is not None:
             how = "cut"  # it was answered and then lost its end: the picture is incomplete, the console still serves
         if not self.again:
@@ -772,6 +822,8 @@ class Sender:
         now = self.clock()
         self.chunk_from = len(self.all)
         self.all += chunk
+        if self.cut is not None and self.step_cut():
+            return
         if self.drain_until is not None:
             self.line = b""
             if now >= self.drain_until:
@@ -1064,7 +1116,7 @@ def read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller=N
                 end = max(end, screen)
             # a settle (ready_secs, #809 scenarios) keeps the capture running after the last reply, for the events the
             # words cause; without one the run ends there (load-ram --send)
-            if sender.done and not ready_secs:
+            if sender.done and (sender.was_cut or not ready_secs):
                 return 0
             # #816: with a settle the words still to go keep the run open, so the settle counts from the last word's
             # end (a paced or burst word past the settle would otherwise be cut off); the sender always ends
@@ -1124,7 +1176,7 @@ def main() -> int:
             if mirror:
                 mirror.feed(b)
 
-        sender = Sender(ser, words, reply_secs, out) if words else None
+        sender = Sender(ser, words, reply_secs, out, reset=esp.hard_reset) if words else None
         fallback = BaudFallback(baud, console_baud) if mode == "load-ram" else None
         rc = read_until(ser, secs, boot_secs, follow, ready_secs, mirror, times, caller, sender, fallback)
         emit(("\n" + times.line() + "\n").encode())

@@ -240,7 +240,8 @@ fn err_line(l: &str) -> bool {
 
 impl SendReply {
     pub fn ok(&self) -> bool {
-        self.status == "ok" && self.reply.as_ref().is_some_and(|r| r.err.is_none())
+        // `cut`: the badge was reset in the middle of it because the run asked for that (#734)
+        self.status == "cut" || self.status == "ok" && self.reply.as_ref().is_some_and(|r| r.err.is_none())
     }
 }
 
@@ -381,11 +382,20 @@ pub fn send_replies(log: &str, words: &[String]) -> Vec<SendReply> {
         .collect()
 }
 
-/// The pacing gates that never opened (#816): the helper's `--- pace until <text> timeout` lines, one problem each.
+/// The pacing gates that never opened (#816) and the cuts whose text never came (#734): the helper's
+/// `--- pace until <text> timeout` and `--- pace cut <ms> <text> never` lines, one problem each.
 pub fn pace_problems(log: &str) -> Vec<String> {
     log.lines()
-        .filter_map(|l| l.trim_end_matches('\r').strip_prefix("--- pace until ")?.strip_suffix(" timeout"))
-        .map(|text| format!("send until {text}: the text was not printed, so the words after it were not sent"))
+        .filter_map(|l| l.trim_end_matches('\r').strip_prefix("--- pace "))
+        .filter_map(|l| {
+            if let Some(text) = l.strip_prefix("until ").and_then(|l| l.strip_suffix(" timeout")) {
+                return Some(format!(
+                    "send until {text}: the text was not printed, so the words after it were not sent"
+                ));
+            }
+            let cut = l.strip_prefix("cut ")?.strip_suffix(" never")?;
+            Some(format!("send cut {cut}: the text was not printed before the word ended, so nothing was cut"))
+        })
         .collect()
 }
 

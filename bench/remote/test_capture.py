@@ -594,6 +594,96 @@ class SendTests(unittest.TestCase):
         self.assertIsNotNone(capture.split_send(["reset", P, "30", "10", "1", "1", "1", "0", "send", "3", "wait 2", "until kernel ready", "ver"]))
         self.assertIsNone(capture.split_send(["reset", P, "30", "10", "1", "1", "1", "0", "send", "3", "wait 0"]))
 
+    # ---- #734: a power cut at a line ----
+
+    def cut_run(self, words, script, ready=30):
+        """The words over a full `read_until`, with a settle set; returns (rc, port, out, what the badge got: pauses, resets)."""
+        clock, did, port, out = Clock(), [], PortRecorder(script), bytearray()
+        orig, capture.time.monotonic = capture.time.monotonic, clock
+        old, sys.stdout = sys.stdout, io.TextIOWrapper(io.BytesIO())
+        try:
+            sender = capture.Sender(port, words, 2, out.extend, clock, reset=lambda: did.append("reset"),
+                                    pause=lambda s: did.append(s))
+            ser = FakeSerial([b"lichen-v3 x platform p\nc6mgr: > stage\n", b"kernel ready\n"], clock)
+            real = ser.read
+            ser.read = lambda n: port.pending.pop(0) if port.pending else real(n)
+            rc = capture.read_until(ser, 60, 5, True, ready, None, capture.Times(clock), None, sender)
+        finally:
+            sys.stdout, capture.time.monotonic = old, orig
+        return rc, port, out.decode(), did, clock.t
+
+    def test_a_cut_resets_the_badge_in_the_middle_of_the_word_and_ends_the_run(self):
+        words = ["ver", "cut 150 c6mgr: > stage", "fs check"]
+        rc, port, out, did, t = self.cut_run(words, {
+            "ver": b"ver kernel=a stage=b build=c\nok\n",
+            "fs check": b"fs check began\nc6mgr: > stage\nfs check ok never read\n"})
+        self.assertEqual((rc, did), (0, [0.15, "reset"]), "one wait, one reset; the same line of the start cut nothing")
+        self.assertEqual(port.written, b"ver\r\nfs check\r\n")
+        self.assertIn("--- pace cut 150 c6mgr: > stage\n", out)
+        self.assertIn("--- reply fs check cut\n", out)
+        self.assertNotIn("reply fs check ok", out)
+        self.assertLess(t, 5, "the run ends at the cut, whatever its settle")
+
+    def test_a_word_that_ends_before_its_line_is_not_cut(self):
+        rc, _, out, did, _ = self.cut_run(["cut 0 never printed", "ver"], {"ver": b"ver kernel=a stage=b build=c\nok\n"})
+        self.assertEqual((rc, did), (0, []))
+        self.assertIn("--- pace cut 0 never printed never\n", out)
+        self.assertIn("--- reply ver ok\n", out)
+
+    def test_a_cut_in_what_the_badge_does_by_itself(self):
+        # the C6's install at a start (#734): no word causes it, so a gate stands behind the cut
+        def run(text, gate):
+            clock, did, out = Clock(), [], bytearray()
+            port = PortRecorder({})
+            s = capture.Sender(port, [f"cut 150 {text}", f"until {gate}"], 60, out.extend, clock,
+                               reset=lambda: did.append("reset"), pause=did.append)
+            for chunk in (b"lichen-v3 abc platform p\nkernel ready\n", b"c6mgr: > stream\n", b"c6mgr: > stage-write\n",
+                          b"c6mgr: good gate open\n"):
+                clock.t += 1
+                if not s.done:
+                    s.step(chunk)
+            for _ in range(100):
+                clock.t += 1
+                s.step(b"")
+            self.assertEqual(port.written, b"", "nothing goes to the badge")
+            self.assertTrue(s.done)
+            return did, out.decode()
+
+        did, out = run("c6mgr: > stage-write", "c6mgr: good gate open")
+        self.assertEqual(did, [0.15, "reset"])
+        self.assertIn("--- cut 150 ms after c6mgr: > stage-write\n", out)
+        self.assertNotIn("never", out)
+        self.assertNotIn("timeout", out)
+        self.assertNotIn("reply", out)
+        did, out = run("c6mgr: > c6rec-write", "c6mgr: good gate open")
+        self.assertEqual(did, [], "the gate opened and the line never came")
+        self.assertIn("--- pace cut 150 c6mgr: > c6rec-write never\n", out)
+        did, out = run("c6mgr: > c6rec-write", "no such line")
+        self.assertEqual(did, [])
+        self.assertIn("--- pace until no such line timeout\n", out)
+        self.assertIn("--- pace cut 150 c6mgr: > c6rec-write never\n", out)
+
+    def test_a_line_that_comes_in_pieces_cuts_too(self):
+        clock, did = Clock(), []
+        port = PortRecorder({})
+        s = capture.Sender(port, ["cut 0 c6mgr: > stage", "fs check"], 2, lambda b: None, clock,
+                           reset=lambda: did.append("reset"), pause=lambda s: None)
+        s.step(b"lichen-v3 abc platform p\nkernel ready\n")
+        for piece in (b"c6m", b"gr: ", b"> st", b"age"):
+            self.assertEqual(did, [])
+            s.step(piece)
+        self.assertEqual((did, s.done, s.was_cut), (["reset"], True, True))
+
+    def test_the_cut_word_and_its_place(self):
+        fixed = ["reset", P, "30", "10", "1", "1", "1", "0", "send", "3"]
+        for ok in (["cut 0 c6mgr: > stage", "c6up upload"], ["ver", "wait 1", "cut 9999 kernel ready", "fs check"],
+                   ["cut 5 c6mgr: > sel-write", "until c6mgr: good gate open"], ["cut 5 a", "wait 60"]):
+            self.assertIsNotNone(capture.split_send(fixed + ok), ok)
+        for bad in (["cut", "ver"], ["cut 5", "ver"], ["cut x a", "ver"], ["cut 05 a", "ver"], ["cut 10000 a", "ver"],
+                    ["cut 5  a", "ver"], ["cut 5 a;b", "ver"], ["cut 5 a"], ["cut 5 a", "ver", "ver"],
+                    ["cut 5 a", "cut 5 a", "ver"], ["cut 5 a", "c6 write c6img"]):
+            self.assertIsNone(capture.split_send(fixed + bad), bad)
+
     # ---- #732: the #720 C6 dev commands ----
 
     def test_c6_replies_parse_with_progress_and_log_lines_left_out(self):

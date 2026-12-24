@@ -12,6 +12,10 @@
 //! secs = 40                            # capture length; an expect that has not matched by then is a timeout
 //! send = "c6link start;c6link status"  # console words, `;` separated, each on the allowlist below; they are written
 //!                                      # once `kernel ready` is seen (or after a grace), one after the other reply
+//!                                      # `cut 150 c6mgr: > stage-write` right before the last word (#734) resets the
+//!                                      # badge 150 ms after that line, in the middle of what the word does (or, before
+//!                                      # an `until`, of what the badge does by itself); the step ends there and the
+//!                                      # next one, a reset, shows how the badge gets over it
 //! linger = 20                          # keep capturing until `kernel ready` + this many s (0: a send step ends at its
 //!                                      # last reply), so the events the words cause are in the log
 //! ordered = true                       # the expects must match in this order
@@ -361,6 +365,9 @@ fn step_of(id: &str, t: &Table) -> Result<Step, String> {
     let secs = int_of(t, "secs", 30, 1, 3600)?;
     let reply_secs = int_of(t, "reply-secs", 5, 1, 60)?;
     crate::remote::send_time_ok(&written, reply_secs)?;
+    if !crate::remote::cut_place_ok(&written) {
+        return Err("a cut stands right before the step's last word, which is no c6 word".into());
+    }
     let step = Step {
         id: id.into(),
         kind,
@@ -614,6 +621,12 @@ mod tests {
         }
         let bad = "name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsecs = 9\nsend = \"wait 61\"\n";
         assert!(parse(bad).is_err_and(|e| e.contains("wait 61")));
+        // #734: a cut is the last word but one of its step
+        let cut = |send: &str| {
+            parse(&format!("name = \"t\"\nprofile = \"p\"\n[step.01]\nkind = \"reset\"\nsecs = 9\nsend = \"{send}\"\n"))
+        };
+        assert!(cut("ver;cut 150 c6mgr: > stage;fs check").is_ok());
+        assert!(cut("cut 150 c6mgr: > stage;fs check;ver").is_err_and(|e| e.contains("right before")));
     }
 
     #[test]
