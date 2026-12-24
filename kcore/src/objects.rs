@@ -133,8 +133,13 @@ struct Notify {
     creator: u8,
     /// Made by an app from the card: it counts against what those may hold together, also after its creator ended.
     app: bool,
+    /// What is pending, and `OTHERS`.
     bits: u32,
 }
+/// In `Notify::bits`, beside the bits an app can use: somebody else than the notification's creator raised some of what
+/// is pending (#903). One flag is enough, because a wait takes everything that is pending.
+const OTHERS: u32 = 1 << 31;
+const _: () = assert!(OTHERS & NOTIFY_BITS == 0);
 #[derive(Clone, Copy, Debug)]
 struct Timer {
     refs: u16,
@@ -558,18 +563,22 @@ impl<const P: usize> Objects<P> {
         self.make(owner, Kind::Notify, h)
     }
 
-    /// NOTIFY_SIGNAL (and a timer's expiry): OR `bits` in, then hand them all to the oldest waiter.
-    pub fn signal(&mut self, o: Obj, bits: u32, m: &mut impl Machine) -> isize {
+    /// NOTIFY_SIGNAL by process `p`: OR `bits` in, then hand them all to the oldest waiter.
+    pub fn signal(&mut self, p: usize, o: Obj, bits: u32, m: &mut impl Machine) -> isize {
         if bits & !NOTIFY_BITS != 0 {
             return err::EINVAL;
         }
-        self.raise(o.object, bits, m);
+        self.raise(o.object, bits, Some(p), m);
         0
     }
 
-    fn raise(&mut self, obj: u16, bits: u32, m: &mut impl Machine) {
+    /// `by`: the process whose own call raises the bits; None for a timer that ran out and for the router.
+    fn raise(&mut self, obj: u16, bits: u32, by: Option<usize>, m: &mut impl Machine) {
         let n = &mut self.notify[obj as usize];
-        n.bits |= bits;
+        if bits != 0 {
+            let others = by != Some(n.creator as usize);
+            n.bits |= bits | if others { OTHERS } else { 0 };
+        }
         if n.bits == 0 {
             return;
         }
@@ -577,15 +586,23 @@ impl<const P: usize> Objects<P> {
         if let Some(p) = oldest {
             let bits = core::mem::take(&mut self.notify[obj as usize].bits);
             self.unblock(p);
-            m.wake(p, bits as isize);
+            m.wake(p, (bits & !OTHERS) as isize);
         }
+    }
+
+    /// Whether what is pending on `o` holds an event that `p` did not raise itself (#903). Asked before `event_wait`
+    /// takes it. Own means: raised by the process that made the notification, which is the one that waits on it; on a
+    /// notification it got from another process everything counts as that one's.
+    pub fn from_others(&self, p: usize, o: Obj) -> bool {
+        let n = &self.notify[o.object as usize];
+        n.bits & OTHERS != 0 || (n.bits != 0 && n.creator as usize != p)
     }
 
     /// EVENT_WAIT: the bits now, ETIMEDOUT for a poll with none, else block until a signal or the deadline.
     pub fn event_wait(&mut self, p: usize, o: Obj, timeout_us: u32, now: u64) -> Step {
         let bits = core::mem::take(&mut self.notify[o.object as usize].bits);
         if bits != 0 {
-            return Step::Done(bits as isize);
+            return Step::Done((bits & !OTHERS) as isize);
         }
         if timeout_us == TIMEOUT_POLL {
             return Step::Done(err::ETIMEDOUT);
@@ -608,12 +625,21 @@ impl<const P: usize> Objects<P> {
         v
     }
 
-    /// TIMER_SET: absolute TIME_MONO microseconds; a deadline already past fires at once.
-    pub fn timer_set(&mut self, o: Obj, deadline: u64, period_us: u32, now: u64, m: &mut impl Machine) -> isize {
+    /// TIMER_SET by process `p`: absolute TIME_MONO microseconds; a deadline already past fires at once, and that event is
+    /// `p`'s own doing (`from_others`).
+    pub fn timer_set(
+        &mut self,
+        p: usize,
+        o: Obj,
+        deadline: u64,
+        period_us: u32,
+        now: u64,
+        m: &mut impl Machine,
+    ) -> isize {
         let t = &mut self.timer[o.object as usize];
         (t.armed, t.deadline, t.period) = (true, deadline, period_us);
         if deadline <= now {
-            self.fire(o.object as usize, now, m);
+            self.fire(o.object as usize, now, Some(p), m);
         }
         0
     }
@@ -623,11 +649,11 @@ impl<const P: usize> Objects<P> {
         0
     }
 
-    fn fire(&mut self, i: usize, now: u64, m: &mut impl Machine) {
+    fn fire(&mut self, i: usize, now: u64, by: Option<usize>, m: &mut impl Machine) {
         let t = self.timer[i];
         self.timer[i].armed = t.period != 0;
         self.timer[i].deadline = next_period(t.deadline, t.period, now);
-        self.raise(t.notify, t.bits, m);
+        self.raise(t.notify, t.bits, by, m);
     }
 
     /// SLEEP.
@@ -648,7 +674,7 @@ impl<const P: usize> Objects<P> {
     pub fn expire(&mut self, now: u64, m: &mut impl Machine) {
         for i in 0..TIMER_MAX {
             if self.timer[i].refs != 0 && self.timer[i].armed && self.timer[i].deadline <= now {
-                self.fire(i, now, m);
+                self.fire(i, now, None, m);
             }
         }
         for p in 0..P {
@@ -738,7 +764,7 @@ impl<const P: usize> Objects<P> {
     /// connection does, and goes with the endpoint's last handle. The bit is raised once at the bind: a message may
     /// have queued before it, and the app finds out with an IPC_RECV poll (a spurious wake costs one poll).
     /// EBUSY: another endpoint or connection of that notification already uses the bit.
-    pub fn ep_bind(&mut self, ep: Obj, notify: Option<(Obj, u8)>, m: &mut impl Machine) -> isize {
+    pub fn ep_bind(&mut self, p: usize, ep: Obj, notify: Option<(Obj, u8)>, m: &mut impl Machine) -> isize {
         let i = ep.object as usize;
         if self.ep[i].conn != 0 {
             return err::EINVAL;
@@ -760,7 +786,7 @@ impl<const P: usize> Objects<P> {
         // the router hears of the bound state (it signals only bound endpoints) and re-checks what waits then
         self.ep[i].owe |= OWE_BIND;
         if let Some((n, bit)) = notify {
-            self.raise(n.object, 1 << bit, m);
+            self.raise(n.object, 1 << bit, Some(p), m);
         }
         0
     }
@@ -778,7 +804,7 @@ impl<const P: usize> Objects<P> {
         };
         let found = found.map(|e| (0, e));
         if let Some((n, bit)) = found.map(|(_, e)| (e.notify - 1, e.bit)) {
-            self.raise(n, 1 << bit, m);
+            self.raise(n, 1 << bit, None, m);
         }
     }
 

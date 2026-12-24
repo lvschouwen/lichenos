@@ -75,13 +75,13 @@ fn notify_wait_signal_and_timeout() {
     let n = w.o.notify_create(0, &mut w.h);
     let no = w.obj(0, n);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_POLL, 0), Step::Done(err::ETIMEDOUT), "a poll with no bit");
-    assert_eq!(w.o.signal(no, 0b101, &mut w.m), 0);
+    assert_eq!(w.o.signal(0, no, 0b101, &mut w.m), 0);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_FOREVER, 0), Step::Done(0b101));
-    assert_eq!(w.o.signal(no, 1 << 24, &mut w.m), err::EINVAL, "outside NOTIFY_BITS");
+    assert_eq!(w.o.signal(0, no, 1 << 24, &mut w.m), err::EINVAL, "outside NOTIFY_BITS");
     // two waiters: the oldest takes all bits
     assert_eq!(w.o.event_wait(2, no, TIMEOUT_FOREVER, 0), Step::Block);
     assert_eq!(w.o.event_wait(3, no, 100, 0), Step::Block);
-    w.o.signal(no, 0b11, &mut w.m);
+    w.o.signal(0, no, 0b11, &mut w.m);
     assert_eq!(w.m.woke(), [(2, 0b11)]);
     w.o.expire(99, &mut w.m);
     assert!(w.m.woke().is_empty());
@@ -118,7 +118,7 @@ fn timers_one_shot_periodic_and_past() {
     assert_eq!(to.rights, Kind::Timer.create());
     assert!(to.rights & CONTROL != 0);
     // one-shot at 50
-    w.o.timer_set(to, 50, 0, 10, &mut w.m);
+    w.o.timer_set(0, to, 50, 0, 10, &mut w.m);
     w.o.expire(49, &mut w.m);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_POLL, 49), Step::Done(err::ETIMEDOUT));
     w.o.expire(50, &mut w.m);
@@ -126,7 +126,7 @@ fn timers_one_shot_periodic_and_past() {
     w.o.expire(1000, &mut w.m);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_POLL, 1000), Step::Done(err::ETIMEDOUT), "fired once");
     // a past deadline fires at once; periodic re-arms, missed periods coalesce into one signal
-    w.o.timer_set(to, 900, 100, 1000, &mut w.m);
+    w.o.timer_set(0, to, 900, 100, 1000, &mut w.m);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_POLL, 1000), Step::Done(0b10));
     w.o.expire(1099, &mut w.m);
     assert_eq!(w.o.event_wait(1, no, TIMEOUT_POLL, 1099), Step::Done(err::ETIMEDOUT));
@@ -292,7 +292,7 @@ proptest! {
                             if t > 0 {
                                 live.push((p, t as usize));
                                 let to = w.h.get(p, t as usize).unwrap();
-                                w.o.timer_set(to, now + 5, 3, now, &mut w.m);
+                                w.o.timer_set(0, to, now + 5, 3, now, &mut w.m);
                             }
                         }
                 }
@@ -580,6 +580,85 @@ fn created_handles_hold_kind_create() {
 /// #766 audit: one EVENT_WAIT already waits on several independent sources (a timer, a service connection's bit, a
 /// peer's NOTIFY_SIGNAL such as a shutdown request). The word is level-triggered, so a source that fires between
 /// the app's check and its wait is not lost, and bounded: any number of signals is one word, no queue to overflow.
+/// #903: what a wait takes counts as waited for only when somebody else raised some of it.
+#[test]
+fn an_event_the_waiter_raised_itself_is_told_apart_from_everybody_elses() {
+    let mut w = World::new();
+    let n = w.o.notify_create(0, &mut w.h);
+    let no = w.obj(0, n);
+    let t = w.o.timer_create(0, no, 1 << 1, &mut w.h);
+    let to = w.obj(0, t);
+    let e = w.o.ep_create(0, &mut w.h);
+    let eo = w.obj(0, e);
+    let held = w.o.conn_hold(0, None).unwrap();
+    w.o.conn_bind(held, 0, 0x4000_0105, Some((no.object, 3)));
+    let take = |w: &mut World| {
+        let others = w.o.from_others(0, no);
+        (w.o.event_wait(0, no, 20_000, 20), others)
+    };
+    assert!(!w.o.from_others(0, no), "nothing is pending");
+    // its own doing: a signal, a timer set to a moment already past, an endpoint bound
+    w.o.signal(0, no, 1 << 5, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 5), false));
+    w.o.timer_set(0, to, 10, 50, 20, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 1), false));
+    w.o.ep_bind(0, eo, Some((no, 4)), &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 4), false));
+    // everybody else's: the same timer when it runs out, a service, another process
+    w.o.expire(60, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 1), true));
+    w.o.conn_signal(0x4000_0105, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 3), true));
+    w.o.signal(1, no, 1 << 5, &mut w.m);
+    // its own signal on top does not hide them, a signal of nothing adds nothing, and a wait clears it all
+    w.o.signal(0, no, 1 << 5, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1 << 5), true));
+    w.o.signal(1, no, 0, &mut w.m);
+    assert!(!w.o.from_others(0, no));
+    w.o.signal(0, no, 1, &mut w.m);
+    assert_eq!(take(&mut w), (Step::Done(1), false));
+    // a waiter that blocked gets the bits alone
+    assert_eq!(w.o.event_wait(0, no, TIMEOUT_FOREVER, 20), Step::Block);
+    w.o.signal(1, no, 1 << 23, &mut w.m);
+    assert_eq!(w.m.woke(), [(0, 1 << 23)]);
+    // another process that waits on it waits for the one that made it
+    w.o.signal(0, no, 1, &mut w.m);
+    assert!(w.o.from_others(1, no));
+}
+
+/// #903 over the real objects: an app that signals itself before every timed wait is ended like any other that never
+/// waits; the same loop on a periodic timer goes on for ever.
+#[test]
+fn a_loop_that_signals_itself_runs_away_and_one_on_a_periodic_timer_does_not() {
+    use crate::account::{after_trap, event_wait_restarts, runaway_budget, RUNAWAY_CYCLES};
+    use lichen_abi::manifest::Origin::Sd;
+    for on_timer in [false, true] {
+        let mut w = World::new();
+        let n = w.o.notify_create(0, &mut w.h);
+        let no = w.obj(0, n);
+        let t = w.o.timer_create(0, no, 1, &mut w.h);
+        let to = w.obj(0, t);
+        if on_timer {
+            w.o.timer_set(0, to, 100, 100, 0, &mut w.m);
+        }
+        let (mut budget, mut ended) = (runaway_budget(Sd, 0), false);
+        for round in 1..=100u64 {
+            // a tenth of the allowance between two waits
+            let (spent, now) = (round * RUNAWAY_CYCLES / 10, round * 100);
+            w.o.expire(now, &mut w.m);
+            if !on_timer {
+                w.o.signal(0, no, 1, &mut w.m);
+            }
+            let others = w.o.from_others(0, no);
+            let Step::Done(bits) = w.o.event_wait(0, no, 20_000, now) else { panic!("its event is pending") };
+            let over;
+            (budget, over) = after_trap(true, false, Sd, event_wait_restarts(20_000, bits, others), spent, budget);
+            ended |= over;
+        }
+        assert_eq!(ended, !on_timer, "on a timer: {on_timer}");
+    }
+}
+
 #[test]
 fn one_wait_takes_a_timer_a_connection_and_a_signal_together() {
     let mut w = World::new();
@@ -592,11 +671,11 @@ fn one_wait_takes_a_timer_a_connection_and_a_signal_together() {
     let c = w.h.create_badged(0, Kind::Endpoint, rights::CONNECT, held, 9);
     assert!(c > 0);
     // every source fires while the app is not waiting (register, then check, then wait): nothing is lost
-    w.o.timer_set(to, 10, 0, 0, &mut w.m);
+    w.o.timer_set(0, to, 10, 0, 0, &mut w.m);
     w.o.expire(10, &mut w.m);
     w.o.conn_signal(0x4000_0105, &mut w.m);
     (0..1000).for_each(|_| {
-        w.o.signal(no, 1 << 5, &mut w.m);
+        w.o.signal(0, no, 1 << 5, &mut w.m);
     });
     assert_eq!(w.o.event_wait(0, no, TIMEOUT_FOREVER, 20), Step::Done(1 << 1 | 1 << 3 | 1 << 5));
     assert_eq!(w.o.event_wait(0, no, TIMEOUT_POLL, 20), Step::Done(err::ETIMEDOUT), "taken: the word is empty again");
@@ -638,10 +717,10 @@ fn a_connect_in_flight_reserves_its_bit() {
     let ep = w.o.ep_create(0, &mut w.h);
     let held = w.o.conn_hold(1, Some((no.object, 3))).unwrap();
     assert!(!w.o.bit_free(no.object, 3));
-    assert_eq!(w.o.ep_bind(w.obj(0, ep), Some((no, 3)), &mut w.m), err::EBUSY);
+    assert_eq!(w.o.ep_bind(0, w.obj(0, ep), Some((no, 3)), &mut w.m), err::EBUSY);
     w.o.conn_unhold(held);
     assert!(w.o.bit_free(no.object, 3), "a failed connect gives it back");
-    assert_eq!(w.o.ep_bind(w.obj(0, ep), Some((no, 3)), &mut w.m), 0);
+    assert_eq!(w.o.ep_bind(0, w.obj(0, ep), Some((no, 3)), &mut w.m), 0);
 }
 
 /// A connect's reservation holds no reference: held, then bound without a notification (the let-go path of a

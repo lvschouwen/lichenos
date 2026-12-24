@@ -80,7 +80,7 @@ fn ep_bind(
     a: [usize; 6],
 ) -> isize {
     match lichen_kcore::syscall::ep_bind_args(h, cur, a[1], a[2]) {
-        Ok(n) => ob.ep_bind(ep, n, m),
+        Ok(n) => ob.ep_bind(cur, ep, n, m),
         Err(e) => e,
     }
 }
@@ -106,12 +106,14 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
         sys::HANDLE_DUP => done(ob.dup(cur, o, a[1] as u32, h)),
         sys::HANDLE_INFO => done(lichen_abi::rights::info(o.kind, o.rights)),
         sys::NOTIFY_CREATE => done(ob.notify_create(cur, h)),
-        sys::NOTIFY_SIGNAL => done(ob.signal(o, a[1] as u32, &mut m)),
+        sys::NOTIFY_SIGNAL => done(ob.signal(cur, o, a[1] as u32, &mut m)),
         sys::EVENT_WAIT => {
+            let others = ob.from_others(cur, o);
             let step = ob.event_wait(cur, o, a[1] as u32, now_us());
-            // a timed wait that found its event pending is a wait for the runaway watchdog (#708, review M2)
+            // a timed wait that found an event pending is a wait for the runaway watchdog (#708, review M2), unless the
+            // app raised it itself (#903)
             if let Step::Done(bits) = step
-                && event_wait_restarts(a[1] as u32, bits)
+                && event_wait_restarts(a[1] as u32, bits, others)
             {
                 let p = &mut k.procs[cur];
                 p.cycle_budget = after_trap(true, false, p.grant.origin, true, p.meter.cycles(), p.cycle_budget).0;
@@ -121,7 +123,7 @@ pub fn call(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Ob
         sys::TIMER_CREATE => done(ob.timer_create(cur, o, a[1] as u32, h)),
         sys::TIMER_SET => {
             let deadline = (a[2] as u32 as u64) << 32 | a[1] as u32 as u64;
-            done(ob.timer_set(o, deadline, a[3] as u32, now_us(), &mut m))
+            done(ob.timer_set(cur, o, deadline, a[3] as u32, now_us(), &mut m))
         }
         sys::TIMER_CANCEL => done(ob.timer_cancel(o)),
         sys::EP_BIND => done(ep_bind(ob, h, &mut m, cur, o, a)),

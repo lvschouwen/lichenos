@@ -1222,7 +1222,7 @@ fn a_bound_endpoint_signals_once_per_receive() {
     let n = s.o.notify_create(0, &mut s.h);
     let (no, eo) = (s.obj(0, n), s.obj(0, server));
     let bits = |s: &mut Sim| s.o.event_wait(0, no, lichen_abi::calls::TIMEOUT_POLL, 0);
-    assert_eq!(s.o.ep_bind(eo, Some((no, 3)), &mut s.m), 0);
+    assert_eq!(s.o.ep_bind(0, eo, Some((no, 3)), &mut s.m), 0);
     s.settle_notices();
     assert_eq!(bits(&mut s), crate::objects::Step::Done(1 << 3), "raised at the bind");
     s.send_on(1, c1, b"one", (0, 0)).unwrap();
@@ -1261,19 +1261,19 @@ fn ep_bind_rebinds_unbinds_and_dies_with_the_endpoint() {
         crate::objects::Step::Done(err::ETIMEDOUT),
         "unbound"
     );
-    assert_eq!(s.o.ep_bind(eo, Some((no, 2)), &mut s.m), 0);
-    assert_eq!(s.o.ep_bind(eo, Some((no, 5)), &mut s.m), 0, "a rebind replaces");
+    assert_eq!(s.o.ep_bind(0, eo, Some((no, 2)), &mut s.m), 0);
+    assert_eq!(s.o.ep_bind(0, eo, Some((no, 5)), &mut s.m), 0, "a rebind replaces");
     assert_eq!(s.o.refs(Kind::Notify, no.object), 2, "handle and one bind, not two");
-    assert_eq!(s.o.ep_bind(eo, None, &mut s.m), 0);
+    assert_eq!(s.o.ep_bind(0, eo, None, &mut s.m), 0);
     assert_eq!(s.o.refs(Kind::Notify, no.object), 1);
-    assert_eq!(s.o.ep_bind(eo, Some((no, 5)), &mut s.m), 0);
+    assert_eq!(s.o.ep_bind(0, eo, Some((no, 5)), &mut s.m), 0);
     let other = s.o.ep_create(0, &mut s.h);
-    assert_eq!(s.o.ep_bind(s.obj(0, other), Some((no, 5)), &mut s.m), err::EBUSY, "one bit, one source");
+    assert_eq!(s.o.ep_bind(0, s.obj(0, other), Some((no, 5)), &mut s.m), err::EBUSY, "one bit, one source");
     s.o.close(0, server as usize, &mut s.h);
     // rev-766 M1: the last RECV handle ends the bind, though a sender's handle keeps the entry
     assert_eq!(s.o.refs(Kind::Notify, no.object), 1, "the bind goes with the last receiver, not the last sender");
     let again = s.o.ep_create(0, &mut s.h);
-    assert_eq!(s.o.ep_bind(s.obj(0, again), Some((no, 5)), &mut s.m), 0, "the bit is free again");
+    assert_eq!(s.o.ep_bind(0, s.obj(0, again), Some((no, 5)), &mut s.m), 0, "the bit is free again");
 }
 
 /// #766 gap 2: when a service ends, its connections are dead: held calls answer EPIPE with the handle back, the

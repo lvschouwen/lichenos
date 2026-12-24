@@ -41,9 +41,10 @@ pub fn after_trap(
 
 /// An EVENT_WAIT that did not block still counts as waiting when it had a real timeout and found its event pending
 /// (`result` = the bits taken): an app that sleeps on a periodic timer between long computations is an event loop, and a
-/// zero-timeout poll is not a wait (#708, review M2). `TIMEOUT_POLL` is 0.
-pub const fn event_wait_restarts(timeout_us: u32, result: isize) -> bool {
-    timeout_us != lichen_abi::calls::TIMEOUT_POLL && result > 0
+/// zero-timeout poll is not a wait (#708, review M2). `TIMEOUT_POLL` is 0. Nor is taking only events the app raised
+/// itself (`others` false, `Objects::from_others`): it waited for nobody (#903).
+pub const fn event_wait_restarts(timeout_us: u32, result: isize, others: bool) -> bool {
+    timeout_us != lichen_abi::calls::TIMEOUT_POLL && result > 0 && others
 }
 
 /// CPU time of one process: cycles from the point the kernel resumed it to its next trap entry. The kernel's restore
@@ -439,9 +440,9 @@ mod spin_repro {
             ends
         };
         // yields and polls (not waits) for 9 s: alive
-        assert!(!at(RUNAWAY_CYCLES * 9 / 10, event_wait_restarts(0, 1), &mut budget));
+        assert!(!at(RUNAWAY_CYCLES * 9 / 10, event_wait_restarts(0, 1, true), &mut budget));
         // a timed wait that consumed an event: the count restarts there
-        assert!(!at(RUNAWAY_CYCLES * 9 / 10 + 1, event_wait_restarts(20_000, 1), &mut budget));
+        assert!(!at(RUNAWAY_CYCLES * 9 / 10 + 1, event_wait_restarts(20_000, 1, true), &mut budget));
         assert!(!at(RUNAWAY_CYCLES * 17 / 10, false, &mut budget), "8 s since the restart");
         assert!(at(RUNAWAY_CYCLES * 19 / 10 + 2, false, &mut budget), "10 s since the restart: ended");
         // blocking restarts it too
@@ -449,7 +450,7 @@ mod spin_repro {
         assert!(!at(RUNAWAY_CYCLES, true, &mut b));
         assert!(!at(RUNAWAY_CYCLES * 19 / 10, false, &mut b));
         // a timed wait that timed out or a poll is no wait
-        assert!(!event_wait_restarts(20_000, -62) && !event_wait_restarts(0, 4));
+        assert!(!event_wait_restarts(20_000, -62, true) && !event_wait_restarts(0, 4, true));
         // the system and the idle process are not watched; a dead process is not ended again
         assert_eq!(after_trap(true, false, System, true, u64::MAX, None), (None, false));
         assert!(!after_trap(true, true, Sd, false, RUNAWAY_CYCLES + 1, runaway_budget(Sd, 0)).1);
