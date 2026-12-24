@@ -36,7 +36,8 @@ esp-alloc = { version = "=0.12.0", default-features = false, features = ["esp32c
 default = ["radio"]
 # The radio (#735): esp-radio, its libraries and esp_hal::init. Off only in the compact recovery build (#734: `c6rec`,
 # `--no-default-features`, the stage plus a radio-less kernel the P4 keeps for recovery without SD).
-radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc", "dep:esp-wifi-sys-esp32c6"]
+# `unstable`: the driver's queue lengths (#986) are unstable API, pinned by the exact versions above.
+radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc", "dep:esp-wifi-sys-esp32c6", "esp-radio/unstable", "esp-hal/unstable"]
 # Bench build: a thread above idle never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
 starve = []
 # Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.

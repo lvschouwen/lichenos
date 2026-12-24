@@ -37,6 +37,7 @@ pub mod country;
 pub mod engine;
 pub mod fifo;
 pub mod lora;
+pub mod pace;
 pub mod pool;
 pub mod psave;
 pub mod rx;

@@ -19,6 +19,7 @@ use esp_radio::wifi::{
 };
 use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_CHANNEL_MS, SCAN_LIMIT_MS, Stop};
 use lichen_c6_sdio::engine::Backlight;
+use lichen_c6_sdio::pace::Pace;
 use lichen_c6_sdio::psave::{Mode, PowerSave};
 use lichen_c6_sdio::scanlist::Strongest;
 use lichen_c6_sdio::station::{Do, Station};
@@ -49,6 +50,12 @@ fn note_power_save(ps: &PowerSave) {
     PS_NAME.store(at as u32, Relaxed);
     PS_CHANGES.store(ps.changes(), Relaxed);
 }
+
+/// Frames that wait in the driver for the P4, and frames on their way to the air (#986). Each holds 1.7 to 1.85 KB of the radio
+/// heap, and esp-radio's 32 of each would need more than the 78 KB that are free when joined. These are two connections' windows
+/// in, and one pass of `net_pump` out: what finds no room waits in the link's queue, whose credits hold the P4 back.
+const RX_QUEUE: usize = 24;
+const TX_QUEUE: usize = 8;
 
 fn ms() -> u32 {
     (now_us() / 1000) as u32
@@ -83,6 +90,7 @@ pub fn run() -> ! {
     let mut rssi_at = 0u32;
     // the station's data path while it is up (#870); dropped with the association
     let mut ifc: Option<esp_radio::wifi::Interface> = None;
+    let mut pace = Pace::new();
     loop {
         if st.state() != StaState::Up {
             ifc = None;
@@ -112,7 +120,7 @@ pub fn run() -> ! {
                     if ifc.is_none() {
                         ifc = esp_radio::wifi::Interface::try_station();
                     }
-                    watch(&mut st, c, &mut ifc);
+                    watch(&mut st, c, &mut ifc, &mut pace);
                     if acks::more_power() {
                         st.tx_unheard(ms());
                     }
@@ -346,7 +354,8 @@ fn start(level: i8) -> Option<(WifiController<'static>, [u8; 6])> {
     // SAFETY: the WIFI peripheral's only user (kmain dropped esp_hal::init's Peripherals unused); a previous controller
     // was dropped before this one is made (`leave`).
     let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-    let w = match WifiController::new(wifi, ControllerConfig::default()) {
+    let config = ControllerConfig::default().with_rx_queue_size(RX_QUEUE).with_tx_queue_size(TX_QUEUE);
+    let w = match WifiController::new(wifi, config) {
         Ok(w) => w,
         Err(e) => {
             say(format_args!("c6 wifi: init FAIL {e:?}"));
@@ -520,7 +529,12 @@ fn leave(ctl: &mut Option<WifiController<'static>>) {
 }
 
 /// While up: a disconnect within `WATCH_MS` is a lost link (retried after the backoff).
-fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp_radio::wifi::Interface>) {
+fn watch(
+    st: &mut Station,
+    w: &mut WifiController<'static>,
+    ifc: &mut Option<esp_radio::wifi::Interface>,
+    pace: &mut Pace,
+) {
     let lost = {
         let mut f = core::pin::pin!(w.wait_for_disconnect_async());
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -533,8 +547,8 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
             if ms().wrapping_sub(until) < (1 << 31) {
                 break None;
             }
-            // frames both ways between the air and the link's Ethernet channel; quickly again while they move
-            let (busy, sent) = ifc.as_mut().map_or((false, false), net_pump);
+            // frames both ways between the air and the link's Ethernet channel; quickly again while they move and a little longer
+            let (moved, sent) = ifc.as_mut().map_or((false, false), net_pump);
             // after the frames: the P4's goes out first, then the radio wakes
             if MAY_SLEEP {
                 let screen_on = backlight::Ledc.level().0 > 0;
@@ -544,7 +558,7 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
             }
             #[cfg(feature = "ble")]
             crate::ble::step(false);
-            threads::sleep_ms(if busy { 1 } else { 10 });
+            threads::sleep_ms(pace.rest_ms(moved, ms()));
         }
     };
     if let Some(reason) = lost {
@@ -567,7 +581,7 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> (bool, bool) {
     let mut moved = false;
     for _ in 0..PASS {
         // a full queue toward the P4: leave the rest in the driver until the SDIO thread has drained one (#770). Only for a P4
-        // that reads: without one the frames are taken and thrown away, or 32 of them would hold 59 KB of the radio heap
+        // that reads: without one the frames are taken and thrown away, or `RX_QUEUE` of them would hold 44 KB of the radio heap
         if !sdio::net_room() {
             break;
         }
