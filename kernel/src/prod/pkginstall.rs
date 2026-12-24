@@ -404,6 +404,7 @@ pub(super) fn step_done(job_kind: lichen_abi::svc::blk::Job, status: i32) -> boo
         Next::Done => {
             run.stage = Stage::Idle;
             job.finished(true);
+            super::appremove::installed(id);
             if !super::appsecrets::installed(id, run.publisher, &run.sha, run.secrets) && run.secrets {
                 job.unstamped();
                 log("warn", instjob::NO_STAMP, id);

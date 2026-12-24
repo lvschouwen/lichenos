@@ -28,6 +28,13 @@ pub(super) fn make_way() -> bool {
     unsafe { JOB.get() }.make_way()
 }
 
+/// An install of `id` wrote its last record (`RemoveJob::installed`). From the serve pass, as a removal's own steps.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn installed(id: &str) {
+    // SAFETY: as `make_way`.
+    unsafe { JOB.get() }.installed(id, &mut Badge);
+}
+
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn in_the_way(id: &str) -> InTheWay {
     InTheWay { running: super::sdapps::running(id), card: super::pkginstall::busy() || queue().card_held() }

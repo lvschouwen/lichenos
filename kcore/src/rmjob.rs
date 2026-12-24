@@ -196,6 +196,15 @@ impl RemoveJob {
         !self.busy()
     }
 
+    /// An install of `id` is finished: a note of its removal is about the copy before it. Left there, a start with a card
+    /// that does not have the app would take what the new copy keeps.
+    pub fn installed(&mut self, id: &str, w: &mut impl World) {
+        if self.noted() == id {
+            w.unmark();
+            self.noted_len = 0;
+        }
+    }
+
     /// Process `by` wants `id` removed. EINPROGRESS while its removal of `id` is under way (it asks again), EAGAIN while
     /// another one is, the card is in use or an earlier removal cannot be finished, EBUSY for an app that runs, ENOENT
     /// for a name no app has; else the job is started, or its end told.

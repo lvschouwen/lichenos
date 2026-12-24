@@ -378,6 +378,22 @@ fn a_cut_while_another_note_waits_loses_neither() {
     assert_eq!((kept, finished), (5, 7));
 }
 
+/// #892: installed again after a removal that the flash did not let finish, then started with another card.
+#[test]
+fn an_app_that_is_installed_again_keeps_its_secrets_whatever_card_comes_next() {
+    let mut b = unfinished();
+    let mut job = RemoveJob::new();
+    job.learn("notes");
+    job.installed("tetris", &mut b);
+    assert_eq!((job.noted(), b.mark.as_deref()), ("notes", Some("notes")), "the note is about another app");
+    b.card.insert("/apps/notes/app.rec".into(), record(Phase::Installed));
+    job.installed("notes", &mut b);
+    assert_eq!((job.noted(), b.mark.as_deref()), ("", None));
+    b.card.clear();
+    b.restart();
+    assert!(b.earlier, "the new copy's");
+}
+
 /// An app without a record needs no note, unless the flash will not forget what it kept.
 #[test]
 fn secrets_that_stay_are_noted_even_without_a_record() {
