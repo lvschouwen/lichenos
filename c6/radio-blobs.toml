@@ -13,6 +13,8 @@
 #   same SHA-256 (the linked copy is hashed, not the registry file), and every shipped entry must be linked.
 # Unshipped entries are in a crate the radio needs but never reach the image (Bluetooth, smart config, WAPI, the coex
 # library while BLE is off); shipping one needs this file changed, i.e. a reviewed commit.
+# - `test_build = "ble"`: linked by that test build only (#873, `--build ble`), recorded as completely as a shipped one. The
+#   shipped image is checked without --build, so linking one of these there still fails.
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
@@ -20,6 +22,9 @@ version = "0.4.0"
 path = "libs/libble_app.a"
 sha256 = "88ad3871130c3424c75c864f1d7ec00c8d990dc60ae965626234b345dbb401b2"
 shipped = false
+test_build = "ble"
+licence = "Apache-2.0"
+upstream = "Espressif esp32c6-bt-lib (ESP-IDF), git a651979"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
@@ -27,6 +32,9 @@ version = "0.4.0"
 path = "libs/libbtbb.a"
 sha256 = "1843c31dbd6abfabe33439882bf1ad4ffa5ac60d885da98040c0d909872187e2"
 shipped = false
+test_build = "ble"
+licence = "Apache-2.0"
+upstream = "Espressif esp-phy-lib (ESP-IDF), git e4897a5"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"
@@ -34,6 +42,9 @@ version = "0.4.0"
 path = "libs/libcoexist.a"
 sha256 = "86b40f13090563c026cf531e8173260778f6e236791aa540b0cf82ce86d2dca7"
 shipped = false
+test_build = "ble"
+licence = "Apache-2.0"
+upstream = "Espressif esp-coex-lib (ESP-IDF), git a830d28"
 
 [[blob]]
 crate = "esp-wifi-sys-esp32c6"

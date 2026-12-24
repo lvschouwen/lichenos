@@ -12,3 +12,5 @@ lichen-link = { path = "../../link" }
 [features]
 # Bench build (#954): a sweep traces the level over time on one carrier instead (`sx1262/trace.rs`). Never shipped.
 sweep-trace = []
+# Test build (#873): the Bluetooth controller. Offers the HCI channel, with one receive buffer more for it. Not shipped.
+ble = []

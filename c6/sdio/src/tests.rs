@@ -50,7 +50,7 @@ fn host_cfg_with(max_frame: u16) -> Config {
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
-        credits: [4, 4, 2, 4, 2, 0, 0, 2],
+        credits: [4, 4, 2, 4, 2, 2, 0, 2],
         build_id: 0x1234_5678,
         heartbeat_ms: 1000,
         loss_ms: 5000,
@@ -158,11 +158,7 @@ impl Sim {
         }
         // the host acks and grants with a carrier when it has something to say
         let mut out = [0u8; 64];
-        let chans: &[Channel] = if self.ack {
-            &[Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net]
-        } else {
-            &[]
-        };
+        let chans: &[Channel] = if self.ack { &Channel::ALL } else { &[] };
         for &ch in chans {
             if let Ok(n) = self.host.carrier(ch, &mut out) {
                 let f = out[..n].to_vec();
@@ -230,12 +226,14 @@ fn handshake_brings_the_link_up_with_the_channels_served() {
             | Channel::Wifi.cap()
             | Channel::Net.cap()
             | CAP_BT
+            | if cfg!(feature = "ble") { Channel::Hci.cap() } else { 0 }
     );
     assert_eq!(s.eng.stats.up, 1);
     s.assert_books();
 }
 
 /// #873: an image without a Bluetooth controller says so, each time it is asked.
+#[cfg(not(feature = "ble"))]
 #[test]
 fn an_image_without_bluetooth_refuses_to_switch_it_on() {
     let mut s = Sim::up();
@@ -530,7 +528,12 @@ fn sustained_traffic_keeps_the_pools_bounded() {
 #[test]
 fn channels_the_device_does_not_serve_are_not_granted() {
     let s = Sim::up();
-    assert_eq!(s.eng.link().caps() & !CAP_BT & !0b1001_0111, 0, "only control, diag, backlight, wifi and net");
+    const BT_CHANNEL: u32 = if cfg!(feature = "ble") { 1 << 5 } else { 0 };
+    assert_eq!(
+        s.eng.link().caps() & !CAP_BT & !BT_CHANNEL & !0b1001_0111,
+        0,
+        "only control, diag, backlight, wifi and net"
+    );
     assert_eq!(s.host.tx_credit(Channel::Lora), 0);
     assert_eq!(CHANNELS, 8);
 }

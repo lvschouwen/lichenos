@@ -17,6 +17,8 @@
 
 use boot_core::console::Console;
 
+pub mod users;
+
 /// The heap's numbers (low-water mark and largest free block); none until the C6 has a heap. `largest` is `None` when
 /// the allocator cannot tell (esp-alloc 0.11 reports free and peak use, not its largest block, #735): left out, not guessed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

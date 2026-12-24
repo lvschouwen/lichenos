@@ -7,3 +7,7 @@ description = "Lichen v3 ESP32-C6 scheduler logic (#735): fixed thread table, pr
 
 [lib]
 test = true
+
+[features]
+# Test build (#873): one stack-pool slot more, for the Bluetooth controller's task. Not shipped.
+ble = []

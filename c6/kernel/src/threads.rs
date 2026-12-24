@@ -677,7 +677,10 @@ extern "C" fn k_trap(cause: u32, frame: usize) -> usize {
         // the Wi-Fi MAC/PWR interrupt: esp-radio's handler calls back into the adapter (notify, yield, malloc), which
         // sees IN_ISR and works on the scheduler directly; no reference to the kernel is live across it
         IN_ISR.store(true, Relaxed);
+        #[cfg(not(feature = "ble"))]
         crate::radio::isr();
+        #[cfg(feature = "ble")]
+        crate::ble::isr();
         IN_ISR.store(false, Relaxed);
     }
     // SAFETY: trap context, interrupts off; the only reference from here on.

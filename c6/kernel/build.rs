@@ -11,4 +11,8 @@ fn main() {
     if std::env::var("CARGO_FEATURE_RADIO").is_ok() {
         println!("cargo:rustc-link-arg=-T{dir}/radio.ld");
     }
+    println!("cargo:rerun-if-changed=ble.ld");
+    if std::env::var("CARGO_FEATURE_BLE").is_ok() {
+        println!("cargo:rustc-link-arg=-T{dir}/ble.ld");
+    }
 }

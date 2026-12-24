@@ -125,6 +125,30 @@ and scheduler (owner decision 1A, 2026-12-08). Release build at the commit that 
   entry, scheduler and PMP guards, with no ESP-IDF runtime; the C6 reaches the P4 only through lichen-link, never its
   memory or hardware.
 
+## The Bluetooth controller (test build `ble`, #873)
+
+Not in the shipped image. `c6/check.sh` builds `target/kernel-c6-ble.bin` and checks that the production image has neither the
+controller nor its interrupt entry. When the controller runs: `docs/c6-boot.md`, "When a radio is on".
+
+| | shipped | `ble` |
+|---|---|---|
+| packed image | 533,952 B | 796,672 B |
+| heap | 114,688 B | 198,656 B |
+| stack pool | 3 slots | 4 slots (+8,448 B) |
+| static SRAM (`_stack_top` - 0x40800000) | 312,576 B | 434,432 B |
+| SRAM left | 139,536 B | 17,680 B |
+
+- **The heap** takes what the SRAM has left but 16 KB (`c6/kernel/ble.ld` stops the build otherwise), so that a run shows what
+  Wi-Fi and Bluetooth need together. esp-alloc's hooks count each radio's use and peak (`lichen_c6_diag::users`, 3,104 B of
+  marks): `c6 ble mem:` every 10 s while the controller is on, and after each start and stop. The pools the controller surely
+  takes are 8,684 B; the rest of its need only a run shows.
+- **A start is refused** ("no memory") below 33,260 B free, or when its largest pool does not fit in one piece: esp-radio halts the
+  chip when the controller finds no memory. That can still happen after the start, when Wi-Fi takes the rest of the heap and the
+  controller then has an event to hand over; the final heap has to hold both peaks and a margin.
+- **The interrupt.** The controller's two sources (`BT_MAC`, `LP_TIMER`) share CPU line 16 with Wi-Fi. esp-radio asks the PLIC
+  threshold whether it runs in an interrupt; the kernel's own trap entry leaves that at 1, which reads as a thread, and the
+  controller's glue would then block in the trap. This build raises it to 2 while the handlers run (`lichen_ble_isr`).
+
 ## What later parts need (to measure, not budgets)
 
 - **Radio blob heap:** 112 KB since #770 (72 KB held a scan-only image; a WPA2 station adds the supplicant and the dynamic

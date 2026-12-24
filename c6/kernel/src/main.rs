@@ -19,6 +19,8 @@
 extern crate alloc;
 
 mod backlight;
+#[cfg(feature = "ble")]
+mod ble;
 mod hw;
 #[cfg(feature = "radio")]
 mod lora;
@@ -143,7 +145,10 @@ extern "C" fn kmain(magic: u32, info_at: u32) -> ! {
     {
         hal_line(&mut con, hal);
         // the radio's heap (esp-alloc, owner decision 3): before any thread can allocate
+        #[cfg(not(feature = "ble"))]
         esp_alloc::heap_allocator!(size: radio::HEAP_BYTES);
+        #[cfg(feature = "ble")]
+        ble::heap_init();
     }
     #[cfg(not(feature = "radio"))]
     con.line("c6 radio: none (the recovery build, #734 c6rec)");

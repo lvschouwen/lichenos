@@ -44,7 +44,9 @@ SECTIONS {
   } > RAM
   /* 256-aligned: its lowest 256 B are the kernel stack's PMP guard (#754, lichen_c6_sched::guard::GUARD) */
   .stack (NOLOAD) : ALIGN(256) { _stack_bottom = .; . += 16K; _stack_top = .; } > RAM
-  .flash.text : { _flash_text_start = .; *(.text .text.*) _flash_text_end = .; } > IROM
+  /* .adv_fast_execute_code_iram1.*: the Bluetooth controller's fast advertising (#873, test build only), one section per
+   * function. In flash as with esp-hal's scripts: nothing here advertises. */
+  .flash.text : { _flash_text_start = .; *(.text .text.*) *(.adv_fast_execute_code_iram1.*) _flash_text_end = .; } > IROM
   .flash.rodata : ALIGN(4) {
     _flash_rodata_start = .;
     *(.rodata .rodata.*) *(.srodata .srodata.*) *(.rodata_wlog_*.*)

@@ -2,8 +2,9 @@
 //! semaphores get. Both are fixed tables sized up front and fail loudly when full: a stack is PMP-guarded once at boot
 //! (guards are locked until reset, #754), so it can only come from a pool that exists before the first thread runs.
 
-/// Stack-pool slots for esp-radio's threads: the Wi-Fi driver task and the Compat timer task, one spare.
-pub const RADIO_SLOTS: usize = 3;
+/// Stack-pool slots for esp-radio's threads: the Wi-Fi driver task and the Compat timer task, one spare; the Bluetooth
+/// controller's task in its test build (#873).
+pub const RADIO_SLOTS: usize = if cfg!(feature = "ble") { 4 } else { 3 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {

@@ -25,17 +25,19 @@ use lichen_link::wifi::{
 };
 use lichen_link::{
     BtState, CAP_BT, CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Ident, Link, MAX_FRAME, Role, Scheduler,
-    VERSION_MAJOR, VERSION_MINOR, frame::frame_len, msg::bt_refusal,
+    VERSION_MAJOR, VERSION_MINOR, frame::frame_len,
 };
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
 pub const FRAME_BUF: usize = MAX_FRAME;
-pub const RX_BUFS: usize = 16;
+pub const RX_BUFS: usize = 16 + HCI_CREDIT as usize;
 pub const TX_BUFS: usize = 6;
 /// What this end can receive per channel before it grants more: the P4 may have this many frames outstanding.
 /// Wi-Fi (#770) takes one: its bodies are copied out at once, so one buffer keeps up.
 /// LoRa (#637) takes one: a TX is copied out and answered at once, and its credit returns with the TX_ACK.
-pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 1, 1, 0, 0, NET_Q as u16];
+pub const CREDITS: [u16; CHANNELS] = [4, 2, 2, 1, 1, HCI_CREDIT, 0, NET_Q as u16];
+/// Bluetooth's packets (#873): one at a time, and none in an image without a controller.
+const HCI_CREDIT: u16 = if cfg!(feature = "ble") { 1 } else { 0 };
 /// Ethernet frames (#870) the P4 may have outstanding, each held in its receive buffer until the radio takes it; and frames
 /// queued toward the P4 (copied: the radio thread hands them over with `put_net`).
 pub const NET_Q: usize = 4;
@@ -68,8 +70,9 @@ const ECHO_Q: usize = CREDITS[1] as usize;
 const BL_Q: usize = CREDITS[2] as usize;
 // frames that can be waiting for a reply never exceed the credits that were granted for them, and the DMA list
 // keeps two buffers beyond them for the P4's credit-free frames (handshake, carriers, heartbeats)
-const _: () =
-    assert!(CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[3] + CREDITS[4] + CREDITS[7] + 2 <= RX_BUFS as u16);
+const _: () = assert!(
+    CREDITS[0] + CREDITS[1] + CREDITS[2] + CREDITS[3] + CREDITS[4] + CREDITS[5] + CREDITS[7] + 2 <= RX_BUFS as u16
+);
 const _: () = assert!(TX_BUFS >= 4);
 const _: () = assert!(FRAME_BUF.is_multiple_of(4) && FRAME_BUF <= 16383, "a descriptor takes a 14-bit size, in words");
 const _: () = assert!(LOSS_MS >= 2 * HEARTBEAT_MS);
@@ -99,9 +102,10 @@ impl Default for Bufs {
 pub fn link_config(build_id: u32, station: bool, lora: bool) -> Config {
     let wifi = if station { Channel::Wifi.cap() | Channel::Net.cap() } else { 0 };
     let lora = if lora { Channel::Lora.cap() } else { 0 };
+    let hci = if station && cfg!(feature = "ble") { Channel::Hci.cap() } else { 0 };
     Config {
         // every image answers when asked for Bluetooth, also the ones without a controller (#873)
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi | lora | CAP_BT,
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi | lora | hci | CAP_BT,
         required: Channel::Control.cap(),
         max_frame: FRAME_BUF as u16,
         window: WINDOW,
@@ -281,6 +285,8 @@ pub struct Engine<B: Backlight> {
     pub lora: LoraPath,
     /// What to tell the host about Bluetooth (#873); a newer state replaces one not yet sent.
     bt_out: Option<BtState>,
+    #[cfg(feature = "ble")]
+    pub ble: crate::ble::BlePath,
 }
 
 /// One Ethernet frame waiting for the host.
@@ -328,6 +334,8 @@ impl<B: Backlight> Engine<B> {
             lora_on: false,
             lora: LoraPath::new(),
             bt_out: None,
+            #[cfg(feature = "ble")]
+            ble: crate::ble::BlePath::new(),
         }
     }
 
@@ -456,6 +464,8 @@ impl<B: Backlight> Engine<B> {
         self.lora.tick(t.us / 1000);
         while self.handle_one(bufs) {}
         self.timers(bufs, t);
+        #[cfg(feature = "ble")]
+        self.bt_tell();
         self.ack_quiesce();
         self.build_one(bufs, t);
     }
@@ -486,6 +496,8 @@ impl<B: Backlight> Engine<B> {
         self.net_notup_sent = false;
         self.lora.session_reset();
         self.bt_out = None;
+        #[cfg(feature = "ble")]
+        self.ble.session_reset();
         self.scan = match self.scan {
             Scan::Runs | Scan::Void => Scan::Void,
             Scan::None | Scan::Asked => Scan::None,
@@ -584,6 +596,11 @@ impl<B: Backlight> Engine<B> {
                 // the body is copied out here, in its receive buffer's lifetime: the policy answers it
                 Event::Data { channel: Channel::Lora, payload } if self.lora_on => {
                     (Act::Lora(self.lora.from_host(payload)), rx.reply)
+                }
+                #[cfg(feature = "ble")]
+                Event::Data { channel: Channel::Hci, payload } => {
+                    self.ble.from_host(payload);
+                    (Act::Nothing, rx.reply)
                 }
                 ev => (classify(ev), rx.reply),
             },
@@ -844,11 +861,30 @@ impl<B: Backlight> Engine<B> {
     }
 
     /// What the host wants of Bluetooth (#873): there is none in this image.
+    #[cfg(not(feature = "ble"))]
     fn bt_set(&mut self, on: bool) {
-        self.bt_out = Some(if on { BtState::Refused(bt_refusal::NOT_IN_IMAGE) } else { BtState::Off });
+        self.bt_out =
+            Some(if on { BtState::Refused(lichen_link::msg::bt_refusal::NOT_IN_IMAGE) } else { BtState::Off });
     }
 
-    /// A QUIESCE: both radios are to stop, and nothing asked before it starts one again.
+    #[cfg(feature = "ble")]
+    fn bt_set(&mut self, on: bool) {
+        self.bt_out = None;
+        self.ble.set(on);
+    }
+
+    /// What the controller became since the last pass, and the host's credit when its packet is dealt with.
+    #[cfg(feature = "ble")]
+    fn bt_tell(&mut self) {
+        if let Some(s) = self.ble.take_report() {
+            self.bt_out = Some(s);
+        }
+        if self.ble.take_credit() {
+            let _ = self.link.grant(Channel::Hci, 1);
+        }
+    }
+
+    /// A QUIESCE: every radio is to stop, and nothing asked before it starts one again.
     fn stop_radios(&mut self) {
         if self.station {
             self.wish.leave();
@@ -858,6 +894,8 @@ impl<B: Backlight> Engine<B> {
             let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
         }
         self.lora.switch_off();
+        #[cfg(feature = "ble")]
+        self.ble.switch_off();
     }
 
     /// Both radio threads have stopped: the station's has taken the LEAVE, is in no scan and no join, and reports
@@ -865,6 +903,8 @@ impl<B: Backlight> Engine<B> {
     fn radios_off(&self) -> bool {
         let scans = matches!(self.scan, Scan::Runs | Scan::Void);
         let wifi = !self.station || (!self.wish.waits() && !scans && station_off(self.wifi_last));
+        #[cfg(feature = "ble")]
+        let wifi = wifi && self.ble.is_quiet();
         wifi && self.lora.is_quiet()
     }
 
@@ -928,6 +968,10 @@ impl<B: Backlight> Engine<B> {
         if self.net_notup || !self.net_out.is_empty() {
             ready |= Channel::Net.cap();
         }
+        #[cfg(feature = "ble")]
+        if self.ble.has_output() {
+            ready |= Channel::Hci.cap();
+        }
         if self.lora.has_output() {
             ready |= Channel::Lora.cap();
         }
@@ -956,9 +1000,18 @@ impl<B: Backlight> Engine<B> {
         if !self.link.needs_carrier() {
             return None;
         }
-        [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net]
-            .into_iter()
-            .find_map(|c| self.link.carrier(c, out).ok())
+        [
+            Channel::Control,
+            Channel::Diag,
+            Channel::Backlight,
+            Channel::Lora,
+            #[cfg(feature = "ble")]
+            Channel::Hci,
+            Channel::Wifi,
+            Channel::Net,
+        ]
+        .into_iter()
+        .find_map(|c| self.link.carrier(c, out).ok())
     }
 
     fn build_on(&mut self, ch: Channel, rx: &mut [[u8; FRAME_BUF]; RX_BUFS], out: &mut [u8], t: Time) -> Option<usize> {
@@ -1008,6 +1061,12 @@ impl<B: Backlight> Engine<B> {
                     // the TX is answered: only now may the host send the next
                     let _ = self.link.grant(Channel::Lora, 1);
                 }
+                Some(n)
+            }
+            #[cfg(feature = "ble")]
+            Channel::Hci => {
+                let n = self.link.send(Channel::Hci, self.ble.peek()?, out).ok()?;
+                self.ble.sent();
                 Some(n)
             }
             _ => None,

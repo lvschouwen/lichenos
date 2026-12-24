@@ -22,6 +22,9 @@ cargo test --locked -q -p lichen-c6-sched -p lichen-c6-diag -p lichen-c6-sdio --
 # the `sweep-trace` bench build (#954): only its own tests, the sweep tests expect the shipped sweep
 cargo test --locked -q -p lichen-c6-sdio --features sweep-trace --target $HOST sweep_trace
 
+# the `ble` test build (#873): all of them again, with a hostile host that also plays Bluetooth
+cargo test --locked -q -p lichen-c6-sdio --features ble --target $HOST
+
 step "clippy -D warnings (kernel and sched for riscv32imac, sched on the host)"
 CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-sched --all-targets --target $HOST -- -D warnings
@@ -34,6 +37,8 @@ CL=(cargo clippy --locked -q --target-dir target/clippy)
 "${CL[@]}" -p lichen-c6-kernel --features starve --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-sdio --features sweep-trace --all-targets --target $HOST -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features sweep-trace --target $TARGET -- -D warnings
+"${CL[@]}" -p lichen-c6-sdio --features ble --all-targets --target $HOST -- -D warnings
+"${CL[@]}" -p lichen-c6-kernel --features ble --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features overflow --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features spi1 --target $TARGET -- -D warnings
 "${CL[@]}" -p lichen-c6-kernel --features radio-scan --target $TARGET -- -D warnings
@@ -81,6 +86,21 @@ cargo build --locked -q --release -p lichen-c6-kernel --features sweep-trace --t
 ../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-sweep-trace.bin
 grep -aq 'LICHEN-C6-SWEEP-TRACE-BUILD' target/kernel-c6-sweep-trace.bin || { echo "the sweep-trace bench image lacks its marker" >&2; exit 1; }
 ! grep -aq 'LICHEN-C6-SWEEP-TRACE-BUILD' "$OUT" || { echo "the production C6 image is a sweep-trace build" >&2; exit 1; }
+# the ble test build (#873: the Bluetooth controller, off until the P4 asks; nothing advertises or scans)
+MAP_BLE=$PWD/target/kernel-c6-ble.map
+cargo rustc --locked -q --release -p lichen-c6-kernel --bin lichen-c6-kernel --features ble --target $TARGET --target-dir "$VARIANTS" -- -C link-arg=-Map="$MAP_BLE"
+../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-ble.bin
+grep -aq 'LICHEN-C6-BLE-BUILD' target/kernel-c6-ble.bin || { echo "the ble test image lacks its marker" >&2; exit 1; }
+! grep -aq 'LICHEN-C6-BLE-BUILD' "$OUT" || { echo "the production C6 image is a ble build" >&2; exit 1; }
+# neither the controller nor the interrupt entry that raises the threshold for it (a longer way to the Wi-Fi handler) is in the
+# production image; both names must exist in the test build, or this looks for nothing
+ble_nm=$("$SYSROOT_BIN/llvm-nm" "$VARIANTS/$TARGET/release/lichen-c6-kernel")
+prod_nm=$("$SYSROOT_BIN/llvm-nm" "$ELF")
+for sym in lichen_ble_isr r_ble_controller_enable; do
+  grep -q " $sym\$" <<<"$ble_nm" || { echo "the ble test image has no $sym: this check is blind" >&2; exit 1; }
+  ! grep -q " $sym\$" <<<"$prod_nm" || { echo "the production C6 image has $sym" >&2; exit 1; }
+done
+"$SYSROOT_BIN/llvm-size" "$VARIANTS/$TARGET/release/lichen-c6-kernel"
 # the radio-less recovery kernel (#734: `c6rec`, the P4 keeps stage + this kernel for recovery without SD, 512 KiB)
 cargo build --locked -q --release -p lichen-c6-kernel --no-default-features --target $TARGET --target-dir "$VARIANTS"
 ../boot/pack-c6.sh "$VARIANTS/$TARGET/release/lichen-c6-kernel" target/kernel-c6-rec.bin
@@ -111,7 +131,7 @@ kt_next=$(printf '%08x' $((0x${kt_next:-0})))
 echo "trap return: call k_trap falls through into k_resume at 0x$kr"
 # every packed kernel judged as the stage judges it (boot_core::c6xip::check_kernel): RAM, XIP on its page offsets,
 # elf2image's padding; the bench bundles carry the overflow, starve and spi1 builds too
-for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin target/kernel-c6-sweep-trace.bin target/kernel-c6-rec.bin; do
+for img in "$OUT" target/kernel-c6-starve.bin target/kernel-c6-overflow.bin target/kernel-c6-spi1.bin target/kernel-c6-radio-scan.bin target/kernel-c6-sweep-trace.bin target/kernel-c6-ble.bin target/kernel-c6-rec.bin; do
   v=$(cd ../boot && cargo run --locked -q -p boot-core --example verify --target $HOST -- "../c6/$img" c6-kernel)
   echo "$v"
   grep -q '^OK ' <<<"$v" || { echo "$img: the stage would refuse it" >&2; exit 1; }
@@ -144,5 +164,6 @@ grep -q 'pub const SLOT_LEN: u32 = 0x3F_0000;' ../boot/boot-core/src/c6sel.rs ||
 
 step "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD) and the recorded radio libraries (radio-blobs.toml)"
 cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin --blobs radio-blobs.toml --map "$MAP"
+cargo metadata --locked --format-version 1 | python3 -I ../tools/check_licences.py --stdin --blobs radio-blobs.toml --map "$MAP_BLE" --build ble
 
 printf '\nc6/check.sh: OK\n'

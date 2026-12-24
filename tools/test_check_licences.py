@@ -135,6 +135,22 @@ class BlobTests(unittest.TestCase):
         self.assertIn("libs/libpp.a: shipped without a licence and an upstream record",
                       cl.blob_findings(found, self.manifest, {"/out/libpp.a": self.h_pp}))
 
+    def test_a_test_build_links_its_own_entries_too_and_the_shipped_image_never_does(self):
+        found = cl.binaries(self.meta)
+        self.manifest[1] |= {"test_build": "ble", "licence": "Apache-2.0", "upstream": "vendor"}
+        both = {"/out/libpp.a": self.h_pp, "/out/libbt.a": self.h_bt}
+        self.assertEqual(cl.blob_findings(found, self.manifest, both, "ble"), [])
+        self.assertEqual(cl.blob_findings(found, self.manifest, {"/out/libpp.a": self.h_pp}), [])
+        refused = [f"linked libbt.a ({self.h_bt}): not a shipped manifest entry"]
+        self.assertEqual(cl.blob_findings(found, self.manifest, both), refused)
+        self.assertEqual(cl.blob_findings(found, self.manifest, both, "other"), refused)
+        # the build that names the library must link it, and its record is as complete as a shipped one's
+        self.assertEqual(cl.blob_findings(found, self.manifest, {"/out/libpp.a": self.h_pp}, "ble"),
+                         ["libs/libbt.a: recorded as shipped but not linked"])
+        del self.manifest[1]["licence"]
+        self.assertEqual(cl.blob_findings(found, self.manifest),
+                         ["libs/libbt.a: shipped without a licence and an upstream record"])
+
     def test_the_map_parser_skips_rust_archives(self):
         d = os.path.dirname(self.pp)
         text = (f"  40802720 46 2 {self.pp}(if_hecfg.o):(.wifi0iram.2)\n"

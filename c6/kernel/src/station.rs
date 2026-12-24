@@ -44,6 +44,9 @@ fn within<F: core::future::Future>(f: F, limit_ms: u32, leave_waits: fn() -> boo
         if let Some(why) = attempt::stop(began, ms(), limit_ms, leave_waits()) {
             return Err(why);
         }
+        // Bluetooth goes on, and can end, while Wi-Fi waits; it never starts then (#873)
+        #[cfg(feature = "ble")]
+        crate::ble::step(false);
         threads::sleep_ms(10);
     }
 }
@@ -61,6 +64,8 @@ pub fn run() -> ! {
         if st.state() != StaState::Up {
             ifc = None;
         }
+        #[cfg(feature = "ble")]
+        crate::ble::step(true);
         while let Some(r) = sdio::wifi_take() {
             st.request(r, ms());
         }
@@ -94,6 +99,8 @@ pub fn run() -> ! {
                         }
                     }
                 }
+                #[cfg(feature = "ble")]
+                _ if crate::ble::is_on() => threads::sleep_ms(10),
                 _ => threads::sleep_ms(IDLE_MS),
             },
         }
@@ -453,6 +460,8 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
             }
             // frames both ways between the air and the link's Ethernet channel; quickly again while they move
             let busy = ifc.as_mut().is_some_and(net_pump);
+            #[cfg(feature = "ble")]
+            crate::ble::step(false);
             threads::sleep_ms(if busy { 1 } else { 10 });
         }
     };

@@ -335,7 +335,11 @@ clears status and notifies it.
   frame on air and is off. A scan that was asked for and had not started is answered `Busy`.
 - **Bluetooth** (#873) has a switch on the link (BT_SET and BT_STATE, `link/vectors/README.md`), off at the start of every
   session. The shipped image has no Bluetooth controller: it does not offer the HCI channel and refuses the switch with "not
-  in this image".
+  in this image". In the `ble` test build (`lichen_c6_sdio::ble`) the controller runs only while a live host wants it on: it
+  stops at once with its session, with a lost host and with a QUIESCE (whose ack waits for that), also while Wi-Fi joins or
+  scans, and a new session gets a new controller. The C6 passes it one command at a time, and only Reset, the reads of version,
+  features, address and buffer sizes, and the two event masks, each with its exact length. Any other command is answered
+  "command disallowed" and counted, so nothing is advertised, scanned or connected, whatever the P4 sends.
 - **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour
   (`lichen_link::airtime`), the Wi-Fi country and transmit power (`txpower`), and the pauses between attempts and scans.
 

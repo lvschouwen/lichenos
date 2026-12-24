@@ -55,3 +55,16 @@ tx-fixed-20 = ["radio"]
 # Bench build (#637): the LoRa radio is `Ready` with no driver, and every frame the C6's policy accepts is reported sent without
 # being transmitted (`sdio::lora_dry_step`). Never in the production image.
 lora-dry = ["radio"]
+# Test build (#873): the Bluetooth controller, off until the P4 asks. Nothing is advertised or scanned: the C6 passes only
+# commands that do neither (`lichen_c6_sdio::ble`). A larger heap, whose use is counted per radio. Never in the production image.
+ble = [
+    "radio",
+    "lichen-c6-sdio/ble",
+    "lichen-c6-sched/ble",
+    "esp-radio/ble",
+    "esp-radio/coex",
+    # the `ble` module is unstable API, pinned by the exact versions above; esp-radio wants the same of esp-hal
+    "esp-radio/unstable",
+    "esp-hal/unstable",
+    "esp-alloc/alloc-hooks",
+]

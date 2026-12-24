@@ -8,6 +8,7 @@
 //!   backpressure, priority, host-loss handling.
 //! - [`attempt`]: when the radio thread gives up a join or a scan that runs (#638).
 //! - [`scanlist`]: which networks of a scan the host gets, strongest first (#871).
+//! - `ble` (feature `ble`): when the Bluetooth controller runs, and what of the host's HCI reaches it (#873).
 //! - [`station`]: the Wi-Fi station's policy (#770): join, leave, backoff, what to report.
 //! - [`txpower`]: the Wi-Fi TX power ladder (#770).
 //! - [`stats`]: the counters directive §7 asks for.
@@ -29,6 +30,8 @@ extern crate std;
 
 pub mod attempt;
 pub mod backlight;
+#[cfg(feature = "ble")]
+pub mod ble;
 pub mod country;
 pub mod engine;
 pub mod fifo;

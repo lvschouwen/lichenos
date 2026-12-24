@@ -679,6 +679,7 @@ fn whole_sweep(c: &mut Chip, p: &mut Direct, s: &mut Service, plan: SweepPlan) -
 /// The most steps the wire allows, still inside the band.
 const WIDEST: SweepPlan = SweepPlan { start_khz: 869_410, step_khz: 7, count: 32 };
 
+/// The fake chip counts no SPI time: on the badge 32 slow steps would take about 235 ms. The kernel asks for 24.
 #[test]
 fn the_longest_sweep_stays_inside_its_bound_with_a_level_at_every_step() {
     // the longest a step can be: two late reads, then a level

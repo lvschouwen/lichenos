@@ -24,7 +24,10 @@ use lichen_c6_sched::{MAX_PRIO, Tid};
 pub const LINE: u32 = 16;
 /// The radio heap (esp-alloc, owner decision 3): 72 KB held a scan-only image; a WPA2 station (#770) also holds the
 /// supplicant and the dynamic RX/TX buffers, so it gets 40 KB more until a joined run's heap_min says what it needs.
+#[cfg(not(feature = "ble"))]
 pub const HEAP_BYTES: usize = 112 * 1024;
+#[cfg(feature = "ble")]
+pub const HEAP_BYTES: usize = crate::ble::HEAP_BYTES;
 /// Passive dwell per channel: long enough to catch a beacon (102.4 ms interval), short of esp-radio's 1500 ms warning.
 const PASSIVE_MS: u64 = 120;
 const SCAN_EVERY_MS: u32 = 30_000;
@@ -112,6 +115,8 @@ impl SchedulerImplementation for Adapter {
             task_stack_size,
         ) {
             Ok(t) => {
+                #[cfg(feature = "ble")]
+                crate::ble::task_made(t);
                 say(format_args!(
                     "c6 radio: task {name} asked prio {priority} stack {task_stack_size}: tid {} prio {prio}",
                     t.0

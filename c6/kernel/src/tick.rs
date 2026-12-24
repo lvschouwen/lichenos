@@ -133,6 +133,20 @@ pub fn line_on(line: u32) {
     }
 }
 
+/// What `init` sets, and one above every line's priority as esp-hal's trap entry leaves it for its handlers (#873).
+#[cfg(feature = "ble")]
+pub const THRESHOLD: u32 = 1;
+#[cfg(feature = "ble")]
+pub const THRESHOLD_IN_ISR: u32 = 2;
+
+/// Set the PLIC threshold. Trap context only.
+#[cfg(feature = "ble")]
+#[inline(always)]
+pub fn threshold(level: u32) {
+    // SAFETY: the PLIC's threshold register, which only the kernel writes.
+    unsafe { wr(PLIC_THRESH, level) }
+}
+
 /// The CPU line of the deferred-switch software interrupt (INTPRI FROM_CPU_INTR0, interrupt source 22): a thread with
 /// interrupts off raises it instead of switching at once; it fires when the thread turns them on again (#735). IDF
 /// reserves 1, 3, 4, 6 and 7; the tick has 9, the SDIO slave 10, the Wi-Fi interrupt 16.

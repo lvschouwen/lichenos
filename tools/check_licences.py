@@ -6,10 +6,11 @@ added here.
 
     check_licences.py            reads `cargo metadata --locked` of the workspace root
     check_licences.py --stdin    reads that JSON from stdin (tests)
-    ... --blobs MANIFEST [--map LINKMAP]
+    ... --blobs MANIFEST [--map LINKMAP [--build NAME]]
                                  also the binary objects (the C6 radio libraries, #735): every ar archive or ELF object
                                  in a package of the graph must be in MANIFEST with its SHA-256, and every non-Rust
-                                 archive the link map shows objects from must be a shipped entry (fail closed)
+                                 archive the link map shows objects from must be a shipped entry (fail closed). A test build
+                                 that is never shipped (--build) links those and the entries with test_build = NAME
 Exit 0 = clean, 1 = findings, 2 = metadata, manifest or map unreadable.
 """
 import hashlib
@@ -133,8 +134,9 @@ def binaries(meta: dict) -> dict:
     return out
 
 
-def blob_findings(found: dict, manifest: list, linked: dict = None) -> list:
-    """`found` from binaries(); `manifest` the [[blob]] entries; `linked` {archive path: sha256} from the link map."""
+def blob_findings(found: dict, manifest: list, linked: dict = None, build: str = None) -> list:
+    """`found` from binaries(); `manifest` the [[blob]] entries; `linked` {archive path: sha256} from the link map of the
+    shipped image, or of the test build `build`."""
     out = []
     listed = {(b["crate"], b["version"], b["path"]): b for b in manifest}
     for key, digest in sorted(found.items()):
@@ -146,10 +148,11 @@ def blob_findings(found: dict, manifest: list, linked: dict = None) -> list:
     for key, b in sorted(listed.items()):
         if key not in found:
             out.append(f"{key[0]} {key[1]} {key[2]}: in the manifest but not in the graph")
-        if b.get("shipped") and not (b.get("licence") and b.get("upstream")):
+        if (b.get("shipped") or b.get("test_build")) and not (b.get("licence") and b.get("upstream")):
             out.append(f"{key[2]}: shipped without a licence and an upstream record")
     if linked is not None:
-        shipped = {b["sha256"]: b for b in manifest if b.get("shipped")}
+        shipped = {b["sha256"]: b for b in manifest
+                   if b.get("shipped") or (build is not None and b.get("test_build") == build)}
         seen = set()
         for path, digest in sorted(linked.items()):
             b = shipped.get(digest)
@@ -172,11 +175,11 @@ def linked_archives(map_text: str) -> dict:
 def main(argv: list) -> int:
     args = argv[1:]
     opts = {}
-    for flag in ("--blobs", "--map"):
+    for flag in ("--blobs", "--map", "--build"):
         if flag in args:
             i = args.index(flag)
             if i + 1 >= len(args):
-                print(f"check_licences: {flag} needs a file", file=sys.stderr)
+                print(f"check_licences: {flag} needs a value", file=sys.stderr)
                 return 2
             opts[flag] = args[i + 1]
             del args[i:i + 2]
@@ -206,7 +209,7 @@ def main(argv: list) -> int:
         except (OSError, tomllib.TOMLDecodeError) as e:
             print(f"check_licences: {e}", file=sys.stderr)
             return 2
-        blob_bad = blob_findings(binaries(meta), manifest, linked)
+        blob_bad = blob_findings(binaries(meta), manifest, linked, opts.get("--build"))
         for b in blob_bad:
             print(f"check_licences: binary: {b}")
         if not blob_bad:

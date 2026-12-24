@@ -2,6 +2,8 @@
 //! and the step, and comes back the same.
 use super::*;
 use lichen_link::lora::{L_RADIO, L_SWEEP, L_TX};
+#[cfg(feature = "ble")]
+use lichen_link::msg::T_BT_SET;
 use lichen_link::wifi::{W_JOIN, W_STATUS_REQ};
 use lichen_link::{HEADER_LEN, Hello, MAX_FRAME};
 
@@ -42,6 +44,9 @@ struct Seen {
     join: bool,
     scan: bool,
     rx: bool,
+    /// BT_SET on went out in this session (#873).
+    #[cfg(feature = "ble")]
+    bt: bool,
 }
 
 struct Fuzz {
@@ -87,6 +92,10 @@ impl Fuzz {
         self.seen.join |= on(Channel::Wifi) && body.first() == Some(&W_JOIN);
         self.seen.scan |= on(Channel::Wifi) && body.starts_with(&[W_SCAN_REQ]);
         self.seen.rx |= on(Channel::Lora) && body.starts_with(&[L_RADIO, RadioMode::Rx as u8]);
+        #[cfg(feature = "ble")]
+        {
+            self.seen.bt |= on(Channel::Control) && body == [T_BT_SET, 1];
+        }
         if self.old.len() < 8 {
             self.old.push(frame.to_vec());
         } else {
@@ -107,7 +116,7 @@ impl Fuzz {
         let e = &self.b.s.eng;
         let session = (e.link().state() == State::Up).then_some(e.stats.up);
         if session != self.seen.session {
-            self.seen = Seen { session, ended_ms: Some(self.b.s.now), join: false, scan: false, rx: false };
+            self.seen = Seen { session, ended_ms: Some(self.b.s.now), ..Seen::default() };
             self.seq = 0;
             self.by_hand = self.b.s.host.session() != self.b.s.eng.link().session();
         }
@@ -126,6 +135,8 @@ impl Fuzz {
             "the station is on and nobody asked"
         );
         assert!(!r.lora_on || (seen.session.is_some() && seen.rx), "LoRa is on and nobody asked");
+        #[cfg(feature = "ble")]
+        assert!(!r.bt.on() || (seen.session.is_some() && seen.bt), "Bluetooth is on and nobody asked");
         s.assert_books();
     }
 
@@ -202,8 +213,44 @@ impl Fuzz {
         b[..n].to_vec()
     }
 
+    /// The switch, a command (on the list, transmitting, of a wrong length), data, or a command cut short.
+    #[cfg(feature = "ble")]
+    fn bt_body(&mut self) -> (Channel, Vec<u8>) {
+        use super::bluetooth::{HARMLESS, command};
+        let g = &mut self.g;
+        let op = g.pick(&[0x0C03, 0x1001, 0x1009, 0x2002, 0x0C01, 0x2001, 0x200A, 0x200C, 0x2006, 0xFC00]);
+        let len = g.pick(&[0, 0, 0, 8, 8, 1, 15, 255]);
+        let (op, len) = if g.one_in(3) { (op, len) } else { g.pick(&HARMLESS) };
+        let mut b = command(op, &vec![g.next() as u8; len]);
+        match g.below(8) {
+            0..=2 => return (Channel::Control, vec![T_BT_SET, u8::from(!g.one_in(4))]),
+            3 => b[0] = g.pick(&[0, 2, 3, 4, 255]),
+            4 => b.truncate(g.below(b.len() as u32 + 1) as usize),
+            _ => {}
+        }
+        (Channel::Hci, b)
+    }
+
+    /// The controller's side: no memory, no answer, or words that nobody asked for.
+    #[cfg(feature = "ble")]
+    fn bt_controller(&mut self) {
+        let g = &mut self.g;
+        self.b.r.bt.no_memory = g.one_in(8);
+        self.b.r.bt.mute = g.one_in(4);
+        let mut b = g.bytes(255);
+        if g.one_in(2) && b.len() > 3 {
+            let n = b.len() as u8 - 3;
+            b[..3].copy_from_slice(&[4, g.pick(&[0x0E, 0x0F, 0x3E, 0x10]), n]);
+        }
+        self.b.s.eng.ble.from_controller(&b);
+    }
+
     /// A body for a channel: a good one, one with a good kind and anything after it, or anything.
     fn body(&mut self) -> (Channel, Vec<u8>) {
+        #[cfg(feature = "ble")]
+        if self.g.one_in(3) {
+            return self.bt_body();
+        }
         match self.g.below(8) {
             0 => (Channel::Wifi, join_body(if self.g.one_in(2) { b"a" } else { b"b" })),
             1 => (Channel::Wifi, vec![self.g.pick(&[W_LEAVE, W_SCAN_REQ, W_STATUS_REQ])]),
@@ -249,6 +296,10 @@ impl Fuzz {
     }
 
     fn step(&mut self) {
+        #[cfg(feature = "ble")]
+        if self.g.one_in(6) {
+            self.bt_controller();
+        }
         let mut what = self.g.below(20);
         if self.calm && what < 8 && !self.g.one_in(10) {
             what = 19;
@@ -300,6 +351,8 @@ fn whatever_arrives_the_radios_keep_their_rules() {
     let (mut joins, mut lora, mut shots, mut sessions) = (0, 0, 0, 0);
     // joins and scans ended by a LEAVE, and at their limit
     let mut given_up = [0usize; 2];
+    #[cfg(feature = "ble")]
+    let (mut bt_starts, mut bt_cmds) = (0, 0);
     for seed in 1..=SEEDS {
         let mut f = Fuzz::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for i in 0..STEPS {
@@ -312,6 +365,11 @@ fn whatever_arrives_the_radios_keep_their_rules() {
             *n += f.b.r.given_up.iter().filter(|w| **w == why).count();
         }
         joins += f.b.r.joins;
+        #[cfg(feature = "ble")]
+        {
+            bt_starts += f.b.r.bt.starts;
+            bt_cmds += f.b.r.bt.cmds;
+        }
         shots += f.b.r.shots.len();
         sessions += f.b.s.eng.stats.up;
         // and an honest host is served after all that
@@ -324,6 +382,8 @@ fn whatever_arrives_the_radios_keep_their_rules() {
         assert!(f.b.r.wifi_on && f.b.r.lora_on, "seed {seed}");
     }
     // the cases are only worth something when they get past the first check
+    #[cfg(feature = "ble")]
+    assert!(bt_starts > 1000 && bt_cmds > 500, "{bt_starts} {bt_cmds}");
     assert!(given_up.iter().all(|n| *n > 5), "{given_up:?}");
     assert!(joins > 1000 && lora > 1000 && shots > 100 && sessions > 1000, "{joins} {lora} {shots} {sessions}");
 }

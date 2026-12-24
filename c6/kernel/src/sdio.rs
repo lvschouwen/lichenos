@@ -533,6 +533,12 @@ pub fn lora_with<R>(f: impl FnOnce(&mut lichen_c6_sdio::lora::LoraPath) -> R) ->
     threads::irq_off(|| f(&mut engine().lora))
 }
 
+/// The radio thread's way to the Bluetooth path (#873), as [`lora_with`].
+#[cfg(feature = "ble")]
+pub fn ble_with<R>(f: impl FnOnce(&mut lichen_c6_sdio::ble::BlePath) -> R) -> R {
+    threads::irq_off(|| f(&mut engine().ble))
+}
+
 /// TX requests the LoRa policy refused because the radio was off (#637), for the heartbeat's `c6 lora:` line.
 pub fn lora_refused_off() -> u32 {
     threads::irq_off(|| engine().lora.refused_off)

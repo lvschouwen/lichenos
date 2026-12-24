@@ -8,6 +8,8 @@ use lichen_link::lora::{Class, Prio, RadioMode, RadioParams, RadioState, Request
 use lichen_link::wifi::{Request, StaState, Status, W_LEAVE, W_SCAN_REQ};
 
 mod arbitrary;
+#[cfg(feature = "ble")]
+mod bluetooth;
 
 const NEVER: u32 = u32::MAX;
 
@@ -47,12 +49,16 @@ struct Radios {
     shots: Vec<Shot>,
     /// The chip does not finish the frame it was given.
     stuck: bool,
+    #[cfg(feature = "ble")]
+    bt: bluetooth::Thread,
 }
 
 impl Radios {
     fn step(&mut self, s: &mut Sim) {
         self.station(s);
         self.lora(s);
+        #[cfg(feature = "ble")]
+        self.bt.step(s);
     }
 
     /// The loop of `c6/kernel/src/station.rs`: while a join or a scan runs, the thread takes nothing else.
