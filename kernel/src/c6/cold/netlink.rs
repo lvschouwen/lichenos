@@ -1,7 +1,7 @@
 //! The kernel's side of the Ethernet channel (#770, #870), as cold code: the frame link service for the net system process
 //! (`lichen_kcore::netlinksvc`, ids in `svc::netlink`) and the glue that moves frames between it and the C6 link session.
 //!
-//! - **Memory:** the service's queues (8 received and 4 transmit frames, about 20 KB) live in one kernel PSRAM block taken the
+//! - **Memory:** the service's queues (`RX_FRAMES` received and `TX_FRAMES` transmit frames, 64 KiB) live in one kernel PSRAM block taken the
 //!   first time net-svc is running, never in SRAM. The block is zeroed by the allocator, and an all-zero `NetLinkSvc` is a fresh
 //!   one (a kcore test pins that).
 //! - **Who:** only the net process (`NET_PID`, the supervisor's role for service `NET`), whatever a manifest says.
@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use lichen_abi::err;
 use lichen_abi::svc::id;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
-use lichen_kcore::netlinksvc::{Host, NetLinkSvc};
+use lichen_kcore::netlinksvc::{Host, NetLinkSvc, BLOCK, RX_FRAMES, TX_FRAMES};
 use lichen_kcore::palloc::{Error, Kind, Life, Purpose, CACHED_BASE};
 use lichen_link_host::Session;
 
@@ -36,7 +36,9 @@ impl Host for IsNet {
     }
 }
 
-type Svc = NetLinkSvc<IsNet, 8, 4>;
+type Svc = NetLinkSvc<IsNet, RX_FRAMES, TX_FRAMES>;
+// the allocator hands out powers of two: one frame more would take twice the memory
+const _: () = assert!(core::mem::size_of::<Svc>() <= BLOCK);
 
 /// The service, taking its block on the first call. None: PSRAM is not ready, or has no room (net-svc sees EAGAIN and asks again).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]

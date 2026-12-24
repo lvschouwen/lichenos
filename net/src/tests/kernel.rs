@@ -6,7 +6,7 @@ use core::cell::RefCell;
 use lichen_abi::msg::{self, MSG_MAX};
 use lichen_abi::svc::net as wire_net;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
-use lichen_kcore::netlinksvc::{Host, NetLinkSvc};
+use lichen_kcore::netlinksvc::{Host, NetLinkSvc, RX_FRAMES, TX_FRAMES};
 use std::rc::Rc;
 
 struct IsNet;
@@ -15,7 +15,7 @@ impl Host for IsNet {
         pid == 7
     }
 }
-type Svc = NetLinkSvc<IsNet, 8, 4>;
+type Svc = NetLinkSvc<IsNet, RX_FRAMES, TX_FRAMES>;
 type Shared = Rc<RefCell<Svc>>;
 
 struct Ipc(Shared, u32);

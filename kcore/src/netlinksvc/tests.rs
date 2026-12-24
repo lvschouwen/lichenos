@@ -211,10 +211,33 @@ impl Host for Zst {
     }
 }
 
+/// #986: the windows of four connections (8 KB each, in frames of 1,460 bytes of payload) arrive before net-svc had its turn, and
+/// two connections send theirs: nothing is dropped, and it all still fits the block.
+#[test]
+fn the_kernels_queues_hold_the_windows_of_several_connections() {
+    let mut s: Box<NetLinkSvc<Zst, RX_FRAMES, TX_FRAMES>> = Box::new(NetLinkSvc::new(Zst));
+    s.set_link(true);
+    let window = 8192usize.div_ceil(1460);
+    for i in 0..4 * window {
+        assert!(s.deliver(&frame(1514, i as u8)), "frame {i} was dropped");
+    }
+    let mut b = [0u8; MSG_MAX];
+    for i in 0..2 * window {
+        for (k, part) in frame(1514, i as u8).chunks(CHUNK).enumerate() {
+            let r = Request::TxPart { total: 1514, offset: (k * CHUNK) as u16, data: part };
+            let n = encode(&r, 1, &mut b).unwrap();
+            let out = s.call(id::NETLINK, &NET, &mut b, n, Moved::NONE, false);
+            assert!(matches!(out, SvcOut::Reply { .. }), "frame {i}: {out:?}");
+        }
+    }
+    assert_eq!(s.dropped(), (0, 0));
+    assert!(core::mem::size_of::<NetLinkSvc<Zst, RX_FRAMES, TX_FRAMES>>() <= BLOCK);
+}
+
 /// The kernel takes the service's memory as a zeroed PSRAM block and uses it as it is: an all-zero value must be a fresh one.
 #[test]
 fn an_all_zero_service_is_a_fresh_one() {
-    type Z = NetLinkSvc<Zst, 8, 4>;
+    type Z = NetLinkSvc<Zst, RX_FRAMES, TX_FRAMES>;
     let mut zeroed: Box<Z> = unsafe { Box::new(core::mem::MaybeUninit::<Z>::zeroed().assume_init()) };
     let mut fresh: Box<Z> = Box::new(Z::new(Zst));
     for s in [&mut zeroed, &mut fresh] {

@@ -16,6 +16,16 @@ use lichen_abi::svc::id;
 use lichen_abi::svc::netlink::{Reply, Request, CHUNK, FRAME_MAX, FRAME_MIN};
 use lichen_abi::wire::WireError;
 
+/// Frames the kernel holds for net-svc, and frames of net-svc it holds for the C6 (#986). A sender may have a whole receive
+/// window of every connection under way, and what finds a full queue is lost: the sender then stands still until its timer
+/// runs out, a second and more. 28 full frames are the 8 KB windows of four busy connections with room for the network's
+/// chatter, 14 what two connections send at once. The two and the frame being put together fill the 64 KiB block the kernel's
+/// allocator makes of them (powers of two); 32 and 16 would take one of 128 KiB.
+pub const RX_FRAMES: usize = 28;
+pub const TX_FRAMES: usize = 14;
+/// The block the queues are meant to fit.
+pub const BLOCK: usize = 64 * 1024;
+
 /// What the service needs to know of the machine.
 pub trait Host {
     /// Is process `pid` (the connection's, kernel-attested) the net system service?
