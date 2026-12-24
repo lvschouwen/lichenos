@@ -101,26 +101,31 @@ impl Server {
         Ok(id)
     }
 
-    /// A client's connection ended (PEER_CLOSED) or the process died: abort and free everything it held.
+    /// A client's connection ended (PEER_CLOSED) or the process died: abort and free everything it held. Its sockets go with
+    /// any of its connections, so the ones it has left are told to ask.
     pub fn closed<L: Link>(&mut self, net: &mut NetStack<'_, L>, badge: u32, pid: u32) {
         self.forget(badge);
         if let Some(i) = self.pids.iter().position(|p| *p == Some(pid)) {
             net.release_owner(OwnerId(i as u8));
             self.pids[i] = None;
+            self.conns.iter_mut().flatten().filter(|c| c.pid == pid).for_each(|c| c.owed = true);
         }
     }
 
-    fn forget(&mut self, badge: u32) {
+    /// The connection with that badge ended.
+    pub fn forget(&mut self, badge: u32) {
         self.conns.iter_mut().filter(|c| c.is_some_and(|c| c.badge == badge)).for_each(|c| *c = None);
     }
 
-    /// A request came over the connection: from here on its client is signalled.
-    fn heard(&mut self, badge: u32, pid: u32) {
+    /// A request came over the connection: from here on its client is signalled. `serve` does this; the caller does it for a
+    /// request it refuses itself, also before there is a stack. A process that has sockets already may have missed something
+    /// about them before this connection, so it is told to ask.
+    pub fn heard(&mut self, badge: u32, pid: u32) {
         if self.conns.iter().flatten().any(|c| c.badge == badge) {
             return;
         }
         if let Some(free) = self.conns.iter_mut().find(|c| c.is_none()) {
-            *free = Some(Conn { badge, pid, owed: false });
+            *free = Some(Conn { badge, pid, owed: self.pids.contains(&Some(pid)) });
         }
     }
 

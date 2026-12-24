@@ -19,6 +19,8 @@ use std::vec::Vec;
 struct Service {
     unread: BTreeMap<u32, Vec<u8>>,
     online: bool,
+    /// The service has no stack yet: every request is ENETDOWN.
+    down: bool,
     data_after: Option<u32>,
     asked: u32,
 }
@@ -33,6 +35,9 @@ fn serve(os: &MockOs) -> Shared {
         let (h, req) = msg::decode::<Request>(bytes).unwrap();
         let mut s = state.borrow_mut();
         s.asked += 1;
+        if s.down {
+            return error(&h, err::ENETDOWN);
+        }
         match req.unwrap() {
             Request::Info => reply(&h, &Reply::Info { link_up: s.online, has_v4: s.online, has_v6: false }, None),
             Request::Open { .. } => {
@@ -59,6 +64,7 @@ fn serve(os: &MockOs) -> Shared {
                 reply(&h, &Reply::Released, None)
             }
             Request::DnsStart { .. } => reply(&h, &Reply::DnsStarted(1), None),
+            Request::DnsPoll { id: 2.. } => error(&h, err::EBADF),
             Request::DnsPoll { .. } => {
                 os.signal_service(id::NET);
                 match s.data_after.take() {
@@ -270,4 +276,49 @@ fn a_refused_connection_gives_its_bit_back() {
         serve(&os);
         assert_eq!(Net::connect_with(&os, &mut hub).unwrap().bit(), Some(0));
     }
+}
+
+/// On such a kernel nobody tells either that the network came, so whoever was refused keeps looking until it is there.
+#[test]
+fn without_the_signal_a_refusal_for_want_of_a_network_keeps_the_timer_running() {
+    let os = MockOs::base_only();
+    let s = serve(&os);
+    let mut hub = Hub::new(&os).unwrap();
+    let mut net = Net::connect_with(&os, &mut hub).unwrap();
+    let wakes = |net: &Net<&MockOs>| {
+        hub.wait(0).unwrap();
+        os.advance(u64::from(PACE_US));
+        net.ready(hub.wait(0).unwrap())
+    };
+    s.borrow_mut().down = true;
+    assert_eq!(net.addrs().map(|_| ()), Err(Error::NETDOWN));
+    assert!(wakes(&net));
+    s.borrow_mut().down = false;
+    net.info().unwrap();
+    assert!(!wakes(&net));
+    s.borrow_mut().down = true;
+    assert_eq!(net.tcp(Family::Any), Err(Error::NETDOWN));
+    assert!(wakes(&net));
+    s.borrow_mut().down = false;
+    let a = net.tcp(Family::Any).unwrap();
+    assert!(wakes(&net), "for the socket");
+    // a lookup that is not there was not counted
+    assert_eq!(net.dns_poll(Lookup(2)), Err(Error::BADF));
+    assert!(wakes(&net));
+    net.release(a).unwrap();
+    assert!(!wakes(&net), "the network is there and nothing is open");
+}
+
+#[test]
+fn a_long_wait_lasts_until_its_deadline() {
+    let os = MockOs::new();
+    serve(&os);
+    os.waits_take_time();
+    let mut hub = Hub::new(&os).unwrap();
+    let mut net = Net::connect_with(&os, &mut hub).unwrap();
+    let a = net.tcp(Family::Any).unwrap();
+    let hours = Duration::from_secs(3 * 3600);
+    let start = Clock(&os).now().unwrap().as_micros();
+    assert_eq!(net.wait_on(&hub, hours, |n| read(n, a).map(Some)), Err(Error::TIMEDOUT));
+    assert_eq!(Clock(&os).now().unwrap().as_micros() - start, micros(hours));
 }

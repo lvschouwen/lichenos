@@ -82,6 +82,7 @@ struct State {
     heap_limit: usize,
     moved: Vec<(u32, u32)>,
     fail_ipc: Option<Error>,
+    waits_take_time: bool,
     last_timeout: Option<u32>,
     /// The deadline of each IPC_CALL, in order.
     call_timeouts: Vec<u32>,
@@ -192,6 +193,10 @@ impl MockOs {
     }
     pub fn syscalls(&self) -> Vec<usize> {
         self.st.borrow().calls.clone()
+    }
+    /// From here on a wait that finds nothing takes its time on the clock, as on a badge.
+    pub fn waits_take_time(&self) {
+        self.st.borrow_mut().waits_take_time = true;
     }
     /// Moves the clock on; timers whose deadline has passed signal their bits (a periodic one re-arms).
     pub fn advance(&self, us: u64) {
@@ -359,13 +364,23 @@ impl MockOs {
                 }
                 ok(0)
             }),
-            sys::EVENT_WAIT => self.with(h, Some(Kind::Notify), need(nr), |o| {
-                let Data::Notify { bits } = &o.data else { unreachable!() };
-                if bits.get() == 0 {
-                    return Err(Error::TIMEDOUT);
+            sys::EVENT_WAIT => {
+                let take = || {
+                    self.with(h, Some(Kind::Notify), need(nr), |o| {
+                        let Data::Notify { bits } = &o.data else { unreachable!() };
+                        if bits.get() == 0 {
+                            return Err(Error::TIMEDOUT);
+                        }
+                        ok(bits.take() as usize)
+                    })
+                };
+                let r = take();
+                if r != Err(Error::TIMEDOUT) || !self.st.borrow().waits_take_time {
+                    return r;
                 }
-                ok(bits.take() as usize)
-            }),
+                self.advance(a[1] as u64);
+                take()
+            }
             sys::TIMER_CREATE => {
                 self.with(h, Some(Kind::Notify), need(nr), |_| Ok(()))?;
                 let t = Data::Timer { notify: h, bits: a[1] as u32, deadline: 0, period: 0, armed: false };

@@ -239,13 +239,14 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
     let class = CLASS;
     let seed = seed();
     let mut link = KernelLink::new(Frames(Wire::new(id::NETLINK)));
+    let mut server = Server::new(QUOTA);
     // the station's MAC comes with the first status; until then requests are answered ENETDOWN
     let mac = loop {
         link.refresh();
         if link.mac() != [0; 6] {
             break link.mac();
         }
-        idle_until_poll(recv_handle, None);
+        idle_until_poll(recv_handle, &mut server);
     };
     let slots_at = align_up(base, 16);
     let aux_at = align_up(slots_at + core::mem::size_of::<Slots<'static>>(), 16);
@@ -275,7 +276,6 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         p.write(stack);
         &mut *p
     };
-    let mut server = Server::new(QUOTA);
     if TimeSync::register(net).is_err() {
         abi::write("net-svc: no time sync slot\n");
     }
@@ -283,11 +283,16 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
     serve_forever(net, &mut server, recv_handle)
 }
 
-/// Waits up to `POLL_US` for a request. With no stack yet every request is answered ENETDOWN.
-fn idle_until_poll(recv_handle: usize, _stack: Option<()>) {
+/// Waits up to `POLL_US` for a request. With no stack yet every request is answered ENETDOWN, and `server` remembers who asked:
+/// that client may wait for the signal that the network is there.
+fn idle_until_poll(recv_handle: usize, server: &mut Server) {
     let mut buf = [0u8; MSG_MAX];
     let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
     if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) == 0 {
+        if d.out_flags & recv::PEER_CLOSED != 0 {
+            return server.forget(d.out_badge);
+        }
+        server.heard(d.out_badge, d.out_pid);
         refuse(&d, &mut buf, abi::err::ENETDOWN);
     }
 }
@@ -315,6 +320,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
         if d.out_handle != 0 {
             // a request carries no handle: close what came, so a client cannot fill this table
             abi::handle_close(d.out_handle as usize);
+            server.heard(d.out_badge, d.out_pid);
             refuse(&d, &mut buf, abi::err::EINVAL);
             continue;
         }

@@ -99,8 +99,7 @@ impl<L: Link> NetStack<'_, L> {
             let s = self.udp_sock_ref(i);
             let read = if s.can_recv() { READ } else { 0 };
             let error = if slot.lost || slot.err.is_some() { ERROR } else { 0 };
-            // a datagram is taken whole or not at all, so room is a queue that went out
-            let room = tell && slot.full && s.send_queue() == 0;
+            let room = tell && slot.full && s.can_send();
             let slot = &mut self.udp[i];
             slot.full &= !room;
             if learn(&mut slot.known, read | error, tell) || room {

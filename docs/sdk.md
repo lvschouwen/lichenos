@@ -133,7 +133,7 @@ loop {
 - **How soon:** the service looks at the network with every request and at least every 20 ms, so the bit comes within about that time.
 
 **The fallback is the SDK's, not the app's.** On a kernel without `EP_SIGNAL` (`Net::signals()` is false) the connection has a timer on
-the same bit, which runs every 20 ms while a socket or a lookup is open, or the last `info` found no network. The loop above stays as it
+the same bit, which runs every 20 ms while a socket or a lookup is open, or a call (`NETDOWN`) or the last `info` found no network. The loop above stays as it
 is. The feature bit is the kernel's; the network service comes in the same image. After a plain `Net::connect` nothing is told, and
 `Net::wait_for` and `Net::lookup` ask the app to wait between their polls.
 

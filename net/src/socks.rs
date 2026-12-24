@@ -326,7 +326,8 @@ impl<'a, L: Link> NetStack<'a, L> {
             return Err(Error::State);
         }
         let n = sock.send_slice(data).map_err(|_| Error::State)?;
-        self.tcp[i].full = n < data.len();
+        // one that fits does not take back that an earlier one did not: that is still to be told
+        self.tcp[i].full |= n < data.len();
         if n == 0 && !data.is_empty() {
             Err(Error::WouldBlock)
         } else {
@@ -469,7 +470,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
         let ep = IpEndpoint::new(IpAddress::from(addr), port);
         let sent = self.udp_sock(i).send_slice(data, ep);
-        self.udp[i].full = sent == Err(udp::SendError::BufferFull);
+        self.udp[i].full |= sent == Err(udp::SendError::BufferFull);
         sent.map_err(|e| match e {
             udp::SendError::BufferFull => Error::WouldBlock,
             udp::SendError::Unaddressable => Error::Invalid,

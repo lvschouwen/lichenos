@@ -101,9 +101,11 @@ impl<O: Os> Hub<O> {
             let left = deadline_us.saturating_sub(self.notify.handle().os().time_mono()?);
             let mut timed_out = false;
             if !fired(bits, bit) {
-                let new = self.notify.wait(left.min(u64::from(TIMEOUT_FOREVER - 1)) as u32)?;
+                // one wait holds about 71 minutes at most: only the one that reaches the deadline can time out
+                let most = u64::from(TIMEOUT_FOREVER - 1);
+                let new = self.notify.wait(left.min(most) as u32)?;
                 bits |= new;
-                timed_out = new == 0;
+                timed_out = new == 0 && left <= most;
             }
             self.carry.set(bits & !(1 << bit));
             if fired(bits, bit) || timed_out {

@@ -45,12 +45,18 @@ fn req_op(r: &Request<'_>) -> u16 {
 }
 
 pub(super) fn dual() -> (Lab, Server) {
+    let (mut l, srv) = offline();
+    l.online();
+    (l, srv)
+}
+
+/// The same before the network is there.
+pub(super) fn offline() -> (Lab, Server) {
     let pc = PeerCfg { rdnss: Some(REMOTE6), dns: names(), ntp: std::vec![192, 0, 2, 123], ..PeerCfg::default() };
     let mut l = lab(pc, V4Mode::Dhcp, true);
     // the lab registers two owners of its own; the server manages its own slots from empty
     l.net.release_owner(APP);
     l.net.release_owner(OTHER);
-    l.online();
     (l, Server::new(Quota { sockets: 4, bytes: 64 * 1024, dns: 2 }))
 }
 

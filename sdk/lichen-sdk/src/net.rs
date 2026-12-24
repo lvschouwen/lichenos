@@ -81,7 +81,7 @@ struct Pace<O: Os> {
     running: bool,
     /// Open sockets and lookups.
     open: u32,
-    /// The last `info` said that there is no network yet.
+    /// A call or the last `info` said that there is no network yet.
     offline: bool,
 }
 
@@ -138,7 +138,7 @@ impl<O: Os> Net<O> {
         self.bit.is_some_and(|b| fired(bits, b))
     }
     /// Whether the service raises the bit itself. If not (a kernel without EP_SIGNAL) a timer raises it every 20 ms while a
-    /// socket or a lookup is open or the last `info` had no network; the app does nothing else for it.
+    /// socket or a lookup is open, or a call (NETDOWN) or the last `info` found no network; the app does nothing else for it.
     pub fn signals(&self) -> bool {
         self.bit.is_some() && self.pace.is_none()
     }
@@ -147,6 +147,7 @@ impl<O: Os> Net<O> {
     fn watch(&mut self, more: bool) {
         if let Some(p) = &mut self.pace {
             p.open = if more { p.open + 1 } else { p.open.saturating_sub(1) };
+            p.offline &= !more;
         }
         self.keep_pace();
     }
@@ -163,7 +164,18 @@ impl<O: Os> Net<O> {
             // the sockets went with the connection
             p.open = 0;
         }
-        self.c.call_plain::<_, Reply>(req, b)
+        let r = self.c.call_plain::<_, Reply>(req, b);
+        self.heed(r.as_ref().err());
+        r
+    }
+    /// The network is not there: something to look for, as an `info` without one.
+    fn heed(&mut self, e: Option<&Error>) {
+        if e == Some(&Error::NETDOWN) {
+            if let Some(p) = &mut self.pace {
+                p.offline = true;
+            }
+            self.keep_pace();
+        }
     }
 
     /// A call whose reply carries nothing but its kind.
@@ -193,8 +205,9 @@ impl<O: Os> Net<O> {
     /// The addresses, router and DNS servers the interface has now.
     pub fn addrs(&mut self) -> Result<AddrInfo> {
         // `AddrsReply` decodes this one body: the full `Reply` decoder is 3 KB an app that only asks for addresses need not carry
-        let r: crate::abi::svc::net::AddrsReply = self.c.call_plain(&Request::Addrs, &mut [0; MSG_MAX])?;
-        Ok(r.0)
+        let r = self.c.call_plain::<_, crate::abi::svc::net::AddrsReply>(&Request::Addrs, &mut [0; MSG_MAX]);
+        self.heed(r.as_ref().err());
+        r.map(|r| r.0)
     }
 
     /// The NTP servers the network offered by DHCP (option 42); none when it offered none. A service older than the
@@ -330,7 +343,8 @@ impl<O: Os> Net<O> {
     pub fn dns_poll(&mut self, l: Lookup) -> Result<Option<Addrs>> {
         let r = match self.call(&Request::DnsPoll { id: l.0 }, &mut [0; MSG_MAX]) {
             Ok(Reply::DnsPending) => return Ok(None),
-            Err(Error::AGAIN) => return Err(Error::AGAIN),
+            // still there, or gone and counted off already
+            Err(e @ (Error::AGAIN | Error::BADF)) => return Err(e),
             Ok(Reply::DnsDone(a)) => Ok(Some(Addrs(a))),
             Ok(_) => Err(Error::PROTO),
             Err(e) => Err(e),

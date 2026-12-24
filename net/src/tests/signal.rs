@@ -2,7 +2,7 @@
 
 use std::vec::Vec;
 
-use super::server::{dual, sock, Client};
+use super::server::{dual, offline, sock, Client};
 use super::*;
 use crate::server::CONNS;
 use lichen_abi::err;
@@ -52,7 +52,9 @@ struct Loop {
 
 impl Loop {
     fn new() -> Loop {
-        let (l, srv) = dual();
+        Loop::with(dual())
+    }
+    fn with((l, srv): (Lab, Server)) -> Loop {
         Loop { l, srv, router: Router::default(), kernel: 0, asked: 0 }
     }
     fn round(&mut self) {
@@ -192,6 +194,18 @@ fn room_to_send_again_is_told_to_who_ran_out_of_it() {
     assert!(s.ask(&mut c, Request::Send { sock: h, data: b"x" }).is_ok());
 }
 
+/// A send that fits does not take back that an earlier one found no room. The peer says nothing, so room is all the news.
+#[test]
+fn a_send_that_fits_leaves_the_news_of_room_to_come() {
+    let (mut s, mut c) = (Loop::new(), client(7));
+    let (h, _) = s.accepted(&mut c, 8080);
+    s.l.wire.borrow_mut().drop_to_peer = Some(Box::new(|_| true));
+    while s.ask(&mut c, Request::Send { sock: h, data: &[1; wire::DATA_MAX] }).is_ok() {}
+    assert!(s.ask(&mut c, Request::Send { sock: h, data: b"" }).is_ok());
+    s.l.wire.borrow_mut().drop_to_peer = None;
+    assert_eq!(s.run(10_000), [7]);
+}
+
 /// Four datagrams wait while the neighbour is not known; the fifth finds no room, and is told when they went. The peer hears
 /// them on this port and says nothing.
 #[test]
@@ -268,6 +282,35 @@ fn the_network_going_and_coming_is_told_to_every_client_with_or_without_a_socket
     }
     assert_eq!(info, up);
     assert!((2..=4).contains(&told), "{told}");
+}
+
+/// Asked and refused before there is a stack (`net-svc` answers ENETDOWN itself): the app waits for its bit from then on.
+#[test]
+fn a_client_refused_before_the_network_was_there_is_told_when_it_is() {
+    let mut s = Loop::with(offline());
+    s.srv.heard(7, 7);
+    s.srv.heard(8, 8);
+    s.srv.forget(8);
+    s.router.call(7);
+    assert_eq!(s.run(20_000), [7], "once, and not who left meanwhile");
+    assert!(s.ask(&mut client(7), Request::Info).unwrap().contains("has_v4: true"));
+}
+
+/// The sockets of a process go with any of its connections: who waits on another one hears that something happened.
+#[test]
+fn a_connection_that_ends_or_begins_tells_the_others_of_its_process() {
+    let mut s = Loop::new();
+    let (mut a, mut a2, mut b) = (client(7), client(7), client(8));
+    a2.badge = 70;
+    let h = s.connected(&mut a);
+    s.ask(&mut b, Request::Info).unwrap();
+    s.ask(&mut a2, Request::Info).unwrap();
+    assert_eq!(s.run(500), [70], "it may have missed what was told before it came");
+    s.ask(&mut a2, Request::Info).unwrap();
+    s.srv.closed(&mut s.l.net, a2.badge, a2.pid);
+    assert_eq!(s.run(500), [7]);
+    assert_eq!(s.ask(&mut a, Request::Status { sock: h }), Err(err::EBADF));
+    assert_eq!(s.run(500), []);
 }
 
 #[test]
@@ -385,18 +428,28 @@ fn every_connection_the_kernel_can_have_is_remembered() {
     }
 }
 
-/// The signals look and touch nothing: the same work puts the same frames on the network with and without them.
+/// The signals look and touch nothing: the same work puts the same frames on the network at the same time with and without them.
 #[test]
 fn signalling_changes_nothing_on_the_network() {
     let run = |signal: bool| {
         let (mut s, mut c) = (Loop::new(), client(7));
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let to = log.clone();
+        let turn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (to, at) = (log.clone(), turn.clone());
         s.l.wire.borrow_mut().drop_to_peer = Some(Box::new(move |f| {
-            to.borrow_mut().push(f.to_vec());
+            to.borrow_mut().push((at.get(), f.to_vec()));
             false
         }));
-        let go = |s: &mut Loop, ms| if signal { drop(s.run(ms)) } else { s.l.run(ms) };
+        let go = |s: &mut Loop, ms| {
+            for _ in 0..ms / 5 {
+                turn.set(s.l.now);
+                if signal {
+                    s.round();
+                } else {
+                    s.l.run(5);
+                }
+            }
+        };
         let (h, u) = (s.open(&mut c, TCP), s.open(&mut c, UDP));
         s.ask(&mut c, Request::ConnectHost { sock: h, port: 7, host: "v4.test" }).unwrap();
         go(&mut s, 1000);
