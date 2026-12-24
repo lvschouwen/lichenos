@@ -79,6 +79,11 @@ ET_EXEC = 2
 EM_RISCV = 243
 PT_LOAD = 1
 SHF_ALLOC = 2
+# abi manifest.rs: a heap grant up to SD_LIMITS.heap_max (a service: under SVC_HEAP_BLOCK_MIN) stays in the data place, of
+# which the kernel keeps the last STACK_RESERVE bytes (kcore image.rs); test_sysbundle.py compares all three
+HEAP_IN_PLACE_MAX = 1 << 20
+SVC_HEAP_BLOCK_MIN = 64 << 10
+STACK_RESERVE = 4096
 
 
 class PackError(Exception):
@@ -208,6 +213,35 @@ def room_lines(name: str, elf: bytes) -> list:
     return lines
 
 
+def heap_in_place(heap_max: int, service: bool) -> bool:
+    """Whether a grant earns no block of its own (kcore heap.rs `block_len_for`): that heap grows in the data place."""
+    return 0 < heap_max and (heap_max < SVC_HEAP_BLOCK_MIN if service else heap_max <= HEAP_IN_PLACE_MAX)
+
+
+def heap_room(elf: bytes, data: tuple) -> tuple:
+    """(bytes the data place `(address, length)` leaves for a heap, the stack, the static data) of a system image."""
+    h, stack = section(elf, b".header"), section_range(elf, b".stack")
+    if h is None or len(h[1]) < 24 or stack is None:
+        raise PackError("no image header or no stack: not linked with apps/sys.ld.in")
+    static = struct.unpack_from("<I", h[1], 12)[0] - sum(stack)
+    if stack[0] != data[0] or static < 0:
+        raise PackError(f"the stack at {stack[0]:#x} is not the lowest block of the data place {data[0]:#x}")
+    return max(data[1] - stack[1] - static - STACK_RESERVE, 0), stack[1], static
+
+
+def check_heap(name: str, elf: bytes, heap_max: int, data: tuple, service: bool) -> None:
+    """#978: a heap that stays in the data place fits there, so the manifest's number is what the process can have."""
+    if not heap_in_place(heap_max, service):
+        return
+    left, stack, static = heap_room(elf, data)
+    if heap_max > left:
+        block = f"from {SVC_HEAP_BLOCK_MIN}" if service else f"over {HEAP_IN_PLACE_MAX}"
+        raise PackError(f"{name}: the heap does not fit: heap_max is {heap_max} bytes, the stack takes {stack} and the static "
+                        f"data {static}, and the kernel keeps {STACK_RESERVE}: of the {data[1]} bytes of the data place {left} "
+                        "are left. Ask for that much, or for a smaller stack (tools/image_stack.py bundle computes the "
+                        f"need), or for a heap {block} bytes: that one gets a block of its own")
+
+
 def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
     spec = json.loads(spec_path.read_text())
     out = []
@@ -248,6 +282,8 @@ def load_one(e: dict, elf: bytes) -> dict:
         raise PackError(f"{m['name']}: a core app runs in the app window's places 0-{CORE_PLACES - 1} (the last is shared), a service in the "
                         "system window (#814)")
     check_elf_window(elf, e["window"], e["place"])
+    row = core_place(e["place"]) if window == 0 else SYS_TABLE[e["place"]]
+    check_heap(m["name"], elf, m["heap_max"], (CACHED_BASE + row[2], row[3]), role == 1)
     return dict(elf=elf, m=m, role=role, service=service, window=window, place=e["place"],
                 restart={"never": 0, "backoff": 1}[e["restart"]])
 

@@ -28,7 +28,7 @@ const SPEC: Spec = Spec {
     caps: cap::UPDATE | cap::SETTINGS_WRITE | cap::APP_SECRETS,
     services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS, id::SECRET]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
-    heap_max: 128 * 1024,
+    heap_max: 24 * 1024, // the list of apps is one block of at most 16 KiB (`MAX_APPS`)
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,

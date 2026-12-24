@@ -23,7 +23,7 @@ const SPEC: Spec = Spec {
     // FILES: the fs service gives this app the whole card to read and a user's files to delete (never the system's trees)
     caps: cap::FILES,
     services: services(&[id::GFX, id::INPUT, id::FS]),
-    heap_max: 128 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,

@@ -25,7 +25,7 @@ const SPEC: Spec = Spec {
     version: "0.1.0",
     caps: 0,
     services: services(&[id::GFX, id::INPUT]),
-    heap_max: 128 * 1024,
+    heap_max: 2 * 1024 * 1024, // a block of its own: the frame does not fit beside the stack in the 64 KiB data place
     shm_max: 1024 * 1024,
     handles: 16,
     // the most an app from the card gets (abi `SD_LIMITS`): what a game would ask for

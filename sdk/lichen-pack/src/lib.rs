@@ -3,12 +3,15 @@
 //! The container for the manifest inside a shipped image is #634's decision; until then the blob stays out of the loaded
 //! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
 //! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
-use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin};
+use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin, SD_LIMITS};
 use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
+use lichen_kcore::image::STACK_RESERVE;
 
 pub mod package;
 
 pub const SECTION: &str = ".lichen.manifest";
+/// The data place of an image whose header does not name one (before `PLACE_LEN_ABI`).
+const PLACE_V1: u32 = 64 * 1024;
 /// The image header: magic, abi, entry, heap_start, image_end, and from `PLACE_LEN_ABI` on the place len (u32 each,
 /// #749). `_start` is the first thing in `.text`, which follows the header, so the text region starts the header's
 /// length below the entry.
@@ -23,6 +26,13 @@ fn u32le(b: &[u8], at: usize) -> Option<usize> {
 
 /// The bytes of section `name` of a 32-bit little-endian ELF; None when there is no such section.
 pub fn section<'a>(elf: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, String> {
+    let Some((_, off, size)) = find(elf, name)? else { return Ok(None) };
+    let bytes = off.checked_add(size).and_then(|end| elf.get(off..end));
+    bytes.map(Some).ok_or_else(|| "malformed ELF".to_string())
+}
+
+/// (address, file offset, size) of section `name`. One without bytes in the file (`.stack`, `.bss`) has a size too.
+fn find(elf: &[u8], name: &str) -> Result<Option<(usize, usize, usize)>, String> {
     let bad = || "malformed ELF".to_string();
     if elf.get(..4) != Some(b"\x7fELF") || elf.get(4) != Some(&1) || elf.get(5) != Some(&1) {
         return Err("not a 32-bit little-endian ELF".into());
@@ -34,19 +44,18 @@ pub fn section<'a>(elf: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, String
     if shentsize < 40 || shstrndx >= shnum {
         return Err(bad());
     }
-    let sh = |i: usize| -> Option<(usize, usize, usize)> {
+    let sh = |i: usize| -> Option<(usize, usize, usize, usize)> {
         let at = shoff.checked_add(i.checked_mul(shentsize)?)?;
-        Some((u32le(elf, at)?, u32le(elf, at + 16)?, u32le(elf, at + 20)?))
+        Some((u32le(elf, at)?, u32le(elf, at + 12)?, u32le(elf, at + 16)?, u32le(elf, at + 20)?))
     };
-    let slice = |off: usize, size: usize| elf.get(off..off.checked_add(size)?);
-    let (_, stroff, strsize) = sh(shstrndx).ok_or_else(bad)?;
-    let strtab = slice(stroff, strsize).ok_or_else(bad)?;
+    let (_, _, stroff, strsize) = sh(shstrndx).ok_or_else(bad)?;
+    let strtab = stroff.checked_add(strsize).and_then(|end| elf.get(stroff..end)).ok_or_else(bad)?;
     for i in 0..shnum {
-        let (n, off, size) = sh(i).ok_or_else(bad)?;
+        let (n, addr, off, size) = sh(i).ok_or_else(bad)?;
         let nm = strtab.get(n..).ok_or_else(bad)?;
         let end = nm.iter().position(|&c| c == 0).ok_or_else(bad)?;
         if &nm[..end] == name.as_bytes() {
-            return Ok(Some(slice(off, size).ok_or_else(bad)?));
+            return Ok(Some((addr, off, size)));
         }
     }
     Ok(None)
@@ -57,6 +66,30 @@ pub struct Packed {
     /// The manifest blob, as the kernel's decoder takes it.
     pub blob: Vec<u8>,
     pub summary: String,
+}
+
+/// Whether a heap of `heap_max` bytes that stays in the data place (up to `SD_LIMITS.heap_max`) fits there, above the
+/// stack and the static data (#978). Without this the app would build, and run out of memory long before the number its
+/// own manifest names.
+fn check_heap(elf: &[u8], heap_max: u32, heap_start: u32, place: u32) -> Result<(), String> {
+    if heap_max == 0 || heap_block(heap_max).is_some() {
+        return Ok(());
+    }
+    let (base, _, stack) = find(elf, ".stack")?
+        .ok_or("the ELF has no .stack section: build it with this SDK's linker script and `lichen_sdk::entry!`")?;
+    let data = (heap_start as usize).checked_sub(base + stack).ok_or("the heap starts inside the stack")?;
+    let left = (place as usize).saturating_sub(stack + data + STACK_RESERVE);
+    if heap_max as usize <= left {
+        return Ok(());
+    }
+    Err(format!(
+        "the heap does not fit: the manifest asks for heap_max = {heap_max} bytes, the stack takes {stack} and the static \
+         data {data}, and the kernel keeps {STACK_RESERVE}: of the {place} bytes of the data place {left} are left.\n\
+         Either ask for a heap of at most {left} bytes, or for a smaller stack: `entry!(main, stack = ...)`; \
+         `tools/image_stack.py app <elf>` computes what the app needs.\n\
+         Or ask for a heap of more than {} bytes: that one gets a block of its own.",
+        SD_LIMITS.heap_max
+    ))
 }
 
 /// Checks `elf` (for its manifest) against `bin` (the flat image `objcopy -O binary` made of it).
@@ -73,8 +106,9 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
     })?;
     let header = image_header_len(abi, PLACE_LEN_ABI) as u32;
     let origin = entry.checked_sub(header).ok_or("the entry lies inside the header")?;
+    let mut place = PLACE_V1;
     if header > 20 {
-        let place = word(5)?;
+        place = word(5)?;
         // The kernel takes 64 KiB << k, k = 0..3 (rev-749 L2: anything else is refused at start, so refuse it here).
         if !place_len_ok(place) || (place as usize) < bin.len() {
             return Err(format!("the header's place len {place:#x} is not 64 KiB << 0..3, or the image does not fit"));
@@ -87,6 +121,7 @@ pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
         ));
     }
     let sd = effective_limits(&m, Origin::Sd);
+    check_heap(elf, sd.heap_max, word(3)?, place)?;
     // the heap block the grant takes (#750), the size the user is shown: all of it is the app's
     let heap = match heap_block(sd.heap_max) {
         Some(b) => format!("{} (block {b})", sd.heap_max),
@@ -116,9 +151,12 @@ mod tests {
 
     const BLOB: &[u8] = &[1, 2, 3];
 
-    /// A minimal ELF32 with a shstrtab and one data section.
+    const DATA: u32 = 0x8070_0000;
+    const STACK: u32 = 16 * 1024;
+
+    /// A minimal ELF32 with a shstrtab, one data section and a `.stack` of `STACK` bytes at `DATA`.
     fn elf(section_name: &str, data: &[u8]) -> Vec<u8> {
-        let strtab = [b"\0".as_slice(), b".shstrtab\0", section_name.as_bytes(), b"\0"].concat();
+        let strtab = [b"\0".as_slice(), b".shstrtab\0", section_name.as_bytes(), b"\0.stack\0"].concat();
         let name_off = 1 + ".shstrtab\0".len();
         let mut e = vec![0u8; 0x34];
         e[..4].copy_from_slice(b"\x7fELF");
@@ -132,20 +170,23 @@ mod tests {
             e.push(0);
         }
         let shoff = e.len();
-        let sh = |name: u32, off: usize, size: usize| {
+        let sh = |name: usize, off: usize, size: usize| {
             let mut s = vec![0u8; 40];
-            s[0..4].copy_from_slice(&name.to_le_bytes());
+            s[0..4].copy_from_slice(&(name as u32).to_le_bytes());
             s[16..20].copy_from_slice(&(off as u32).to_le_bytes());
             s[20..24].copy_from_slice(&(size as u32).to_le_bytes());
             s
         };
         e.extend(vec![0u8; 40]); // the null section
-        e.extend(sh(name_off as u32, data_off, data.len()));
+        e.extend(sh(name_off, data_off, data.len()));
+        let mut stack = sh(strtab.len() - 7, 0, STACK as usize); // no bytes in the file, whatever its size
+        stack[12..16].copy_from_slice(&DATA.to_le_bytes());
+        e.extend(stack);
         e.extend(sh(1, str_off, strtab.len()));
         e[0x20..0x24].copy_from_slice(&(shoff as u32).to_le_bytes());
         e[0x2E..0x30].copy_from_slice(&40u16.to_le_bytes());
-        e[0x30..0x32].copy_from_slice(&3u16.to_le_bytes());
-        e[0x32..0x34].copy_from_slice(&2u16.to_le_bytes());
+        e[0x30..0x32].copy_from_slice(&4u16.to_le_bytes());
+        e[0x32..0x34].copy_from_slice(&3u16.to_le_bytes());
         e
     }
 
@@ -170,18 +211,25 @@ mod tests {
 
     fn bin(abi: u32, origin: u32, len: usize) -> Vec<u8> {
         let mut b = vec![0u8; len];
-        for (i, w) in [IMAGE_MAGIC, abi, origin + HEADER_LEN, 0, origin + len as u32, 0x1_0000].iter().enumerate() {
+        for (i, w) in [IMAGE_MAGIC, abi, origin + HEADER_LEN, DATA + STACK + 256, origin + len as u32, 0x1_0000]
+            .iter()
+            .enumerate()
+        {
             b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
         b
     }
 
     fn blob(abi: u32) -> Vec<u8> {
+        blob_with(abi, 32 * 1024)
+    }
+
+    fn blob_with(abi: u32, heap_max: u32) -> Vec<u8> {
         let m = Manifest {
             abi,
             caps: cap::SPAWN | cap::POWER,
             services: 1 << lichen_abi::svc::id::SYSTEM,
-            heap_max: 1 << 20,
+            heap_max,
             shm_max: 0,
             handles: 8,
             cpu_permille: 100,
@@ -201,7 +249,48 @@ mod tests {
         assert!(p.summary.contains(&want), "{}", p.summary);
         // POWER is asked for but an SD app never gets it
         assert!(p.summary.contains(&format!("an SD app gets {:#x}", cap::SPAWN)), "{}", p.summary);
-        assert!(p.summary.contains("heap 1048576 (in place)"), "{}", p.summary);
+        assert!(p.summary.contains("heap 32768 (in place)"), "{}", p.summary);
+    }
+
+    /// #978: what the manifest asks for is what the app gets, or the build says why not.
+    #[test]
+    fn a_heap_that_its_data_place_cannot_give_is_refused_with_both_ways_out() {
+        let ask = |heap| pack(&elf(SECTION, &blob_with(ABI_VERSION, heap)), &bin(ABI_VERSION, 0x8040_0000, 100));
+        let left = 0x1_0000 - STACK - 256 - STACK_RESERVE as u32;
+        assert!(ask(0).is_ok());
+        assert!(ask(left).is_ok());
+        for heap in [left + 1, 128 << 10, 1 << 20] {
+            let e = ask(heap).unwrap_err();
+            for part in [
+                format!("heap_max = {heap} bytes"),
+                format!("the stack takes {STACK} and the static data 256"),
+                format!("at most {left} bytes"),
+                "entry!(main, stack = ...)".into(),
+                "tools/image_stack.py app".into(),
+                "more than 1048576 bytes".into(),
+            ] {
+                assert!(e.contains(&part), "{part:?} is not in: {e}");
+            }
+        }
+        // above 1 MiB the heap has a block of its own, whatever the place holds
+        assert!(ask((1 << 20) + 1).is_ok());
+    }
+
+    #[test]
+    fn an_in_place_heap_needs_the_sdks_stack_section_and_place() {
+        let good = elf(SECTION, &blob(ABI_VERSION));
+        let mut old = good.clone();
+        let at = old.windows(7).position(|w| w == b".stack\0").unwrap();
+        old[at + 1] = b'x';
+        assert!(pack(&old, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap_err().contains("no .stack section"));
+        let mut inside = bin(ABI_VERSION, 0x8040_0000, 100);
+        inside[12..16].copy_from_slice(&(DATA + STACK - 1).to_le_bytes());
+        assert!(pack(&good, &inside).unwrap_err().contains("inside the stack"));
+        // a group of places has that much more room
+        let big = elf(SECTION, &blob_with(ABI_VERSION, 128 << 10));
+        let mut wide = bin(ABI_VERSION, 0x8040_0000, 100);
+        wide[20..24].copy_from_slice(&0x4_0000u32.to_le_bytes());
+        assert!(pack(&big, &wide).is_ok());
     }
 
     #[test]

@@ -24,7 +24,7 @@ const SPEC: Spec = Spec {
     // NOTICES: the gfx service's NOTICE_READ, NOTICE_REMOVE and NOTICE_OPEN (no other app may read what the others left)
     caps: cap::NOTICES,
     services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
-    heap_max: 128 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,

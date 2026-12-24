@@ -269,7 +269,8 @@ class Rooms(unittest.TestCase):
 
     def test_the_heap_has_what_stack_and_static_data_leave(self):
         place = (BASE, 0x10000)
-        for heap, service, text in ((0, False, "no heap"), (1 << 20, False, f"{0x10000 - 4096 - 256 - 4096} bytes left"),
+        for heap, service, text in ((0, False, "no heap"),
+                                    (1 << 20, False, f"asks for {1 << 20} of {0x10000 - 4096 - 256 - 4096} bytes left"),
                                     ((1 << 20) + 1, False, "block of its own"), (64 << 10, True, "block of its own"),
                                     ((64 << 10) - 1, True, "bytes left")):
             self.assertIn(text, im.heap_words(app_elf(heap), place, service))
@@ -306,13 +307,6 @@ class Rooms(unittest.TestCase):
                     mock.patch.object(im, "find_objdump", return_value="objdump"):
                 self.assertEqual(im.main(["image_stack.py", what] + ([] if ours else ["x"])), 0)
             self.assertEqual({c.args[3] for c in app.call_args_list}, {ours})
-
-    def test_the_heap_limits_are_the_abis(self):
-        src = (im.ROOT / "abi" / "src" / "manifest.rs").read_text()
-        self.assertIn("pub const SD_LIMITS: Limits = Limits { heap_max: 1 << 20,", src)
-        self.assertEqual(im.HEAP_IN_PLACE_MAX, 1 << 20)
-        self.assertIn("pub const SVC_HEAP_BLOCK_MIN: u32 = 64 << 10;", src)
-        self.assertEqual(im.SVC_HEAP_BLOCK_MIN, 64 << 10)
 
     def test_a_constant_that_is_gone_fails(self):
         self.assertEqual(im.constant("apps/net-svc/src/main.rs:STACK"), 32 * 1024)
@@ -351,7 +345,7 @@ class Bundle(unittest.TestCase):
 
     def again(self, only=()):
         out = io.StringIO()
-        with mock.patch.object(im, "constant", return_value=4096), contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out):
             ok = im.bundle("objdump", only, rules())
         return ok, out.getvalue()
 

@@ -27,11 +27,11 @@ const SPEC: Spec = Spec {
     // SPAWN, which the kernel allows to a caller holding SHELL as well, #841)
     caps: lichen_sdk::abi::manifest::cap::SHELL | lichen_sdk::abi::manifest::cap::SPAWN,
     services: services(&[id::GFX, id::INPUT, id::FS, id::SYSTEM, id::PROC]),
-    // No staging picture (#805): Home draws straight into the mapped surface, so the heap holds only its lists and state
+    // No staging picture (#805): Home draws straight into the mapped surface, and its lists and state are on the stack
     // (the 1 MiB it needed for the upright picture is gone). Stated assumption: the core-app start hands Home its
     // surface SHM from the System reserve (#792, #787 step 2); Home keeps only these two limits inside that reserve and
     // allocates no frame buffer of its own. `shm_max` holds the one 720 x 720 x 2 surface (1,036,800 B) and room.
-    heap_max: 256 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 200,

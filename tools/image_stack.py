@@ -54,9 +54,6 @@ IMAGES = ROOT / "target" / "lichen" / "esp32p4"
 EXAMPLES = ROOT / "sdk" / "examples"
 TARGET = "riscv32imac-unknown-none-elf"
 ENTRY = "_start"
-# abi manifest.rs: a grant up to SD_LIMITS.heap_max (a service: under SVC_HEAP_BLOCK_MIN) stays in the data place
-HEAP_IN_PLACE_MAX = 1 << 20
-SVC_HEAP_BLOCK_MIN = 64 << 10
 BIG_FRAME = 4096
 
 # One stack of an image: whose, bytes needed, bytes it has, the deepest path, the functions with a BIG_FRAME it can reach
@@ -430,17 +427,16 @@ def stack_room(elf, img, place):
 
 
 def heap_words(elf, place, service):
-    """What the line of an image says about its heap. A grant that earns no block of its own (kcore heap.rs
-    `block_len_for`) grows in the data place, up to STACK_RESERVE below its top."""
+    """What the line of an image says about its heap. That what it asks for fits is the packers' check."""
     m = sysbundle.section(elf, b".lichen.manifest")
     if m is None:
         raise Refused("no manifest in the image")
     heap = sysbundle.decode_manifest(m[1])["heap_max"]
     if heap == 0:
         return "no heap"
-    if heap >= SVC_HEAP_BLOCK_MIN if service else heap > HEAP_IN_PLACE_MAX:
+    if not sysbundle.heap_in_place(heap, service):
         return "its heap has a block of its own"
-    return f"{sum(place) - header(elf)[3] - constant('kcore/src/image.rs:STACK_RESERVE')} bytes left for its heap"
+    return f"heap: asks for {heap} of {sysbundle.heap_room(elf, place)[0]} bytes left"
 
 
 def advice(need):

@@ -28,7 +28,7 @@ const SPEC: Spec = Spec {
     caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE,
     // NET: the addresses (ADDRS needs no capability)
     services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::NET]),
-    heap_max: 128 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,

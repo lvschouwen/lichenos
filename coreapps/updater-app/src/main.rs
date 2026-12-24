@@ -27,7 +27,7 @@ const SPEC: Spec = Spec {
     caps: cap::UPDATE | cap::POWER,
     services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
-    heap_max: 128 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,

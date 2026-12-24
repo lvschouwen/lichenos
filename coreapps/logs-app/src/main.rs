@@ -23,7 +23,7 @@ const SPEC: Spec = Spec {
     // LOGS: the system service's LOG_READ, the kernel's log history (no other app may read it)
     caps: cap::LOGS,
     services: services(&[id::GFX, id::INPUT, id::SYSTEM]),
-    heap_max: 128 * 1024,
+    heap_max: 8 * 1024, // it allocates nothing itself
     shm_max: 1152 * 1024,
     handles: 16,
     cpu_permille: 100,
