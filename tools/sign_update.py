@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Build and sign an update manifest (#866, docs/update-trust.md).
+"""Build and sign an update manifest (#866, #886, docs/update-trust.md).
+
+A release, whose key is on a machine without a network (docs/release-key.md), takes two steps here and one there:
+
+  sign_update.py --prepare --key-id N [--version V] [--min-version M] --link-major L \
+      --p4 slot.bin --c6 c6-kernel.bin --stage c6-stage.bin --out release.req
+  release_key.py sign KEYFILE release.req release.sig                (offline, in between)
+  sign_update.py --attach --request release.req --signature release.sig --public HEX \
+      --p4 slot.bin --c6 c6-kernel.bin --stage c6-stage.bin --out signed.bin [--hex]
+
+--prepare writes the 124 manifest bytes and, beside them, the readable summary (release.req.txt). --attach puts manifest
+and signature together only when the signature verifies under the public key and the manifest names these image files.
+
+A development image is signed in one step, with a seed on this machine:
 
   sign_update.py --seed-file F --key-id N [--version V] [--min-version M] --link-major L \
       --p4 slot.bin --c6 c6-kernel.bin --stage c6-stage.bin --out signed.bin [--hex]
@@ -10,15 +23,16 @@ manifest followed by the 64-byte signature, or with --hex the `p4up put <hex>` l
 """
 import argparse
 import hashlib
+import os
 import struct
 import sys
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-
-# sigdomain::Domain::Firmware.tag(): a firmware signature is never an app-package signature
-DOMAIN = b"lichen/fw-update/v1\0"
-
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import release_key  # noqa: E402
+from release_key import DOMAIN, Refused  # noqa: E402
 
 # kcore updsig::version_record: the version the kernel image is built as (tag, version, its complement). The signed
 # version is read from the image, so it cannot differ from the compiled one (#886).
@@ -41,40 +55,123 @@ def find_version(data):
     return found[0]
 
 
-def image(path):
-    d = open(path, "rb").read()
-    return struct.pack("<I", len(d)) + hashlib.sha256(d).digest()
+def image(data):
+    return struct.pack("<I", len(data)) + hashlib.sha256(data).digest()
 
 
-def main():
-    a = argparse.ArgumentParser()
-    a.add_argument("--seed-file", required=True)
-    a.add_argument("--key-id", type=int, required=True)
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def build_manifest(key_id, link_major, min_version, p4, c6, stage, version=None):
+    """The 124 bytes to sign, for the bytes of the three images; `version` only checks the compiled one."""
+    compiled = find_version(p4)
+    if version is not None and version != compiled:
+        raise Refused(f"--version {version} is not the version compiled into the image ({compiled})")
+    m = b"LSUM" + bytes([1, key_id]) + struct.pack("<HII", link_major, compiled, min_version)
+    return m + image(p4) + image(c6) + image(stage)
+
+
+def attach(request, signature, public, p4, c6, stage):
+    """Manifest || signature, once the signature is `public`'s over this request and the request names these images."""
+    r = release_key.parse_request(request)
+    if len(signature) != release_key.SIG_LEN:
+        raise Refused(f"the signature is {len(signature)} bytes, not {release_key.SIG_LEN}")
+    problem = release_key.key_problem(public)
+    if problem:
+        raise Refused(f"this public key is not usable: {problem}")
+    for name, data, at in (("--p4", p4, 16), ("--c6", c6, 52), ("--stage", stage, 88)):
+        if request[at:at + 36] != image(data):
+            raise Refused(f"the {name} file is not the image the request names")
+    if find_version(p4) != r["version"]:
+        raise Refused("the version in the request is not the one compiled into the --p4 image")
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, DOMAIN + request)
+    except InvalidSignature:
+        raise Refused("the signature is not this key's signature of this request") from None
+    return request + signature
+
+
+def write_signed(path, blob, as_hex):
+    if as_hex:
+        with open(path, "w") as f:
+            for i in range(0, len(blob), 40):
+                f.write("p4up put " + blob[i : i + 40].hex() + "\n")
+            f.write("p4up verify\n")
+    else:
+        with open(path, "wb") as f:
+            f.write(blob)
+
+
+def read_seed(path):
+    text = read(path).decode("ascii", "replace").strip()
+    if text.startswith(release_key.KEY_HEADER):
+        raise Refused(f"{path} is a release key: it belongs on the offline machine. Use --prepare here")
+    return bytes.fromhex(text)
+
+
+def arguments(argv):
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    how = a.add_mutually_exclusive_group(required=True)
+    how.add_argument("--seed-file", help="sign here, with the seed in this file (development images)")
+    how.add_argument("--prepare", action="store_true", help="write the request for the offline machine")
+    how.add_argument("--attach", action="store_true", help="put the request and its signature together")
+    a.add_argument("--request")
+    a.add_argument("--signature")
+    a.add_argument("--public", help="the public key that must have signed, 64 hex digits")
+    a.add_argument("--key-id", type=int, choices=(0, 1))
     a.add_argument("--version", type=int, help="default and check: the version compiled into the --p4 image")
-    a.add_argument("--min-version", type=int, default=0)
-    a.add_argument("--link-major", type=int, required=True)
+    a.add_argument("--min-version", type=int)
+    a.add_argument("--link-major", type=int)
     a.add_argument("--p4", required=True)
     a.add_argument("--c6", required=True)
     a.add_argument("--stage", required=True)
     a.add_argument("--out", required=True)
     a.add_argument("--hex", action="store_true")
-    o = a.parse_args()
-    compiled = find_version(open(o.p4, "rb").read())
-    if o.version is not None and o.version != compiled:
-        raise SystemExit(f"--version {o.version} is not the version compiled into the image ({compiled})")
-    o.version = compiled
-    m = b"LSUM" + bytes([1, o.key_id]) + struct.pack("<HII", o.link_major, o.version, o.min_version)
-    m += image(o.p4) + image(o.c6) + image(o.stage)
-    assert len(m) == 124
-    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(open(o.seed_file).read().strip()))
-    blob = m + key.sign(DOMAIN + m)
-    if o.hex:
-        with open(o.out, "w") as f:
-            for i in range(0, len(blob), 40):
-                f.write("p4up put " + blob[i : i + 40].hex() + "\n")
-            f.write("p4up verify\n")
-    else:
-        open(o.out, "wb").write(blob)
+    o = a.parse_args(argv)
+    build, join = ("key_id", "link_major"), ("request", "signature", "public")
+    need, other = (join, (*build, "version", "min_version")) if o.attach else (build, join)
+    for n in need:
+        if getattr(o, n) is None:
+            a.error(f"--{n.replace('_', '-')} is needed here")
+    for n in other:
+        if getattr(o, n) is not None:
+            a.error(f"--{n.replace('_', '-')} has no use here")
+    if o.prepare and o.hex:
+        a.error("--hex has no use here")
+    return o
+
+
+def run(o):
+    p4, c6, stage = read(o.p4), read(o.c6), read(o.stage)
+    if o.attach:
+        blob = attach(read(o.request), read(o.signature), release_key.parse_public(o.public), p4, c6, stage)
+        write_signed(o.out, blob, o.hex)
+        print(release_key.summary(blob[:release_key.MANIFEST_LEN]), end="")
+        print(f"signed by     {release_key.fingerprint(release_key.parse_public(o.public))}")
+        return
+    m = build_manifest(o.key_id, o.link_major, o.min_version or 0, p4, c6, stage, o.version)
+    if o.prepare:
+        text = release_key.summary(m)
+        with open(o.out, "wb") as f:
+            f.write(m)
+        with open(o.out + ".txt", "w") as f:
+            f.write(text)
+        print(text, end="")
+        return
+    key = Ed25519PrivateKey.from_private_bytes(read_seed(o.seed_file))
+    write_signed(o.out, m + key.sign(DOMAIN + m), o.hex)
+
+
+def main(argv=None):
+    o = arguments(argv)
+    try:
+        run(o)
+    except (Refused, ValueError, OSError) as e:
+        print(f"sign_update: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
