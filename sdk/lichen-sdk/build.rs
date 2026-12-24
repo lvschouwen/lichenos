@@ -3,7 +3,7 @@
 //!
 //! Apps are linked at fixed addresses (their slot), so an app cannot choose its own: LICHEN_APP_TEXT, LICHEN_APP_DATA
 //! and LICHEN_APP_LEN (hex or decimal) override the defaults: the badge's PSRAM link place 8, the first place an SD app
-//! may run at (kcore `procman::SYSTEM_PLACES` keeps 0-3 for the core apps and 4-7 for the services; #634, the packager assigns places, #756).
+//! may run at (kcore `procman::SYSTEM_PLACES` keeps 0-2 for the core apps and 3-7 for the services; #634, the packager assigns places, #756).
 use std::{env, fs, path::PathBuf};
 
 const DEFAULTS: [(&str, &str, u64); 3] = [

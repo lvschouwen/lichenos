@@ -10,8 +10,8 @@
 //! - **Restarts** (`poll`, once per serve round): `kcore::svcsup` says what is due; one OP_START per call, never a wait
 //!   (invariant 12). "Not yet" (the place is not reaped, the heap block waits for the scrub, the flash is busy) defers
 //!   the start without spending a restart.
-//! - **Core apps** (`Role::CoreApp`, Home first) take the same paths at system origin as process 0-3 (the n-th core app
-//!   entry is process n), with no endpoint to bind: up once installed (boot) or at core 1's plain start reply (`on_started`).
+//! - **Core apps** (`Role::CoreApp`, Home first) take the same paths at system origin as process 0-2 (its
+//!   place in `procman::CORE_APPS`), with no endpoint to bind: up once installed (boot) or at core 1's plain start reply (`on_started`).
 //!   Supervised like a service (`restart` in the entry), and in the health window: GOOD waits for them.
 //! - **A load-ram boot has no slot** (no BootInfo): no services (ADR Q6). Prod's table is the gfx service alone (#803); the others come with #630.
 use crate::global::Global;

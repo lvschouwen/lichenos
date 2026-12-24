@@ -223,12 +223,13 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       lichen-home-app) PLACECMD=coreplace slink lichen-home-app 0 home ;; # #787: Home, the core app that GOOD also waits for (core app place 0, #814)
       lichen-settings-app) PLACECMD=coreplace slink lichen-settings-app 1 settings ;; # #822: Settings (core app place 1, procman::CORE_APPS order)
       lichen-status-app) PLACECMD=coreplace slink lichen-status-app 2 status ;; # #822: Status (core app place 2)
-      lichen-updater-app) PLACECMD=coreplace slink lichen-updater-app 3 updater ;; # #640: Updater (core app place 3)
-      lichen-notices-app) PLACECMD=coreplace slink lichen-notices-app 3 notices ;; # #953: Notices shares core app place 3 too
-      lichen-logs-app) PLACECMD=coreplace slink lichen-logs-app 3 logs ;; # #863: Logs shares core app place 3 as well
-      lichen-files-app) PLACECMD=coreplace slink lichen-files-app 3 files ;; # #863: Files shares core app place 3 as well
-      lichen-wifi-app) PLACECMD=coreplace slink lichen-wifi-app 3 wifi ;; # #863: Wi-Fi (moved out of Settings) shares core app place 3 too
-      lichen-apps-app) PLACECMD=coreplace slink lichen-apps-app 3 apps ;; # #864: Apps shares the Updater's core app place 3; the launcher runs one of them
+      # core app place 2 is shared from Status on (#864, #874); the launcher runs one of them at a time
+      lichen-updater-app) PLACECMD=coreplace slink lichen-updater-app 2 updater ;; # #640
+      lichen-notices-app) PLACECMD=coreplace slink lichen-notices-app 2 notices ;; # #953
+      lichen-logs-app) PLACECMD=coreplace slink lichen-logs-app 2 logs ;; # #863
+      lichen-files-app) PLACECMD=coreplace slink lichen-files-app 2 files ;; # #863
+      lichen-wifi-app) PLACECMD=coreplace slink lichen-wifi-app 2 wifi ;; # #863: Wi-Fi, moved out of Settings
+      lichen-apps-app) PLACECMD=coreplace slink lichen-apps-app 2 apps ;; # #864
       *) echo "no shared system image $n" >&2; exit 1 ;;
     esac
   done

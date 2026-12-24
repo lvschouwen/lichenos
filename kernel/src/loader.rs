@@ -109,7 +109,7 @@ pub fn install(k: &mut Kernel, i: usize, p: Prepared, args: [usize; 4]) -> Resul
     if i >= crate::sched::MAX_PROCS || k.procs[i].state.alive() || k.calls.busy(i) || k.ipc.busy(i) {
         return Err(p);
     }
-    // An SD app never takes a system place (#634: places 0-3 are the core apps', `procman::SYSTEM_PLACES`).
+    // An SD app never takes a system place (#634: 0-7 are the core apps' and the services', `procman::SYSTEM_PLACES`).
     if !lichen_kcore::procman::may_install(p.grant.origin, i) {
         return Err(p);
     }

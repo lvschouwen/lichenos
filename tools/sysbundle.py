@@ -60,14 +60,17 @@ SYS_TABLE = [
     (0x520000, 0x20000, 0x5FA000, 0x2000),
 ]
 SYS_PLACES = len(SYS_TABLE)
+# The services one table may hold (kcore procman SERVICE_SLOTS, pinned by tools/test_sysbundle.py): each needs a process index
+# of its own. The kernel refuses a whole table with more, and would boot without any system image (#874).
+SERVICE_SLOTS = 5
 # The kernel's staging block holds one ELF file of at most this many bytes (kernel/src/prod/svc.rs FILE_MAX, pinned by
 # tools/test_sysbundle.py): a larger image would be refused at every boot, so the packer refuses it first (#840).
 FILE_MAX = 384 * 1024
 # The core apps' link places (#814, kcore procman::CORE_APPS: home, settings, status, updater, apps): app-window places
-# 0-3, 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. The Updater and Apps share
-# place 3 (#864: neither fits the other's 64 KiB, and places 8-15 are the SD apps'); the launcher runs one of them at a
-# time. The system window is services only.
-CORE_PLACE_LIST = (0, 1, 2, 3, 3, 3, 3, 3, 3)
+# 0-2, 64 KiB text and data each at kcore palloc EXEC_LINK / DATA_LINK with LINK_STRIDE. Those from Status on share
+# place 2 (#864, #874: places 8-15 are the SD apps', and the indices 3-7 the services'); the launcher runs one of them at
+# a time. The system window is services only.
+CORE_PLACE_LIST = (0, 1, 2, 2, 2, 2, 2, 2, 2)
 CORE_PLACES = len(set(CORE_PLACE_LIST))
 EXEC_LINK = 0x300000
 DATA_LINK = 0x600000
@@ -257,6 +260,9 @@ def load_images(spec_path: pathlib.Path, elf_dir: pathlib.Path) -> list:
             raise PackError(f"{e['elf']}: truncated or malformed ELF ({err})")
     if len(out) > MAX_ENTRIES:
         raise PackError(f"{len(out)} images, at most {MAX_ENTRIES}")
+    services = [im["m"]["name"] for im in out if im["role"] == 1]
+    if len(services) > SERVICE_SLOTS:
+        raise PackError(f"{len(services)} services ({', '.join(services)}), and the kernel has {SERVICE_SLOTS} process indices for them")
     # kcore SysTable::parse: the n-th core app is linked for app place CORE_PLACE_LIST[n] and runs as the process of that index
     cores = [im for im in out if im["role"] == 0]
     if len(cores) > len(CORE_PLACE_LIST):

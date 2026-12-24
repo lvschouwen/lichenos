@@ -19,7 +19,7 @@
 //!   20 length     u32      image length in bytes, not 0
 //!   24 sha256     [u8; 32] of exactly those `length` bytes
 //!   56 role       u8       0 CoreApp, 1 Service
-//!   57 place      u8       link place: a core app (role 0) is in the app window (0) at its ordinal among the core apps, link place 0-3 (`procman::CORE_APPS`); a service (role 1) is in the system window (1), below palloc::SYS_PLACES
+//!   57 place      u8       link place: a core app (role 0) is in the app window (0) at the place its ordinal has in `procman::CORE_APPS` (0-2); a service (role 1) is in the system window (1), below palloc::SYS_PLACES
 //!   58 service    u16      the service id for role 1; 0 for role 0
 //!   60 caps       u32      the capabilities the process gets (no manifest cut: the entry is the grant)
 //!   64 services   u32      the service mask it may connect to
@@ -101,9 +101,9 @@ pub enum TableError {
     Field,
     /// An empty or non-UTF-8 name, or a zero length.
     Name,
-    /// The role does not fit the window (a core app runs in the app window's reserved places 0-3, a service in the
+    /// The role does not fit the window (a core app runs in the app window's reserved places 0-2, a service in the
     /// system window, #814), the place is outside its window's places (`procman::CORE_APPS`, `palloc::SYS_PLACES`), or
-    /// a core app's place is not its ordinal among the table's core apps.
+    /// a core app's place is not the one its ordinal has.
     Place,
     /// More `Service` entries than the process table has service indices (`procman::SERVICE_SLOTS`).
     Services,
@@ -253,7 +253,7 @@ impl<'a> SysTable<'a> {
         if e[82] != 0 || e[83] != 0 {
             return Err(TableError::Reserved);
         }
-        // a core app runs at its own process index's app link place 0-3 (the places #711 reserved: 64K text and data,
+        // a core app runs at its own process index's app link place 0-2 (the places #711 reserved: 64K text and data,
         // room for an app UI), a service in the system window (#814: the system window is services only, so
         // fs 128K, gfx and net fit it). The core apps' place is also checked against their ordinal in `parse`.
         let place_ok = match role {

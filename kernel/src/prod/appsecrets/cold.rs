@@ -107,7 +107,7 @@ fn revoke(app: &str) {
 fn caller(c: &ConnInfo) -> Result<(Caller, bool), isize> {
     let place = usize::from(lichen_abi::kobj::pid_place(c.pid));
     let i = place.checked_sub(crate::sched::MAX_PROCS).ok_or(err::EPERM)?;
-    // two core apps share place 3 (#864): the launcher's book says which runs there, the place never does
+    // core apps share a place (#864): the launcher's book says which runs there, the place never does
     if let Some(name) = lichen_kcore::procman::core_app_at(i, crate::prod::plaunch::name_of(i, c.pid)) {
         let id = AppId::new(name, SYSTEM_PUBLISHER).ok_or(err::EPERM)?;
         return Ok((Caller { id, caps: c.caps, system: true }, true));

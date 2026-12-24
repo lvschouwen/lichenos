@@ -6,9 +6,8 @@
 //! between the core apps and the SD apps and groups at 8-15 (`procman::SERVICE_INDICES`). Its system place is whatever
 //! the table says and has nothing to do with the index. The restart policy is `restart::Restarter`.
 //!
-//! Core apps (#787) are supervised the same way: the n-th `CoreApp` entry of the table runs as process index n (the
-//! core apps' own indices 0-3, `procman::CORE_APPS`), at the app-window link place (0-3) the table says, equal to the
-//! index (#814). They have no service id; the supervisor keys each by `core_key(index)`, an id no service can carry
+//! Core apps (#787) are supervised the same way: a `CoreApp` entry of the table runs as the process index that
+//! `procman::CORE_APPS` gives its ordinal (0-2), at the app-window link place the table says, equal to the index (#814). They have no service id; the supervisor keys each by `core_key(index)`, an id no service can carry
 //! (`sysimg` refuses service ids from `CORE_KEY` up).
 //! Both kinds share the health window (`services()`): GOOD waits for Home as it waits for gfx.
 use crate::restart::{Restarter, State};

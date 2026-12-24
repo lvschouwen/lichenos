@@ -27,6 +27,8 @@ fn table(es: &[[u8; crate::sysimg::ENTRY_LEN]]) -> Vec<u8> {
 
 const ECHO: u16 = 6;
 const FS: u16 = 3;
+/// The place that the launch-only core apps from Status on share.
+const SHARED: usize = CORE_APPS[CORE_APPS.len() - 1].1;
 
 fn sup() -> (Supervisor, Vec<u8>) {
     let b = table(&[entry("echo", 1, ECHO, 1, 0, 1), entry("rogue", 1, FS, 1, 1, 1)]);
@@ -37,12 +39,13 @@ fn sup() -> (Supervisor, Vec<u8>) {
 #[test]
 fn services_start_in_table_order() {
     let (mut s, _b) = sup();
-    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
-    assert_eq!(s.next(0), Some(Start { index: 5, entry: 1, place: 1, service: FS }));
+    assert_eq!(s.next(0), Some(Start { index: index_of(0), entry: 0, place: 0, service: ECHO }));
+    assert_eq!(s.next(0), Some(Start { index: index_of(1), entry: 1, place: 1, service: FS }));
     assert_eq!(s.next(0), None);
     s.started(ECHO);
     assert!(s.running(ECHO) && !s.running(FS));
-    assert_eq!(index_of(1), 5, "the ordinal, not the place");
+    assert_eq!((index_of(0), index_of(1)), (3, 4), "the ordinal, not the place");
+    assert_eq!(index_of(SERVICE_SLOTS - 1), 7, "the last one before the places of the apps from the card");
 }
 
 #[test]
@@ -58,7 +61,7 @@ fn a_crash_loop_restarts_at_1_4_16_s_then_fails_and_the_other_service_is_untouch
         assert_eq!(s.ended(rogue, now), Ended::Restarting(FS));
         assert_eq!(s.due(), Some(now + wait));
         assert_eq!(s.next(now + wait - 1), None, "not before the backoff");
-        assert_eq!(s.next(now + wait), Some(Start { index: 5, entry: 1, place: 1, service: FS }));
+        assert_eq!(s.next(now + wait), Some(Start { index: index_of(1), entry: 1, place: 1, service: FS }));
         s.started(FS);
         now += wait + 1;
     }
@@ -74,8 +77,12 @@ fn a_deferred_or_failed_start_is_told_apart() {
     let (mut s, _b) = sup();
     s.next(0);
     s.defer(ECHO, 20);
-    assert_eq!(s.next(19), Some(Start { index: 5, entry: 1, place: 1, service: FS }), "the other service goes on");
-    assert_eq!(s.next(20), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
+    assert_eq!(
+        s.next(19),
+        Some(Start { index: index_of(1), entry: 1, place: 1, service: FS }),
+        "the other service goes on"
+    );
+    assert_eq!(s.next(20), Some(Start { index: index_of(0), entry: 0, place: 0, service: ECHO }));
     assert_eq!(s.start_failed(ECHO, 20), Ended::Restarting(ECHO));
     assert_eq!(s.due(), Some(1_020));
 }
@@ -98,7 +105,7 @@ fn an_end_that_overtakes_its_start_reply_leaves_the_endpoint_unbound() {
     assert_eq!(s.ended(index_of(0), 5), Ended::Restarting(ECHO));
     assert!(!s.is_starting(ECHO), "the reply that follows must not bind: the endpoint is dead");
     // the restart's own start, and its reply, bind
-    assert_eq!(s.next(1_005), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
+    assert_eq!(s.next(1_005), Some(Start { index: index_of(0), entry: 0, place: 0, service: ECHO }));
     assert!(s.is_starting(ECHO));
     s.started(ECHO);
     assert!(!s.is_starting(ECHO) && s.running(ECHO));
@@ -107,7 +114,7 @@ fn an_end_that_overtakes_its_start_reply_leaves_the_endpoint_unbound() {
 #[test]
 fn a_start_that_is_always_put_off_gives_up() {
     let (mut s, _b) = sup();
-    let first = Start { index: 4, entry: 0, place: 0, service: ECHO };
+    let first = Start { index: index_of(0), entry: 0, place: 0, service: ECHO };
     assert_eq!(s.next(0), Some(first));
     for n in 0..MAX_DEFERS as u64 {
         assert!(s.defer(ECHO, n), "{n}");
@@ -256,13 +263,17 @@ fn sup_with_home() -> Supervisor {
 fn a_core_app_starts_in_table_order_at_its_own_index_and_a_service_keeps_its_index() {
     let mut s = sup_with_home();
     let home = core_key(0);
-    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 0, service: ECHO }));
+    assert_eq!(s.next(0), Some(Start { index: index_of(0), entry: 0, place: 0, service: ECHO }));
     assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 0, service: home }), "process 0, app place 0");
-    assert_eq!(s.next(0), Some(Start { index: 5, entry: 2, place: 1, service: FS }), "the ordinal among services only");
+    assert_eq!(
+        s.next(0),
+        Some(Start { index: index_of(1), entry: 2, place: 1, service: FS }),
+        "the ordinal among services only"
+    );
     assert_eq!(s.next(0), None);
     assert_eq!(s.index_of_service(home), Some(0));
     assert_eq!(s.at_index(0), Some((home, 1)));
-    assert_eq!(s.at_index(5), Some((FS, 2)));
+    assert_eq!(s.at_index(index_of(1)), Some((FS, 2)));
     assert_eq!(s.at_index(1), None);
     assert!(is_core_key(home) && !is_core_key(ECHO));
 }
@@ -368,7 +379,7 @@ fn a_core_app_that_hits_enoent_while_its_service_is_in_backoff_is_restarted_once
     assert_eq!(s.next(1_100), Some(Start { index: 0, entry: 1, place: 0, service: home }));
     // the service is still down: Home ends again and waits again
     assert_eq!(s.ended(0, 1_150), Ended::Restarting(home));
-    assert_eq!(s.next(1_010), Some(Start { index: 5, entry: 2, place: 1, service: FS }));
+    assert_eq!(s.next(1_010), Some(Start { index: index_of(1), entry: 2, place: 1, service: FS }));
     s.started(FS);
     assert_eq!(s.next(2_200), Some(Start { index: 0, entry: 1, place: 0, service: home }));
     s.started(home);
@@ -492,7 +503,7 @@ fn launch_only_core_apps_are_not_supervised_and_not_in_the_health_window() {
     ]);
     let t = SysTable::parse(&b).unwrap();
     let mut s = Supervisor::new(&t);
-    assert_eq!(s.next(0), Some(Start { index: 4, entry: 0, place: 1, service: 4 }));
+    assert_eq!(s.next(0), Some(Start { index: index_of(0), entry: 0, place: 1, service: 4 }));
     assert_eq!(s.next(0), Some(Start { index: 0, entry: 1, place: 0, service: core_key(0) }));
     assert_eq!(s.next(0), None, "nothing else starts at boot, now or later");
     assert_eq!(s.next(1_000_000), None);
@@ -509,8 +520,8 @@ fn shared_table() -> Vec<u8> {
         entry("Home", 0, 0, 0, 0, 0),
         entry("Settings", 0, 0, 0, 1, 0),
         entry("Status", 0, 0, 0, 2, 0),
-        entry("Updater", 0, 0, 0, 3, 0),
-        entry("Apps", 0, 0, 0, 3, 0),
+        entry("Updater", 0, 0, 0, SHARED as u8, 0),
+        entry("Apps", 0, 0, 0, SHARED as u8, 0),
     ])
 }
 
@@ -527,40 +538,42 @@ fn held() -> crate::launch::Held {
     crate::launch::Held { p: 0, h }
 }
 
-/// #864: the Updater and Apps share core place 3. One runs at a time: a Spawn of the other while one is booked, starting
-/// or running is refused EBUSY, and a process at that place is the app that was started, by entry and by name.
+/// #864: core apps share a place, Status too since #874. One runs at a time: a Spawn of the other while one is booked,
+/// starting or running is refused EBUSY, and a process at that place is the app that was started, by entry and by name.
 #[test]
-fn two_core_apps_share_place_3_one_at_a_time_and_each_is_itself() {
+fn core_apps_share_a_place_one_at_a_time_and_each_is_itself() {
     let b = shared_table();
     let t = SysTable::parse(&b).unwrap();
     let mut l = crate::launch::Launcher::new(&t);
     l.book_spawn(7, "Apps", held()).unwrap();
     assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "booked: the place is taken");
     let go = l.next_start(0).unwrap();
-    assert_eq!((go.index, go.place, go.name, go.entry), (3, 3, "Apps", 5), "its own entry, so its own grant");
+    let want = (SHARED, SHARED, "Apps", 5);
+    assert_eq!((go.index, go.place, go.name, go.entry), want, "its own entry, so its own grant");
     assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "starting");
-    assert_eq!(l.table_name(3), Some("Apps"));
-    l.started(3, 0x103);
+    assert_eq!(l.book_spawn(7, "Status", held()), Err(lichen_abi::err::EBUSY), "Status has no place of its own");
+    assert_eq!(l.table_name(SHARED), Some("Apps"));
+    l.started(SHARED, 0x103);
     assert_eq!(l.book_spawn(7, "Updater", held()), Err(lichen_abi::err::EBUSY), "running");
     assert_eq!(l.book_spawn(7, "Apps", held()), Err(lichen_abi::err::EBUSY), "and itself is not started twice");
     // its end is Apps's, and Updater's record is untouched
-    l.ended(3, crate::sched::End::Exit(0));
-    assert!(matches!(l.at(3).map(|r| (r.name, r.st)), Some(("Apps", crate::launch::St::Gone(0x103, _)))));
-    assert_eq!(l.name(3), Some("Apps"), "after the end the place still names the one that ran");
+    l.ended(SHARED, crate::sched::End::Exit(0));
+    assert!(matches!(l.at(SHARED).map(|r| (r.name, r.st)), Some(("Apps", crate::launch::St::Gone(0x103, _)))));
+    assert_eq!(l.name(SHARED), Some("Apps"), "after the end the place still names the one that ran");
     // the other app starts once the first ended; its process is the Updater's, not Apps's
     l.book_spawn(7, "Updater", held()).unwrap();
     let go = l.next_start(1).unwrap();
-    assert_eq!((go.index, go.name, go.entry), (3, "Updater", 4));
-    l.started(3, 0x203);
-    assert_eq!(l.table_name(3), Some("Updater"));
-    assert!(matches!(l.at(3).map(|r| (r.name, r.st)), Some(("Updater", crate::launch::St::Running(0x203)))));
+    assert_eq!((go.index, go.name, go.entry), (SHARED, "Updater", 4));
+    l.started(SHARED, 0x203);
+    assert_eq!(l.table_name(SHARED), Some("Updater"));
+    assert!(matches!(l.at(SHARED).map(|r| (r.name, r.st)), Some(("Updater", crate::launch::St::Running(0x203)))));
     // a kill at the place goes to the running one
     l.parent_ended(0);
-    assert_eq!(l.take_kill(), Some(3));
-    l.ended(3, crate::sched::End::Killed);
-    assert_eq!(l.name(3), Some("Updater"));
+    assert_eq!(l.take_kill(), Some(SHARED));
+    l.ended(SHARED, crate::sched::End::Killed);
+    assert_eq!(l.name(SHARED), Some("Updater"));
     // the other places stay their own
-    assert!(l.owns(1) && l.owns(2) && l.owns(3) && !l.owns(0) && !l.owns(4));
+    assert!(l.owns(1) && l.owns(SHARED) && !l.owns(0) && !l.owns(SERVICE_BASE));
 }
 
 /// What the kernel does with a launch (`prod::svc::launch_step`): the place must be Free in the book, else "not yet".
@@ -581,7 +594,7 @@ fn try_start(
     Some(go)
 }
 
-/// #864: a launch at the shared place 3 stays "not yet" until the previous occupant is reaped, not merely until it has
+/// #864: a launch at the shared place stays "not yet" until the previous occupant is reaped, not merely until it has
 /// exited, and after the wait bound it answers EBUSY; once the place is reaped and scrubbed the other app starts.
 #[test]
 fn a_launch_at_the_shared_place_waits_for_the_reap_and_not_only_the_exit() {
@@ -593,40 +606,40 @@ fn a_launch_at_the_shared_place_waits_for_the_reap_and_not_only_the_exit() {
     l.book_spawn(7, "Updater", held()).unwrap();
     assert!(try_start(&mut book, &mut l, 0, 0x103).is_some());
     // the Updater exits: the process is over, its place is Reaping
-    book.ended(3, crate::sched::End::Exit(0)).unwrap();
-    l.ended(3, crate::sched::End::Exit(0));
+    book.ended(SHARED, crate::sched::End::Exit(0)).unwrap();
+    l.ended(SHARED, crate::sched::End::Exit(0));
     l.book_spawn(7, "Apps", held()).unwrap();
     // core 1 still holds views of its memory: the reap waits, and so does Apps
     for now in (0..4000).step_by(60) {
-        assert_eq!(book.reaped(3, Reap::Wait), Ok(false));
+        assert_eq!(book.reaped(SHARED, Reap::Wait), Ok(false));
         assert!(try_start(&mut book, &mut l, now, 0x203).is_none(), "not reaped at {now}");
     }
-    assert!(l.at(3).is_some_and(|r| r.spawn_ans.is_none()), "still waiting inside the bound");
+    assert!(l.at(SHARED).is_some_and(|r| r.spawn_ans.is_none()), "still waiting inside the bound");
     // the reap finishes (its pages zeroed): the next try starts Apps, as Apps
-    assert_eq!(book.reaped(3, Reap::Done { zeroed: true }), Ok(true));
+    assert_eq!(book.reaped(SHARED, Reap::Done { zeroed: true }), Ok(true));
     let go = try_start(&mut book, &mut l, 4100, 0x203).expect("free now");
     assert_eq!((go.name, go.entry), ("Apps", 5));
-    assert!(l.at(3).is_some_and(|r| r.spawn_ans == Some(Ok(0x203))));
+    assert!(l.at(SHARED).is_some_and(|r| r.spawn_ans == Some(Ok(0x203))));
     // a place that is never reaped answers the Spawn EBUSY after the bound, not a start
     let mut l = crate::launch::Launcher::new(&t);
     let mut book = Book::<16>::new();
     l.book_spawn(7, "Updater", held()).unwrap();
     try_start(&mut book, &mut l, 0, 0x103).unwrap();
-    book.ended(3, crate::sched::End::Killed).unwrap();
-    l.ended(3, crate::sched::End::Killed);
+    book.ended(SHARED, crate::sched::End::Killed).unwrap();
+    l.ended(SHARED, crate::sched::End::Killed);
     l.book_spawn(7, "Apps", held()).unwrap();
     for now in (0..6000).step_by(60) {
         assert!(try_start(&mut book, &mut l, now, 0x203).is_none());
     }
-    assert_eq!(l.at(3).and_then(|r| r.spawn_ans), Some(Err(lichen_abi::err::EBUSY)));
+    assert_eq!(l.at(SHARED).and_then(|r| r.spawn_ans), Some(Err(lichen_abi::err::EBUSY)));
     // a reap whose zeroing failed still frees the place but is counted: the pages stay dirty and the allocator zeroes
     // them before any grant (palloc::scrub::a_start_on_dirty_pages_waits_for_the_scrub)
-    assert_eq!(book.reaped(3, Reap::Done { zeroed: false }), Ok(true));
+    assert_eq!(book.reaped(SHARED, Reap::Done { zeroed: false }), Ok(true));
     assert_eq!(book.counters.dirty_reaps, 1);
 }
 
 /// #864: a secret vault, like any identity a service trusts, comes from the caller's own pid and the launcher's book of
-/// who it started, never from who holds place 3 now: a call from the old occupant's pid, or from a pid nobody started,
+/// who it started, never from who holds the place now: a call from the old occupant's pid, or from a pid nobody started,
 /// is nobody's, and the same place names the Updater and Apps by turns.
 #[test]
 fn identity_at_the_shared_place_is_the_pid_the_launcher_started_not_the_place() {
@@ -638,19 +651,22 @@ fn identity_at_the_shared_place_is_the_pid_the_launcher_started_not_the_place() 
     let (updater_pid, apps_pid) = (0x103, 0x203);
     l.book_spawn(7, "Updater", held()).unwrap();
     try_start(&mut book, &mut l, 0, updater_pid).unwrap();
-    assert_eq!(l.table_name_of(3, updater_pid), Some("Updater"));
-    assert_eq!(l.table_name_of(3, apps_pid), None, "a pid nobody started");
-    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, updater_pid).unwrap_or("?")), Some("updater"));
-    book.ended(3, crate::sched::End::Exit(0)).unwrap();
-    l.ended(3, crate::sched::End::Exit(0));
-    assert_eq!(l.table_name_of(3, updater_pid), None, "the ended occupant's pid names nobody");
-    book.reaped(3, Reap::Done { zeroed: true }).unwrap();
+    assert_eq!(l.table_name_of(SHARED, updater_pid), Some("Updater"));
+    assert_eq!(l.table_name_of(SHARED, apps_pid), None, "a pid nobody started");
+    assert_eq!(
+        crate::procman::core_app_at(SHARED, l.table_name_of(SHARED, updater_pid).unwrap_or("?")),
+        Some("updater")
+    );
+    book.ended(SHARED, crate::sched::End::Exit(0)).unwrap();
+    l.ended(SHARED, crate::sched::End::Exit(0));
+    assert_eq!(l.table_name_of(SHARED, updater_pid), None, "the ended occupant's pid names nobody");
+    book.reaped(SHARED, Reap::Done { zeroed: true }).unwrap();
     l.book_spawn(7, "Apps", held()).unwrap();
     try_start(&mut book, &mut l, 100, apps_pid).unwrap();
-    assert_eq!(l.table_name_of(3, apps_pid), Some("Apps"));
-    assert_eq!(l.table_name_of(3, updater_pid), None, "the old pid, still in a late call, is not Apps");
-    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, updater_pid).unwrap_or("?")), None);
-    assert_eq!(crate::procman::core_app_at(3, l.table_name_of(3, apps_pid).unwrap_or("?")), Some("apps"));
+    assert_eq!(l.table_name_of(SHARED, apps_pid), Some("Apps"));
+    assert_eq!(l.table_name_of(SHARED, updater_pid), None, "the old pid, still in a late call, is not Apps");
+    assert_eq!(crate::procman::core_app_at(SHARED, l.table_name_of(SHARED, updater_pid).unwrap_or("?")), None);
+    assert_eq!(crate::procman::core_app_at(SHARED, l.table_name_of(SHARED, apps_pid).unwrap_or("?")), Some("apps"));
 }
 
 /// #965: a cause from outside must not use up a service's restarts for good, and a trial must gain nothing by that.

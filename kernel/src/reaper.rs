@@ -126,7 +126,7 @@ pub fn prepare_system(
     svc: bool,
 ) -> Result<Prepared, StartError> {
     if !svc {
-        // a core app is linked for its app-window place 0-3 (#814: the system window is services only): the app path, at
+        // a core app is linked for its app-window place 0-2 (#814: the system window is services only): the app path, at
         // system origin under its table grant
         let slot = lichen_kcore::life::link_slot(place).ok_or(StartError::Place(PlaceError::Window))?;
         let blocks = lichen_kcore::life::link_blocks(place).ok_or(StartError::Place(PlaceError::Window))?;
@@ -256,7 +256,7 @@ pub fn start_boot_service(
     loader::receive_end(k, i).ok_or(StartError::Alloc(Error::BadHandle))
 }
 
-/// `start_boot_service` for a core app (#787): process `i` (0-3) at system place `place`, no endpoint.
+/// `start_boot_service` for a core app (#787): process `i` (0-2) at system place `place`, no endpoint.
 #[cfg_attr(
     any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"),
     allow(dead_code)

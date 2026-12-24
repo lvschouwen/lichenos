@@ -833,7 +833,7 @@ fn an_unmatched_block_answer_is_a_stray_and_a_matched_one_finishes() {
     assert_eq!(w.o.shm.create_finish(1, Ok((PS0, 0)), &mut w.h), Finish::Created(b.handle));
 }
 
-/// #864: the Updater and Apps share place 3. When the occupant ends, its handles and windows are revoked and its memory
+/// #864: the Updater and Apps share a place. When the occupant ends, its handles and windows are revoked and its memory
 /// returns to the pool before the next occupant has any: the place carries nothing over, and the next one starts from an
 /// empty handle table.
 #[test]

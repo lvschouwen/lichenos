@@ -1,6 +1,7 @@
 """Host tests for sysbundle.py (#782): synthetic system images, the table and the bundle layout."""
 import hashlib
 import json
+import re
 import sys
 import subprocess
 import pathlib
@@ -113,7 +114,7 @@ class Tables(unittest.TestCase):
                                            "place": 0, "restart": "never"}])
 
     def test_a_core_app_belongs_in_the_app_window_and_a_service_in_the_system_window(self):
-        # #814: the system window is services only; a core app takes one of the app window's places 0-3
+        # #814: the system window is services only; a core app takes one of the app window's places 0-2
         d = spec_dir([("a", elf(0, manifest("echo-svc")), dict(role="coreapp", restart="never", service=0))])
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
@@ -123,6 +124,20 @@ class Tables(unittest.TestCase):
         d = spec_dir([("a", elf(0, core=True), dict(role="coreapp", restart="never", window="app", place=4))])  # past the places
         with self.assertRaises(sb.PackError):
             sb.load_images(d / "spec.json", d)
+
+    def test_no_more_services_than_the_kernel_has_process_indices(self):
+        # #874: kcore SysTable::parse refuses the whole table, so the image would boot without any service
+        root = pathlib.Path(__file__).resolve().parent.parent
+        slots = re.search(r"pub const SERVICE_SLOTS: usize = (\d+);", (root / "kcore/src/procman.rs").read_text())
+        self.assertEqual(int(slots.group(1)), sb.SERVICE_SLOTS)
+
+        def load(n):
+            d = spec_dir([(f"s{i}", elf(i, manifest(f"s{i}-svc")), dict(place=i, service=i + 1)) for i in range(n)])
+            return sb.load_images(d / "spec.json", d)
+
+        self.assertEqual(len(load(sb.SERVICE_SLOTS)), sb.SERVICE_SLOTS)
+        with self.assertRaisesRegex(sb.PackError, "process indices"):
+            load(sb.SERVICE_SLOTS + 1)
 
     def test_core_apps_take_their_table_place_and_no_more_than_five(self):
         # kcore SysTable::parse (#814): the n-th core app is linked for app place n
@@ -142,7 +157,7 @@ class Tables(unittest.TestCase):
             load([core(1)])  # the first core app is not at place 1
         with self.assertRaises(sb.PackError):
             load([core(1), core(0)])  # table order is the ordinal
-        load([core(p) for p in sb.CORE_PLACE_LIST])  # the fifth core app (Apps) shares the Updater's place 3
+        load([core(p) for p in sb.CORE_PLACE_LIST])  # those from Status on share place 2
         spec = [core(p) for p in sb.CORE_PLACE_LIST] + [core(0)]
         with self.assertRaises(sb.PackError):
             load(spec)
@@ -220,20 +235,20 @@ class ProdBundle(unittest.TestCase):
                 # #770: sockets and DNS over the C6's Ethernet channel, system place 5 (128 KiB text) and a heap block
                 dict(elf="sys-net-svc.elf", role="service", service=11, window="system", place=5, restart="backoff"),
                 dict(elf="sys-lichen-home-app.elf", role="coreapp", window="app", place=0, restart="never"),
-                # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, status 2, updater 3, apps 3)
+                # #822: the core apps in procman::CORE_APPS order (home 0, settings 1, the others share 2)
                 dict(elf="sys-lichen-settings-app.elf", role="coreapp", window="app", place=1, restart="never"),
                 dict(elf="sys-lichen-status-app.elf", role="coreapp", window="app", place=2, restart="never"),
-                # #640: the Updater, launch-only like the others (core app place 3)
-                dict(elf="sys-lichen-updater-app.elf", role="coreapp", window="app", place=3, restart="never"),
-                # #864: Apps (install, installed apps, publishers) shares place 3; one of the two runs at a time
-                dict(elf="sys-lichen-apps-app.elf", role="coreapp", window="app", place=3, restart="never"),
-                # #863: Wi-Fi (scan, join, saved networks) left Settings; the third app on place 3
-                dict(elf="sys-lichen-wifi-app.elf", role="coreapp", window="app", place=3, restart="never"),
+                # #640: the Updater, launch-only like the others
+                dict(elf="sys-lichen-updater-app.elf", role="coreapp", window="app", place=2, restart="never"),
+                # #864: Apps (install, installed apps, publishers)
+                dict(elf="sys-lichen-apps-app.elf", role="coreapp", window="app", place=2, restart="never"),
+                # #863: Wi-Fi (scan, join, saved networks) left Settings
+                dict(elf="sys-lichen-wifi-app.elf", role="coreapp", window="app", place=2, restart="never"),
                 # #863: Files (browse, view, delete) too
-                dict(elf="sys-lichen-files-app.elf", role="coreapp", window="app", place=3, restart="never"),
+                dict(elf="sys-lichen-files-app.elf", role="coreapp", window="app", place=2, restart="never"),
                 # #863: Logs (the kernel log history, read-only)
-                dict(elf="sys-lichen-logs-app.elf", role="coreapp", window="app", place=3, restart="never"),
-                dict(elf="sys-lichen-notices-app.elf", role="coreapp", window="app", place=3, restart="never"),
+                dict(elf="sys-lichen-logs-app.elf", role="coreapp", window="app", place=2, restart="never"),
+                dict(elf="sys-lichen-notices-app.elf", role="coreapp", window="app", place=2, restart="never"),
             ],
         )
 

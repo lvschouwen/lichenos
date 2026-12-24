@@ -23,20 +23,20 @@ use lichen_abi::svc::proc::NAME_MAX;
 
 /// The kernel's process slots (kernel `sched::MAX_PROCS`, asserted there): places past them never run.
 pub const PROC_SLOTS: usize = 16;
-/// The places and process indices system images own, bit n = place n: #711's four core apps (home, settings, status,
-/// updater) at 0-3 and the services' indices (`SERVICE_BASE`). An SD app is never started there and never linked there
-/// (`elf::sd_place_of`; the SDK's default place is 8).
-/// The core apps' places (home, settings, status, updater) and, with the services' indices, everything an SD app never takes.
-pub const CORE_APP_PLACES: u32 = 0b1111;
+/// The places and process indices system images own, bit n = place n: the core apps' (`CORE_APPS`) at 0-2 and the services'
+/// indices (`SERVICE_BASE`). An SD app is never started there and never linked there (`elf::sd_place_of`; the SDK's default
+/// place is 8).
+pub const CORE_APP_PLACES: u32 = 0b111;
 pub const SYSTEM_PLACES: u32 = CORE_APP_PLACES | SERVICE_INDICES;
 /// The process indices of the system services (#782, ADR-001): `SERVICE_SLOTS` of them from `SERVICE_BASE`, between the
-/// core apps (0-3) and the SD apps and groups (8-15, a whole 8-place group stays free). A service's index is its ordinal
-/// among the table's `Service` entries; its system place is the table's own. To move services (to 16-23 with a larger
-/// process table) change these two constants.
-pub const SERVICE_BASE: usize = 4;
-pub const SERVICE_SLOTS: usize = 4;
+/// core apps (0-2) and the SD apps and groups (8-15, a whole 8-place group stays free). A service's index is its ordinal
+/// among the table's `Service` entries; its system place is the table's own. All five are in use since the audio service
+/// (#874). A sixth needs a larger process table, or Settings at the shared place too.
+pub const SERVICE_BASE: usize = 3;
+pub const SERVICE_SLOTS: usize = 5;
 pub const SERVICE_INDICES: u32 = ((1 << SERVICE_SLOTS) - 1) << SERVICE_BASE;
 const _: () = assert!(SERVICE_BASE + SERVICE_SLOTS <= 8, "services run into the group block at 8-15");
+const _: () = assert!(CORE_APP_PLACES & SERVICE_INDICES == 0, "a core app and a service at one process index");
 const _: () = assert!(PROC_SLOTS <= crate::life::PLACES && SYSTEM_PLACES >> PROC_SLOTS == 0);
 /// The built-in core apps (#711) by the names of their manifests, without looking at capitals, and the places their images are linked for: every one is a system place, so no SD
 /// app can ever hold a core app's place (rev-634b L2).
@@ -44,15 +44,15 @@ pub const CORE_APPS: [(&str, usize); 9] = [
     ("home", 0),
     ("settings", 1),
     ("status", 2),
-    ("updater", 3),
-    ("apps", 3),
-    ("wi-fi", 3),
-    ("files", 3),
-    ("logs", 3),
-    ("notices", 3),
+    ("updater", 2),
+    ("apps", 2),
+    ("wi-fi", 2),
+    ("files", 2),
+    ("logs", 2),
+    ("notices", 2),
 ];
-/// The place (and process index) of core app `ordinal` in table order. Two launch-only core apps, the Updater and Apps,
-/// share place 3 (#864): 64 KiB text each, so both do not fit one app, and the places 8-15 are the SD apps' (O4). A
+/// The place (and process index) of core app `ordinal` in table order. The launch-only core apps from Status on share place
+/// 2 (#864, #874): Home has the app in front closed before it opens another, so two of them never run beside each other. A
 /// place holds one process at a time; what a process is (its table entry, grant, pid, name) never comes from the place.
 pub const fn core_place(ordinal: usize) -> usize {
     CORE_APPS[ordinal].1
@@ -72,8 +72,8 @@ const _: () = {
 };
 
 /// Which core app a process at `place` is. `launched` is the name the launcher's book gives the process there (empty or
-/// "?" for a resident app such as Home, which the supervisor starts). A place is not an identity: the Updater and Apps
-/// share place 3 (#864), so a launched app is known by its name and only a resident one by its place. None for an SD
+/// "?" for a resident app such as Home, which the supervisor starts). A place is not an identity: most
+/// core apps share place 2 (#864), so a launched app is known by its name and only a resident one by its place. None for an SD
 /// app or a service.
 pub fn core_app_at(place: usize, launched: &str) -> Option<&'static str> {
     if let Some(&(name, _)) = CORE_APPS.iter().find(|a| a.0.eq_ignore_ascii_case(launched)) {

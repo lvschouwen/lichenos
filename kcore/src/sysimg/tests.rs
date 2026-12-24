@@ -255,25 +255,28 @@ fn a_fifth_core_app_has_no_place() {
     assert_eq!(SysTable::parse(&table(&five)).map(|_| ()), Err(TableError::Place));
 }
 
-/// #864: the Updater and Apps are two core apps at place 3. The table says so (the fifth core app's place is 3, not its
+/// #864: the Updater and Apps are two core apps at one place. The table says so (the fifth core app's place is not its
 /// ordinal), each entry keeps its own caps and limits, and nothing else may share a place.
 #[test]
-fn two_core_apps_may_share_place_3_with_grants_of_their_own() {
-    let mut apps = entry("apps", 0, IMG, 0, 0, 0, 3);
+fn core_apps_may_share_a_place_with_grants_of_their_own() {
+    use crate::procman::core_place;
+    let shared = core_place(4) as u8;
+    let mut apps = entry("apps", 0, IMG, 0, 0, 0, shared);
     apps[60..64].copy_from_slice(&0x7u32.to_le_bytes());
     let cores = |last: [u8; ENTRY_LEN]| -> Vec<[u8; ENTRY_LEN]> {
-        let mut v: Vec<_> = (0..4).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, i as u8)).collect();
+        let mut v: Vec<_> =
+            (0..4).map(|i| entry(&std::format!("c{i}"), 0, IMG, 0, 0, 0, core_place(i) as u8)).collect();
         v.push(last);
         v
     };
     let t = table(&cores(apps));
     let t = SysTable::parse(&t).unwrap();
     let (updater, apps) = (t.get(3).unwrap(), t.get(4).unwrap());
-    assert_eq!((updater.place, apps.place), (3, 3));
+    assert_eq!((updater.place, apps.place), (shared, shared));
     assert_ne!(updater.grant().caps, apps.grant().caps, "a grant is the entry's, never the place's");
     assert_eq!(apps.grant().caps, 0x7);
     // the fifth core app takes the place its ordinal names in CORE_APPS, no other
-    for p in [0u8, 2, 4] {
+    for p in [0, shared - 1, shared + 1, 4] {
         let bad = table(&cores(entry("apps", 0, IMG, 0, 0, 0, p)));
         assert_eq!(SysTable::parse(&bad).map(|_| ()), Err(TableError::Place), "place {p}");
     }

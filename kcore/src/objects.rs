@@ -29,8 +29,8 @@ pub const ENDPOINT_MAX: usize = 16;
 /// endpoint entry goes through is an endpoint the router saw close, and its closed mark is always the previous one,
 /// however often the generation wraps (#967).
 ///
-/// The system's own need at most 26 (counted 2026-12-23: the services 7, Home 5, one core app at each of the places
-/// 1-3 with 4, 6 and 4) and get 32.
+/// The system's own need at most 23 (counted 2026-12-24: the services 8, Home 5, Settings 4 and the core app at the shared
+/// place 6 at most) and get 32.
 pub const CONN_MAX: usize = 48;
 /// The endpoint table: endpoints, then connections.
 pub const EP_MAX: usize = ENDPOINT_MAX + CONN_MAX;
