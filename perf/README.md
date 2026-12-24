@@ -24,6 +24,12 @@ Measure on a prod or bench image. Every image builds the kernel crate for size (
 `#[optimize(speed)]`). The two dev images, `sys-dev-prod` and `sys-dev-net`, build more crates for size than prod does,
 `lichen-kcore` among them (#959), so timings from them are not release figures.
 
+## Hot functions
+
+`tools/test_hot_functions.py` holds the list of functions built for speed; the gate fails when one loses its attribute or
+a new one gets it. It cannot see a new, unmarked function on the way of a switch or a service call. After a change there,
+load `check-b` and compare `kernel.ctx_switch`, `kernel.syscall.xcore` and `kernel.ipc.svc_rtt` with `targets.toml`.
+
 ## Ratchet
 
 A metric with `ratchet = true` fails the run (exit 1) when it is worse than its `best.toml` value by more than
