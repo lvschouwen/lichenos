@@ -1,5 +1,5 @@
 //! The dev console's app words (#640), `pkg app info|remove|forget`: an installed app's record, and its removal. A
-//! `dev-pkgapp` image only (#944): rarely used, and the KCOLD of `sys-dev-prod` is full.
+//! `dev-pkgapp` build only (#944): rarely used, and no dev image with a card has the KCOLD for it.
 //!
 //! Replies, one line each: `pkg app info id=<id> ...`, `pkg app remove|forget ok id=<id>`, or `... err reason=<r>`.
 //!

@@ -192,7 +192,7 @@ pub(crate) mod jobcmd;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) mod jobs;
-/// The dev console's app words (#640): the one dev image that carries them (#944).
+/// The dev console's app words (#640), for a build that has the room for them (#944).
 #[cfg(all(
     feature = "dev-pkgapp",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))

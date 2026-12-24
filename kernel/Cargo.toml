@@ -122,8 +122,8 @@ dev-bt = ["sys-dev", "c6-mgr", "dep:lichen-bt", "dep:critical-section", "lichen-
 # #916: the `screen` word, the frame on the glass as console lines (prod/shot.rs, cold code; fbcap in kcore). Needs the display service: the
 # images with the prod bundle (sys-dev-prod, sys-dev-net).
 dev-screen = ["sys-dev"]
-# #944: rarely used words that sys-dev-prod has no KCOLD for. dev-pkgapp: `pkg app info|remove|forget` (needs the card).
-# dev-clock: the `time` words. sys-dev-net: dev-pkgapp. sys-dev: dev-clock (it has no card).
+# #944: rarely used words that sys-dev-prod and sys-dev-net have no KCOLD for. dev-pkgapp: `pkg app info|remove|forget`, in no image
+# (it needs the card, which sys-dev has not); the gate's clippy builds it. dev-clock: the `time` words, in sys-dev.
 dev-pkgapp = ["sys-dev", "blk"]
 dev-clock = ["sys-dev"]
 # The #797 service-kill dev command (the system bench images, never prod): the `svckill <service id>` console line ends the

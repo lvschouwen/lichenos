@@ -476,10 +476,9 @@ guard_sys_dev_stays_out_of_every_other_image() {
     echo "the screen capture (#916, #941) is not in exactly kernel-sys-dev-prod, kernel-sys-dev-net and kernel-sys-dev-bt" >&2
     exit 1
   fi
-  # #944: `pkg app ...` is in sys-dev-net only and the `time` words in sys-dev only: the other two have no KCOLD for them.
+  # #944: the `time` words are in sys-dev only and `pkg app ...` in no image: the others have no KCOLD for them.
   # Short format pieces make poor greps, so the symbols are the proof.
-  if ! grep -Eq 'prod::pkgapp::' <<<"$sdn_nm" || ! grep -Eq 'sysdev::time' <<<"$sd_nm" \
-    || grep -Eq 'prod::pkgapp::|sysdev::time' <<<"$sdp_nm" || grep -Eq 'sysdev::time' <<<"$sdn_nm$sdb_nm"; then
+  if ! grep -Eq 'sysdev::time' <<<"$sd_nm" || grep -Eq 'prod::pkgapp::|sysdev::time' <<<"$sdp_nm$sdn_nm$sdb_nm"; then
     echo "the app words or time words (#944) are in the wrong dev image" >&2
     exit 1
   fi

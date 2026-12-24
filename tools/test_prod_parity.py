@@ -16,9 +16,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # needs. `lichen-link-host?/wifi-scan` is already in prod through `c6-link`, so it is not a difference.
 ALLOWED_DEV = {"sys-dev", "dev-p4up", "dev-screen"}
 # #909: the bench network image adds the credentials feature and the C6 and Wi-Fi console words instead of the update words
-ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi", "dev-pkgapp", "dev-screen"}
-# #873: the same image with the Bluetooth words instead of the app words
-ALLOWED_BT = ALLOWED_NET - {"dev-pkgapp"} | {"dev-bt"}
+ALLOWED_NET = {"sys-dev", "wifi-bench", "dev-c6up", "dev-wifi", "dev-screen"}
+# #873: the same image with the Bluetooth words
+ALLOWED_BT = ALLOWED_NET | {"dev-bt"}
 
 
 def function_body(text, name):
