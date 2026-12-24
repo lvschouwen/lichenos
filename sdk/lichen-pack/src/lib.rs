@@ -1,14 +1,18 @@
 //! The packer's logic: find the manifest section in an app's ELF and check the blob against the built image.
 //!
-//! The container for the manifest inside a shipped image is #634's decision; until then the blob stays out of the loaded
-//! image (the linker script keeps `.lichen.manifest` non-alloc) and this tool is the check that an app's manifest is one
-//! the kernel's decoder accepts, names the ABI the image header names, and that the image's header length is right.
+//! The manifest stays out of the loaded image (the linker script keeps `.lichen.manifest` non-alloc). This tool is the check
+//! that it is one the kernel's decoder accepts, names the ABI the image header names, that the image's header length is
+//! right, and that the kernel's own loader takes the file (`app::admit`, #756). `app` makes that file from the ELF of a
+//! build, with the table that lets the kernel put the app at any free place.
 use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin, SD_LIMITS};
 use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 use lichen_kcore::image::STACK_RESERVE;
 use lichen_kcore::palloc::PAGE;
 
+pub mod app;
+mod elf;
 pub mod package;
+mod reloc;
 
 pub const SECTION: &str = ".lichen.manifest";
 /// The data place of an image whose header does not name one (before `PLACE_LEN_ABI`).
@@ -94,8 +98,18 @@ fn check_heap(elf: &[u8], heap_max: u32, heap_start: u32, place: u32) -> Result<
     ))
 }
 
-/// Checks `elf` (for its manifest) against `bin` (the flat image `objcopy -O binary` made of it).
+/// Checks `elf` against `bin` (the flat image `objcopy -O binary` made of it): its manifest, and that the badge's loader
+/// takes it and makes that same image.
 pub fn pack(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
+    let packed = check(elf, bin)?;
+    let (_, image, _) = app::admit(elf)?;
+    if image != bin {
+        return Err("the flat image is not the one of this ELF".into());
+    }
+    Ok(packed)
+}
+
+fn check(elf: &[u8], bin: &[u8]) -> Result<Packed, String> {
     let blob = section(elf, SECTION)?.ok_or("the ELF has no .lichen.manifest section (use lichen_sdk::manifest!)")?;
     let m = Manifest::decode(blob).map_err(|e| format!("the manifest does not decode: {e:?}"))?;
     let word = |i: usize| u32le(bin, i * 4).map(|v| v as u32).ok_or("the image is shorter than its header");
@@ -246,7 +260,7 @@ mod tests {
     #[test]
     fn packs_a_consistent_build_and_reports_the_sd_cut() {
         let elf = elf(SECTION, &blob(ABI_VERSION));
-        let p = pack(&elf, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap();
+        let p = check(&elf, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap();
         let want = format!("t 1: abi {ABI_VERSION}, image 100 bytes at 0x80400000");
         assert!(p.summary.contains(&want), "{}", p.summary);
         // POWER is asked for but an SD app never gets it
@@ -257,7 +271,7 @@ mod tests {
     /// #978: what the manifest asks for is what the app gets, or the build says why not.
     #[test]
     fn a_heap_that_its_data_place_cannot_give_is_refused_with_both_ways_out() {
-        let ask = |heap| pack(&elf(SECTION, &blob_with(ABI_VERSION, heap)), &bin(ABI_VERSION, 0x8040_0000, 100));
+        let ask = |heap| check(&elf(SECTION, &blob_with(ABI_VERSION, heap)), &bin(ABI_VERSION, 0x8040_0000, 100));
         // what is left is no whole number of pages: the heap never gets the last part
         let bytes = 0x1_0000 - STACK - 256 - STACK_RESERVE as u32;
         let left = bytes / PAGE as u32 * PAGE as u32;
@@ -287,34 +301,34 @@ mod tests {
         let mut old = good.clone();
         let at = old.windows(7).position(|w| w == b".stack\0").unwrap();
         old[at + 1] = b'x';
-        assert!(pack(&old, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap_err().contains("no .stack section"));
+        assert!(check(&old, &bin(ABI_VERSION, 0x8040_0000, 100)).unwrap_err().contains("no .stack section"));
         let mut inside = bin(ABI_VERSION, 0x8040_0000, 100);
         inside[12..16].copy_from_slice(&(DATA + STACK - 1).to_le_bytes());
-        assert!(pack(&good, &inside).unwrap_err().contains("inside the stack"));
+        assert!(check(&good, &inside).unwrap_err().contains("inside the stack"));
         // a group of places has that much more room
         let big = elf(SECTION, &blob_with(ABI_VERSION, 128 << 10));
         let mut wide = bin(ABI_VERSION, 0x8040_0000, 100);
         wide[20..24].copy_from_slice(&0x4_0000u32.to_le_bytes());
-        assert!(pack(&big, &wide).is_ok());
+        assert!(check(&big, &wide).is_ok());
     }
 
     #[test]
     fn refuses_inconsistent_builds() {
         let good = elf(SECTION, &blob(ABI_VERSION));
-        assert!(pack(&good, &bin(ABI_VERSION + 1, 0x8040_0000, 100)).unwrap_err().contains("does not match"));
+        assert!(check(&good, &bin(ABI_VERSION + 1, 0x8040_0000, 100)).unwrap_err().contains("does not match"));
         let mut short = bin(ABI_VERSION, 0x8040_0000, 100);
         short.pop();
-        assert!(pack(&good, &short).unwrap_err().contains("image end"));
-        assert!(pack(&elf(".other", BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("no .lichen.manifest"));
-        assert!(pack(&elf(SECTION, BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("does not decode"));
+        assert!(check(&good, &short).unwrap_err().contains("image end"));
+        assert!(check(&elf(".other", BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("no .lichen.manifest"));
+        assert!(check(&elf(SECTION, BLOB), &bin(ABI_VERSION, 0, 100)).unwrap_err().contains("does not decode"));
         let mut magic = bin(ABI_VERSION, 0x8040_0000, 100);
         magic[0] ^= 1;
-        assert!(pack(&good, &magic).unwrap_err().contains("magic"));
+        assert!(check(&good, &magic).unwrap_err().contains("magic"));
         // #749: the place len word
         for place in [0u32, 0x1_8000, 64, 0x8000, 0x10_0000] {
             let mut b = bin(ABI_VERSION, 0x8040_0000, 100);
             b[20..24].copy_from_slice(&place.to_le_bytes());
-            assert!(pack(&good, &b).unwrap_err().contains("place len"), "{place:#x}");
+            assert!(check(&good, &b).unwrap_err().contains("place len"), "{place:#x}");
         }
     }
 
@@ -322,17 +336,18 @@ mod tests {
     fn a_package_verifies_with_the_kernels_check_and_only_for_its_publisher() {
         use crate::package::{package, publisher, Options};
         use lichen_kcore::apppkg::{verify_signature as verify, PkgManifest, TrustStore};
-        let elf = elf(SECTION, &blob(ABI_VERSION));
-        let bin = bin(ABI_VERSION, 0x8040_0000, 100);
+        // a real app: the package's check includes the badge's loader
+        let elf = include_bytes!("../../../kcore/src/elf/stack-place8.elf");
+        let bin = include_bytes!("../../../kcore/src/elf/stack-place8.bin");
         let o = Options { seed: [3; 32], title: "Tee", icon: &[1, 2, 3], min_abi: None };
-        let pkg = package(&elf, &bin, &o).unwrap();
+        let pkg = package(elf, bin, &o).unwrap();
         let mut mine = TrustStore::new();
         mine.add(publisher([3; 32]).0).unwrap();
         let v = verify(&pkg, &mine, ABI_VERSION).unwrap();
-        assert_eq!((v.manifest().name, v.manifest().title, v.manifest().min_abi), ("t", "Tee", ABI_VERSION));
+        assert_eq!((v.manifest().name, v.manifest().title, v.manifest().min_abi), ("data", "Tee", ABI_VERSION));
         assert_eq!(v.elf(), &elf[..]);
         // the packer applies the loader-side checks: an inconsistent build makes no package
-        assert!(package(&elf, &bin[..99], &o).is_err());
+        assert!(package(elf, &bin[..99], &o).is_err());
         // another publisher's store does not trust it; the manifest decodes as a package manifest
         let mut other = TrustStore::new();
         other.add(publisher([4; 32]).0).unwrap();
@@ -340,3 +355,6 @@ mod tests {
         assert!(PkgManifest::decode(&pkg).is_ok());
     }
 }
+
+#[cfg(test)]
+mod app_tests;

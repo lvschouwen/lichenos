@@ -44,17 +44,35 @@ step "example apps, in tree"
 (cd examples && cargo build --locked -q --release)
 pack "$PWD/examples/target"
 
+step "every example becomes an app that moves, from the build alone (#756)"
+mkdir -p target/move
+for app in examples/src/bin/*.rs; do
+  app=$(basename "$app" .rs)
+  # kept whole: a refusal says why on stderr, and an app without a table must not pass
+  said=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- \
+    app "examples/target/$TARGET/release/$app" --elf "target/move/$app.elf")
+  grep -q 'runs at any free place' <<<"$said" || { echo "$app: no table of words that move" >&2; exit 1; }
+done
+
 step "the default link place is an SD place the kernel's ELF loader takes (#634): place 8, flat image = objcopy's"
 (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
   "sdk/examples/target/$TARGET/release/hello" "sdk/examples/target/$TARGET/release/hello.bin")
 
-step "example app at another load address (P4 PSRAM place 9, via the environment)"
+step "example apps at another load address (P4 PSRAM place 9, via the environment)"
 (cd examples && LICHEN_APP_TEXT=0x48420000 LICHEN_APP_DATA=0x48720000 LICHEN_APP_LEN=0x10000 \
   cargo build --locked -q --release --target-dir "$PWD/../target/slot")
 "$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/hello" target/slot/hello.bin
 slot=$(cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- target/slot/$TARGET/release/hello target/slot/hello.bin)
 echo "$slot"
 grep -q 'at 0x48420000' <<<"$slot" || { echo "the app was not linked at LICHEN_APP_TEXT" >&2; exit 1; }
+
+step "the second link (#756): each example moved from place 8 to 9 is, byte for byte, the example linked for 9"
+for app in target/move/*.elf; do
+  app=$(basename "$app" .elf)
+  "$SYSROOT_BIN/llvm-objcopy" -O binary "target/slot/$TARGET/release/$app" "target/slot/$app.bin"
+  (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
+    "sdk/target/move/$app.elf" "sdk/target/slot/$app.bin" 9)
+done
 
 step "the kernel's ELF loader takes that app at place 9 too (#634)"
 (cd .. && cargo run --locked -q -p lichen-kcore --example elfcheck --target $HOST --target-dir target/elfcheck -- \
@@ -86,6 +104,10 @@ od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$fresh/publisher.seed"
 cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- package "$fout/extapp" "$fout/extapp.bin" \
   --seed-file "$fresh/publisher.seed" --title "External app" -o "$fout/extapp.pkg"
 cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- publisher-id --seed-file "$fresh/publisher.seed"
+# and in one step from the build (#756)
+cargo run --locked -q -p lichen-pack --target $HOST --target-dir target/pack -- app "$fout/extapp" \
+  --seed-file "$fresh/publisher.seed" --title "External app" -o "$fout/extapp.pkg" > "$fresh/said"
+grep -q 'runs at any free place' "$fresh/said" || { echo "the fresh app cannot move" >&2; exit 1; }
 bash -n new-app.sh
 
 step "licences (MIT, Apache-2.0, Unicode-3.0 or ISC)"

@@ -1,8 +1,10 @@
 # Everything an app needs to build with plain `cargo build --release`. The linker script comes from the SDK's build script
-# (it writes lichen-app.ld to its OUT_DIR and adds that to the link search path). The app's load addresses are fixed per
-# slot: set LICHEN_APP_TEXT, LICHEN_APP_DATA and LICHEN_APP_LEN in the environment for a slot other than the default.
+# (it writes lichen-app.ld to its OUT_DIR and adds that to the link search path). An app over 64 KiB sets LICHEN_APP_LEN
+# (docs/sdk.md); the addresses it is linked for need no thought.
 [build]
 target = "riscv32imac-unknown-none-elf"
 
 [target.riscv32imac-unknown-none-elf]
-rustflags = ["-C", "link-arg=-Tlichen-app.ld"]
+# --emit-relocs: the linker leaves its relocations in the ELF, and `lichen-pack app` makes the table of them that lets the
+# badge run the app at any free place, beside others (#756). They do not go to the badge.
+rustflags = ["-C", "link-arg=-Tlichen-app.ld", "-C", "link-arg=--emit-relocs"]

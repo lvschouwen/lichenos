@@ -72,3 +72,4 @@ fn main(_: Args) {
 entry!(main);
 RS
 echo "new app in $dir: cd $dir && cargo build --release  (image: target/riscv32imac-unknown-none-elf/release/$name)"
+echo "for the badge: lichen-pack app <image> --seed-file <file> --title <title> -o $name.pkg  (docs/sdk.md, Packaging an app)"

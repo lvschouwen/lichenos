@@ -1,9 +1,10 @@
 //! Writes the app linker script to OUT_DIR and puts OUT_DIR on the link search path, so an app links with
 //! `-C link-arg=-Tlichen-app.ld` (its .cargo/config.toml) and needs no build script of its own.
 //!
-//! Apps are linked at fixed addresses (their slot), so an app cannot choose its own: LICHEN_APP_TEXT, LICHEN_APP_DATA
+//! Apps are linked at fixed addresses (their slot), and the kernel moves one that lichen-pack made a table for to any free
+//! place (#756), so an author need not choose: LICHEN_APP_TEXT, LICHEN_APP_DATA
 //! and LICHEN_APP_LEN (hex or decimal) override the defaults: the badge's PSRAM link place 8, the first place an SD app
-//! may run at (kcore `procman::SYSTEM_PLACES` keeps 0-2 for the core apps and 3-7 for the services; #634, the packager assigns places, #756).
+//! may run at (kcore `procman::SYSTEM_PLACES` keeps 0-2 for the core apps and 3-7 for the services; #634).
 use std::{env, fs, path::PathBuf};
 
 const DEFAULTS: [(&str, &str, u64); 3] = [

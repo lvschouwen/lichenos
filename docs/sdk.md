@@ -5,7 +5,7 @@ Rust-first, `no_std`. Everything lives in `sdk/`, its own Cargo workspace with i
 | crate | what |
 |-------|------|
 | `lichen-sdk` | runtime (`entry!`, panic, exit), heap, typed handles, events, time, service clients (fs, gfx, input, system), console and log, the manifest macro, the linker script |
-| `lichen-pack` | host tool: reads the manifest from an app's ELF and checks it against the built image; `lichen-pack package` signs an `app.pkg` (docs/update-trust.md) |
+| `lichen-pack` | host tool: `lichen-pack app` makes the badge's ELF and the signed `app.pkg` (docs/update-trust.md) from what `cargo build` left, with the table that lets the app run at any free place; it refuses what the badge's loader would refuse |
 | `examples/` | the template: three apps (hello, graphical, filesystem) in a workspace of their own, built exactly as an app outside the repo |
 
 ## Writing an app
@@ -51,7 +51,21 @@ entry!(main);
 
 ## Building and loading addresses
 
-The SDK's `build.rs` writes `lichen-app.ld` (the layout of `apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 8 (text 0x48400000, data 0x48700000, 64 KiB), the first place an SD app may run at: places 0-7 are the core apps' and the services' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. Two card apps may run at once (#880: one parked behind the other), and a Spawn whose places overlap the running one's answers EBUSY: apps that should run beside each other are linked for different places until the packager assigns them (#756). Today the default (place 8) is what every card app uses but one: MeshCore (`lichen-meshcore`) is linked for places 12 to 15 (text 0x48480000, data 0x48780000, len 0x40000). An app at places 8 to 11 (the default, or a group of up to four there) can run beside it; an app that reaches into 12 to 15 cannot, and two apps at the default cannot run beside each other. The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+The SDK's `build.rs` writes `lichen-app.ld` (the layout of `apps/app.ld.in`, with the ABI word from `lichen-abi`) to its OUT_DIR and adds that directory to the link search path; the app's `.cargo/config.toml` passes `-Tlichen-app.ld`. An app is linked at fixed addresses, so the environment can move it: `LICHEN_APP_TEXT`, `LICHEN_APP_DATA`, `LICHEN_APP_LEN` (the length of each region, also written into the image header as the place len: 64 KiB for one PSRAM place, up to 512 KiB for a group, #749). The default is PSRAM link place 8 (text 0x48400000, data 0x48700000, 64 KiB), the first place an SD app may run at: places 0-7 are the core apps' and the services' (kcore `procman::SYSTEM_PLACES`, #634) and the kernel refuses an SD app there. Which place it is does not matter to an author: the kernel puts the app at any free one (next paragraph). The gate checks the default build with the kernel's ELF loader, builds `hello` at another place through the environment and checks `lichen-pack` reports it. A test keeps the script's layout identical to `apps/app.ld.in`.
+
+**Any free place (#756).** Two card apps may run at once (#880: one parked behind the other), and they need two places. The template's
+`.cargo/config.toml` has the linker leave its relocations in the ELF (`-C link-arg=--emit-relocs`), and `lichen-pack app` makes of them a
+table of the words that hold an address (section `.lichen.move`, `docs/abi.md`; 2.5 KB for an app of 256 KiB, 40 bytes for `hello`). The
+kernel starts the app where it is linked when that place is free, and else moves it to the first free one of its size, so two apps
+from two authors run beside each other without knowing of each other. What a move cannot do is refused by lichen-pack by its name: code or
+data that needs a GOT, or that reaches an address outside the app by its distance.
+
+An app without the table still runs, at its one place: one packed before this, one built without the flag, or one stripped before
+lichen-pack saw it. When another app has that place, its Spawn answers EADDRINUSE and Home names the app in the way. Packing it again with this
+SDK is all it takes. A Lichen from before this runs an app with a table where it is linked.
+
+When a moved app faults, its program counter is that of its place: the console says `sd: <app>: linked for place 8, runs at 11`, so take
+(11 - 8) * 0x20000 off before you look it up in the ELF.
 
 **An app over 64 KiB (#749).** The default place is 64 KiB for text and for data. A bigger app sets `LICHEN_APP_LEN` for its build
 (a power of two, `0x20000`, `0x40000` or `0x80000`, at least the larger of its text and its data; MeshCore, about 140 KB, builds
@@ -60,11 +74,12 @@ the default addresses are place 8's, where a group of every size fits, so nothin
 The package install does not look at the size: the launch does (`LoadError::PlaceLen` if the header's place len is not the slot's,
 and the group must be free). This path has run in the host loader tests; the first run on a badge is MeshCore's.
 
-After the build, `llvm-objcopy -O binary app app.bin` gives the flat image and `lichen-pack app app.bin -o app.manifest` checks it: the manifest decodes with the kernel's decoder, its ABI equals the header's, the header's image end is the text start plus the file length, and the header's place len is a power of two the image fits in.
+After the build, `lichen-pack app <the ELF cargo built> --elf <name>.elf` writes the ELF for the badge (see "Packaging an app" for the
+signed package). The steps from before it keep working, without the table: `llvm-objcopy -O binary app app.bin` gives the flat image and `lichen-pack app app.bin -o app.manifest` checks it: the manifest decodes with the kernel's decoder, its ABI equals the header's, the header's image end is the text start plus the file length, and the header's place len is a power of two the image fits in. The badge's own loader has the last word (`kcore::elf`), here as in `lichen-pack app`.
 
 ## Installing on the badge (#634, #640)
 
-An app is installed as `/apps/<name>/app.elf` on the card, `<name>` being its manifest's name, and linked for an SD place (the default). Strip the built ELF first, keeping the manifest: `llvm-objcopy --strip-all --keep-section=.lichen.manifest <built elf> <name>.elf`.
+An app is installed as `/apps/<name>/app.elf` on the card, `<name>` being its manifest's name, and linked for an SD place (the default). `lichen-pack app <built elf> --elf <name>.elf` makes it.
 
 On a development image (`sys-dev-prod`) the file goes over the USB console as an upload to that path (the bench tool's upload option, or the console's `fs put`, `fs data`, `fs commit` lines). It is checked as a launch would check it before it replaces an installed one, and the app then appears on Home. `fs rm` of `app.elf` and then of its directory uninstalls it; `/data/<name>` stays. The app sees its private directory as `/sd/data` and nothing else of the card (`sdk/examples/src/bin/counter.rs`).
 
@@ -86,7 +101,7 @@ Apps build for `riscv32imac-unknown-none-elf` (soft float, ilp32), like the kern
 2. An expired `event_wait`: the table says "bits taken", not whether a timeout is 0 or ETIMEDOUT. The SDK reads both as "no bits".
 3. (closed, #627) The entry arguments (a0..a3 at `_start`) are reserved and zero for an app (docs/abi.md, "Entry arguments"); `rt::Args` is opaque and a debug build panics on a non-zero word.
 4. Where the manifest blob travels with an image is open (#634); the SDK keeps it in a non-loaded ELF section.
-5. App load addresses are per slot and unknown to an out-of-tree app; the environment variables above are the stopgap, and the kernel's loader or the packaging step should own relocation or a fixed per-app address.
+5. (closed, #756) App load addresses: lichen-pack writes a table of the words that move, and the kernel starts the app at any free place ("Any free place" above).
 6. `apps/app.ld.in` still hard-codes `LONG(1)` (decision 1 of #624); the SDK's script generates it.
 7. `abi::manifest`'s `SERVICES_ALL` is private and `Manifest::encode` is not `const`, so the SDK repeats the services mask and the layout (`manifest::Spec::encode`), pinned to the abi by a host test.
 8. (for #626, superseded by 10 below) The size of a shared-memory object is not observable by its holder: SHM_MAP returns an address only and HANDLE_INFO only kind and rights. The SDK therefore computes a gfx surface's size itself (`surface_bytes`), requires the reply to agree, and checks kind and rights, but cannot confirm the object is that large. A `SHM_MAP` that returns the mapped length (or a size in `HANDLE_INFO`) would close this; `Shm::from_handle` stays `unsafe` until then.
@@ -284,10 +299,9 @@ The badge installs a signed package, one file named after its app (`myapp.pkg`):
 
 ```sh
 cargo build --release
-llvm-objcopy -O binary target/riscv32imac-unknown-none-elf/release/myapp myapp.bin
 od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > ~/myapp.seed      # once: your publisher seed; keep it out of the repository
 lichen-pack publisher-id --seed-file ~/myapp.seed               # prints the key the badge's owner trusts (`pkg add <key>`)
-lichen-pack package target/riscv32imac-unknown-none-elf/release/myapp myapp.bin \
+lichen-pack app target/riscv32imac-unknown-none-elf/release/myapp \
     --seed-file ~/myapp.seed --title "My app" [--icon icon.bin] [--min-abi 2] -o myapp.pkg
 ```
 
@@ -303,7 +317,8 @@ reference apps' `build.sh` (`lichen-tetris`, `lichen-supaplex`, `lichen-meshcore
 `~/.config/lichen-apps/publisher.seed`, make it on first use and end in `target/<name>.pkg`: the pattern for an outside app. The
 firmware's own development key is a different authority (`docs/update-trust.md`) and is never an app publisher's.
 
-Strip the ELF first when its size matters (keep the manifest section, see above). While you develop, a `sys-dev` badge takes the package over USB: the owner trusts the publisher once (`pkg add <key>`, kept until reboot) and sends the package with `fs put <len> /apps/<name>/app.pkg`. A package grants nothing by itself: the capabilities are those of the ELF's manifest, cut to what an SD app may have.
+Give `lichen-pack app` the ELF as cargo built it, not a stripped one: it reads the relocations and leaves them and the symbols out
+of the package. `lichen-pack package <app.elf> <app.bin> ...` still signs an ELF as it is. While you develop, a `sys-dev` badge takes the package over USB: the owner trusts the publisher once (`pkg add <key>`, kept until reboot) and sends the package with `fs put <len> /apps/<name>/app.pkg`. A package grants nothing by itself: the capabilities are those of the ELF's manifest, cut to what an SD app may have.
 
 ## Installed apps (`lichen_sdk::apps`, #640, #864)
 `apps::list`, `info`, `launch` and `terminate` read `/sd/apps/<id>/app.rec` (the install's record, `lichen_abi::apprec`; the volume's `/apps`, which the kernel and the console's `fs` words name without the `/sd` mount, #891) and the ELF beside it. A record holds the publisher id, the version and the version floor (the highest ever committed; a first install that is cut carries none, `"0"`), the ELF's signed length and SHA-256, the title, and the grants shown at install (caps cut to the SD ceiling, services, quotas, heap block). Launch and terminate are the proc service's SPAWN and KILL. Removing is `System::app_remove`, a job of the kernel (#892, `docs/abi.md` APP_REMOVE). Listing is fs calls, on paths under the `/sd` mount (`/sd/apps/...`). The fs service gives a system-origin process only what its role needs (`CoreRoles`, #838): the launcher (`SHELL` or `SPAWN`: Home) reads `/apps`; a holder of `UPDATE` that has the fs service (the Apps core app; the Updater has no fs service) reads it too, and the owner's packages in `/packages`, and changes nothing in either; every other core app and service has no path at all, and nobody formats or checks the card over IPC (installs, removals and the console's format and check are kernel jobs). An SD app gets only `/sd/data/<id>` and its read-only `/sd/assets`, and can neither list `/apps` nor write a record or an ELF.
