@@ -24,11 +24,11 @@ fn larger(disk: Vec<u8>) -> Jobs {
     j
 }
 
-fn restarted(j: &Jobs) -> Jobs {
+pub(super) fn restarted(j: &Jobs) -> Jobs {
     larger(j.card.borrow().disk.clone())
 }
 
-fn ask(j: &mut Jobs, req: FsRequest) -> Result<Option<Inspection>, isize> {
+pub(super) fn ask(j: &mut Jobs, req: FsRequest) -> Result<Option<Inspection>, isize> {
     let mut buf = [0u8; MSG_MAX];
     let n = enc(&req, 3, &mut buf).unwrap();
     let len = j.srv.serve(&A, &mut buf, n);
@@ -39,7 +39,7 @@ fn ask(j: &mut Jobs, req: FsRequest) -> Result<Option<Inspection>, isize> {
     }
 }
 
-fn file_of(j: &mut Jobs, req: FsRequest) -> u32 {
+pub(super) fn file_of(j: &mut Jobs, req: FsRequest) -> u32 {
     let mut buf = [0u8; MSG_MAX];
     let n = enc(&req, 3, &mut buf).unwrap();
     let len = j.srv.serve(&A, &mut buf, n);

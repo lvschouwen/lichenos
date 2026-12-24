@@ -10,27 +10,35 @@
 //!   streak (`IO_STREAK`) and, through `Medium::failed`, a RESET asked of the kernel.
 //! - Every call is bounded by the transport's timeout, so a dead or restarting kernel side or a hung card ends in an
 //!   error, never in a wait without end.
+//! - The sectors read one by one last are kept (`cache`, #830): fs is the only writer of the card, and every handle on it
+//!   goes through this client. A copy answers only while the card itself answered in the last `FRESH_US`, so a card that
+//!   was pulled is noticed as before.
 use crate::block::{BlockDevice, BlockError, Stamp, SECTOR};
 use crate::server::{CardState, Medium};
 use crate::MountToken;
+use cache::Cache;
 use core::cell::RefCell;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode, Header, MSG_MAX};
 use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, APP_MAX, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES};
+
+mod cache;
 
 /// One request to the block service and its reply, in whole messages. `Err` is an errno: the service's own answer
 /// (an error reply) or the transport's (ETIMEDOUT, EPIPE for a service that ended, ENODEV when nothing is connected).
 pub trait Transport {
     /// Sends `msg`, waits (bounded) for the reply and returns its length in `reply`.
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize>;
+    /// Microseconds from any start, never backwards.
+    fn now_us(&mut self) -> u64;
 }
 
 pub struct BlkClient<T: Transport> {
     t: T,
     txn: u32,
     info: Info,
-    /// The cached `info` may be out of date: refresh before the next `card`.
-    stale: bool,
+    /// `info` is as the kernel said it last. False: it may be out of date, refresh before the next `card`.
+    current: bool,
     /// Device faults so far (wrapping): `Medium::faults`.
     faults: u32,
     /// Times `card` found the kernel's card `Failed` (wrapping): a RESET is asked on the first and then every
@@ -38,16 +46,32 @@ pub struct BlkClient<T: Transport> {
     failed_seen: u32,
     /// Sector writes tried so far (wrapping): `BlockDevice::stamp`.
     writes: u32,
+    /// Sectors of the card in `info`, and when it answered a transfer last.
+    cache: Cache,
+    heard_us: u64,
 }
 
 /// `card` asks for a reset on every this-many sightings of a failed card.
 pub const RESET_EVERY: u32 = 16;
 
+/// A copy of a sector answers for the card this long after the card itself did.
+pub const FRESH_US: u64 = 1_000_000;
+
 const ABSENT: Info = Info { state: State::Absent, generation: 0, sectors: 0, read_only: false };
 
 impl<T: Transport> BlkClient<T> {
     pub const fn new(t: T) -> Self {
-        BlkClient { t, txn: 0, info: ABSENT, stale: true, faults: 0, failed_seen: 0, writes: 0 }
+        BlkClient {
+            t,
+            txn: 0,
+            info: ABSENT,
+            current: false,
+            faults: 0,
+            failed_seen: 0,
+            writes: 0,
+            cache: Cache::new(),
+            heard_us: 0,
+        }
     }
 
     pub fn transport(&mut self) -> &mut T {
@@ -75,27 +99,32 @@ impl<T: Transport> BlkClient<T> {
     /// Ask the kernel how the card is. A service that cannot answer is "no card" for now.
     pub fn refresh(&mut self) -> Info {
         let got = self.rpc(&Request::Info, |r| if let Reply::Info(i) = r { Some(i) } else { None });
-        self.info = match got {
+        let now = match got {
             Ok(i) => i,
             Err(_) => Info { state: State::Absent, ..self.info },
         };
-        self.stale = false;
+        if now != self.info {
+            self.cache.clear();
+        }
+        self.info = now;
+        self.current = true;
         self.info
     }
 
     fn fault(&mut self) {
         self.faults = self.faults.wrapping_add(1);
-        self.stale = true;
+        self.current = false;
     }
 
     /// What a failed transfer means to the engine; books the fault or the card change.
     fn failed(&mut self, e: isize) -> BlockError {
+        self.cache.clear();
         match e {
             err::ERANGE => BlockError::OutOfRange,
             err::EROFS => BlockError::ReadOnly,
             // the card is not what the request was made for: not a fault of the device
             ESTALE | err::ENODEV | err::EAGAIN | err::EPERM => {
-                self.stale = true;
+                self.current = false;
                 BlockError::Io
             }
             _ => {
@@ -106,7 +135,7 @@ impl<T: Transport> BlkClient<T> {
     }
 
     fn ready(&mut self) -> Result<Info, BlockError> {
-        if self.stale || self.info.state != State::Ready {
+        if !self.current || self.info.state != State::Ready {
             self.refresh();
         }
         if self.info.state == State::Failed {
@@ -131,11 +160,28 @@ impl<T: Transport> BlkClient<T> {
             });
             got.map_err(|e| self.failed(e))?;
         }
+        self.heard_us = self.t.now_us();
+        Ok(())
+    }
+
+    /// One sector that is read by itself: a folder, a table, the end of a file. From the copy if there is one.
+    fn read_kept(&mut self, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        let up = self.current && self.info.state == State::Ready;
+        if up
+            && self.t.now_us().wrapping_sub(self.heard_us) < FRESH_US
+            && let Some(copy) = self.cache.get(lba)
+        {
+            out.copy_from_slice(copy);
+            return Ok(());
+        }
+        self.read_one(lba, out)?;
+        self.cache.put(lba, out);
         Ok(())
     }
 
     fn write_one(&mut self, lba: u64, data: &[u8]) -> Result<(), BlockError> {
         self.writes = self.writes.wrapping_add(1);
+        self.cache.forget(lba);
         let info = self.ready()?;
         if info.read_only {
             return Err(BlockError::ReadOnly);
@@ -216,12 +262,12 @@ impl<T: Transport> BlkClient<T> {
     pub fn reset(&mut self) {
         let generation = self.info.generation;
         let _ = self.rpc(&Request::Reset { generation }, |r| matches!(r, Reply::Reset).then_some(()));
-        self.stale = true;
+        self.current = false;
     }
 
     /// The card as the server's `Medium` reports it.
     pub fn card(&mut self) -> CardState {
-        if self.stale || self.info.state != State::Ready {
+        if !self.current || self.info.state != State::Ready {
             self.refresh();
         }
         // The kernel gave the card up (repeated faults) and only a reset brings it back: ask, without waiting for a
@@ -270,6 +316,10 @@ impl<T: Transport> BlockDevice for BlkDev<'_, T> {
         if !buf.len().is_multiple_of(SECTOR) {
             return Err(BlockError::OutOfRange);
         }
+        // A longer run is the inside of a file, which nobody reads twice soon: straight from the card, and no line is lost.
+        if buf.len() == SECTOR {
+            return self.0.borrow_mut().read_kept(lba, buf);
+        }
         for (i, s) in buf.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
             let at = lba.checked_add(i as u64).ok_or(BlockError::OutOfRange)?;
             self.0.borrow_mut().read_one(at, s)?;
@@ -292,7 +342,7 @@ impl<T: Transport> BlockDevice for BlkDev<'_, T> {
     /// `None` after a transfer that failed: the kernel has not said since which card is up.
     fn stamp(&self) -> Option<Stamp> {
         let c = self.0.borrow();
-        let up = !c.stale && c.info.state == State::Ready;
+        let up = c.current && c.info.state == State::Ready;
         up.then_some(Stamp { generation: c.info.generation, writes: c.writes })
     }
 }
@@ -316,8 +366,11 @@ impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
     fn card(&self) -> CardState {
         self.blk.borrow_mut().card()
     }
+    /// A mount or a check looks at the card itself, not at copies.
     fn attach(&mut self) -> Option<(BlkDev<'m, T>, &'m mut K)> {
-        (self.blk.borrow_mut().info.state == State::Ready).then(|| (BlkDev(self.blk), (self.token)()))
+        let mut blk = self.blk.borrow_mut();
+        blk.cache.clear();
+        (blk.info.state == State::Ready).then(|| (BlkDev(self.blk), (self.token)()))
     }
     fn failed(&mut self) {
         self.blk.borrow_mut().reset();

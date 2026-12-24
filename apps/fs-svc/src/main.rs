@@ -72,6 +72,9 @@ struct Wire {
 }
 
 impl Transport for Wire {
+    fn now_us(&mut self) -> u64 {
+        abi::time_mono().unwrap_or(0)
+    }
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
         if self.ep.get() == 0 {
             let h = abi::syscall(abi::sys::SVC_CONNECT, id::BLK as usize, 0, 0);
