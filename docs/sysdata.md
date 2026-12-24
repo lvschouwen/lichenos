@@ -74,7 +74,8 @@ that is neither `0` nor `1` turns its radio off (airplane mode on), and a settin
 both off; nothing is written then, the kernel logs `radio: settings unreadable, off until they read` and reads again
 about once a second. **A damaged store is airplane mode** (#952): a record that no longer checks (the log ends there,
 so an older value, or none, would count), or a sector header that is neither valid nor erased (two sectors that both
-lack the magic were never this store's, that is a fresh badge). The kernel reads the store afresh until two reads in a
+lack the magic were never this store's, that is a fresh badge, unless a record of the store stands right behind such a
+header: then the magic itself was damaged, #955). The kernel reads the store afresh until two reads in a
 row agree, then saves `radio.airplane=1` itself and logs `radio: settings damaged, airplane mode saved`. If it cannot
 save, the radios stay off (`radio: settings damaged, airplane mode not saved`), it tries again after 1 s, 2 s and so on
 up to once a minute, and every other SET saves airplane mode first or fails. The price: a power cut inside a write of

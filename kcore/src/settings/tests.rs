@@ -42,6 +42,29 @@ fn foreign_bytes_in_both_sectors_read_as_empty_and_the_first_set_takes_over() {
 }
 
 #[test]
+fn damage_in_the_magic_itself_is_no_fresh_badge() {
+    // #955: a store that never compacted has the magic in one sector only
+    let mut ram = vec![0xFF; 2 * SECTOR as usize];
+    {
+        let (mut s, mut f) = reopen(&mut ram);
+        s.set(&mut f, "radio.airplane", b"1").unwrap();
+    }
+    for bit in 0..32 {
+        let mut hurt = ram.clone();
+        hurt[bit / 8] ^= 1 << (bit % 8);
+        let (mut s, mut f) = reopen(&mut hurt);
+        assert!(s.damaged() && s.is_empty(), "bit {bit}");
+        s.set(&mut f, "radio.airplane", b"0").unwrap();
+        let (s, mut f) = reopen(&mut hurt);
+        assert_eq!((s.damaged(), get(&s, &mut f, "radio.airplane")), (false, Some(b"0".to_vec())), "bit {bit}");
+    }
+    // the very first SET, cut before its header: nothing was ever in force, so nothing is lost
+    let mut first = ram.clone();
+    first[..HEADER as usize].fill(0xFF);
+    assert!(!reopen(&mut first).0.damaged());
+}
+
+#[test]
 fn many_updates_compact_and_every_key_keeps_its_last_value() {
     let mut ram = vec![0xFFu8; WINDOW];
     let mut want = BTreeMap::new();

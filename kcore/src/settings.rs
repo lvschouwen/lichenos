@@ -10,8 +10,9 @@
 //!
 //! **A store can tell that it is damaged** ([`Settings::damaged`]): the active sector's tail is not clean (a record
 //! that no longer checks ends the log, and what it and its successors held is gone), or a header is neither valid nor
-//! erased while at least one sector has the magic (two that lack it were never this store's). A torn append reads the same; a cut compaction does not, its header is still erased. The next SET, even
-//! one that changes nothing, then compacts into the other sector.
+//! erased while a sector has the magic or a record of this store stands behind it (the magic itself was damaged, #955;
+//! without either the sectors were never this store's). A torn append reads the same; a cut compaction does not, its
+//! header is still erased. The next SET, even one that changes nothing, then compacts into the other sector.
 //!
 //! Sector layout (little-endian): a 16-byte header, then records back to back, then 0xFF to the end.
 //!
@@ -153,6 +154,13 @@ fn read_record(f: &mut impl Flash, base: u32, pos: u32, rec: &mut [u8; REC_MAX])
     Ok((crc == crc32(0, &rec[..n - 4])).then_some(n))
 }
 
+/// Does a record of this store stand right behind the header of the sector at `base`?
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn first_record(f: &mut impl Flash, base: u32) -> Result<bool, Error> {
+    let mut rec = [0u8; REC_MAX];
+    Ok(read_record(f, base, HEADER, &mut rec)?.is_some())
+}
+
 /// Program `data` at `at` and read it back.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn write_verified(f: &mut impl Flash, at: u32, data: &[u8]) -> Result<(), Error> {
@@ -212,7 +220,9 @@ impl Settings {
         let mut s =
             Settings { active: None, seq: 0, end: HEADER, clean: false, damaged: false, n: 0, idx: [NO_ENTRY; KEYS] };
         let headers = (header(f, 0)?, header(f, 1)?);
-        s.damaged = (headers.0.magic || headers.1.magic) && (headers.0.bad || headers.1.bad);
+        let ours = headers.0.magic || headers.1.magic;
+        s.damaged =
+            headers.0.bad && (ours || first_record(f, 0)?) || headers.1.bad && (ours || first_record(f, SECTOR)?);
         let cur = match (headers.0.seq, headers.1.seq) {
             (Some(a), Some(b)) if b > a => Some((1, b)),
             (Some(a), _) => Some((0, a)),

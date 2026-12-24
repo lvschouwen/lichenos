@@ -1222,9 +1222,9 @@ fn at(ram: &[u8], what: &[u8]) -> usize {
 
 #[test]
 fn a_damaged_store_is_airplane_mode_saved_until_the_owner_says_otherwise() {
-    // the last record, an earlier one, and the header of a newer sector
-    let flips: [fn(&[u8]) -> usize; 3] =
-        [|r| at(r, b"radio.airplane"), |r| at(r, b"radio.wifi"), |_| crate::nor::SECTOR + 4];
+    // the last record, an earlier one, the header of a newer sector, and the magic of the only one (#955)
+    let flips: [fn(&[u8]) -> usize; 4] =
+        [|r| at(r, b"radio.airplane"), |r| at(r, b"radio.wifi"), |_| crate::nor::SECTOR + 4, |r| at(r, b"LSET")];
     for (i, flip) in flips.iter().enumerate() {
         let mut ram = switched_off();
         if i == 2 {
