@@ -8,12 +8,7 @@
 use crate::frame::{HEIGHT, WIDTH};
 use crate::text::{draw_text, Target};
 use core::fmt::Write;
-use embedded_graphics::{
-    mono_font::ascii::FONT_10X20,
-    pixelcolor::Rgb565,
-    prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
-};
+use embedded_graphics::{mono_font::ascii::FONT_10X20, pixelcolor::Rgb565, prelude::*, primitives::Rectangle};
 
 // The colours come from the system palette (`palette.rs`, #926). Dark, the default, is the brand set of the firmware
 // theme (#101820 sheet, amber and teal); the light set is the poster wall's.
@@ -318,7 +313,7 @@ impl Refresh {
 }
 
 pub(crate) fn fill(fb: &mut impl Target, r: Rectangle, c: Rgb565) {
-    let _ = r.into_styled(PrimitiveStyle::with_fill(c)).draw(fb);
+    let _ = fb.fill_solid(&r, c);
 }
 
 /// Text at pixel `(x, y)` (top-left), `scale` times the 10x20 font, on `bg`. `x` and `y` are multiples of `scale`

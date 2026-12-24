@@ -1,10 +1,6 @@
 //! The two bring-up patterns: colour bars, and an asymmetric orientation pattern.
 use crate::frame::{Frame, HEIGHT, WIDTH};
-use embedded_graphics::{
-    pixelcolor::Rgb565,
-    prelude::*,
-    primitives::{PrimitiveStyle, Rectangle, Triangle},
-};
+use embedded_graphics::{pixelcolor::Rgb565, prelude::*, primitives::Rectangle};
 
 pub const WHITE: Rgb565 = Rgb565::new(31, 63, 31);
 pub const YELLOW: Rgb565 = Rgb565::new(31, 63, 0);
@@ -21,7 +17,16 @@ pub const BARS: [Rgb565; 8] = [WHITE, YELLOW, CYAN, GREEN, MAGENTA, RED, BLUE, B
 pub const RAMP_H: u32 = 60;
 
 fn fill(fb: &mut Frame, x: i32, y: i32, w: u32, h: u32, c: Rgb565) {
-    let _ = Rectangle::new(Point::new(x, y), Size::new(w, h)).into_styled(PrimitiveStyle::with_fill(c)).draw(fb);
+    let _ = fb.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w, h)), c);
+}
+
+/// The 101 rows of a triangle from row `y` down; `row(i)` is row i's first column and width. The library's own triangle is 5 KB of
+/// code, in every kernel image (#873).
+fn rows(fb: &mut Frame, y: i32, c: Rgb565, row: impl Fn(i32) -> (i32, u32)) {
+    for i in 0..=100 {
+        let (x, w) = row(i);
+        fill(fb, x, y + i, w, 1, c);
+    }
 }
 
 /// Eight vertical bars (90 px each) over a left-to-right grey ramp in the bottom `RAMP_H` rows.
@@ -48,22 +53,21 @@ fn bars_in(fb: &mut Frame, y0: u32, h: u32) {
 pub fn render_orientation(fb: &mut Frame) {
     fill(fb, 0, 0, WIDTH, HEIGHT, BLACK);
     let (w, h) = (WIDTH as i32, HEIGHT as i32);
-    let _ = Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT))
-        .into_styled(PrimitiveStyle::with_stroke(WHITE, 1))
-        .draw(fb);
+    for (x, y, w, h) in [(0, 0, WIDTH, 1), (0, h - 1, WIDTH, 1), (0, 0, 1, HEIGHT), (w - 1, 0, 1, HEIGHT)] {
+        fill(fb, x, y, w, h, WHITE);
+    }
     fill(fb, 8, 8, 100, 100, RED);
-    let _ = Triangle::new(Point::new(w - 9, 8), Point::new(w - 109, 8), Point::new(w - 9, 108))
-        .into_styled(PrimitiveStyle::with_fill(GREEN))
-        .draw(fb);
+    rows(fb, 8, GREEN, |i| (w - 109 + i, 101 - i as u32));
     fill(fb, 8, h - 109, 100, 100, BLUE);
     // The L: a vertical and a horizontal bar sharing the bottom-right corner.
     fill(fb, w - 109, h - 109, 30, 100, WHITE);
     fill(fb, w - 109, h - 39, 100, 30, WHITE);
     // Up arrow (head + shaft) at the centre; "TOP" above it.
     let cx = w / 2;
-    let _ = Triangle::new(Point::new(cx, 200), Point::new(cx - 70, 300), Point::new(cx + 70, 300))
-        .into_styled(PrimitiveStyle::with_fill(YELLOW))
-        .draw(fb);
+    rows(fb, 200, YELLOW, |i| {
+        let half = (i * 7 + 4) / 10;
+        (cx - half, 2 * half as u32 + 1)
+    });
     fill(fb, cx - 20, 300, 40, 140, YELLOW);
     crate::status::text(fb, "TOP", cx - 45, 24, 3, WHITE, BLACK);
 }

@@ -2,6 +2,7 @@ use embedded_graphics::{
     geometry::Point,
     pixelcolor::{raw::RawU16, Rgb565},
     prelude::*,
+    primitives::{PrimitiveStyle, Rectangle, Triangle},
 };
 use lichen_gfx::*;
 
@@ -121,6 +122,38 @@ fn orientation_markers_are_distinct_and_in_place() {
     assert!(lit(330, 390, 20, 90));
     assert!(!lit(330, 390, 100, 190));
     dump("orientation", &b, 720);
+}
+
+/// The triangles and the border are drawn by hand, since the library's are 5 KB in every kernel: the same dots as the library's.
+#[test]
+fn the_orientation_shapes_are_the_library_ones() {
+    let mut ours = canary_buf(720, 0);
+    render_orientation(&mut Frame::new(&mut ours, 720).unwrap());
+    let mut lib = canary_buf(720, 0);
+    let mut f = Frame::new(&mut lib, 720).unwrap();
+    let green = PrimitiveStyle::with_fill(Rgb565::new(0, 63, 0));
+    let yellow = PrimitiveStyle::with_fill(Rgb565::new(31, 63, 0));
+    f.clear(Rgb565::BLACK).unwrap();
+    let all = Rectangle::new(Point::zero(), Size::new(720, 720));
+    all.into_styled(PrimitiveStyle::with_stroke(Rgb565::WHITE, 1)).draw(&mut f).unwrap();
+    let corner = [Point::new(711, 8), Point::new(611, 8), Point::new(711, 108)];
+    Triangle::from_slice(&corner).into_styled(green).draw(&mut f).unwrap();
+    let arrow = [Point::new(360, 200), Point::new(290, 300), Point::new(430, 300)];
+    Triangle::from_slice(&arrow).into_styled(yellow).draw(&mut f).unwrap();
+    let mut differ = Vec::new();
+    for y in 0..720 {
+        for x in 0..720 {
+            // what else the pattern holds: the two squares, the L, the arrow's shaft and the text
+            let other = (8..108).contains(&x) && !(108..611).contains(&y)
+                || (611..711).contains(&x) && y >= 611
+                || (340..380).contains(&x) && (300..440).contains(&y)
+                || (300..420).contains(&x) && (20..100).contains(&y);
+            if !other && at(&ours, 720, x, y) != at(&lib, 720, x, y) {
+                differ.push((x, y));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} dots differ: {:?}", differ.len(), &differ[..differ.len().min(24)]);
 }
 
 #[test]
