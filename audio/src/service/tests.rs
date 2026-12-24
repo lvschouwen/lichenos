@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 /// The shared memory as the kernel gives it: objects by key, `MAPPED` windows, handles that must be given back.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     blocks: BTreeMap<u32, Vec<AtomicU32>>,
     mapped: Vec<u32>,
     handles: Vec<u32>,
@@ -16,6 +16,7 @@ struct Fake {
 
 impl Mem for Fake {
     fn create(&mut self, bytes: u32) -> Result<u32, isize> {
+        assert!(self.blocks.len() < 4, "the kernel gives a process four objects");
         self.next += 1;
         self.blocks.insert(self.next, (0..bytes / 4).map(|_| AtomicU32::new(0)).collect());
         Ok(self.next)
@@ -57,21 +58,21 @@ fn view(words: &[AtomicU32]) -> Block<'_> {
 
 /// An app: its connection, and its view of its block.
 #[derive(Clone, Copy)]
-struct App {
+pub(crate) struct App {
     who: Caller,
     key: u32,
 }
 
-const A: Caller = Caller { conn: 11, pid: 0x101 };
-const B: Caller = Caller { conn: 22, pid: 0x202 };
+pub(crate) const A: Caller = Caller { conn: 11, pid: 0x101 };
+pub(crate) const B: Caller = Caller { conn: 22, pid: 0x202 };
 
-struct Rig {
-    svc: Service<Fake>,
+pub(crate) struct Rig {
+    pub(crate) svc: Service<Fake>,
 }
 
 impl Rig {
     /// A service with a sound output, full volume, and `front` in front.
-    fn new(front: Caller) -> Rig {
+    pub(crate) fn new(front: Caller) -> Rig {
         let mut svc = Service::new(Fake::default());
         svc.set_present(true);
         svc.set_master(VOLUME_MAX);
@@ -79,7 +80,7 @@ impl Rig {
         Rig { svc }
     }
     /// The first stream of a connection.
-    fn app(&mut self, who: Caller, rate: u32) -> App {
+    pub(crate) fn app(&mut self, who: Caller, rate: u32) -> App {
         let r = self.svc.call(who, Request::Open { rate, volume: VOLUME_MAX }).unwrap();
         let (Reply::Opened { stream: 0, block: true }, Some(h)) = r else { panic!("{r:?}") };
         App { who, key: h - 1000 }
@@ -90,13 +91,13 @@ impl Rig {
             r => panic!("{r:?}"),
         }
     }
-    fn ring(&self, app: App, stream: u8) -> Ring<'_> {
+    pub(crate) fn ring(&self, app: App, stream: u8) -> Ring<'_> {
         view(&self.svc.mem.blocks[&app.key]).ring(stream).unwrap()
     }
-    fn start(&mut self, app: App, stream: u8, last: bool) {
+    pub(crate) fn start(&mut self, app: App, stream: u8, last: bool) {
         assert_eq!(self.svc.call(app.who, Request::Start { stream, last }), Ok((Reply::Started, None)));
     }
-    fn events(&mut self, who: Caller) -> Events {
+    pub(crate) fn events(&mut self, who: Caller) -> Events {
         match self.svc.call(who, Request::Events) {
             Ok((Reply::Events(e), None)) => e,
             r => panic!("{r:?}"),
@@ -420,6 +421,11 @@ fn one_app_cannot_take_all_streams_or_connections() {
     }
     assert_eq!(r.svc.call(conn(104, 4), open), Err(err::ENOSPC));
     assert_eq!(r.svc.mem.blocks.len(), 4, "the refused ones left no memory behind");
+    // there are streams again, but no fifth block
+    r.svc.call(A, Request::Close { stream: 1 }).unwrap();
+    assert_eq!(r.svc.call(conn(104, 4), open), Err(err::ENOSPC));
+    r.svc.peer_closed(12);
+    r.app(conn(104, 4), 8_000);
 }
 
 #[test]
@@ -494,6 +500,46 @@ fn whatever_a_client_writes_into_its_block_stays_its_own_noise() {
     r.svc.peer_lost();
     r.drain();
     assert!(r.svc.mem.blocks.is_empty());
+}
+
+/// Messages as they come in: an answer in the caller's transaction, an error for one that cannot be read, and a reply that
+/// does not fit takes the block back.
+#[test]
+fn every_message_gets_an_answer() {
+    let mut r = Rig::new(A);
+    let (mut req, mut out) = ([0u8; msg::MSG_MAX], [0u8; msg::MSG_MAX]);
+    let status = |b: &[u8]| match msg::decode::<Reply>(b).unwrap() {
+        (h, Ok(rep)) => (h.txn, Ok(rep)),
+        (h, Err(e)) => (h.txn, Err(e as isize)),
+    };
+    let open = Request::Open { rate: 16_000, volume: 50 };
+    let n = msg::encode(&open, 7, &mut req).unwrap();
+    let (len, handle) = r.svc.answer(A, &req[..n], &mut out);
+    assert_eq!(status(&out[..len]), (7, Ok(Reply::Opened { stream: 0, block: true })));
+    assert_eq!(handle, Some(1001));
+    // a stream it does not have, a rate out of range, an op and a version of later, and noise
+    let n = msg::encode(&Request::Close { stream: 3 }, 8, &mut req).unwrap();
+    let (len, handle) = r.svc.answer(A, &req[..n], &mut out);
+    assert_eq!((status(&out[..len]), handle), ((8, Err(err::EBADF)), None));
+    let n = msg::encode(&open, 9, &mut req).unwrap();
+    for (at, value, want) in [(16, 0xFF, err::EPROTO), (4, 99, err::ENOTSUP), (2, 9, err::ENOTSUP)] {
+        let mut bad = req;
+        bad[at] = value;
+        if at == 16 {
+            bad[17] = 0xFF;
+        }
+        let (len, handle) = r.svc.answer(A, &bad[..n], &mut out);
+        let h = Header::peek(&out[..len]).unwrap();
+        assert_eq!((h.kind, h.txn, h.status as isize, handle), (Kind::Reply, 9, want, None), "byte {at}");
+    }
+    for noise in [&[][..], &[0xFF; 5], &[0xFF; 40]] {
+        let (len, _) = r.svc.answer(A, noise, &mut out);
+        assert_eq!(status(&out[..len]).1, Err(err::EPROTO));
+    }
+    // no room for the reply: the block it would have carried is gone again
+    let n = msg::encode(&open, 10, &mut req).unwrap();
+    assert_eq!(r.svc.answer(B, &req[..n], &mut [0; msg::HEADER_LEN]), (msg::HEADER_LEN, None));
+    assert_eq!((r.svc.mem.blocks.len(), r.svc.mem.handles.as_slice()), (1, &[1001][..]));
 }
 
 /// Random calls, writes, focus changes and deaths: no panic (the fake checks every map and handle), never more windows than

@@ -8,17 +8,19 @@
 //! - **A stream outlives its client for a moment:** when the app closes it or ends, the last level dies away without its
 //!   ring (`owner` None), so an app that is killed makes no click.
 use crate::mixer::{clip, gain, Voice};
-use lichen_abi::err;
+use lichen_abi::msg::{self, Header, Kind};
 use lichen_abi::svc::audio::{
-    Block, Events, Reply, Request, Ring, BLOCK_BYTES, RATE_OUT, RING_FRAMES, STARVED_MS, STREAMS, VOLUME_MAX,
+    Block, Events, Reply, Request, Ring, BLOCK_BYTES, RATE_OUT, RING_FRAMES, STARVED_MS, STREAMS, VERSION, VOLUME_MAX,
 };
+use lichen_abi::{err, svc::id};
 
 /// Output samples of one `render`: what one message to the kernel carries (240 bytes), 2.5 ms.
 pub const PART: usize = 120;
 /// Windows of shared memory the service may hold at once (`kcore::pmp::WINDOWS`).
 pub const MAPPED: usize = 4;
-/// Connections with a stream. One process has two at most, so one app cannot take them all.
-const CLIENTS: usize = 6;
+/// Connections with a stream, each with a shared-memory object of ours: a process may own no more of those
+/// (`kcore::shm::PER_PROC_OBJECTS`). One client process has two at most, so one app cannot take them all.
+pub const CLIENTS: usize = 4;
 const PER_PID: usize = 2;
 /// Streams over all connections: three apps with all of theirs.
 const POOL: usize = 3 * STREAMS;
@@ -26,6 +28,10 @@ const POOL: usize = 3 * STREAMS;
 const STARVED_PARTS: u16 = (STARVED_MS * (RATE_OUT / 1000) / PART as u32) as u16;
 /// The app in front and one fading out, each with all its connections, never need more windows than there are.
 const _: () = assert!(2 * PER_PID <= MAPPED);
+
+/// What an error answers when the request's own header could not be read.
+const NO_HEADER: Header =
+    Header { service: id::AUDIO, version: VERSION, kind: Kind::Request, op: 0, len: 0, txn: 0, status: 0 };
 
 /// The shared memory behind the clients' blocks (SHM calls in the process).
 pub trait Mem {
@@ -302,12 +308,15 @@ impl<M: Mem> Service<M> {
         self.sync_windows();
     }
 
-    /// Tells the clients that have news: `send(badge)` raises the client's bit and says whether that is done with; one that is
-    /// not is told at the next call.
-    pub fn signal(&mut self, mut send: impl FnMut(u32) -> bool) {
+    /// Tells the clients that have news: `send(badge)` raises the client's bit and says whether that is done with. False: one
+    /// is not, and is told at the next call.
+    pub fn signal(&mut self, mut send: impl FnMut(u32) -> bool) -> bool {
+        let mut all = true;
         for c in self.clients.iter_mut().flatten().filter(|c| c.signal) {
             c.signal = !send(c.conn);
+            all &= !c.signal;
         }
+        all
     }
 
     fn client(&self, conn: u32) -> Option<usize> {
@@ -325,6 +334,29 @@ impl<M: Mem> Service<M> {
     fn held_by(&self, pid: u32) -> usize {
         let of = |o: u8| self.clients[usize::from(o)].as_ref().is_some_and(|c| c.pid == pid);
         self.streams.iter().flatten().filter(|s| s.owner.is_some_and(of)).count()
+    }
+
+    /// Answers the message `req` into `out`: the reply's length, and the handle that goes with it (`undelivered` when it did
+    /// not arrive). A message that cannot be read gets an error too, or its sender would wait for ever.
+    pub fn answer(&mut self, who: Caller, req: &[u8], out: &mut [u8]) -> (usize, Option<u32>) {
+        let (h, code) = match msg::decode::<Request>(req) {
+            Ok((h, Ok(r))) => match self.call(who, r) {
+                Ok((rep, handle)) => match msg::encode_at(&rep, h.version, h.txn, out) {
+                    Ok(n) => return (n, handle),
+                    Err(e) => {
+                        if let Some(handle) = handle {
+                            self.undelivered(who, handle);
+                        }
+                        (h, e.errno())
+                    }
+                },
+                Err(code) => (h, code),
+            },
+            // not from a client: a request carries no status
+            Ok((h, Err(_))) => (h, err::EPROTO),
+            Err(e) => (Header::peek(req).ok().filter(|h| h.kind == Kind::Request).unwrap_or(NO_HEADER), e.errno()),
+        };
+        (msg::encode_error(&h, code, out).unwrap_or(0), None)
     }
 
     /// Answers one request. A handle that comes with the reply is for the client: `undelivered` when it did not arrive.
@@ -479,4 +511,4 @@ impl<M: Mem> Service<M> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
