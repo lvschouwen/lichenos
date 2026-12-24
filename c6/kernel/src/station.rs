@@ -6,16 +6,20 @@
 //! handshake, null-data and power-save frames, and a deauthentication on LEAVE. No IP traffic: the C6 runs no IP stack.
 //!
 //! Every start applies #637's facts: power save NONE (esp-radio's default, applied by `WifiController::new`), the
-//! country NL set and read back. The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
+//! country NL set and read back. While up with the screen off and the P4 quiet the radio sleeps between beacons (#991,
+//! `lichen_c6_sdio::psave`). The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
 //! issue): channel, RSSI, counters and the driver's reason code only.
 use crate::radio::{LINE, now_us, say};
-use crate::{acks, sdio, threads};
+use crate::{acks, backlight, sdio, threads};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
     AuthenticationMethodConfig, Config, ConnectionError, ControllerConfig, DisconnectReason, Password, Ssid,
     WifiController,
 };
 use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_CHANNEL_MS, SCAN_LIMIT_MS, Stop};
+use lichen_c6_sdio::engine::Backlight;
+use lichen_c6_sdio::psave::{Mode, PowerSave};
 use lichen_c6_sdio::scanlist::Strongest;
 use lichen_c6_sdio::station::{Do, Station};
 use lichen_link::wifi::{Auth, Creds, ScanEntry, StaState, Status};
@@ -26,6 +30,25 @@ const WATCH_MS: u32 = 200;
 const RSSI_EVERY_MS: u32 = 5_000;
 /// Idle (off, or waiting out a backoff): look for a request this often.
 const IDLE_MS: u32 = 50;
+/// Bluetooth shares the antenna and the driver then has rules of its own for power save: that build changes nothing (#991).
+const MAY_SLEEP: bool = !cfg!(feature = "ble");
+
+/// The radio's sleep for the heartbeat's line: the state and the changes since the C6 booted.
+static PS_NAME: AtomicU32 = AtomicU32::new(0);
+static PS_CHANGES: AtomicU32 = AtomicU32::new(0);
+const PS_NAMES: [&str; 3] = ["awake", "sleep", "refused"];
+
+/// What the heartbeat prints (#991).
+pub fn power_save() -> (&'static str, u32) {
+    let name = PS_NAMES.get(PS_NAME.load(Relaxed) as usize).copied().unwrap_or("?");
+    (name, PS_CHANGES.load(Relaxed))
+}
+
+fn note_power_save(ps: &PowerSave) {
+    let at = PS_NAMES.iter().position(|n| *n == ps.name()).unwrap_or(0);
+    PS_NAME.store(at as u32, Relaxed);
+    PS_CHANGES.store(ps.changes(), Relaxed);
+}
 
 fn ms() -> u32 {
     (now_us() / 1000) as u32
@@ -80,6 +103,9 @@ pub fn run() -> ! {
             Do::Leave => {
                 leave(&mut ctl);
                 st.left(ms());
+                // a stopped radio does not sleep
+                st.ps().started();
+                note_power_save(st.ps());
             }
             Do::Idle => match ctl.as_mut() {
                 Some(c) if st.state() == StaState::Up => {
@@ -122,6 +148,8 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
             Some((w, mac)) => {
                 *ctl = Some(w);
                 st.set_mac(mac);
+                st.ps().started();
+                note_power_save(st.ps());
             }
             None => return sdio::scan_fault(),
         }
@@ -227,6 +255,8 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
             Some((w, mac)) => {
                 *ctl = Some(w);
                 st.set_mac(mac);
+                st.ps().started();
+                note_power_save(st.ps());
             }
             None => {
                 st.fault(ms());
@@ -253,6 +283,11 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
     }
     if !strongest_first() {
         say(format_args!("c6 wifi: the first access point heard is taken, not the strongest"));
+    }
+    // a join begins awake, also one that follows a lost link while the radio slept; the limit is checked below
+    if MAY_SLEEP {
+        st.ps().join();
+        set_power_save(st, Mode::Awake);
     }
     // after set_config: it may have restarted the driver, so the country and the limit are set and read back again
     if !set_country() {
@@ -360,6 +395,34 @@ fn set_ps_none(level: i8) -> (&'static str, i8) {
     (ps, tx)
 }
 
+/// The radio's sleep as the policy wants it, set and read back (#991). The TX power limit is written and read back again
+/// after it, and a driver that then does not hold it counts as refusing. A refusal leaves the radio awake.
+fn set_power_save(st: &mut Station, mode: Mode) {
+    let level = st.tx().level();
+    if !(write_ps(mode) && apply_tx_power(level) == level) {
+        write_ps(Mode::Awake);
+        if st.ps().refused() {
+            say(format_args!("c6 wifi: power save {mode:?} refused, awake until the next start"));
+        }
+    }
+    note_power_save(st.ps());
+}
+
+/// False: the driver refused, or holds something else.
+fn write_ps(mode: Mode) -> bool {
+    use esp_wifi_sys_esp32c6::include::{
+        esp_wifi_get_ps, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
+    };
+    let want = match mode {
+        Mode::Awake => wifi_ps_type_t_WIFI_PS_NONE,
+        Mode::Sleep => wifi_ps_type_t_WIFI_PS_MIN_MODEM,
+    };
+    let mut got = u32::MAX;
+    // SAFETY: the driver is started (a controller exists); each call reads or writes one caller-owned value.
+    let ok = unsafe { esp_wifi_set_ps(want) == 0 && esp_wifi_get_ps(&mut got) == 0 };
+    ok && got == want
+}
+
 /// The ladder's level (#770, 0.25 dBm; never past the 20 dBm EU limit) written to the driver and read back: what the
 /// driver holds is what the status line reports. A driver that refuses leaves the old limit (0 here reads as a failure).
 fn apply_tx_power(level: i8) -> i8 {
@@ -464,7 +527,14 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
                 break None;
             }
             // frames both ways between the air and the link's Ethernet channel; quickly again while they move
-            let busy = ifc.as_mut().is_some_and(net_pump);
+            let (busy, sent) = ifc.as_mut().map_or((false, false), net_pump);
+            // after the frames: the P4's goes out first, then the radio wakes
+            if MAY_SLEEP {
+                let screen_on = backlight::Ledc.level().0 > 0;
+                if let Some(mode) = st.ps().step(screen_on, sent, ms()) {
+                    set_power_save(st, mode);
+                }
+            }
             #[cfg(feature = "ble")]
             crate::ble::step(false);
             threads::sleep_ms(if busy { 1 } else { 10 });
@@ -482,8 +552,9 @@ const _: () = {
 };
 
 /// One pass over the station's data path: what the air delivered goes to the P4, what the P4 sent goes to the air. A bounded
-/// number of frames each way, so the watch keeps its other duties; true when anything moved.
-fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
+/// number of frames each way, so the watch keeps its other duties. Returns whether anything moved, and whether a frame of the
+/// P4's went to the driver.
+fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> (bool, bool) {
     const PASS: usize = 8;
     let mut moved = false;
     for _ in 0..PASS {
@@ -500,6 +571,7 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
         moved = true;
     }
     let mut buf = [0u8; lichen_link::net::MAX_ETH];
+    let mut sent = false;
     for _ in 0..PASS {
         // the driver first: while it has no room, a frame waits in the queue, whose credits then hold the P4 back
         let Some(tx) = ifc.transmit() else { break };
@@ -509,9 +581,9 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
                 d.copy_from_slice(s);
             }
         });
-        moved = true;
+        sent = true;
     }
-    moved
+    (moved || sent, sent)
 }
 
 /// The IEEE / IDF reason code of a disconnect (esp-radio keeps its own mapping private): the ones a bench reads, 1

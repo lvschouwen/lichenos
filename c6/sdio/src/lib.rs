@@ -3,6 +3,7 @@
 //! between the hardware and [`engine::Engine`].
 //!
 //! - [`pool`]: buffer ownership (free / software / DMA) with checked moves.
+//! - [`psave`]: when the Wi-Fi radio sleeps between beacons (#991).
 //! - [`rx`], [`tx`]: the two directions' queues and the slave's token and packet-length counters.
 //! - [`engine`]: `lichen_link::Link` as the device end, the channels served (control, diag, backlight), credits as
 //!   backpressure, priority, host-loss handling.
@@ -37,6 +38,7 @@ pub mod engine;
 pub mod fifo;
 pub mod lora;
 pub mod pool;
+pub mod psave;
 pub mod rx;
 pub mod scanlist;
 pub mod station;

@@ -12,6 +12,7 @@
 //! - The TX power follows [`crate::txpower`]: a failed join or a lost link may raise it, a calm link lowers it again.
 //! - Every change of what [`Station::status`] reports is published once ([`Station::take_status`]), and a STATUS_REQ
 //!   publishes it again.
+use crate::psave::PowerSave;
 use crate::txpower::Ladder;
 use lichen_link::wifi::{Creds, Request, SSID_MAX, StaState, Status};
 
@@ -49,6 +50,7 @@ pub struct Station {
     tx: Ladder,
     /// The name of the network the ladder stands for: a LEAVE and a JOIN of the same one keep the level its air needed.
     tx_for: Option<Name>,
+    ps: PowerSave,
 }
 
 impl Default for Station {
@@ -86,6 +88,7 @@ impl Station {
             publish: false,
             tx: Ladder::new(),
             tx_for: None,
+            ps: PowerSave::new(),
         }
     }
 
@@ -93,6 +96,11 @@ impl Station {
     pub const fn with_fixed_tx(mut self) -> Station {
         self.tx = Ladder::fixed();
         self
+    }
+
+    /// The radio's sleep between beacons (#991).
+    pub fn ps(&mut self) -> &mut PowerSave {
+        &mut self.ps
     }
 
     /// The TX power limit for the next attempt (0.25 dBm), and the ladder for the status line.

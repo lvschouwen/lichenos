@@ -219,7 +219,8 @@ page; the entry is in SRAM.
   queues) and turns that queue's next wait into a yield, so a notify between a caller's condition check and its wait
   is never lost (a spurious wake at worst; callers re-check). `set_priority` re-evaluates preemption.
 - Threads: idle (0), ping and pong (2, a wait-queue round trip every 100 ms), radio (2), lora (3), sdio (4), heartbeat (3):
-  every 10 s the diag line and `c6 ipc done=.. sent=.. miss=..` (pass: done = sent, miss = 0). `load=` in the diag line is
+  every 10 s the diag line and `c6 ipc done=.. sent=.. miss=.. ps=<awake|sleep|refused> ps_changes=<n>` (pass: done = sent,
+  miss = 0; `ps` is the Wi-Fi radio's sleep, #991, and `ps_changes` counts its changes since the C6 booted). `load=` in the diag line is
   their work: nothing burns time for show.
 
 ## Diag line (directive §7, `v3/c6/diag`)
@@ -292,9 +293,30 @@ clears status and notifies it.
   reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
   retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`), and never within 1 s of the end of the last attempt or
   association; a scan starts at the earliest 3 s after the last one, and a request while one
-  waits or runs is answered by its result. Power save NONE. Country NL (channels 1 to 13, manual
+  waits or runs is answered by its result. Country NL (channels 1 to 13, manual
   policy) is set and read back at every start and before every attempt; when it does not hold, the radio does not start and
   the station reports a fault or a failed join. No SSID, passphrase, BSSID or MAC is printed on either side.
+  Power save (#991, `lichen_c6_sdio::psave`): NONE at every start and join. Once the station is up, the screen has been off
+  and the P4 has sent no frame for 10 s, the radio sleeps between beacons (modem sleep, `WIFI_PS_MIN_MODEM`: awake for every
+  DTIM beacon). What arrives does not count. It is awake again at once when the P4 sends a frame (the frame goes out first) or
+  the screen goes on. The setting and the TX power limit are read back after each change; a refusal leaves the radio awake
+  until the next start. The C6 knows the screen from its own backlight PWM, so the link did not change. A build with `ble`
+  never sleeps: the driver has its own rules while the two radios share the antenna.
+
+  Bench rows of #991 (screen off: leave the keys alone for more than `display.timeout`, 60 s by default; read the `c6log c6
+  ipc` line on the P4's console):
+
+  | Row | Words | Expected |
+  |---|---|---|
+  | screen on | `key shift`, `run nettool` (case `bulk`); ping the badge from the bench host | `ps=awake`; round trips and rates as before |
+  | screen off, idle | wait 75 s | `ps=sleep`, `ps_changes` one higher than before |
+  | the badge's first frame | screen off and `ps=sleep`, `run nettool` | `RESULT PASS`, no added delay; `ps_changes` rises |
+  | a packet from outside | screen off and `ps=sleep`, one ping from the bench host | answered within about 300 ms; `ps=sleep` again 10 s later |
+  | traffic keeps it awake | `run netlink`, wait until the screen is off | `ps=awake` while it echoes, `ps=sleep` about 10 s after it ends |
+  | an hour, screen off | wait 1 h, then `wifi status` | still up, `joins=` unchanged, `why=` not `unheard`, `tx=` not higher |
+  | update, screen off | a network update with the Updater app, `display.timeout` passed | full speed, `ps=awake` while it loads |
+  | current | USB meter, screen off, before and after | lower with `ps=sleep`, if a meter is at hand |
+
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
   channel 1 on GPIO10 (keyboard), active high, boot levels 30 % and 10 %, set first thing in `kmain`; the LEDC gamma (fade) RAM is programmed as a plain duty write first (one range, the rest cleared, IDF's `ledc_duty_config`), so a duty write never starts a fade. Pins, polarity, frequency and levels are from v2's
   `c6/main/backlight.c` (`legacy/v2` tag) and the hardware notes (display GPIO15, keyboard GPIO10 PWM come from the C6).

@@ -589,6 +589,15 @@ fn heartbeat() -> ! {
         line.dec(IPC_SENT.load(Relaxed));
         line.puts(" miss=");
         line.dec(IPC_MISSED.load(Relaxed));
+        // the Wi-Fi radio's sleep between beacons (#991)
+        #[cfg(feature = "radio")]
+        {
+            let (ps, changes) = station::power_save();
+            line.puts(" ps=");
+            line.puts(ps);
+            line.puts(" ps_changes=");
+            line.dec(changes);
+        }
         line.put(b'\n');
         threads::print(line.bytes());
         // the Ethernet channel's counts (#870), only when something moved or dropped since the last line: no payload, no address
