@@ -153,13 +153,10 @@ struct Calls<'a> {
 
 impl Port for Calls<'_> {
     fn receive(&mut self, timeout_us: usize) -> Option<Got> {
-        (ipc(abi::sys::IPC_RECV, self.recv, self.d, timeout_us) == 0).then(|| {
-            if self.d.out_flags & recv::PEER_CLOSED == 0 {
-                Got::Request
-            } else {
-                Got::Closed
-            }
-        })
+        if ipc(abi::sys::IPC_RECV, self.recv, self.d, timeout_us) != 0 {
+            return None;
+        }
+        Some(if self.d.out_flags & recv::PEER_CLOSED == 0 { Got::Request } else { Got::Closed })
     }
 
     fn wait(&mut self, ms: u64) -> Woken {

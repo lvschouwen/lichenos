@@ -282,7 +282,7 @@ impl<L: Link> Device for Dev<L> {
     }
 
     fn transmit(&mut self, _ts: Instant) -> Option<Tx<'_, L>> {
-        self.link.ready().then(|| Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress))
+        self.link.ready().then_some(Tx(&mut self.link, &mut self.tx_dropped, &mut self.egress))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
