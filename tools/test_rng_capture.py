@@ -83,7 +83,7 @@ class Tool(unittest.TestCase):
         self.assertEqual(code, 0, out)
         table = sorted(set(codes))
         self.assertEqual(data, bytes(table.index(c) for c in codes))
-        self.assertIn("10000 good lines, 2 damaged", out)
+        self.assertIn("10000 good rows, 2 damaged", out)
         self.assertIn("bits per symbol 3", out)
         self.assertIn("longest_us=300", out)
         self.assertRegex(out, rf"0x1abc +{codes.count(0x1ABC)} ")
@@ -105,7 +105,8 @@ class Tool(unittest.TestCase):
         lines.append("rngdump dead start 1004 after 3 codes\n")
         code, out, _, data = self.run_tool("restarts", lines)
         self.assertEqual(code, 0, out)
-        self.assertIn("starts left out: 17\n", out)
+        self.assertIn("  incomplete: 17\n", out)
+        self.assertIn("complete starts: 1003, needed: the first 1000\n", out)
         self.assertIn("badge: dead start 1004", out)
         used = [s for s in starts if s != 17][:1_000]
         table = sorted({c for s in used for c in starts[s]})
@@ -113,11 +114,57 @@ class Tool(unittest.TestCase):
 
     def test_too_few_starts_are_refused(self):
         lines = [line for s in range(1, 1_000) for line in start_log(s, made_up(1_000, seed=s))]
-        self.refused("restarts", lines, "999 whole starts")
+        self.refused("restarts", lines, "999 complete starts")
+
+    def test_a_power_cut_adds_the_starts_of_both_runs_up(self):
+        first = {s: made_up(1_000, seed=s) for s in range(1, 601)}
+        second = {s: made_up(1_000, seed=5_000 + s) for s in range(1, 501)}
+        for marker in (["rngdump capture begins\n"], []):  # the marker may be lost
+            lines = [line for s, c in first.items() for line in start_log(s, c)][:-5]  # cut inside start 600
+            lines += marker + [line for s, c in second.items() for line in start_log(s, c)]
+            code, out, _, data = self.run_tool("restarts", lines)
+            self.assertEqual(code, 0, out)
+            self.assertIn("run 1: starts up to 600, complete 599\n", out)
+            self.assertIn("run 2: starts up to 500, complete 500\n", out)
+            self.assertIn("complete starts: 1099,", out)
+            used = [first[s] for s in range(1, 600)] + [second[s] for s in range(1, 402)]
+            table = sorted({c for codes in used for c in codes})
+            self.assertEqual(data, bytes(table.index(c) for codes in used for c in codes))
+
+    def test_missing_and_doubled_starts_are_named_and_not_used(self):
+        lines = []
+        for s in range(1, 1_004):
+            rows = start_log(s, made_up(1_000, seed=s))
+            lines += [] if s == 5 else rows * 2 if s == 9 else rows
+        code, out, _, data = self.run_tool("restarts", lines)
+        self.assertEqual(code, 0, out)
+        self.assertIn("  missing: 5\n", out)
+        self.assertIn("  there twice: 9\n", out)
+        self.assertIn("complete starts: 1001,", out)
+        self.assertEqual(len(data), 1_000_000)
+
+    def test_the_same_log_twice_is_refused(self):
+        lines = [line for s in range(1, 601) for line in start_log(s, made_up(1_000, seed=s))]
+        self.refused("restarts", lines * 2, "the same log twice")
+
+    def test_the_first_complete_capture_is_taken(self):
+        begins = ["rngdump capture begins\n"]
+        codes = made_up(1_000_000)
+        lines = begins + capture_log(made_up(3_000, seed=2)) + begins + capture_log(codes)
+        code, out, _, data = self.run_tool("capture", lines)
+        self.assertEqual(code, 0, out)
+        self.assertIn("captures: 2, complete: 1\n", out)
+        table = sorted(set(codes))
+        self.assertEqual(data, bytes(table.index(c) for c in codes))
+
+    def test_two_rows_run_into_one_line(self):
+        a, b = capture_log(made_up(200))
+        log = rc.read_log([a[:50] + b])
+        self.assertEqual((log.good, log.damaged, list(log.captures[0])), (1, 1, [1]))
 
     def test_a_line_of_the_wrong_length_counts_for_nothing(self):
-        rows, damaged, _ = rc.read_log([row("n 0", made_up(99)), row("n 1", made_up(101))])
-        self.assertEqual((rows, damaged), ({}, 2))
+        log = rc.read_log([row("n 0", made_up(99)), row("n 1", made_up(101))])
+        self.assertEqual((log.captures, log.good, log.damaged), ([], 0, 2))
 
     def test_the_bits_per_symbol(self):
         for n, bits in [(1, 1), (2, 1), (3, 2), (8, 3), (9, 4), (256, 8)]:
