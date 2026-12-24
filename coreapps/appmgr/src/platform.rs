@@ -340,7 +340,7 @@ fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<AppId>) -> Re
 impl<O: Os> Installer for SdkSystem<O> {
     fn packages(&mut self) -> Result<Vec<AppId>, Error> {
         card_ready(self.fs.as_mut())?;
-        let mut out = Vec::with_capacity(MAX_PACKAGES + 1); // 3 KB, in one block
+        let mut out = Vec::with_capacity(MAX_PACKAGES + 1); // about 4 KB, in one block
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
         let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
             Ok(d) => d,

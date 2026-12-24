@@ -494,14 +494,15 @@ fn a_status_that_cannot_be_read_does_not_drop_the_question() {
     assert!(!s.busy());
     assert_eq!(s.notice(), "The install could not be followed.");
     // The same when the page never read the question: the kernel may have put it, and the answer that said so was lost.
-    // An install that writes has no question left, so the first Back leaves.
-    for (phase, stays) in [(Phase::Reading, true), (Phase::Writing, false)] {
+    // An install that writes has no question left, so the first Back leaves. None: no state was ever read.
+    for (phase, stays) in [(Some(Phase::Reading), true), (None, true), (Some(Phase::Writing), false)] {
         let w = world(|w| {
             w.packages = vec!["tetris"];
-            w.script = vec![status(phase, "")];
+            w.script = phase.map(|p| status(p, "")).into_iter().collect();
         });
         let mut s = InstallScreen::new(w.clone());
         inst(&mut s, &mut px, None);
+        w.0.borrow_mut().deaf = phase.is_none();
         inst(&mut s, &mut px, Some(Key::Enter));
         w.0.borrow_mut().deaf = true;
         inst(&mut s, &mut px, Some(Key::Back));

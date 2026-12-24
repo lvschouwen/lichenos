@@ -73,7 +73,8 @@ impl<I: Installer> Items for Packages<I> {
         }
     }
     fn reload(&mut self) -> Result<(), &'static str> {
-        self.pkgs = self.inst.packages().map_err(text::failure).inspect_err(|_| self.pkgs.clear())?;
+        self.pkgs = Vec::new(); // its block goes back before the new list is made
+        self.pkgs = self.inst.packages().map_err(text::failure)?;
         Ok(())
     }
     fn count(&self) -> usize {
