@@ -497,6 +497,13 @@ pub(crate) fn poll<B: Bus, T>(b: &mut B, us: u64, mut done: impl FnMut(&mut B) -
     }
 }
 
+/// Wait until a bit of `mask` in register `off` is set (`set`), or all of them are clear. False: not within `us`. One function
+/// for every such wait, because the code's memory is scarce (KCOLD).
+#[inline(never)]
+fn reg_wait<B: Bus>(b: &mut B, us: u64, off: usize, mask: u32, set: bool) -> bool {
+    poll(b, us, |b| ((b.read(off) & mask != 0) == set).then_some(())).is_some()
+}
+
 /// What one slot asked for. Clock and width are applied at the start of each of its transactions when they differ
 /// from what the controller has (the host divider is shared, so the other slot may have changed it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,8 +603,7 @@ impl<B: Bus> Host<B> {
     fn reset(&mut self) -> Result<(), Error> {
         let c = self.bus.read(CTRL);
         self.bus.write(CTRL, c | CTRL_ALL_RESETS);
-        let ok = poll(&mut self.bus, RESET_US, |b| (b.read(CTRL) & CTRL_ALL_RESETS == 0).then_some(()));
-        if ok.is_none() {
+        if !reg_wait(&mut self.bus, RESET_US, CTRL, CTRL_ALL_RESETS, false) {
             self.dead = true;
             return Err(Error::Dead);
         }
@@ -606,11 +612,11 @@ impl<B: Bus> Host<B> {
 
     /// Write `word` to CMD once the controller took the previous one, and wait until it takes this one.
     fn start(&mut self, word: u32, arg: u32) -> Result<(), Error> {
-        let taken = |b: &mut B| (b.read(CMD) & CMD_START == 0).then_some(());
-        poll(&mut self.bus, TAKE_US, taken).ok_or(Error::Stuck)?;
+        let taken = |b: &mut B| if reg_wait(b, TAKE_US, CMD, CMD_START, false) { Ok(()) } else { Err(Error::Stuck) };
+        taken(&mut self.bus)?;
         self.bus.write(CMDARG, arg);
         self.bus.write(CMD, word);
-        poll(&mut self.bus, TAKE_US, taken).ok_or(Error::Stuck)
+        taken(&mut self.bus)
     }
 
     /// Reprogram `slot`'s clock (IDF `sd_host_slot_set_card_clk`): card clock off, dividers, card clock on (with
@@ -782,9 +788,8 @@ impl<B: Bus> Host<B> {
         if let Some(d) = data {
             self.finish_data(slot, d, c.open_ended())?;
         }
-        if c.busy {
-            poll(&mut self.bus, BUSY_US, |b| (b.read(STATUS) & STATUS_DATA_BUSY == 0).then_some(()))
-                .ok_or(Error::Busy)?;
+        if c.busy && !reg_wait(&mut self.bus, BUSY_US, STATUS, STATUS_DATA_BUSY, false) {
+            return Err(Error::Busy);
         }
         Ok(resp)
     }
@@ -809,7 +814,7 @@ impl<B: Bus> Host<B> {
         if open {
             // The next command must not meet the CMD12. IDF waits for nothing here and asks the card how it is, which is
             // what counts: a stop that got lost leaves the card outside its transfer state (`sdcard::ready`).
-            let _ = poll(&mut self.bus, STOP_US, |b| (b.read(RINTSTS) & INT_STOP_END != 0).then_some(()));
+            let _ = reg_wait(&mut self.bus, STOP_US, RINTSTS, INT_STOP_END, true);
         }
         let (lines, len) = d.lines();
         if !d.write && !self.bus.cache_sync(lines, len) {

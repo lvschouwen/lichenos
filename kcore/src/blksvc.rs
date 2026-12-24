@@ -4,9 +4,12 @@
 //!
 //! - **Who:** only the fs process (`Host::is_fs`, the supervisor's role for the connection's pid, kernel-attested), whatever
 //!   the manifest mask let through. Everyone else gets EPERM. fs never holds the device: it asks, with a sector number.
-//! - **DMA ownership:** the card's DMA target is one 512-byte kernel buffer (`Host::buffer`, internal RAM, #121). A sector
-//!   crosses in parts (`svc::blk`), so no U address ever reaches core 0 and no DMA reads or writes fs's memory (#622 rule 2).
-//!   The buffer holds one sector at a time (`Staged`); a part out of order, or for another sector, discards it.
+//! - **DMA ownership:** the card's DMA target is one kernel buffer of `RUN_MAX` sectors (internal RAM, #121); no DMA reads or
+//!   writes fs's memory (#622 rule 2). A sector crosses in parts (`svc::blk`) through the buffer's first 512 bytes
+//!   (`Host::buffer`, one sector at a time: `Staged`); a part out of order, for another sector or after a run discards it.
+//! - **Runs (#830):** the kernel copies between that buffer and a block the request names in fs's own data memory. The address is
+//!   judged by the kernel's own books (`Host::owns`): aligned, and wholly inside one data block of the fs process that runs now.
+//!   It is used within that one call and never kept, so nothing is ever copied into a successor's memory.
 //! - **Bounds:** every request names the card generation it was made for (ESTALE otherwise), the sector must be inside the
 //!   card (ERANGE), a write needs a writable card (EROFS), and no hardware is touched unless the request is in order.
 //! - **A bad card never wedges the kernel.** Each transfer is bounded by the host core's deadlines (the platform: at most
@@ -25,7 +28,9 @@ use crate::ingress::Ingress;
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
-use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, APP_MAX, ESTALE, PARTS, PART_BYTES, SECTOR};
+use lichen_abi::svc::blk::{
+    Info, Job, Reply, Request, State, APP_MAX, ESTALE, PARTS, PART_BYTES, RUN_ALIGN, RUN_MAX, SECTOR,
+};
 use lichen_abi::svc::fs::Volume;
 use lichen_abi::svc::id;
 use lichen_abi::wire::WireError;
@@ -70,12 +75,18 @@ pub trait Host {
     fn is_fs(&self, pid: u32) -> bool;
     /// The card as the driver knows it now.
     fn card(&self) -> Info;
-    /// The 512-byte kernel buffer the card's DMA moves through.
+    /// The first sector of the kernel buffer that the card's DMA moves through.
     fn buffer(&mut self) -> &mut [u8; SECTOR];
-    /// Read sector `lba` (inside the card) into `buffer`.
-    fn read(&mut self, lba: u64) -> Result<(), IoError>;
-    /// Write `buffer` to sector `lba` (inside the card, the card writable) and wait for the card to finish.
-    fn write(&mut self, lba: u64) -> Result<(), IoError>;
+    /// Read `count` sectors (1 to `RUN_MAX`) from `lba` (all inside the card) into that buffer.
+    fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError>;
+    /// Write the buffer's first `count` sectors to `lba` (all inside the card, the card writable) and wait for the card to finish.
+    fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError>;
+    /// Do `len` bytes at `addr` lie wholly inside one data block that the fs process (`is_fs`) owns itself (the allocator's
+    /// book)?
+    fn owns(&self, addr: u32, len: u32) -> bool;
+    /// Copy the buffer's first `len` bytes to `addr`, or `addr`'s to the buffer. `owns` said yes in this call.
+    fn copy_out(&mut self, addr: u32, len: u32);
+    fn copy_in(&mut self, addr: u32, len: u32);
     /// The card kept failing: no transfer until `reprobe`.
     fn fail(&mut self);
     /// Bring the card up again from CMD0 (a new generation when it comes up).
@@ -158,6 +169,51 @@ impl<H: Host> BlkSvc<H> {
         }
     }
 
+    /// `ready` for sectors `lba..lba + count`, and for a write a card and a power-off that allow one.
+    fn range(&mut self, generation: u32, lba: u64, count: u32, write: bool) -> Result<(), isize> {
+        let info = self.ready(generation)?;
+        if write && (info.read_only || self.host.shutdown() == Shutdown::Synced) {
+            return Err(err::EROFS);
+        }
+        match lba.checked_add(u64::from(count)) {
+            Some(end) if end <= info.sectors => Ok(()),
+            _ => Err(err::ERANGE),
+        }
+    }
+
+    /// One transfer of a card that is up, and what it says of the card.
+    fn transfer(&mut self, lba: u64, count: u32, write: bool) -> Result<(), isize> {
+        self.touched = true;
+        let r = if write { self.host.write(lba, count) } else { self.host.read(lba, count) };
+        r.map_err(|IoError::Fault| self.fault())?;
+        self.faults = 0;
+        Ok(())
+    }
+
+    /// RUN_READ and RUN_WRITE.
+    fn run(&mut self, generation: u32, lba: u64, count: u8, addr: u32, write: bool) -> Result<Reply<'static>, isize> {
+        let n = u32::from(count);
+        self.range(generation, lba, n, write)?;
+        if n == 0 || n > RUN_MAX as u32 {
+            return Err(err::ERANGE);
+        }
+        let len = n * SECTOR as u32;
+        if !addr.is_multiple_of(RUN_ALIGN as u32) || !self.host.owns(addr, len) {
+            return Err(err::EFAULT);
+        }
+        // the buffer is the run's now
+        self.staged = Staged::Nothing;
+        if write {
+            self.host.copy_in(addr, len);
+        }
+        self.transfer(lba, n, write)?;
+        if write {
+            return Ok(Reply::RunWritten);
+        }
+        self.host.copy_out(addr, len);
+        Ok(Reply::RunRead)
+    }
+
     /// A device fault: counted, and the card is `Failed` after `FAULT_LIMIT` in a row.
     fn fault(&mut self) -> isize {
         self.staged = Staged::Nothing;
@@ -170,17 +226,10 @@ impl<H: Host> BlkSvc<H> {
     }
 
     fn read(&mut self, generation: u32, lba: u64, part: u8) -> Result<Reply<'_>, isize> {
-        let info = self.ready(generation)?;
-        if lba >= info.sectors {
-            return Err(err::ERANGE);
-        }
+        self.range(generation, lba, 1, false)?;
         if part == 0 {
             self.staged = Staged::Nothing;
-            self.touched = true;
-            if self.host.read(lba).is_err() {
-                return Err(self.fault());
-            }
-            self.faults = 0;
+            self.transfer(lba, 1, false)?;
             self.staged = Staged::Read { generation, lba, next: 1 };
         } else if self.staged != (Staged::Read { generation, lba, next: part }) {
             self.staged = Staged::Nothing;
@@ -194,13 +243,7 @@ impl<H: Host> BlkSvc<H> {
     }
 
     fn write(&mut self, generation: u32, lba: u64, part: u8, data: &[u8]) -> Result<Reply<'static>, isize> {
-        let info = self.ready(generation)?;
-        if info.read_only || self.host.shutdown() == Shutdown::Synced {
-            return Err(err::EROFS);
-        }
-        if lba >= info.sectors {
-            return Err(err::ERANGE);
-        }
+        self.range(generation, lba, 1, true)?;
         if part == 0 {
             self.staged = Staged::Nothing;
         } else if self.staged != (Staged::Write { generation, lba, next: part }) {
@@ -215,10 +258,7 @@ impl<H: Host> BlkSvc<H> {
             return Ok(Reply::Written);
         }
         self.staged = Staged::Nothing;
-        if self.host.write(lba).is_err() {
-            return Err(self.fault());
-        }
-        self.faults = 0;
+        self.transfer(lba, 1, true)?;
         Ok(Reply::Written)
     }
 
@@ -262,7 +302,7 @@ impl<H: Host> BlkSvc<H> {
             return Err(err::ERANGE);
         }
         self.host.buffer().fill(byte);
-        self.host.write(lba).map_err(|IoError::Fault| self.fault())
+        self.host.write(lba, 1).map_err(|IoError::Fault| self.fault())
     }
 
     /// Damages the card on purpose (#836, the `sys-dev` console's `fs wipe`), so that the bench can show that each
@@ -280,7 +320,7 @@ impl<H: Host> BlkSvc<H> {
             Volume::Blank => self.fill_sector(info, 0, 0),
             Volume::Foreign => self.fill_sector(info, 0, 0xA7),
             Volume::Corrupt => {
-                self.host.read(0).map_err(|IoError::Fault| self.fault())?;
+                self.host.read(0, 1).map_err(|IoError::Fault| self.fault())?;
                 let s = self.host.buffer();
                 let signed = s[510] == 0x55 && s[511] == 0xAA && s[SYS_ENTRY + 4] == SYS_PARTITION;
                 let start = [s[SYS_ENTRY + 8], s[SYS_ENTRY + 9], s[SYS_ENTRY + 10], s[SYS_ENTRY + 11]];
@@ -393,6 +433,8 @@ impl<H: Host> Services for BlkSvc<H> {
             Request::Write { generation, lba, part, data } => self.write(generation, lba, part, data),
             Request::JobDone { status, text } => self.job_done(status, text),
             Request::JobWrite { offset, data } => self.job_write(offset, data),
+            Request::RunRead { generation, lba, count, addr } => self.run(generation, lba, count, addr, false),
+            Request::RunWrite { generation, lba, count, addr } => self.run(generation, lba, count, addr, true),
             Request::Job | Request::JobRead { .. } | Request::Whois { .. } => Err(err::EINVAL),
             // the reply borrows the host's buffer, not `buf`: the request is dead by now
             Request::Read { generation, lba, part } => {

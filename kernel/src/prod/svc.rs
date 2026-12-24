@@ -344,7 +344,7 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
             super::dispsvc::gfx_started(pid);
         }
         if service == lichen_abi::svc::id::FS {
-            super::blk::fs_started(pid);
+            super::blk::fs_started(index, pid);
         }
         if service == lichen_abi::svc::id::RNG {
             super::blk::rng_started(pid);

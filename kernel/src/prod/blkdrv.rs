@@ -26,24 +26,22 @@ use crate::global::Global;
 use crate::kprintln;
 use crate::platform::hw::{dma::KernelBuf, sdcard, sdmmc};
 use core::sync::atomic::Ordering::*;
-use lichen_abi::svc::blk::{Info, State, SECTOR};
+use lichen_abi::svc::blk::{Info, State, RUN_ALIGN, RUN_MAX, SECTOR};
 use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 
 /// A card that is absent or failed to come up is probed again this often.
 const RETRY_MS: u64 = 2_000;
 
-/// The longest run of sectors one card command moves.
-const RUN: usize = sdcard::RUN_MAX as usize;
-
 #[repr(C, align(64))]
-struct Bounce([[u8; SECTOR]; RUN]);
+struct Bounce([[u8; SECTOR]; RUN_MAX]);
 const _: () = assert!(
     sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK.is_multiple_of(sdmmc::DMA_ALIGN) && sdcard::BLOCK as usize == SECTOR
 );
+const _: () = assert!(sdcard::RUN_MAX as usize == RUN_MAX && RUN_ALIGN == 64);
 
 /// What the card's DMA reads and writes. Nothing holds a reference into it while a transfer runs: `buffer`'s ends with the
 /// service call that asked for it, and the transfers are calls of their own.
-static BOUNCE: Global<Bounce> = Global::new(Bounce([[0; SECTOR]; RUN]));
+static BOUNCE: Global<Bounce> = Global::new(Bounce([[0; SECTOR]; RUN_MAX]));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -150,7 +148,7 @@ fn poll_card() {
 fn claim(d: &mut Driver) -> bool {
     // SAFETY: only the static's address is taken; the DMA map checks it lies in kernel RAM outside every process.
     let b = unsafe { BOUNCE.get() as *mut Bounce as u32 };
-    let Ok(bounce) = crate::dma::map().buf(b, (RUN * SECTOR) as u32, sdmmc::DMA_ALIGN) else {
+    let Ok(bounce) = crate::dma::map().buf(b, (RUN_MAX * SECTOR) as u32, sdmmc::DMA_ALIGN) else {
         off(1);
         return false;
     };
@@ -264,11 +262,35 @@ impl Host for Board {
         // SAFETY: core 0's service call, one at a time; the reference ends with the call that asked for it.
         unsafe { &mut BOUNCE.get().0[0] }
     }
-    fn read(&mut self, lba: u64) -> Result<(), IoError> {
-        card_read(lba)
+    fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        card_read(lba, count)
     }
-    fn write(&mut self, lba: u64) -> Result<(), IoError> {
-        card_write(lba)
+    fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        card_write(lba, count)
+    }
+    fn owns(&self, addr: u32, len: u32) -> bool {
+        // a process's index is its owner number in the allocator's book
+        let index = super::blk::FS_INDEX.load(Relaxed) as usize;
+        crate::psram::owns_data(index, addr as usize, len as usize)
+    }
+    fn copy_out(&mut self, addr: u32, len: u32) {
+        // SAFETY: the service asked `owns` and the alignment in this very call: `len` bytes of the live fs process's data block,
+        // mapped and writable by M. Its one thread waits for this call's answer, and it is reaped by core 0 only, so not during the
+        // call. At most the whole of `BOUNCE` (`RUN_MAX`), which no transfer and no reference uses now. Both cores reach PSRAM through
+        // one L1 data cache, so nothing is written back for it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(BOUNCE.get().0.as_ptr().cast::<u8>(), addr as usize as *mut u8, len as usize)
+        }
+    }
+    fn copy_in(&mut self, addr: u32, len: u32) {
+        // SAFETY: as `copy_out`, the other way.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                addr as usize as *const u8,
+                BOUNCE.get().0.as_mut_ptr().cast::<u8>(),
+                len as usize,
+            )
+        }
     }
     fn fail(&mut self) {
         let d = drv();
@@ -352,7 +374,7 @@ fn card_info() -> Info {
 }
 
 #[cfg(not(feature = "sd-image"))]
-fn card_read(lba: u64) -> Result<(), IoError> {
+fn card_read(lba: u64, count: u32) -> Result<(), IoError> {
     let d = drv();
     let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
@@ -361,16 +383,16 @@ fn card_read(lba: u64) -> Result<(), IoError> {
     if inject::read_hangs() {
         return Err(IoError::Fault);
     }
-    sdcard::read_run(h, &c, lba, 1, b).map_err(|_| IoError::Fault)
+    sdcard::read_run(h, &c, lba, count, b).map_err(|_| IoError::Fault)
 }
 
 #[cfg(not(feature = "sd-image"))]
-fn card_write(lba: u64) -> Result<(), IoError> {
+fn card_write(lba: u64, count: u32) -> Result<(), IoError> {
     let d = drv();
     let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
     };
-    sdcard::write_run(h, &c, lba, 1, b).and_then(|()| sdcard::settle(h, &c)).map_err(|_| IoError::Fault)
+    sdcard::write_run(h, &c, lba, count, b).and_then(|()| sdcard::settle(h, &c)).map_err(|_| IoError::Fault)
 }
 
 /// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).
@@ -474,28 +496,31 @@ mod ramdisk {
         }
     }
 
-    fn at(lba: u64) -> Result<*mut u8, IoError> {
+    /// Where a run lies on the disk, and its length in bytes.
+    fn at(lba: u64, count: u32) -> Result<(*mut u8, usize), IoError> {
         let base = BASE.load(Acquire);
-        if base == 0 || lba >= SECTORS {
+        if base == 0 || count as usize > super::RUN_MAX || lba >= SECTORS || lba + u64::from(count) > SECTORS {
             return Err(IoError::Fault);
         }
-        Ok((base + lba as usize * SECTOR) as *mut u8)
+        Ok(((base + lba as usize * SECTOR) as *mut u8, count as usize * SECTOR))
     }
 
-    /// The sector into the service's stage buffer.
-    pub(super) fn read(lba: u64) -> Result<(), IoError> {
-        let p = at(lba)?;
-        // SAFETY: `at` checked the sector lies inside the live, kernel-owned disk block; core 0's service call alone, one
-        // at a time, and the stage reference ends with the call.
-        unsafe { &mut super::BOUNCE.get().0[0] }.copy_from_slice(unsafe { core::slice::from_raw_parts(p, SECTOR) });
+    /// The run into the bounce buffer.
+    pub(super) fn read(lba: u64, count: u32) -> Result<(), IoError> {
+        let (p, len) = at(lba, count)?;
+        // SAFETY: `at` checked the run lies inside the live, kernel-owned disk block; core 0's service call alone, one
+        // at a time, and the buffer's reference ends with the call.
+        unsafe { &mut super::BOUNCE.get().0.as_flattened_mut()[..len] }
+            .copy_from_slice(unsafe { core::slice::from_raw_parts(p, len) });
         Ok(())
     }
 
-    /// The stage buffer into the sector.
-    pub(super) fn write(lba: u64) -> Result<(), IoError> {
-        let p = at(lba)?;
+    /// The bounce buffer into the run.
+    pub(super) fn write(lba: u64, count: u32) -> Result<(), IoError> {
+        let (p, len) = at(lba, count)?;
         // SAFETY: as `read`.
-        unsafe { core::slice::from_raw_parts_mut(p, SECTOR) }.copy_from_slice(unsafe { &super::BOUNCE.get().0[0] });
+        unsafe { core::slice::from_raw_parts_mut(p, len) }
+            .copy_from_slice(unsafe { &super::BOUNCE.get().0.as_flattened()[..len] });
         Ok(())
     }
 }

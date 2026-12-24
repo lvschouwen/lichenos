@@ -12,6 +12,12 @@
 //! - WRITE parts 0..`PARTS` - 1 stage their bytes in the buffer; the last part writes the whole sector to the card.
 //!   A write that does not arrive complete never reaches the card.
 //!
+//! **Or a run of sectors crosses at once (#830).** RUN_READ and RUN_WRITE name a block in the fs process's own data memory, and the
+//! kernel copies between it and its buffer: 1 to `RUN_MAX` sectors per message, one command to the card. The address is
+//! aligned to `RUN_ALIGN` and the whole run lies inside one data block of that process (EFAULT otherwise); no DMA ever touches
+//! it. A run that fails has read nothing that counts, or has written an unknown part of itself, and never anything outside it. A
+//! kernel from before these ops answers EINVAL.
+//!
 //! Every request after INFO names the card generation it was made for: a card that came up again (RESET, a new probe) has
 //! a new one, and a request for an old one answers `ESTALE`.
 use super::{id, payload};
@@ -27,6 +33,9 @@ pub const SECTOR: usize = 512;
 pub const PART_BYTES: usize = 128;
 pub const PARTS: u8 = (SECTOR / PART_BYTES) as u8;
 const _: () = assert!(SECTOR.is_multiple_of(PART_BYTES) && PARTS >= 1);
+/// The most sectors of one run, 16 KB, and what the address of its block is aligned to (a cache line).
+pub const RUN_MAX: usize = 32;
+pub const RUN_ALIGN: usize = 64;
 
 /// The generation mismatch answer: the card changed since the request's generation was read (a Linux errno, `ESTALE`).
 pub const ESTALE: isize = -116;
@@ -51,6 +60,9 @@ pub mod op {
     pub const SHUTDOWN: u16 = 11;
     /// fs asks for the card before it formats it, and gives it back after (#836).
     pub const ERASE: u16 = 12;
+    /// A run of sectors between the card and the fs process's own memory (#830).
+    pub const RUN_READ: u16 = 13;
+    pub const RUN_WRITE: u16 = 14;
 }
 
 /// Longest app id in bytes (`svc::proc::NAME_MAX`).
@@ -169,6 +181,20 @@ pub enum Request<'a> {
     Erase {
         on: bool,
     },
+    /// Sectors `lba..lba + count` into the caller's memory at `addr`.
+    RunRead {
+        generation: u32,
+        lba: u64,
+        count: u8,
+        addr: u32,
+    },
+    /// The caller's memory at `addr` to sectors `lba..lba + count`. Answered when the card has them.
+    RunWrite {
+        generation: u32,
+        lba: u64,
+        count: u8,
+        addr: u32,
+    },
 }
 
 impl Request<'_> {
@@ -186,6 +212,8 @@ impl Request<'_> {
             Request::JobWrite { .. } => op::JOB_WRITE,
             Request::Shutdown { .. } => op::SHUTDOWN,
             Request::Erase { .. } => op::ERASE,
+            Request::RunRead { .. } => op::RUN_READ,
+            Request::RunWrite { .. } => op::RUN_WRITE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -221,6 +249,12 @@ impl Request<'_> {
             }
             Request::Shutdown { done } => w.bool(done),
             Request::Erase { on } => w.bool(on),
+            Request::RunRead { generation, lba, count, addr } | Request::RunWrite { generation, lba, count, addr } => {
+                w.u32(generation)?;
+                w.u64(lba)?;
+                w.u8(count)?;
+                w.u32(addr)
+            }
         }
     }
 }
@@ -256,6 +290,14 @@ impl<'a> Request<'a> {
             op::JOB_WRITE => Request::JobWrite { offset: r.u32()?, data: r.bytes(JOB_DATA_MAX)? },
             op::SHUTDOWN => Request::Shutdown { done: r.bool()? },
             op::ERASE => Request::Erase { on: r.bool()? },
+            op::RUN_READ | op::RUN_WRITE => {
+                let (generation, lba, count, addr) = (r.u32()?, r.u64()?, r.u8()?, r.u32()?);
+                if op == op::RUN_READ {
+                    Request::RunRead { generation, lba, count, addr }
+                } else {
+                    Request::RunWrite { generation, lba, count, addr }
+                }
+            }
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -293,6 +335,8 @@ pub enum Reply<'a> {
         wanted: bool,
     },
     Erase,
+    RunRead,
+    RunWritten,
 }
 
 impl Reply<'_> {
@@ -310,6 +354,8 @@ impl Reply<'_> {
             Reply::JobWritten => op::JOB_WRITE,
             Reply::Shutdown { .. } => op::SHUTDOWN,
             Reply::Erase => op::ERASE,
+            Reply::RunRead => op::RUN_READ,
+            Reply::RunWritten => op::RUN_WRITE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -322,9 +368,8 @@ impl Reply<'_> {
             }
             Reply::Part { data } if data.len() == PART_BYTES => w.raw(data),
             Reply::Part { .. } => Err(WireError::BadValue),
-            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone | Reply::JobWritten | Reply::Erase => {
-                Ok(())
-            }
+            Reply::Written | Reply::Flushed | Reply::Reset | Reply::JobDone | Reply::JobWritten => Ok(()),
+            Reply::Erase | Reply::RunRead | Reply::RunWritten => Ok(()),
             Reply::Who { app } => w.str(app, APP_MAX),
             Reply::Job { kind, arg, path } => {
                 kind.put(w)?;
@@ -355,6 +400,8 @@ impl<'a> Reply<'a> {
             op::JOB_WRITE => Reply::JobWritten,
             op::SHUTDOWN => Reply::Shutdown { wanted: r.bool()? },
             op::ERASE => Reply::Erase,
+            op::RUN_READ => Reply::RunRead,
+            op::RUN_WRITE => Reply::RunWritten,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -387,9 +434,11 @@ mod tests {
                 Request::Shutdown { done: false },
                 Request::Shutdown { done: true },
                 Request::Erase { on: true },
+                Request::RunRead { generation: 5, lba: 1 << 40, count: RUN_MAX as u8, addr: 0x4801_0040 },
+                Request::RunWrite { generation: u32::MAX, lba: 7, count: 0, addr: u32::MAX },
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN, op::ERASE]).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::RUN_WRITE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -410,9 +459,11 @@ mod tests {
                 Reply::JobWritten,
                 Reply::Shutdown { wanted: true },
                 Reply::Erase,
+                Reply::RunRead,
+                Reply::RunWritten,
             ]
         );
-        assert!((op::INFO..=op::JOB_WRITE).chain([op::SHUTDOWN, op::ERASE]).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::RUN_WRITE).all(|o| ops[o as usize]));
     }
 
     #[test]

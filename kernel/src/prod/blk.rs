@@ -15,6 +15,8 @@ use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 /// The pid of fs's running life (the supervisor's role for service `FS`); 0: none. Access is by this pid, never by a
 /// process index, which a later process could take over.
 pub(crate) static FS_PID: AtomicU32 = AtomicU32::new(0);
+/// Its process index, for the allocator's book: whose data memory a run may name (#830). Counts only while `FS_PID` is set.
+pub(super) static FS_INDEX: AtomicU8 = AtomicU8::new(0);
 
 /// fs's running life had a sector transfer on a ready card (`BlkSvc::take_touched`, #831): the supervisor takes it
 /// (`fs_touched`) before it counts that life's end, so a crash after the medium is a storage failure.
@@ -206,16 +208,20 @@ pub(super) fn audio_started(i: usize, pid: u32) {
 }
 
 /// Process `i` ended, whichever way. If it was the audio process, the sound output forgets its memory in this very step,
-/// before its place can be given to anything else.
+/// before its place can be given to anything else. The fs process loses the card and the right to name memory the same way.
 pub(super) fn process_ended(i: usize) {
+    if FS_INDEX.load(Relaxed) as usize == i {
+        FS_PID.store(0, Release);
+    }
     if AUDIO_PID.load(Acquire) != 0 && AUDIO_INDEX.load(Relaxed) as usize == i {
         AUDIO_PID.store(0, Release);
         let _ = cold(OP_SND_ENDED, core::ptr::null(), core::ptr::null_mut(), i, core::ptr::null_mut());
     }
 }
 
-/// The fs service's process (pid `pid`) is bound and running.
-pub(super) fn fs_started(pid: u32) {
+/// The fs service's process (process `i`, pid `pid`) is bound and running.
+pub(super) fn fs_started(i: usize, pid: u32) {
+    FS_INDEX.store(i as u8, Relaxed);
     FS_PID.store(pid, Release);
 }
 

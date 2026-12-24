@@ -53,7 +53,13 @@ impl Host for Fake {
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
         &mut self.1
     }
-    fn read(&mut self, lba: u64) -> Result<(), IoError> {
+    fn owns(&self, _: u32, _: u32) -> bool {
+        false
+    }
+    fn copy_out(&mut self, _: u32, _: u32) {}
+    fn copy_in(&mut self, _: u32, _: u32) {}
+    fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        assert_eq!(count, 1);
         let c = self.0.borrow();
         if c.broken {
             return Err(IoError::Fault);
@@ -65,7 +71,8 @@ impl Host for Fake {
         *self.buffer() = src;
         Ok(())
     }
-    fn write(&mut self, lba: u64) -> Result<(), IoError> {
+    fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
+        assert_eq!(count, 1);
         if self.0.borrow().broken {
             return Err(IoError::Fault);
         }

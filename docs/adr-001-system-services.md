@@ -60,13 +60,14 @@ Today `SVC_CONNECT(id)` reaches only in-kernel services (`kernel/src/ipc.rs` `Sv
 
 ### 5.2 Block device (fs only)
 
-**Decision (owner 2026-12-09, #630): the block device is a kernel IPC service, `svc::id::BLK` = 8 (`abi::svc::blk`, `kcore::blksvc`), not a handle.** It follows the DISPLAY pattern (#790): the router binds the service in the kernel, the id is in no `SD_SERVICES` mask, and the service itself accepts only the process the supervisor runs in role `Service(FS)` (the connection's kernel-attested pid; EPERM for anyone else), whatever a manifest says. It needs no new handle kind, syscall or ABI-table row, core 0 never sees a U address, and it inherits the router's end-of-process, timeout and EPIPE handling. The first sketch (a `Blk` handle used through `HANDLE_USE`) is dropped.
+**Decision (owner 2026-12-09, #630): the block device is a kernel IPC service, `svc::id::BLK` = 8 (`abi::svc::blk`, `kcore::blksvc`), not a handle.** It follows the DISPLAY pattern (#790): the router binds the service in the kernel, the id is in no `SD_SERVICES` mask, and the service itself accepts only the process the supervisor runs in role `Service(FS)` (the connection's kernel-attested pid; EPERM for anyone else), whatever a manifest says. It needs no new handle kind, syscall or ABI-table row, and it inherits the router's end-of-process, timeout and EPIPE handling. The first sketch (a `Blk` handle used through `HANDLE_USE`) is dropped.
 
 | Op | Arguments | Result |
 |---|---|---|
 | INFO | none | state (absent, probing, ready, failed), card generation, sector count, read-only |
 | READ | gen, lba (u64), part | one 128-byte part of the sector; part 0 reads the card into the kernel's buffer |
 | WRITE | gen, lba, part, 128 bytes | stages a part; the last part writes the sector to the card |
+| RUN_READ, RUN_WRITE | gen, lba, count (1 to 32), addr | a run of sectors with one card command, copied by the kernel to or from `addr` in fs's own data memory (#830) |
 | FLUSH | gen | ok |
 | RESET | gen | the card is probed again from CMD0; accepted only in `Failed`, once per 5 s, 16 times per boot |
 
@@ -74,9 +75,10 @@ A sector crosses in four messages (`MSG_MAX` is 256), in order, through the one 
 
 **DMA ownership:**
 - SDMMC DMA targets only the kernel's internal-RAM `BOUNCE` (16 KB, one run of 32 sectors, #830) and `TABLE` (64 B), checked by the DMA map, never PSRAM (#121, psram §6). No DMA reads or writes fs's memory (#622 rule 2).
+- A run's `addr` (#830) is used within that one call and never kept. It is judged like the sound output's (`kcore::sndout`): on a 64-byte line and wholly inside one data block that the allocator's book gives to the fs process that runs now; EFAULT otherwise. fs's index and pid are forgotten in the step that ends the process, before its memory can be anyone else's.
 - Since #830 fs keeps the 24 sectors it read last one by one (`fs::blkclient`), because both file systems read the same few over and over: the list of 64 apps took 1,962 sector reads and takes 12. A copy only answers while the card itself did so in the last second, a write forgets it, and a mount, a check and any failure begin without copies.
 - **A mount belongs to one card.** Its device names the generation of the card that was up when it was attached, in every request, and is refused for good once another one is there. What such a mount still had to write is lost with its card and never lands on the next one.
-- Four round trips per sector are slow for SD app loading. The next increment moves the data over a #626 shm grant (the kernel copies the bounce buffer into the granted buffer, IPC carries control only); KB/s is to be measured on the bench first.
+- Four round trips per sector were slow (about 0.65 MB/s reading, 0.08 MB/s writing, #830): that is what the runs are for. They need no shm grant, because the block is fs's own.
 
 **Arbitration:** the SDMMC host is claimed once per boot. Slot 1 is the C6 SDIO link (#722). The kernel serializes slot 0 and slot 1 transactions, and fs never sees slot 1.
 

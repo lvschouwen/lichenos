@@ -126,7 +126,7 @@ pub(crate) mod blk {
         false
     }
     #[allow(dead_code)] // the images that start no services never bind fs
-    pub(in crate::prod) fn fs_started(_: u32) {}
+    pub(in crate::prod) fn fs_started(_: usize, _: u32) {}
     #[allow(dead_code)]
     pub(in crate::prod) fn fs_ended() {}
     #[allow(dead_code)]

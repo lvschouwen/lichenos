@@ -7,10 +7,17 @@ use std::vec::Vec;
 
 const FS: u32 = 42;
 const SECTORS: u64 = 64;
+/// The fs process's data block, a little more than one run, and the canary the tests fill it with.
+const MEM: u32 = 0x4810_0000;
+const MEM_LEN: usize = RUN_MAX * SECTOR + 4096;
+const CANARY: u8 = 0xC5;
 
 struct Fake {
     disk: Vec<u8>,
-    buf: [u8; SECTOR],
+    buf: [[u8; SECTOR]; RUN_MAX],
+    /// fs's memory, and every copy to or from it: (address, length)
+    mem: Vec<u8>,
+    copies: Vec<(u32, u32)>,
     info: Info,
     /// transfers fail while this is set
     broken: bool,
@@ -33,7 +40,9 @@ impl Fake {
         }
         Fake {
             disk,
-            buf: [0; SECTOR],
+            buf: [[0; SECTOR]; RUN_MAX],
+            mem: std::vec![CANARY; MEM_LEN],
+            copies: Vec::new(),
             info: Info { state: State::Ready, generation: 1, sectors: SECTORS, read_only: false },
             broken: false,
             io: 0,
@@ -61,25 +70,38 @@ impl Host for Fake {
         self.info
     }
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
-        &mut self.buf
+        &mut self.buf[0]
     }
-    fn read(&mut self, lba: u64) -> Result<(), IoError> {
+    fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
         self.io += 1;
         if self.broken {
             return Err(IoError::Fault);
         }
-        let at = lba as usize * SECTOR;
-        self.buf.copy_from_slice(&self.disk[at..at + SECTOR]);
+        let (at, len) = (lba as usize * SECTOR, count as usize * SECTOR);
+        self.buf.as_flattened_mut()[..len].copy_from_slice(&self.disk[at..at + len]);
         Ok(())
     }
-    fn write(&mut self, lba: u64) -> Result<(), IoError> {
+    fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
         self.io += 1;
         if self.broken {
             return Err(IoError::Fault);
         }
-        let at = lba as usize * SECTOR;
-        self.disk[at..at + SECTOR].copy_from_slice(&self.buf);
+        let (at, len) = (lba as usize * SECTOR, count as usize * SECTOR);
+        self.disk[at..at + len].copy_from_slice(&self.buf.as_flattened()[..len]);
         Ok(())
+    }
+    fn owns(&self, addr: u32, len: u32) -> bool {
+        addr >= MEM && u64::from(addr) + u64::from(len) <= u64::from(MEM) + MEM_LEN as u64
+    }
+    fn copy_out(&mut self, addr: u32, len: u32) {
+        self.copies.push((addr, len));
+        let (at, len) = ((addr - MEM) as usize, len as usize);
+        self.mem[at..at + len].copy_from_slice(&self.buf.as_flattened()[..len]);
+    }
+    fn copy_in(&mut self, addr: u32, len: u32) {
+        self.copies.push((addr, len));
+        let (at, len) = ((addr - MEM) as usize, len as usize);
+        self.buf.as_flattened_mut()[..len].copy_from_slice(&self.mem[at..at + len]);
     }
     fn fail(&mut self) {
         self.info.state = State::Failed;
@@ -428,6 +450,118 @@ fn wanted(s: &mut BlkSvc<Fake>, pid: u32, done: bool) -> Result<bool, isize> {
     match decode::<Reply>(&m) {
         Ok((_, Ok(Reply::Shutdown { wanted }))) => Ok(wanted),
         other => panic!("{other:?}"),
+    }
+}
+
+fn run(s: &mut BlkSvc<Fake>, write: bool, generation: u32, lba: u64, count: u8, addr: u32) -> Result<(), isize> {
+    let req = if write {
+        Request::RunWrite { generation, lba, count, addr }
+    } else {
+        Request::RunRead { generation, lba, count, addr }
+    };
+    let m = call(s, FS, &req)?;
+    let want = if write { Reply::RunWritten } else { Reply::RunRead };
+    assert_eq!(decode::<Reply>(&m).unwrap().1, Ok(want));
+    Ok(())
+}
+
+#[test]
+fn a_run_crosses_in_one_message_and_touches_nothing_else() {
+    for count in [1, 2, 7, RUN_MAX] {
+        let mut s = svc();
+        let (len, addr) = (count * SECTOR, MEM + 128);
+        run(&mut s, false, 1, 3, count as u8, addr).unwrap();
+        let h = s.host();
+        assert_eq!(h.mem[128..128 + len], h.disk[3 * SECTOR..3 * SECTOR + len]);
+        assert!(h.mem[..128].iter().chain(&h.mem[128 + len..]).all(|b| *b == CANARY), "only the run's own bytes");
+        assert_eq!((h.io, h.copies.as_slice()), (1, &[(addr, len as u32)][..]), "one command, one copy");
+
+        for (i, b) in h.mem.iter_mut().enumerate() {
+            *b = (i * 3) as u8;
+        }
+        let before = h.disk.clone();
+        run(&mut s, true, 1, 20, count as u8, addr).unwrap();
+        let h = s.host();
+        assert_eq!(h.disk[20 * SECTOR..20 * SECTOR + len], h.mem[128..128 + len]);
+        assert_eq!(h.disk[..20 * SECTOR], before[..20 * SECTOR]);
+        assert_eq!(h.disk[20 * SECTOR + len..], before[20 * SECTOR + len..]);
+        assert_eq!(h.io, 2);
+        assert!(s.take_touched());
+    }
+}
+
+#[test]
+fn a_run_outside_the_card_the_buffer_or_the_process_does_nothing() {
+    const MAX: u8 = RUN_MAX as u8;
+    const RUN: u32 = (RUN_MAX * SECTOR) as u32;
+    let end = MEM + MEM_LEN as u32;
+    let mut s = svc();
+    for write in [false, true] {
+        for (lba, count, addr, want) in [
+            (SECTORS, 1, MEM, err::ERANGE),
+            (SECTORS - 1, 2, MEM, err::ERANGE),
+            (SECTORS - 31, MAX, MEM, err::ERANGE),
+            (u64::MAX, 1, MEM, err::ERANGE),
+            (u64::MAX - 1, 2, MEM, err::ERANGE),
+            (0, 0, MEM, err::ERANGE),
+            (0, MAX + 1, MEM, err::ERANGE),
+            (0, u8::MAX, MEM, err::ERANGE),
+            // not on a line, before the block, over its end, at the end of the address space, null
+            (0, 1, MEM + 4, err::EFAULT),
+            (0, 1, MEM + 63, err::EFAULT),
+            (0, 1, MEM - 64, err::EFAULT),
+            (0, MAX, end - RUN + 64, err::EFAULT),
+            (0, 1, end, err::EFAULT),
+            (0, 1, u32::MAX - 63, err::EFAULT),
+            (0, MAX, 0, err::EFAULT),
+        ] {
+            assert_eq!(run(&mut s, write, 1, lba, count, addr), Err(want), "{count} at {lba}, {addr:#x}");
+        }
+        assert_eq!(run(&mut s, write, 2, 0, 1, MEM), Err(ESTALE));
+        for (state, want) in [(State::Absent, err::ENODEV), (State::Probing, err::EAGAIN), (State::Failed, err::EIO)] {
+            s.host().info.state = state;
+            assert_eq!(run(&mut s, write, 1, 0, 1, MEM), Err(want));
+        }
+        s.host().info.state = State::Ready;
+    }
+    let other = Request::RunRead { generation: 1, lba: 0, count: 1, addr: MEM };
+    assert_eq!(call(&mut s, FS + 1, &other).unwrap_err(), err::EPERM);
+    s.host().info.read_only = true;
+    assert_eq!(run(&mut s, true, 1, 0, 1, MEM), Err(err::EROFS));
+    s.host().info.read_only = false;
+    s.host().shutdown = Shutdown::Synced;
+    assert_eq!(run(&mut s, true, 1, 0, 1, MEM), Err(err::EROFS), "nothing is written once fs said that all is");
+    assert_eq!((s.host().io, s.host().copies.len()), (0, 0));
+    assert!(!s.take_touched());
+    // the ends that do fit
+    run(&mut s, false, 1, SECTORS - 32, MAX, end - RUN).unwrap();
+}
+
+#[test]
+fn a_run_that_fails_copies_nothing_and_counts_as_a_fault() {
+    let mut s = svc();
+    s.host().broken = true;
+    assert_eq!(run(&mut s, false, 1, 0, 8, MEM), Err(err::EIO));
+    assert!(s.host().mem.iter().all(|b| *b == CANARY), "fs never sees what a failed read left");
+    assert_eq!(s.host().info.state, State::Ready);
+    assert_eq!(run(&mut s, true, 1, 0, 8, MEM), Err(err::EIO));
+    assert_eq!(s.host().info.state, State::Failed, "runs and parts share one count");
+    assert_eq!(run(&mut s, false, 1, 0, 8, MEM), Err(err::EIO));
+    assert_eq!(s.host().io, 2, "a failed card is not asked again");
+}
+
+#[test]
+fn a_run_ends_a_sector_that_was_moving_in_parts() {
+    let d = [9u8; PART_BYTES];
+    for write in [false, true] {
+        let mut s = svc();
+        call(&mut s, FS, &Request::Read { generation: 1, lba: 5, part: 0 }).unwrap();
+        run(&mut s, write, 1, 40, 2, MEM).unwrap();
+        assert_eq!(call(&mut s, FS, &Request::Read { generation: 1, lba: 5, part: 1 }).unwrap_err(), err::EINVAL);
+        call(&mut s, FS, &Request::Write { generation: 1, lba: 5, part: 0, data: &d }).unwrap();
+        run(&mut s, write, 1, 40, 2, MEM).unwrap();
+        let next = Request::Write { generation: 1, lba: 5, part: 1, data: &d };
+        assert_eq!(call(&mut s, FS, &next).unwrap_err(), err::EINVAL);
     }
 }
 
