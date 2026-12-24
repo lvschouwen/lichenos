@@ -196,6 +196,8 @@ impl Browse {
             Err(why) => {
                 self.view = View::Detail { index, confirm: false };
                 self.reload(items);
+                // what only the details show was dropped with the old list
+                items.opened(index);
                 say(&mut self.notice, why);
             }
         }

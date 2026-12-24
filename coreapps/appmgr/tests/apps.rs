@@ -54,6 +54,7 @@ impl Platform for Fake {
     }
     fn ask(&mut self, a: &mut App) {
         self.0.borrow_mut().asked.push(a.id.as_str().into());
+        a.by_hand = ByHand::Read;
     }
     fn remove(&mut self, id: &str) -> Result<(), Error> {
         let mut l = self.0.borrow_mut();
@@ -207,6 +208,21 @@ fn a_hand_copied_app_is_asked_about_when_its_details_open() {
     assert_eq!(f.0.borrow().asked, ["hand"]);
 }
 
+/// #968: the list is read again after a Remove that failed, and what the page said about the app with it.
+#[test]
+fn a_failed_remove_still_says_what_a_hand_copied_app_gets() {
+    let f = fake(vec![app("hand", Health::Unregistered)]);
+    f.0.borrow_mut().fail = Some(Error::IO);
+    let mut s = AppsScreen::new(f.clone());
+    let mut px = buf();
+    press(&mut s, &mut px, None);
+    for _ in 0..3 {
+        press(&mut s, &mut px, Some(Key::Enter));
+    }
+    assert!(!s.notice().is_empty());
+    assert_eq!(s.open().map(|a| a.by_hand), Some(ByHand::Read));
+}
+
 /// #975: the list is one block, read into again; a second one beside it would not fit the app's heap.
 #[test]
 fn a_full_list_is_read_again_into_the_same_block() {
@@ -295,6 +311,8 @@ mod card {
 
     type Files = Rc<RefCell<BTreeMap<String, Vec<u8>>>>;
 
+    thread_local!(static CLOSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
     fn reply<'a, P: Payload<'a>>(h: &msg::Header, p: &P) -> Answer {
         let mut out = [0u8; msg::MSG_MAX];
         let n = msg::encode_at(p, h.version, h.txn, &mut out).unwrap();
@@ -351,7 +369,10 @@ mod card {
                     Some(_) => reply(&h, &Reply::Removed),
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
                 },
-                Request::Close { .. } => reply(&h, &Reply::Closed),
+                Request::Close { .. } => {
+                    CLOSED.set(CLOSED.get() + 1);
+                    reply(&h, &Reply::Closed)
+                }
                 Request::Seek { file, offset, .. } => {
                     handles[file as usize - 1].1 = offset as usize;
                     reply(&h, &Reply::Sought { pos: offset as u64 })
@@ -359,6 +380,7 @@ mod card {
                 Request::Card => {
                     reply(&h, &Reply::Card(Card { present: true, mounted: true, read_only: false, capacity: 1 }))
                 }
+                Request::Stat { path } if path.contains("/broken/") => error(&h, lichen_sdk::abi::err::EIO),
                 Request::Stat { path } => match fs.get(path) {
                     Some(d) => reply(&h, &Reply::Stat(Stat { kind: FileKind::File, size: d.len() as u64, mtime: 0 })),
                     None => error(&h, lichen_sdk::abi::err::ENOENT),
@@ -433,6 +455,18 @@ mod card {
         p.remove("e-hand").unwrap();
         assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
         assert_eq!(listed_by(&mut p).unwrap().len(), 3);
+    }
+
+    /// A card that stops answering in the middle must not leave the folder open: the handles are few.
+    #[test]
+    fn a_list_that_fails_closes_the_folder() {
+        let files: Files = Rc::default();
+        files.borrow_mut().insert("/sd/apps/broken/app.elf".into(), vec![0; 10]);
+        let os = MockOs::new();
+        serve(&os, files);
+        let before = CLOSED.get();
+        assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), Err(Error::IO));
+        assert_eq!(CLOSED.get(), before + 1);
     }
 
     /// #968: an app copied by hand says what its ELF asks for, as much of it as a card app gets.

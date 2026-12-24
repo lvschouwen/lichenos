@@ -6,7 +6,7 @@ use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, 
 use lichen_sdk::abi::manifest::{told_services, VERSION_MAX};
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
-use lichen_sdk::fs::Fs;
+use lichen_sdk::fs::{FileId, Fs};
 use lichen_sdk::pkginstall::{PkgStatus, PUBLISHERS_MAX};
 use lichen_sdk::secret::Secret;
 use lichen_sdk::system::{clip, System};
@@ -173,15 +173,8 @@ impl<O: Os> SdkPlatform<O> {
     }
 }
 
-impl<O: Os> Platform for SdkPlatform<O> {
-    fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error> {
-        card_ready(self.fs.as_mut())?;
-        let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-        let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
-            Ok(d) => d,
-            Err(Error::NOENT) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+impl<O: Os> SdkPlatform<O> {
+    fn read_apps(&mut self, dir: FileId, out: &mut Vec<App>) -> Result<(), Error> {
         // one past the end says that there are more
         while out.len() <= MAX_APPS {
             let Some(e) = self.fs.as_mut().ok_or(Error::NODEV)?.read_dir(dir)? else { break };
@@ -200,8 +193,23 @@ impl<O: Os> Platform for SdkPlatform<O> {
             };
             out.extend(App::from_record(e.name(), n.map(|n| &buf[..n]), elf));
         }
-        let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
         Ok(())
+    }
+}
+
+impl<O: Os> Platform for SdkPlatform<O> {
+    fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error> {
+        card_ready(self.fs.as_mut())?;
+        let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
+        let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
+            Ok(d) => d,
+            Err(Error::NOENT) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // closed on every way out
+        let read = self.read_apps(dir, out);
+        let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
+        read
     }
 
     fn ask(&mut self, a: &mut App) {
@@ -312,6 +320,21 @@ impl<O: Os> SdkSystem<O> {
     }
 }
 
+fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<Line>) -> Result<(), Error> {
+    while out.len() < MAX_PACKAGES {
+        let Some(e) = fs.read_dir(dir)? else { break };
+        if e.kind != FileKind::Dir || e.truncated {
+            continue;
+        }
+        let mut p = [0u8; PATH_CAP];
+        let Ok(path) = app_path(e.name(), "app.pkg", &mut p) else { continue };
+        if fs.stat(path).is_ok() {
+            out.push(line(e.name()));
+        }
+    }
+    Ok(())
+}
+
 impl<O: Os> Installer for SdkSystem<O> {
     fn packages(&mut self) -> Result<Vec<Line>, Error> {
         card_ready(self.fs.as_mut())?;
@@ -322,20 +345,9 @@ impl<O: Os> Installer for SdkSystem<O> {
             Err(Error::NOENT) => return Ok(out),
             Err(e) => return Err(e),
         };
-        while out.len() < MAX_PACKAGES {
-            let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-            let Some(e) = fs.read_dir(dir)? else { break };
-            if e.kind != FileKind::Dir || e.truncated {
-                continue;
-            }
-            let mut p = [0u8; PATH_CAP];
-            let Ok(path) = app_path(e.name(), "app.pkg", &mut p) else { continue };
-            if fs.stat(path).is_ok() {
-                out.push(line(e.name()));
-            }
-        }
-        let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
-        Ok(out)
+        let read = read_packages(fs, dir, &mut out);
+        let _ = fs.close(dir);
+        read.map(|()| out)
     }
     fn install(&mut self, id: &str) -> Result<(), Error> {
         self.sys()?.pkg_install(id)
