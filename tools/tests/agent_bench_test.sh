@@ -143,6 +143,43 @@ cp "$fake" "$tmp/fake.before"
 check 0 "a hard link is passed as a copy" 726 read-region PORT 0x0 0x1000 "$tmp/hard.bin"
 [[ $out == *"/tmp/agent-bench."*"/linked."*"/hard.bin"* ]] || { echo "FAIL: hard link not replaced by a copy: $out" >&2; fail=1; }
 [[ $out == *" $tmp/hard.bin"* ]] && { echo "FAIL: the linked path reached the binary: $out" >&2; fail=1; }
+# #728: what the run writes there arrives under the name the caller gave; the file's other name keeps what it had
+cp "$fake" "$tmp/fake.keep"
+two() { rm -f "$tmp/$1" "$tmp/$1.other"; echo before >"$tmp/$1" && ln "$tmp/$1" "$tmp/$1.other"; } # a file with two names
+runs() { printf '#!/bin/sh\nfor a; do :; done\n%s\n' "$1" >"$fake"; seal; } # in the run $a is the last argument
+holds() { [ "$(cat "$tmp/$1" 2>&1)" = "$2" ] || { echo "FAIL: $1 holds '$(cat "$tmp/$1" 2>&1)', expected '$2'" >&2; fail=1; }; }
+two region.bin
+runs 'echo after >"$a"'
+check 0 "an output with two names" 726 read-region PORT 0x0 0x1000 "$tmp/region.bin"
+holds region.bin after; holds region.bin.other before
+[ "$(stat -c %a "$tmp/region.bin")" = "$(stat -c %a "$tmp/region.bin.other")" ] || { echo "FAIL: the output has another mode" >&2; fail=1; }
+# one file as two arguments, the last one written
+two region.bin
+check 0 "a file given twice" 726 read-region PORT "$tmp/region.bin" "$tmp/region.bin"
+holds region.bin after
+# a copy that the run only read never goes back: a build may have replaced the file meanwhile, or removed it
+two image.bin
+runs "rm $tmp/image.bin; echo newer >$tmp/image.bin"
+check 0 "an input replaced during the run" 726 write-region PORT 0x10000 "$tmp/image.bin"
+holds image.bin newer
+two image.bin
+runs "rm $tmp/image.bin"
+check 0 "an input removed during the run" 726 write-region PORT 0x10000 "$tmp/image.bin"
+[ -e "$tmp/image.bin" ] && { echo "FAIL: a removed input came back" >&2; fail=1; }
+# a link to a directory that took the name is replaced, never followed
+two region.bin; mkdir "$tmp/dir"
+runs "echo after >\"\$a\"; rm $tmp/region.bin; ln -s $tmp/dir $tmp/region.bin"
+check 0 "an output whose name became a link" 726 read-region PORT 0x0 0x1000 "$tmp/region.bin"
+holds region.bin after
+[ -z "$(ls -A "$tmp/dir")" ] || { echo "FAIL: the output went into the directory behind the link" >&2; fail=1; }
+# no place for it any more: the run fails, keeps the output and says where
+mkdir "$tmp/gone" && two gone/region.bin
+runs "echo after >\"\$a\"; rm -r $tmp/gone"
+check 1 "an output without a place" 726 read-region PORT 0x0 0x1000 "$tmp/gone/region.bin"; has "could not be written"
+kept=$(sed -n 's/.* wrote is in //p' <<<"$out")
+[[ $kept == /tmp/agent-bench.*/unsaved.* ]] && [ "$(cat "$kept/region.bin")" = after ] && rm -r -- "${kept%/unsaved.*}" ||
+  { echo "FAIL: the output was not kept: $out" >&2; fail=1; }
+cp "$tmp/fake.keep" "$fake"; seal
 cmp -s "$fake" "$tmp/fake.before" || { echo "FAIL: the binary changed" >&2; fail=1; }
 rm -f "$tmp/hard.bin" "$tmp/fake.before"
 mkfifo "$tmp/fifo.bin"
