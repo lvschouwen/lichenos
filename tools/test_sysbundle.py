@@ -539,10 +539,10 @@ class Heap(unittest.TestCase):
     def check(self, heap, service=False, place=0x10000, at=AT):
         sb.check_heap("Files", heap_elf(49 << 10, 16, self.AT), heap, (at, place), service)
 
-    def test_it_fits_to_the_byte_and_one_more_is_refused_with_the_ways_out(self):
-        left = 0x10000 - (49 << 10) - 16 - 4096
+    def test_it_fits_to_the_page_and_one_byte_more_is_refused_with_the_ways_out(self):
+        left = 8192  # of 11,248 bytes: the heap grows by whole pages, so it never gets the rest
         self.check(left)
-        for heap in (left + 1, 128 << 10, 1 << 20):
+        for heap in (left + 1, 0x10000 - (49 << 10) - 16 - 4096, 128 << 10, 1 << 20):
             with self.assertRaises(sb.PackError) as e:
                 self.check(heap)
             for part in (f"heap_max is {heap} bytes", f"the stack takes {49 << 10} and the static data 16", f"{left} are left",
@@ -563,9 +563,11 @@ class Heap(unittest.TestCase):
             sb.check_heap("x", with_header(100, 0x10000), 4096, (self.AT, 0x10000), False)
 
     def test_an_image_of_the_bundle_is_checked(self):
-        d = spec_dir([("a", elf(3, manifest(heap=2048)), dict(place=3))])  # 8 KiB of data place
+        d = spec_dir([("a", elf(3, manifest(heap=0)), dict(place=3))])  # 8 KiB of data place: no whole page is left
         sb.load_images(d / "spec.json", d)
-        d = spec_dir([("a", elf(3, manifest(heap=4096)), dict(place=3))])
+        d = spec_dir([("a", elf(0, manifest(heap=60 << 10)), dict(place=0))])
+        sb.load_images(d / "spec.json", d)
+        d = spec_dir([("a", elf(3, manifest(heap=2048)), dict(place=3))])
         with self.assertRaisesRegex(sb.PackError, "echo-svc: the heap does not fit"):
             sb.load_images(d / "spec.json", d)
 

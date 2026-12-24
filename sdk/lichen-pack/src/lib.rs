@@ -6,6 +6,7 @@
 use lichen_abi::manifest::{effective_caps, effective_limits, heap_block, Manifest, Origin, SD_LIMITS};
 use lichen_abi::{image_header_len, place_len_ok, ABI_VERSION, IMAGE_MAGIC, PLACE_LEN_ABI};
 use lichen_kcore::image::STACK_RESERVE;
+use lichen_kcore::palloc::PAGE;
 
 pub mod package;
 
@@ -69,7 +70,7 @@ pub struct Packed {
 }
 
 /// Whether a heap of `heap_max` bytes that stays in the data place (up to `SD_LIMITS.heap_max`) fits there, above the
-/// stack and the static data (#978). Without this the app would build, and run out of memory long before the number its
+/// stack and the static data (#978), in the whole pages the heap grows by. Without this the app would build, and run out of memory long before the number its
 /// own manifest names.
 fn check_heap(elf: &[u8], heap_max: u32, heap_start: u32, place: u32) -> Result<(), String> {
     if heap_max == 0 || heap_block(heap_max).is_some() {
@@ -78,13 +79,14 @@ fn check_heap(elf: &[u8], heap_max: u32, heap_start: u32, place: u32) -> Result<
     let (base, _, stack) = find(elf, ".stack")?
         .ok_or("the ELF has no .stack section: build it with this SDK's linker script and `lichen_sdk::entry!`")?;
     let data = (heap_start as usize).checked_sub(base + stack).ok_or("the heap starts inside the stack")?;
-    let left = (place as usize).saturating_sub(stack + data + STACK_RESERVE);
+    let left = (place as usize).saturating_sub(stack + data + STACK_RESERVE) / PAGE * PAGE;
     if heap_max as usize <= left {
         return Ok(());
     }
     Err(format!(
         "the heap does not fit: the manifest asks for heap_max = {heap_max} bytes, the stack takes {stack} and the static \
-         data {data}, and the kernel keeps {STACK_RESERVE}: of the {place} bytes of the data place {left} are left.\n\
+         data {data}, and the kernel keeps {STACK_RESERVE}: of the {place} bytes of the data place {left} are left, \
+         in whole pages.\n\
          Either ask for a heap of at most {left} bytes, or for a smaller stack: `entry!(main, stack = ...)`; \
          `tools/image_stack.py app <elf>` computes what the app needs.\n\
          Or ask for a heap of more than {} bytes: that one gets a block of its own.",
@@ -256,10 +258,13 @@ mod tests {
     #[test]
     fn a_heap_that_its_data_place_cannot_give_is_refused_with_both_ways_out() {
         let ask = |heap| pack(&elf(SECTION, &blob_with(ABI_VERSION, heap)), &bin(ABI_VERSION, 0x8040_0000, 100));
-        let left = 0x1_0000 - STACK - 256 - STACK_RESERVE as u32;
+        // what is left is no whole number of pages: the heap never gets the last part
+        let bytes = 0x1_0000 - STACK - 256 - STACK_RESERVE as u32;
+        let left = bytes / PAGE as u32 * PAGE as u32;
+        assert!(left + 1 < bytes);
         assert!(ask(0).is_ok());
         assert!(ask(left).is_ok());
-        for heap in [left + 1, 128 << 10, 1 << 20] {
+        for heap in [left + 1, bytes, 128 << 10, 1 << 20] {
             let e = ask(heap).unwrap_err();
             for part in [
                 format!("heap_max = {heap} bytes"),

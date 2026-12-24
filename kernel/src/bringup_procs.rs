@@ -265,8 +265,7 @@ fn fault_row(t: &mut Tally, k: &Kernel, i: usize, id: &str) {
     let want_cause = if i == 0 { LOAD_FAULT } else { STORE_FAULT };
     let target = procs::target(i);
     let in_text = |pc: usize| pc >= p.slot.text && pc < p.slot.text + p.slot.len;
-    let ok =
-        matches!(p.end, Some(End::Fault { cause, tval, pc }) if cause == want_cause && tval == target && in_text(pc));
+    let ok = matches!(p.end, Some(End::Fault { cause, tval, pc, .. }) if cause == want_cause && tval == target && in_text(pc));
     // SAFETY: an aligned word in the other slot's data (L2MEM); nothing runs there now.
     let word = unsafe { core::ptr::read_volatile(target as *const u32) };
     record(

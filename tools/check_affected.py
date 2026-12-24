@@ -28,7 +28,7 @@ STACK_TOOL = ("tools/image_stack.", STACK_PARSER, "tools/sysbundle.py")
 STACK_FILES = (*STACK_TOOL, "apps/sys.ld.in", "apps/sys-prod.json", "sdk/Cargo.toml", "sdk/Cargo.lock", "coreapps/Cargo.toml", "coreapps/Cargo.lock", "coreapps/.cargo/config.toml", "tools/app_ld_flags.sh")
 # The SDK's examples are a workspace of their own that sdk/check.sh builds (their .cargo/config.toml counts from their directory).
 EXAMPLES = "sdk/examples/"
-SDK_WORKSPACE = "sdk/Cargo."  # its manifest and lock file belong to no package
+SDK_WORKSPACE = ("sdk/Cargo.", "sdk/check.sh")  # its manifest, lock file and check belong to no package
 BUILD_EXAMPLES = ["bash", "-c", "cd sdk/examples && cargo build --locked -q --release"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
 IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
@@ -127,7 +127,7 @@ def plan(files, pkgs):
         cmds.append(["tools/gate_clippy.sh", *root])
     for ws in WORKSPACES[1:]:
         if any(by_name[n]["ws"] == ws for n in affected) or (ws == "boot" and STACK_PARSER in files) \
-                or (ws == "sdk" and any(f.startswith((EXAMPLES, SDK_WORKSPACE)) for f in files)):
+                or (ws == "sdk" and any(f.startswith((EXAMPLES, *SDK_WORKSPACE)) for f in files)):
             cmds.append([f"./{ws}/check.sh"])
     if affected & IMAGE_CRATES or stack or any(by_name[n]["ws"] == "coreapps" for n in affected):
         if not affected & IMAGE_CRATES:

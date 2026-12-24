@@ -223,9 +223,9 @@ traps (row `map.nc-store`). For L2MEM it is a code rule only.
 
 A data place holds, from the bottom up: the stack, the static data, the heap if it is small enough to live there, and
 4 KiB that the kernel keeps free (`kcore` `STACK_RESERVE`). Below the place nothing is granted to the process, so a
-stack that runs over ends it with a fault, and the kernel's line says "probably stack overflow" when the address is at
-most 32 KiB below a data block of the process (`Palloc::below_stack`); a heap that is full ends in a failed
-allocation. The size of the stack is fixed when the image is linked: `lichen_abi::stack!(bytes)` in a service,
+stack that runs over ends it with a fault. The kernel's line says "probably stack overflow" when the address is at most
+32 KiB below a data block of the process (`Palloc::below_data`) and in the frame of the function that ran
+(`sched::in_frame`). A heap that is full ends in a failed allocation. The size of the stack is fixed when the image is linked: `lichen_abi::stack!(bytes)` in a service,
 `entry!(main, stack = bytes)` in an app (16 KiB when it does not say). The kernel still enters with `sp` at the top of
 the place, and `_start` moves it: an image from before keeps its stack up there and runs as it did. The kernel's own
 check apps (`apps/app.ld.in`) keep it there too.

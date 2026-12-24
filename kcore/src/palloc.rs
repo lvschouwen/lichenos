@@ -974,16 +974,18 @@ impl Palloc {
         self.slots.iter().filter_map(Slot::get)
     }
 
-    /// Whether `owner` most likely ran out of stack when it could not read or write `at`: a process's stack is the lowest
-    /// thing in its data block (#978), so it leaves the block downwards, by at most the frame it was taking.
-    pub fn below_stack(&self, owner: usize, at: usize) -> bool {
+    /// Whether `at` lies just below a data block of `owner`. Its stack is the lowest thing in such a block (#978), so that
+    /// is where a stack that runs over goes. Any block counts, also one without a stack: `sched::in_frame` tells those apart.
+    pub fn below_data(&self, owner: usize, at: usize) -> bool {
         self.blocks().any(|b| {
-            b.owner == owner && b.kind == Kind::Data && (CACHED_BASE + b.off).wrapping_sub(at + 1) < STACK_STEP
+            b.owner == owner
+                && b.kind == Kind::Data
+                && (CACHED_BASE + b.off).wrapping_sub(at).wrapping_sub(1) < STACK_STEP
         })
     }
 }
 /// The furthest a stack is taken to step below its block at once: twice the largest frame of the core apps (Logs, 14 KiB).
-const STACK_STEP: usize = 32 * 1024;
+pub const STACK_STEP: usize = 32 * 1024;
 
 /// The U region of a block: its cached-alias address, R+X for code, R+W for data. Never the uncached alias.
 pub fn u_region(b: &Block) -> Region {

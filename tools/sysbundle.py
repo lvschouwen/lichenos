@@ -84,6 +84,7 @@ SHF_ALLOC = 2
 HEAP_IN_PLACE_MAX = 1 << 20
 SVC_HEAP_BLOCK_MIN = 64 << 10
 STACK_RESERVE = 4096
+HEAP_STEP = 4096  # the SDK's heap.rs STEP: the heap grows by whole pages
 
 
 class PackError(Exception):
@@ -219,14 +220,15 @@ def heap_in_place(heap_max: int, service: bool) -> bool:
 
 
 def heap_room(elf: bytes, data: tuple) -> tuple:
-    """(bytes the data place `(address, length)` leaves for a heap, the stack, the static data) of a system image."""
+    """(bytes the data place `(address, length)` leaves for a heap, in whole pages, the stack, the static data) of a system image."""
     h, stack = section(elf, b".header"), section_range(elf, b".stack")
     if h is None or len(h[1]) < 24 or stack is None:
         raise PackError("no image header or no stack: not linked with apps/sys.ld.in")
     static = struct.unpack_from("<I", h[1], 12)[0] - sum(stack)
     if stack[0] != data[0] or static < 0:
         raise PackError(f"the stack at {stack[0]:#x} is not the lowest block of the data place {data[0]:#x}")
-    return max(data[1] - stack[1] - static - STACK_RESERVE, 0), stack[1], static
+    left = max(data[1] - stack[1] - static - STACK_RESERVE, 0)
+    return left // HEAP_STEP * HEAP_STEP, stack[1], static
 
 
 def check_heap(name: str, elf: bytes, heap_max: int, data: tuple, service: bool) -> None:
@@ -238,7 +240,7 @@ def check_heap(name: str, elf: bytes, heap_max: int, data: tuple, service: bool)
         block = f"from {SVC_HEAP_BLOCK_MIN}" if service else f"over {HEAP_IN_PLACE_MAX}"
         raise PackError(f"{name}: the heap does not fit: heap_max is {heap_max} bytes, the stack takes {stack} and the static "
                         f"data {static}, and the kernel keeps {STACK_RESERVE}: of the {data[1]} bytes of the data place {left} "
-                        "are left. Ask for that much, or for a smaller stack (tools/image_stack.py bundle computes the "
+                        "are left, in whole pages. Ask for that much, or for a smaller stack (tools/image_stack.py bundle computes the "
                         f"need), or for a heap {block} bytes: that one gets a block of its own")
 
 

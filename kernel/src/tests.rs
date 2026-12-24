@@ -391,7 +391,7 @@ pub fn poll(k: &mut Kernel) {
     let in_text = |pc: usize| pc >= text.text && pc < text.text + text.len;
     let target = k.harness.target;
     let as_expected = match (case.expect, end) {
-        (Expect::Fault(c, at), End::Fault { cause, tval, pc }) => {
+        (Expect::Fault(c, at), End::Fault { cause, tval, pc, .. }) => {
             c == cause
                 && match at {
                     At::Target => tval == target && in_text(pc),

@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn every_end_kind_is_counted_once() {
         let mut b = Book::<4>::new();
-        let ends = [End::Exit(77), End::Fault { cause: 7, tval: 0, pc: 0 }, End::Budget, End::Killed];
+        let ends = [End::Exit(77), End::Fault { cause: 7, tval: 0, pc: 0, frame: false }, End::Budget, End::Killed];
         for (i, e) in ends.into_iter().enumerate() {
             b.begin_start(i).unwrap();
             b.started_at_boot(i).unwrap();
@@ -757,7 +757,7 @@ mod tests {
         let mut b = Book::<1>::new();
         b.begin_start(0).unwrap();
         b.sent(0, 7).unwrap();
-        b.ended(0, End::Fault { cause: 7, tval: 0x40, pc: 0 }).unwrap();
+        b.ended(0, End::Fault { cause: 7, tval: 0x40, pc: 0, frame: false }).unwrap();
         assert_eq!(b.phase(0), Some(Phase::Reaping));
         assert_eq!(b.started(0, true, 6), Err(LifeError::Phase(Phase::Reaping)), "not this start's reply");
         assert_eq!(b.started(0, true, 7), Ok(()), "the overtaken start's own reply");

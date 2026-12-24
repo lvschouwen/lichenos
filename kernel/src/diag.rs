@@ -203,7 +203,7 @@ fn note_mem() {
 /// The process manager booked core 1's end report of place `i`: a fault goes into `faults`. `cycle` is core 0's time
 /// at the booking in CPU cycles (the timebase at `CPU_HZ`); core 1's end carries ticks only.
 pub fn on_end(i: usize, end: End) {
-    if let End::Fault { cause, tval, pc } = end {
+    if let End::Fault { cause, tval, pc, .. } = end {
         let cycle = crate::timebase::now_us() * (CPU_HZ / 1_000_000) as u64;
         desk().faults.push(FaultRecord {
             pid: pd::pid_of(i),

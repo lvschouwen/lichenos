@@ -674,7 +674,7 @@ fn alloc_at_places_the_block_exactly_and_zeroes_it() {
 }
 
 #[test]
-fn a_fault_just_below_the_owners_data_block_is_a_stack_that_ran_over() {
+fn an_address_just_below_the_owners_data_block_is_where_its_stack_runs_over() {
     let mut a = fresh(1 << 20);
     let mut mem = Mem::new();
     let (off, text) = (DATA.0 + 64 * PAGE, EXEC.0 + 16 * PAGE);
@@ -690,10 +690,11 @@ fn a_fault_just_below_the_owners_data_block_is_a_stack_that_ran_over() {
         (base + 16 * PAGE, false), // above it: the end of a heap, not of a stack
         (0, false),
         (usize::MAX - 1, false),
+        (usize::MAX, false),
         (CACHED_BASE + text - 4, false), // below its code
     ] {
-        assert_eq!(a.below_stack(3, at), want, "{at:#x}");
-        assert!(!a.below_stack(4, at), "another process's block");
+        assert_eq!(a.below_data(3, at), want, "{at:#x}");
+        assert!(!a.below_data(4, at), "another process's block");
     }
 }
 

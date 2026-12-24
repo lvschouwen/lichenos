@@ -19,7 +19,7 @@ use lichen_kcore::grant::{Grant, Pids};
 use lichen_kcore::ipc::client::Client;
 use lichen_kcore::life_state::permille_for;
 use lichen_kcore::objects::Objects;
-use lichen_kcore::sched::{over_budget, pick_shared};
+use lichen_kcore::sched::{in_frame, over_budget, pick_shared};
 use lichen_kcore::view::View;
 
 /// Process slots per hart (#659 W2 A): at least 8 resident apps and room to start more (a check stage uses three: two
@@ -614,12 +614,12 @@ pub fn on_trap(k: &mut Kernel, ctx: *mut Context, mcause: usize, mtval: usize) -
         k.procs[cur].syscalls += 1;
         switch = syscall::dispatch(k, cur);
     } else {
-        let pc = k.procs[cur].ctx.pc;
+        let (pc, sp) = (k.procs[cur].ctx.pc, k.procs[cur].ctx.regs[2]);
         #[cfg(feature = "perf")]
         {
             faulted = true;
         }
-        end_proc(k, cur, End::Fault { cause: code, tval: mtval, pc });
+        end_proc(k, cur, End::Fault { cause: code, tval: mtval, pc, frame: in_frame(code, mtval, sp) });
     }
     // After the trap's own outcome, so a fault or an exit keeps its cause; any trap can end a process that is over.
     // A caller that just blocked is checked too: its forwarding work was billed to it (`forward`).

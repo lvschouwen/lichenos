@@ -174,7 +174,7 @@ fn every_kind_of_end_is_reported_and_cycles_leave_nothing_behind() {
     let ends = [
         (End::Exit(0), State::Exited { code: 0 }),
         (End::Exit(-3), State::Exited { code: -3 }),
-        (End::Fault { cause: 5, tval: 0, pc: 0 }, State::Killed { reason: EndReason::Fault }),
+        (End::Fault { cause: 5, tval: 0, pc: 0, frame: false }, State::Killed { reason: EndReason::Fault }),
         (End::Budget, State::Killed { reason: EndReason::Budget }),
         (End::Killed, State::Killed { reason: EndReason::Killed }),
     ];
@@ -406,7 +406,8 @@ fn many_launch_exit_and_crash_cycles_return_both_books_to_where_they_began() {
     let mut s = svc();
     let mut book: Book<4> = Book::new();
     let c = conn(HOME, FULL, 0);
-    let ends = [End::Exit(0), End::Fault { cause: 5, tval: 0, pc: 0 }, End::Budget, End::Killed, End::Exit(-1)];
+    let ends =
+        [End::Exit(0), End::Fault { cause: 5, tval: 0, pc: 0, frame: false }, End::Budget, End::Killed, End::Exit(-1)];
     let mut seq = 0u32;
     let mut done = 0u32;
     for n in 0..250u32 {
@@ -699,7 +700,7 @@ fn an_orphaned_card_app_does_not_touch_the_other() {
 #[test]
 fn a_third_card_app_keeps_the_end_that_nobody_read() {
     let faulted = Ok(Reply::State(State::Killed { reason: EndReason::Fault }));
-    let fault = End::Fault { cause: 2, tval: 0, pc: 0 };
+    let fault = End::Fault { cause: 2, tval: 0, pc: 0, frame: false };
     // the app in front ended first, then the parked one (slot 0) faulted: neither end read yet, the older one goes
     let mut s = svc();
     run_card(&mut s, "mesh", 8, 1, 0x108);

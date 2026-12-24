@@ -158,7 +158,7 @@ reason = "where a storage job's bytes come from and go to: the kernel's job call
 from = "app_main"
 to = "net_svc::run"
 room = "apps/net-svc/src/main.rs:STACK"
-reason = "the service moves its stack to the top STACK bytes of its heap block; run() checks at start that nothing else reaches them"
+reason = "the service moves its stack to the lowest STACK bytes of its heap block; run() puts everything else above them"
 
 [[call]]
 from = ["<smoltcp::socket::tcp::Socket>::ack_reply", "<lichen_net::stack::NetStack<*>>::step_running"]
@@ -236,3 +236,53 @@ function = "memtool::deeper"
 times = 1
 cards = true
 reason = "the badge test that runs out of stack on purpose: how often it can be there is what the test finds out"
+
+# ---- card apps of the lichen-apps repository ----
+
+[[call]]
+from = ["<notes_app::NotesApp>::refresh", "<notes_app::NotesApp>::save", "app_main"]
+to = ["<lichen_apps_kit::* as lichen_apps_kit::app::Io>::*"]
+cards = true
+reason = "the card, or its stand-in without a card, behind the app's `dyn Io`"
+[call.calls]
+"<notes_app::NotesApp>::refresh" = 3
+"<notes_app::NotesApp>::save" = 3
+"app_main" = 2
+
+[[call]]
+from = ["<lichen_apps_kit::run::SdIo<*> as lichen_apps_kit::app::Io>::list"]
+to = ["<notes_app::NotesApp>::refresh::{closure#0}", "<<notes_app::NotesApp>::refresh::{closure#0} as *"]
+cards = true
+reason = "what the notes do with each name of a folder"
+
+[[call]]
+from = ["lora_air::spectrum::cards::{closure#0}"]
+to = ["<lichen_apps_kit::run::Panel as lichen_apps_kit::canvas::Canvas>::*"]
+cards = true
+reason = "the screen behind the app's `dyn Canvas`"
+[call.calls]
+"lora_air::spectrum::cards::{closure#0}" = 4
+
+[[recursion]]
+function = "<calc_app::expr::P>::unary"
+times = 97
+cards = true
+reason = "a sign or a `^` calls it again for the next character, and an expression has at most 96 (EXPR_MAX)"
+
+[[recursion]]
+function = "<calc_app::expr::P>::expr"
+times = 17
+cards = true
+reason = "parentheses nest 16 deep (DEPTH_MAX), and the outermost expression has none"
+
+[[recursion]]
+function = "<calc_app::expr::P>::term"
+times = 17
+cards = true
+reason = "parentheses nest 16 deep (DEPTH_MAX), and the outermost expression has none"
+
+[[recursion]]
+function = "<calc_app::expr::P>::group"
+times = 17
+cards = true
+reason = "parentheses nest 16 deep (DEPTH_MAX), and the 17th is refused by this function itself"

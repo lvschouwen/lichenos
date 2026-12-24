@@ -342,10 +342,11 @@ pub fn mem() -> lichen_kcore::life::Mem {
         }
     })
 }
-/// Whether a load or store fault of process `owner` at `at` was its stack running over (`Palloc::below_stack`).
+/// Whether `at` lies just below a data block of process `owner` (`Palloc::below_data`).
 #[cfg_attr(feature = "check", allow(dead_code))]
-pub fn below_stack(owner: usize, at: usize) -> bool {
-    with(|a| a.below_stack(owner, at))
+#[inline(never)] // else it lands in the serve loop, and that grows by more
+pub fn below_data(owner: usize, at: usize) -> bool {
+    with(|a| a.below_data(owner, at))
 }
 pub fn usage(owner: usize) -> usize {
     with(|a| a.usage(owner))

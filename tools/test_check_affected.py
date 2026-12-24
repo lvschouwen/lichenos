@@ -89,7 +89,7 @@ class Plan(unittest.TestCase):
     def test_the_stack_of_the_examples_is_checked_with_the_sdk_and_with_the_tool(self):
         examples = ["python3", "-I", "tools/image_stack.py", "examples"]
         for f in ("sdk/examples/src/bin/hello.rs", "sdk/examples/Cargo.lock", "sdk/examples/.cargo/config.toml", "sdk/Cargo.toml",
-                  "sdk/Cargo.lock"):
+                  "sdk/Cargo.lock", "sdk/check.sh"):
             c = ca.plan([f], PKGS)["commands"]
             self.assertLess(c.index(["./sdk/check.sh"]), c.index(examples), f)
         for f in ("tools/image_stack.py", "tools/image_stack.toml", "tools/stack_depth.py"):

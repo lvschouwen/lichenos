@@ -1,5 +1,7 @@
 //! Scheduling decisions for the process table (#617). Pure logic: the kernel's `sched` keeps the PCBs and calls these.
 
+use crate::palloc::STACK_STEP;
+
 /// The next process to run after `current`: round robin over the runnable ones, the idle process only when nothing
 /// else can run, None when nothing (not even an idle process) can. `runnable(i)` is asked for each slot `0..n`; the
 /// idle process's own entry is ignored there (it is always runnable).
@@ -44,6 +46,8 @@ pub enum End {
         cause: usize,
         tval: usize,
         pc: usize,
+        /// `in_frame`
+        frame: bool,
     },
     Budget,
     /// Ended by the kernel on core 0's request (#659 W2 A, OP_KILL).
@@ -54,6 +58,15 @@ const END_EXIT: u32 = 0;
 const END_FAULT: u32 = 1;
 const END_BUDGET: u32 = 2;
 const END_KILLED: u32 = 3;
+/// Set in the kind of a fault with `frame`: the message has no word left for it.
+const END_FRAME: u32 = 1 << 8;
+
+/// Whether a fault was a load or a store (causes 5 and 7) at the stack pointer or just above it, so in the frame of the
+/// function that ran. Where the process has nothing granted, that is a stack that ran over (#978): a wild pointer that
+/// lands below a heap block, or below a data place with its stack at the top, is far from the stack pointer.
+pub fn in_frame(cause: usize, at: usize, sp: usize) -> bool {
+    matches!(cause, 5 | 7) && at.wrapping_sub(sp) < STACK_STEP
+}
 
 /// A process end as core 1 reports it to core 0 (#659, OP_END): a = [process, kind, v0, v1, v2, the hart's tick count
 /// at the end (low word)]. Exit: v0 = the code; Fault: v0..v2 = cause, tval, pc. The ESP32-P4 is 32-bit, so nothing is
@@ -61,7 +74,9 @@ const END_KILLED: u32 = 3;
 pub fn end_encode(proc: usize, end: End, ticks: u64) -> [u32; 6] {
     let (kind, v) = match end {
         End::Exit(c) => (END_EXIT, [c as u32, 0, 0]),
-        End::Fault { cause, tval, pc } => (END_FAULT, [cause as u32, tval as u32, pc as u32]),
+        End::Fault { cause, tval, pc, frame } => {
+            (END_FAULT | if frame { END_FRAME } else { 0 }, [cause as u32, tval as u32, pc as u32])
+        }
         End::Budget => (END_BUDGET, [0; 3]),
         End::Killed => (END_KILLED, [0; 3]),
     };
@@ -70,9 +85,11 @@ pub fn end_encode(proc: usize, end: End, ticks: u64) -> [u32; 6] {
 
 /// The inverse of `end_encode`: (process, end, ticks), or None for a kind it does not know.
 pub fn end_decode(a: [u32; 6]) -> Option<(usize, End, u32)> {
-    let end = match a[1] {
+    let end = match a[1] & !END_FRAME {
         END_EXIT => End::Exit(a[2] as i32 as isize),
-        END_FAULT => End::Fault { cause: a[2] as usize, tval: a[3] as usize, pc: a[4] as usize },
+        END_FAULT => {
+            End::Fault { cause: a[2] as usize, tval: a[3] as usize, pc: a[4] as usize, frame: a[1] & END_FRAME != 0 }
+        }
         END_BUDGET => End::Budget,
         END_KILLED => End::Killed,
         _ => return None,
@@ -86,7 +103,7 @@ pub struct EndLine<'a> {
     pub name: &'a str,
     pub end: End,
     pub ticks: u32,
-    /// A fault just below the process's stack (`palloc::below_stack`, #978): probably, since a wild pointer can hit it too.
+    /// A fault in the running function's frame (`in_frame`), just below a data block (`palloc::below_data`, #978).
     pub stack: bool,
 }
 impl core::fmt::Display for EndLine<'_> {
@@ -94,7 +111,7 @@ impl core::fmt::Display for EndLine<'_> {
         write!(f, "app {} ended: ", self.name)?;
         match self.end {
             End::Exit(c) => write!(f, "exit {c}")?,
-            End::Fault { cause, tval, pc } => write!(f, "fault cause {cause} pc {pc:#010x} tval {tval:#010x}")?,
+            End::Fault { cause, tval, pc, .. } => write!(f, "fault cause {cause} pc {pc:#010x} tval {tval:#010x}")?,
             End::Budget => write!(f, "budget")?,
             End::Killed => write!(f, "killed")?,
         }
@@ -161,11 +178,32 @@ mod tests {
         for end in [
             End::Exit(0),
             End::Exit(-7),
-            End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010 },
+            End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010, frame: false },
+            End::Fault { cause: 7, tval: 0x4FF2_0040, pc: 0x4FF6_0010, frame: true },
             End::Budget,
             End::Killed,
         ] {
             assert_eq!(end_decode(end_encode(1, end, 0x1_0000_0005)), Some((1, end, 5)));
+        }
+    }
+
+    #[test]
+    fn only_an_access_in_the_running_frame_can_be_a_stack_that_ran_over() {
+        // the place's data block at 0x4870_0000, a heap block at 0x4900_0000
+        let sp = 0x486F_FF70;
+        for (cause, at, sp, want) in [
+            (7, sp + 0x8C, sp, true), // the first register a function saves
+            (5, sp, sp, true),
+            (7, sp + STACK_STEP - 1, sp, true),
+            (7, sp + STACK_STEP, sp, false),
+            (7, sp - 4, sp, false),
+            (1, sp + 0x8C, sp, false),            // code, not data
+            (7, 0x48FF_FFFC, 0x4870_1F00, false), // a wild pointer below the heap block
+            (7, 0x486F_FFFC, 0x4870_FF00, false), // the same below a place with its stack at the top
+            (7, usize::MAX, sp, false),
+            (7, 0, usize::MAX, true), // it wraps, and no data block lies above address 0
+        ] {
+            assert_eq!(in_frame(cause, at, sp), want, "cause {cause} at {at:#x} sp {sp:#x}");
         }
     }
 
@@ -183,10 +221,10 @@ mod tests {
         assert_eq!(line(End::Budget), "app rogue ended: budget at tick 42");
         assert_eq!(line(End::Killed), "app rogue ended: killed at tick 42");
         assert_eq!(
-            line(End::Fault { cause: 7, tval: 0x10, pc: 0x4FF6_0010 }),
+            line(End::Fault { cause: 7, tval: 0x10, pc: 0x4FF6_0010, frame: false }),
             "app rogue ended: fault cause 7 pc 0x4ff60010 tval 0x00000010 at tick 42"
         );
-        let end = End::Fault { cause: 7, tval: 0x485F_5FFC, pc: 0x4828_0010 };
+        let end = End::Fault { cause: 7, tval: 0x485F_5FFC, pc: 0x4828_0010, frame: true };
         assert_eq!(
             EndLine { name: "rogue", end, ticks: 42, stack: true }.to_string(),
             "app rogue ended: fault cause 7 pc 0x48280010 tval 0x485f5ffc, probably stack overflow at tick 42"

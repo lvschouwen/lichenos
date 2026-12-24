@@ -307,7 +307,7 @@ impl Ctx {
     }
     fn judge(&self, want: Want, end: End, target: usize) -> bool {
         match (want, end) {
-            (Want::Fault(c, at), End::Fault { cause, tval, pc }) => {
+            (Want::Fault(c, at), End::Fault { cause, tval, pc, .. }) => {
                 c == cause
                     && match at {
                         At::Target => tval == target && self.in_text(pc),

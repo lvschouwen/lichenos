@@ -274,7 +274,7 @@ class Rooms(unittest.TestCase):
     def test_the_heap_has_what_stack_and_static_data_leave(self):
         place = (BASE, 0x10000)
         for heap, service, text in ((0, False, "no heap"),
-                                    (1 << 20, False, f"asks for {1 << 20} of {0x10000 - 4096 - 256 - 4096} bytes left"),
+                                    (1 << 20, False, f"asks for {1 << 20} of {13 * 4096} bytes left"),
                                     ((1 << 20) + 1, False, "block of its own"), (64 << 10, True, "block of its own"),
                                     ((64 << 10) - 1, True, "bytes left")):
             self.assertIn(text, im.heap_words(app_elf(heap), place, service))

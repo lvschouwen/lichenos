@@ -109,8 +109,7 @@ fn report_end(m: Msg) {
     };
     let name = APPS.get(i).map_or_else(|| super::plaunch::name(i), |a| a.0);
     crate::services::close_lines();
-    // causes 5 and 7: a load or a store it may not do
-    let stack = matches!(end, End::Fault { cause: 5 | 7, tval, .. } if crate::psram::below_stack(i, tval));
+    let stack = matches!(end, End::Fault { tval, frame: true, .. } if crate::psram::below_data(i, tval));
     kprintln!("kernel: {}", EndLine { name, end, ticks, stack });
     super::procmgr::ended(i, end);
 }

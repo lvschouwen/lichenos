@@ -92,7 +92,7 @@ pub(crate) fn survivor_ok(k: &Kernel) -> (bool, u64, u32) {
 fn crash_rows(t: &mut Tally, k: &Kernel) {
     let r = &k.procs[ROGUE_SLOT];
     let text = platform::slot(ROGUE_SLOT).text;
-    let fault = matches!(r.end, Some(End::Fault { cause: 7, tval, pc })
+    let fault = matches!(r.end, Some(End::Fault { cause: 7, tval, pc, .. })
         if tval == apps::target() && pc >= text && pc < text + r.slot.len);
     let (alive, alone, rounds) = survivor_ok(k);
     record(
