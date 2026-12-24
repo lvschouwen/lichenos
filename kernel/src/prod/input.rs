@@ -60,12 +60,10 @@ pub(super) fn poll() {
     // arrives, also right after the keyboard (re)started.
     let focus = focus_owner();
     let drain = || {
-        let mut key = if input::running() { input::pop() } else { None };
+        let key = if input::running() { input::pop() } else { None };
         // The sys-dev console's injected keys (#844) go through the same service path as the matrix's, origin Injected.
         #[cfg(feature = "sys-dev")]
-        {
-            key = key.or_else(crate::sysdev::inject_pop);
-        }
+        let key = key.or_else(crate::sysdev::inject_pop);
         let Some(Raw::Key(edge)) = key else { return key.map(|k| (k, false)) };
         // Any key edge, injected ones too (#844), restarts the screen timeout (#825); the press that wakes a dark
         // screen goes no further.
