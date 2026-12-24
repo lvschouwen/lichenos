@@ -3,7 +3,7 @@
 //! and the cold console dispatch.
 //!
 //! 0. **Trust** (#866): `p4up put <hex>`... and `p4up verify` gather the signed manifest and check its Ed25519
-//!    signature against `trusted_keys` and `INSTALLED_VERSION` (`lichen_kcore::updsig`). Nothing below starts without
+//!    signature against the update keys and `INSTALLED_VERSION` (`lichen_kcore::updsig`). Nothing below starts without
 //!    one, and the slot's length and SHA-256, the C6 stage's and the C6 image's all come from it.
 //! 1. **Start** (`p4up sd <path>` / `p4up usb`, after a verified manifest): only when this boot is behind
 //!    its GOOD (`health::good_settled`), the bootstate record holds the booted slot GOOD for this image and the boot
@@ -38,7 +38,7 @@ use lichen_kcore::p4up::{slot_shown, Head, IoError, SlotIo, Step, Writer, SECTOR
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
 use lichen_kcore::sigdomain::FirmwareKey;
-use lichen_kcore::updsig::{self, Gather, TrustedKeys, Verified};
+use lichen_kcore::updsig::{self, Gather, Verified};
 
 /// Flash work per serve pass after the first step (an erase alone may take longer): the console answers and the RWDT
 /// is fed every pass. A bench row tunes it.
@@ -153,16 +153,6 @@ fn up() -> Option<&'static mut Up> {
     }
 }
 
-/// The update keys as they are now: the boot stage's release keys, read from its flash each time, less the refused ones
-/// (docs/update-trust.md). No record (an older stage), a damaged one or a failed read is no key: every update is refused.
-#[inline(never)]
-fn trusted_keys() -> TrustedKeys {
-    let mut rec = [0u8; fwkeys::RECORD_LEN];
-    let read = SpiFlash::take().is_some_and(|mut f| f.read(fwkeys::FLASH_OFFSET, &mut rec).is_ok());
-    let stage = if read { fwkeys::parse(&rec) } else { None };
-    updsig::trusted(stage.unwrap_or_default(), REFUSED_KEYS, DEV_KEY)
-}
-
 /// The block on the first word.
 fn alloc() -> Result<&'static mut Up, &'static str> {
     if let Some(u) = up() {
@@ -196,6 +186,19 @@ fn alloc() -> Result<&'static mut Up, &'static str> {
     }
     UP.store(p as usize, Relaxed);
     up().ok_or("notready")
+}
+
+/// The gathered manifest against the update keys as they are now: the boot stage's release keys, read from its flash each
+/// time, less the refused ones (docs/update-trust.md). No record (an older stage) or a damaged one is no key; a failed
+/// read has its own reason, since another try may help there. Every update is refused either way.
+#[inline(never)]
+fn take_verified(gather: &mut Gather) -> Result<Verified, &'static str> {
+    let mut rec = [0u8; fwkeys::RECORD_LEN];
+    if !SpiFlash::take().is_some_and(|mut f| f.read(fwkeys::FLASH_OFFSET, &mut rec).is_ok()) {
+        return Err("keys_read");
+    }
+    let keys = updsig::trusted(fwkeys::parse(&rec).unwrap_or_default(), REFUSED_KEYS, DEV_KEY);
+    gather.take_verified(&keys, INSTALLED_VERSION).map_err(|e| e.name())
 }
 
 fn slot_name(s: u8) -> &'static str {
@@ -233,7 +236,7 @@ fn run(line: &str) -> Result<(), &'static str> {
                 return Err("busy");
             }
             u.s.verified = None;
-            let v = u.s.gather.take_verified(&trusted_keys(), INSTALLED_VERSION).map_err(|e| e.name())?;
+            let v = take_verified(&mut u.s.gather)?;
             let e = v.p4_expect();
             let mut sha8 = [0u8; 8];
             sha8.copy_from_slice(&e.sha256[..8]);
@@ -415,7 +418,7 @@ fn verify_manifest(u: &mut Up, bytes: &[u8]) -> Result<(), &'static str> {
     let auto = u.s.auto.ok_or("no_plan")?;
     u.s.gather.clear();
     u.s.gather.push(bytes).map_err(|e| e.name())?;
-    let v = u.s.gather.take_verified(&trusted_keys(), INSTALLED_VERSION).map_err(|e| e.name())?;
+    let v = take_verified(&mut u.s.gather)?;
     kreplyln!("p4up verified key={} version={} link={}", v.key_id(), v.version(), v.link_major());
     u.s.verified = Some(v);
     let path = core::str::from_utf8(&auto.image[..usize::from(auto.image_len)]).map_err(|_| "bad_path")?;

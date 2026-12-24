@@ -1,24 +1,33 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """The release key, on the owner's machine without a network (#886, docs/release-key.md).
 
-  release_key.py new FILE                      make the key; prints the public key and its fingerprint
-  release_key.py public FILE                   print the public key and its fingerprint again
-  release_key.py paper FILE                    show the paper copy (on a terminal only)
-  release_key.py restore FILE                  make the key file again from the typed paper copy
-  release_key.py restore --check FILE          prove that the typed paper copy gives the key in FILE; writes nothing
-  release_key.py sign FILE REQUEST SIGNATURE   sign a request of `sign_update.py --prepare`
+  python3 -I release_key.py COMMAND ...
+
+  new FILE                      make the key; prints the public key and its fingerprint
+  public FILE                   print the public key and its fingerprint again
+  paper FILE                    show the paper copy (on a terminal only)
+  restore FILE                  make the key file again from the typed paper copy
+  restore --check FILE          prove that the typed paper copy gives the key in FILE; writes nothing
+  sign FILE REQUEST SIGNATURE   sign a request of `sign_update.py --prepare`
 
 This one file is all the offline machine needs, with Python 3 and its `cryptography` package. It opens no connection.
 The private seed leaves it in two ways only: into a key file (mode 0600, never inside a git repository) and onto the
 terminal with `paper`.
+
+It runs only with -I. Without it Python looks for modules beside this file first, so a file that came along on a USB stick
+could run before anything here does.
 """
+import sys
+
+if __name__ == "__main__" and not sys.flags.isolated:
+    sys.exit("release_key: nothing was done. Start it as: python3 -I ~/key/release_key.py ...")
+
 import argparse
 import hashlib
 import os
 import re
 import stat
 import struct
-import sys
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -333,7 +342,7 @@ def cmd_paper(o):
     for line in paper_lines(seed):
         print("  " + line)
     print(f"\nfingerprint of the public key: {fingerprint(public_of(seed))}")
-    print("Then prove the paper: release_key.py restore --check FILE. Close this terminal when you are done.")
+    print("Then prove the paper with `restore --check`. Close this terminal when you are done.")
 
 
 def cmd_restore(o):

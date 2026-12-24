@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -127,6 +129,10 @@ class ReleaseKeys(unittest.TestCase):
         self.assertEqual(c.refused_keys(line % ""), [])
         self.assertEqual(c.refused_keys(line % (item % a.hex())), [a])
         self.assertEqual(c.refused_keys(line % f"\n    // leaked\n    {item % a.hex()},\n    {item % b.hex()},\n"), [a, b])
+        # rustfmt's own form of the list with one key, and with two
+        self.assertEqual(c.refused_keys(f"const REFUSED_KEYS: &[FirmwareKey] =\n    &[{item % a.hex()}];\n"), [a])
+        two = f"const REFUSED_KEYS: &[FirmwareKey] = &[\n    {item % a.hex()},\n    {item % b.hex()},\n];\n"
+        self.assertEqual(c.refused_keys(two), [a, b])
         for bad in ("", line % "OLD_KEY", line % (item % a.hex()[1:]), line % "" + line % "",
                     line % f"FirmwareKey([{'0x11, ' * 32}])", "// " + line % ""):
             with self.assertRaises(ValueError, msg=bad):
@@ -138,6 +144,16 @@ class ReleaseKeys(unittest.TestCase):
                                     ([a, b], [b, a], True), ([a, None], [a], True), ([None, b], [a], False),
                                     ([None, None], [a, b], False)):
             self.assertEqual(bool(c.refused_problems(slots, refused)), bad, (slots, refused))
+
+    def test_each_refused_key_is_shown_with_its_slot_or_none(self):
+        a, b, other = good_key(), good_key(), good_key()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            c.show_keys([a, b], [b, other])
+        said = [x for x in out.getvalue().splitlines() if "refuses" in x]
+        self.assertEqual(len(said), 2)
+        self.assertIn(f"{release_key.fingerprint(b)}, slot 1", said[0])
+        self.assertIn(f"{release_key.fingerprint(other)}, in NO slot", said[1])
 
 
 if __name__ == "__main__":

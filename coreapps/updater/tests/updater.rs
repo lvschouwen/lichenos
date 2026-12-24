@@ -100,7 +100,8 @@ fn every_row_reads_in_words_and_an_absent_service_reads_unavailable() {
 #[test]
 fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
     for (reason, word) in [
-        ("sig_unknown_key", "no release key"),
+        ("sig_unknown_key", "no longer good"),
+        ("keys_read", "could not read its release keys"),
         ("sig_bad", "signature is wrong"),
         ("sig_rollback", "older than the system running"),
         ("not_confirmed", "not been confirmed"),

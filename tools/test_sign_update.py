@@ -9,15 +9,29 @@ import struct
 import subprocess
 import sys
 import unittest
+import zlib
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import check_update_images  # noqa: E402
 import sign_update as su  # noqa: E402
 import test_release_key as t  # noqa: E402  (a module, so its own tests do not run twice)
 
 VERSION = 7
 RECORD = b"lichen-fw-ver-v1" + struct.pack("<II", VERSION, ~VERSION & 0xFFFFFFFF)
-P4, C6, STAGE = b"kernel" * 40 + RECORD + b"tail", b"radio" * 30, b"stage" * 20
+C6, STAGE = b"radio" * 32, b"stage" * 20
+
+
+def c6_manifest(c6=C6, stage=STAGE, link=2):
+    """The record a kernel image carries of its C6 pair, as boot-core `c6man` encodes it."""
+    m = b"LC6M" + bytes([1, link, 0, 0]) + b"\1\2\3\4"
+    for data in (stage, c6):
+        m += struct.pack("<II", len(data), zlib.crc32(data)) + hashlib.md5(data, usedforsecurity=False).digest()
+    return m + struct.pack("<I", zlib.crc32(m))
+
+
+P4 = b"kernel" * 40 + RECORD + b"tail" + c6_manifest() + b"end"
 
 
 class Release(t.Bench):
@@ -25,9 +39,17 @@ class Release(t.Bench):
 
     def setUp(self):
         super().setUp()
-        self.seed, self.public = self.new_key()
+        self.seed, public = self.new_key()
+        self.public = bytes.fromhex(public)
+        self.keys([self.public, None])
         self.files = ["--p4", self.path("p4", P4), "--c6", self.path("c6", C6), "--stage", self.path("stage", STAGE)]
         self.req, self.sig, self.out = (str(self.dir / n) for n in ("r.req", "r.sig", "signed.bin"))
+
+    def keys(self, slots, refused=(), problems=()):
+        """What the tree's release-keys.txt and REFUSED_KEYS say, for this test only: no test key is ever in the tree."""
+        p = mock.patch.object(check_update_images, "tree_keys", lambda: (slots, list(refused), bytes(32), list(problems)))
+        p.start()
+        self.addCleanup(p.stop)
 
     def su(self, *args):
         return self.call(su.main, args)
@@ -41,20 +63,21 @@ class Release(t.Bench):
     def sign(self, req=None, sig=None, typed=(str(VERSION),), key=None):
         return self.rk("sign", key or self.key, req or self.req, sig or self.sig, typed=typed)
 
-    def attach(self, *more, public=None, files=None):
-        return self.su("--attach", "--request", self.req, "--signature", self.sig, "--public", public or self.public,
-                       *(files or self.files), "--out", self.out, *more)
+    def attach(self, *more, files=None):
+        return self.su("--attach", "--request", self.req, "--signature", self.sig, *(files or self.files),
+                       "--out", self.out, *more)
 
     def test_the_whole_way_gives_what_signing_in_one_step_gives(self):
         text = self.prepare()
         self.assertEqual(len(pathlib.Path(self.req).read_bytes()), 124)
-        self.assertEqual(pathlib.Path(self.req + ".txt").read_text(), text)
+        summary = pathlib.Path(self.req + ".txt").read_text()
+        self.assertEqual(text, f"{summary}to sign with  {t.rk.fingerprint(self.public)}\n")
         for part in ("version       7", "3 or newer", "key slot      0", "link major    2", f"{len(P4)} bytes",
                      hashlib.sha256(C6).hexdigest(), hashlib.sha256(STAGE).hexdigest()):
             self.assertIn(part, text)
         code, out, err = self.sign()
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(text, out)
+        self.assertIn(summary, out)
         self.assertNotIn(self.seed.hex(), out)
         self.assertEqual(self.attach()[0], 0)
         seed_file = self.path("seed", self.seed.hex().encode())
@@ -112,16 +135,16 @@ class Release(t.Bench):
         self.path("other.req", bytes(other))
         os.unlink(self.dir / "other.req.txt")
         self.assertEqual(self.sign(req=str(self.dir / "other.req"))[0], 0)
-        self.refused(self.attach(), "not this key's signature of this request")
+        self.refused(self.attach(), "no signature of this request by the key of slot 0")
         self.assertFalse(os.path.exists(self.out))
 
     def test_attach_refuses_another_key_image_or_signature(self):
         self.prepare()
         self.assertEqual(self.sign()[0], 0)
         _, other = self.new_key("other")
-        self.refused(self.attach(public=other), "not this key's signature")
-        self.refused(self.attach(public="00" * 32), "all zeros")
-        self.refused(self.attach(public="12"), "64 hex digits")
+        self.keys([bytes.fromhex(other), self.public])  # the key is there, in the slot the request does not name
+        self.refused(self.attach(), "by the key of slot 0")
+        self.keys([self.public, None])
         for i, flag in ((1, "--p4"), (3, "--c6"), (5, "--stage")):
             files = list(self.files)
             files[i] = self.path("changed", pathlib.Path(files[i]).read_bytes() + b"!")
@@ -129,6 +152,35 @@ class Release(t.Bench):
         pathlib.Path(self.sig).write_bytes(bytes(63))
         self.refused(self.attach(), "63 bytes")
         self.assertFalse(os.path.exists(self.out))
+
+    def test_a_slot_no_badge_would_take_is_refused_at_both_steps(self):
+        self.prepare()
+        self.assertEqual(self.sign()[0], 0)
+        os.unlink(self.req + ".txt")
+        prepare = ("--prepare", "--key-id", 0, "--link-major", 2, *self.files, "--out", self.dir / "again")
+        for keys, words in ((([None, self.public],), "slot 0 is empty"),
+                            (([self.public, None], [self.public]), "refuses the key of slot 0"),
+                            (([self.public, None], [], ["slot 0 is broken"]), "slot 0 is broken")):
+            self.keys(*keys)
+            self.refused(self.su(*prepare), words)
+            self.refused(self.attach(), words)
+        self.assertFalse(os.path.exists(self.dir / "again") or os.path.exists(self.out))
+
+    def test_a_kernel_image_without_its_c6_pair_is_refused(self):
+        bare, m = b"kernel" + RECORD, c6_manifest()
+        for p4, words in ((bare, "holds 0 C6 manifests"), (bare + m + m, "holds 2 C6 manifests"),
+                          (bare + m[:-1] + bytes([m[-1] ^ 1]), "holds 0 C6 manifests"), (bare + m[:-1], "holds 0"),
+                          (bare + c6_manifest(link=1), "link major 1, not 2"),
+                          (bare + c6_manifest(c6=C6 + b"more"), "another --c6 file"),
+                          (bare + c6_manifest(stage=C6), "another --stage file")):
+            files = ["--p4", self.path("p4", p4), *self.files[2:]]
+            self.refused(self.su("--prepare", "--key-id", 0, "--link-major", 2, *files, "--out", self.req), words)
+        self.assertFalse(os.path.exists(self.req))
+
+    def test_the_c6_manifest_is_read_as_lichen_bench_writes_it(self):
+        gate = (HERE / "tests/c6-gate-manifest").read_bytes()  # made by `lichen-bench c6img manifest`
+        major, stage, kernel = su.c6_manifest(b"\0" * 5 + gate)
+        self.assertEqual((major, stage[:2], kernel[:2]), (1, (0x4000, 0x11111111), (0x80000, 0x22222222)))
 
     def test_the_build_machine_does_not_take_a_release_key_file(self):
         r = self.su("--seed-file", self.key, "--key-id", 0, "--link-major", 2, *self.files, "--out", self.out)
@@ -140,18 +192,17 @@ class Release(t.Bench):
         self.refused(r, "not the version compiled into the image (7)")
 
     def test_arguments_of_the_other_step_are_refused(self):
-        for args in (["--prepare", "--link-major", 2], ["--prepare", "--key-id", 0, "--link-major", 2, "--public", "x"],
-                     ["--attach", "--request", "r", "--signature", "s"], ["--prepare", "--attach"], [],
-                     ["--attach", "--request", "r", "--signature", "s", "--public", "x", "--version", 7]):
+        for args in (["--prepare", "--link-major", 2], ["--prepare", "--key-id", 0, "--link-major", 2, "--request", "r"],
+                     ["--attach", "--request", "r"], ["--prepare", "--attach"], [],
+                     ["--attach", "--request", "r", "--signature", "s", "--version", 7]):
             with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
                 su.main([str(a) for a in args] + self.files + ["--out", self.out])
             self.assertEqual(e.exception.code, 2)
 
     def test_the_tools_start_as_the_document_calls_them(self):
         for tool in ("release_key.py", "sign_update.py"):
-            for flags in ([], ["-I"]):
-                r = subprocess.run([sys.executable, *flags, str(HERE / tool), "--help"], capture_output=True, text=True)
-                self.assertEqual((r.returncode, r.stderr), (0, ""), tool)
+            r = subprocess.run([sys.executable, "-I", str(HERE / tool), "--help"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), tool)
 
 
 if __name__ == "__main__":

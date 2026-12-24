@@ -91,7 +91,7 @@ def release_problems(slots, dev):
 
 def refused_keys(src):
     """The kernel's list of refused release keys. What this cannot read is an error, never an empty list."""
-    m = re.findall(r"^const REFUSED_KEYS: &\[FirmwareKey\] = &\[(.*?)\];$", src, re.S | re.M)
+    m = re.findall(r"^const REFUSED_KEYS: &\[FirmwareKey\] =\s*&\[(.*?)\];$", src, re.S | re.M)
     if len(m) != 1 or len(re.findall(r"\bREFUSED_KEYS\s*:", src)) != 1:
         raise ValueError("REFUSED_KEYS not found in kernel/src/p4up/cold.rs")
     body = re.sub(r"//[^\n]*|\s", "", m[0])
@@ -108,10 +108,13 @@ def refused_problems(slots, refused):
     return []
 
 
-def show_slots(slots, refused=()):
+def show_keys(slots, refused):
     for n, key in enumerate(slots):
         says = "EMPTY" if key is None else f"fingerprint {release_key.fingerprint(key)}"
         print(f"check_update_images: release key slot {n}: {says}{' (REFUSED by the kernel)' if key in refused else ''}")
+    for key in refused:
+        where = f"slot {slots.index(key)}" if key in slots else "in NO slot of release-keys.txt: is it the right key?"
+        print(f"check_update_images: the kernel refuses {release_key.fingerprint(key)}, {where}")
     if not any(k is not None and k not in refused for k in slots):
         print("check_update_images: no release key: a production image accepts no update (docs/release-key.md)")
 
@@ -178,11 +181,16 @@ def read_text(name):
         return f.read()
 
 
-def main(argv):
+def tree_keys():
+    """(slots, refused keys, development key, what is wrong with them) as the sources have them now."""
     src = read_text("kernel/src/p4up/cold.rs")
     key, refused = dev_key(src), refused_keys(src)
     slots = release_file(read_text("boot/boot-esp32p4/release-keys.txt"))
-    problems = release_problems(slots, key) + refused_problems(slots, refused)
+    return slots, refused, key, release_problems(slots, key) + refused_problems(slots, refused)
+
+
+def main(argv):
+    slots, refused, key, problems = tree_keys()
     if argv[1:2] == ["--stage"]:
         stages = argv[2:]
         if not stages:
@@ -196,7 +204,7 @@ def main(argv):
         done = f"{n} kernel files scanned in {d}"
     for p in problems:
         print("check_update_images:", p, file=sys.stderr)
-    show_slots(slots, refused)
+    show_keys(slots, refused)
     print(f"check_update_images: {done}, {len(problems)} problem(s)")
     return 1 if problems else 0
 

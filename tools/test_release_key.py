@@ -63,6 +63,20 @@ class Bench(unittest.TestCase):
         self.assertIn(words, err)
 
 
+class Start(Bench):
+    def test_no_file_beside_the_tool_runs_before_it(self):
+        tool, ran = self.path("release_key.py", (HERE / "release_key.py").read_bytes()), self.dir / "ran"
+        for name in ("argparse", "hashlib", "struct", "cryptography"):
+            self.path(f"{name}.py", f"open({str(ran)!r}, 'w')\n".encode())
+        for how in ([], ["-E"], ["-s"]):
+            r = subprocess.run([sys.executable, *how, tool, "new", self.key], capture_output=True, text=True, cwd=self.dir)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("nothing was done. Start it as: python3 -I", r.stderr)
+        r = subprocess.run([sys.executable, "-I", tool, "--help"], capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertFalse(ran.exists() or os.path.exists(self.key))
+
+
 class KeyFile(Bench):
     def test_new_prints_only_the_public_half_and_writes_a_private_file(self):
         code, out, _ = self.rk("new", self.key)
