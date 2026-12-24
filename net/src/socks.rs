@@ -581,6 +581,24 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
+    /// Whether a socket or a lookup may have to send without a frame or a request to wake the stack: a repeat, a late
+    /// acknowledgement, a datagram that waits for a neighbour. Idle connections do not count, however many are open (#766).
+    pub(crate) fn under_way(&self) -> bool {
+        use tcp::State as S;
+        // the acknowledgement of a lone segment goes out at the first look after its short delay
+        let just_came = self.dev.last_rx_ms.is_some_and(|t| self.now_ms.saturating_sub(t) < crate::stack::LOOK_MS);
+        let tcp = self.tcp_h.iter().flatten().any(|&h| {
+            let s = self.sockets.get::<tcp::Socket>(h);
+            match s.state() {
+                S::Closed | S::Listen | S::TimeWait => false,
+                S::Established | S::CloseWait | S::FinWait2 => just_came || s.send_queue() > 0,
+                S::SynSent | S::SynReceived | S::FinWait1 | S::Closing | S::LastAck => true,
+            }
+        });
+        tcp || self.dns_deadline().is_some()
+            || self.udp_h.iter().flatten().any(|&h| self.sockets.get::<udp::Socket>(h).send_queue() > 0)
+    }
+
     /// When the first of the deadlines `step_tcp` and `step_hosts` look at passes.
     pub(crate) fn tcp_deadline(&self) -> Option<u64> {
         let of = |t: &TcpSlot| match (t.phase, t.job) {

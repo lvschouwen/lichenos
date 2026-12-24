@@ -43,6 +43,8 @@ pub(crate) struct Dev<L> {
     mac: [u8; 6],
     rx: [u8; FRAME_MAX],
     rx_len: usize,
+    /// When the last frame came in.
+    pub last_rx_ms: Option<u64>,
     pub rdnss: [Option<Rdnss>; RDNSS_MAX],
     pub rdnss_changed: bool,
     /// The address under DAD, while one is.
@@ -64,6 +66,7 @@ impl<L: Link> Dev<L> {
             mac,
             rx: [0; FRAME_MAX],
             rx_len: 0,
+            last_rx_ms: None,
             rdnss: [None; RDNSS_MAX],
             rdnss_changed: false,
             dad_target: None,
@@ -79,6 +82,7 @@ impl<L: Link> Dev<L> {
     fn fetch(&mut self, now_ms: u64) -> bool {
         let Some(n) = self.link.recv(&mut self.rx) else { return false };
         self.rx_len = n.min(FRAME_MAX);
+        self.last_rx_ms = Some(now_ms);
         let frame = self.rx.get(..self.rx_len).unwrap_or(&[]);
         if ra::refused(frame) || from_nobody(frame) {
             // an empty frame: smoltcp drops it and goes on with the next one, where "no frame" would end its round

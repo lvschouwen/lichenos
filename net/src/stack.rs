@@ -27,6 +27,8 @@ const POLL_ROUNDS: usize = 16;
 /// a look finds (the time sync's schedule, an expired DNS server).
 pub const IDLE_MS: u64 = 1_000;
 pub const REST_MS: u64 = 5;
+/// How soon the next look comes while something is under way and no timer names a moment for it.
+pub const LOOK_MS: u64 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum V4Mode {
@@ -244,6 +246,9 @@ impl<'a, L: Link> NetStack<'a, L> {
 
     /// When `poll` should run next at the latest (None: only on events): smoltcp's timers and our own deadlines. What has
     /// no moment of its own here (the lifetime of an advertised DNS server) waits for the caller's next look anyway.
+    ///
+    /// Only a time to come (or 0, "now") counts as a timer's. A time in the past is no reason to look every `REST_MS`: `poll`
+    /// has just done what was due. Without a timer the sockets decide: `LOOK_MS` while one has something under way.
     pub fn next_wakeup(&mut self) -> Option<u64> {
         match self.phase {
             Phase::Down => None,
@@ -251,6 +256,9 @@ impl<'a, L: Link> NetStack<'a, L> {
             Phase::Running => {
                 let ts = Instant::from_millis(self.now_ms as i64);
                 let timers = self.iface.as_mut()?.poll_at(ts, &self.sockets).map(|t| t.total_millis().max(0) as u64);
+                let timers = timers
+                    .filter(|&t| t == 0 || t > self.now_ms)
+                    .or_else(|| self.under_way().then(|| self.now_ms.saturating_add(LOOK_MS)));
                 [timers, self.tcp_deadline(), self.dns_deadline()].into_iter().flatten().min()
             }
         }

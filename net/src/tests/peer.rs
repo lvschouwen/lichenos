@@ -47,6 +47,7 @@ pub struct PeerCfg {
     /// DHCP lease, router-advertised prefix valid time (seconds): short ones let a test see them run out.
     pub lease_secs: u32,
     pub ra_valid_secs: u32,
+    pub router_secs: u32,
     /// The router option of the DHCP reply.
     pub router: Option<Ipv4Addr>,
 }
@@ -96,6 +97,7 @@ impl Default for PeerCfg {
             ntp_other: None,
             lease_secs: 3600,
             ra_valid_secs: 86400,
+            router_secs: 1800,
             router: Some(ROUTER4),
         }
     }
@@ -314,7 +316,7 @@ impl Peer {
         let repr = Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
             hop_limit: 64,
             flags: NdiscRouterFlags::empty(),
-            router_lifetime: Duration::from_secs(1800),
+            router_lifetime: Duration::from_secs(u64::from(self.cfg.router_secs)),
             reachable_time: Duration::from_millis(0),
             retrans_time: Duration::from_millis(0),
             lladdr: Some(EthernetAddress(PEER_MAC).into()),

@@ -99,6 +99,13 @@ struct Sleeper {
 }
 
 impl Sleeper {
+    /// A request was served: the loop polls and works out its sleep again.
+    fn request(&mut self, p: &mut Path) {
+        p.net.poll(p.now);
+        p.driver();
+        self.next = p.now + p.net.sleep_ms(p.now);
+    }
+
     fn run(&mut self, p: &mut Path, ms: u64) {
         for _ in 0..ms {
             p.now += 1;
@@ -165,6 +172,73 @@ fn a_deadline_ends_the_sleep() {
     assert_eq!(p.net.tcp_status(APP, t).unwrap().phase, TcpPhase::Connecting);
     s.run(&mut p, 1 + REST_MS);
     assert_eq!(p.net.tcp_status(APP, t).unwrap().error, Some(Error::TimedOut));
+}
+
+/// A network without IPv6, and one whose router offers none.
+fn v4_only() -> [PeerCfg; 2] {
+    [PeerCfg { v6: false, ..PeerCfg::default() }, PeerCfg { ra_valid_secs: 0, router_secs: 0, ..PeerCfg::default() }]
+}
+
+fn connected(p: &mut Path, s: &mut Sleeper) -> Sock {
+    let t = p.net.tcp_open(APP, Family::V4).unwrap();
+    p.net.at(p.now);
+    p.net.tcp_connect(APP, t, IpAddr::V4(ROUTER4), 7).unwrap();
+    s.request(p);
+    s.run(p, 2500);
+    assert_eq!(p.net.tcp_status(APP, t).unwrap().phase, TcpPhase::Established);
+    t
+}
+
+/// An idle service looks about once a second on every kind of network, with two idle connections open too (#766).
+#[test]
+fn an_idle_service_sleeps_on_a_network_without_ipv6() {
+    for pc in v4_only() {
+        let mut p = path(pc);
+        let mut s = Sleeper { next: 0, looks: 0 };
+        s.run(&mut p, 15_000);
+        p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
+        for open in [0, 2] {
+            for _ in 0..open {
+                connected(&mut p, &mut s);
+            }
+            for after in [0, 45_000] {
+                s.run(&mut p, after);
+                s.looks = 0;
+                s.run(&mut p, 10_000);
+                assert!((9..=25).contains(&s.looks), "{} looks in 10 s, {open} open", s.looks);
+            }
+        }
+    }
+}
+
+/// A lost segment is sent again when its time comes (a second here), not at the next idle look after it.
+#[test]
+fn a_lost_segment_is_repeated_on_time_on_a_network_without_ipv6() {
+    for pc in v4_only() {
+        let mut p = path(pc);
+        let mut s = Sleeper { next: 0, looks: 0 };
+        s.run(&mut p, 15_000);
+        p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
+        let t = connected(&mut p, &mut s);
+        let sent = Rc::new(core::cell::Cell::new(0u32));
+        let n = sent.clone();
+        p.wire.borrow_mut().drop_to_peer = Some(Box::new(move |f: &[u8]| {
+            // longer than a bare acknowledgement
+            let data = f.get(23) == Some(&6) && f.len() > 90;
+            n.set(n.get() + u32::from(data));
+            data && n.get() == 1
+        }));
+        assert_eq!(p.net.tcp_send(APP, t, &[7; 64]), Ok(64));
+        s.request(&mut p);
+        // a request half a second later moves the idle looks away from the segment's own time
+        s.run(&mut p, 500);
+        s.request(&mut p);
+        s.run(&mut p, 480);
+        assert_eq!(sent.get(), 1, "not before its time");
+        s.run(&mut p, 60);
+        assert_eq!(sent.get(), 2, "within 40 ms of its time");
+        assert_eq!(p.net.tcp_recv(APP, t, &mut [0; 128]), Ok(64));
+    }
 }
 
 /// The service sleeps up to a second, so a loss it did not see must bring the next look by itself.
