@@ -37,7 +37,7 @@ default = ["radio"]
 # The radio (#735): esp-radio, its libraries and esp_hal::init. Off only in the compact recovery build (#734: `c6rec`,
 # `--no-default-features`, the stage plus a radio-less kernel the P4 keeps for recovery without SD).
 radio = ["dep:esp-hal", "dep:esp-radio", "dep:esp-radio-rtos-driver", "dep:esp-alloc", "dep:esp-wifi-sys-esp32c6"]
-# Bench build: the load thread never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
+# Bench build: a thread above idle never sleeps, the idle thread starves, MWDT0 must reset the chip (reason 7).
 starve = []
 # Bench build (#754): a thread recurses into its stack guard; the PMP must fault and name it.
 overflow = []

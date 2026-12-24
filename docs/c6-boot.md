@@ -218,8 +218,9 @@ page; the entry is in SRAM.
   the running thread; deadlines never wake early. A notify with nobody waiting is kept (one bit per queue, 64
   queues) and turns that queue's next wait into a yield, so a notify between a caller's condition check and its wait
   is never lost (a spurious wake at worst; callers re-check). `set_priority` re-evaluates preemption.
-- Threads today: idle (0), load (1, 30 ms busy / 70 ms asleep), ping and pong (2, a wait-queue round trip every
-  100 ms), heartbeat (3): every 10 s the diag line and `c6 ipc done=.. sent=.. miss=..` (pass: done = sent, miss = 0).
+- Threads: idle (0), ping and pong (2, a wait-queue round trip every 100 ms), radio (2), lora (3), sdio (4), heartbeat (3):
+  every 10 s the diag line and `c6 ipc done=.. sent=.. miss=..` (pass: done = sent, miss = 0). `load=` in the diag line is
+  their work: nothing burns time for show.
 
 ## Diag line (directive §7, `v3/c6/diag`)
 
@@ -230,13 +231,14 @@ c6 up s=<uptime> fw=<8 hex> rst=<n> cpu=<MHz measured> load=<%> flash=<qio|dio><
 ```
 
 One line, fixed key order, fields only appended; a value the C6 cannot measure yet is left out (the heap fields
-appear with the heap). `guards` is how many stacks the PMP guards (6 today), or why the plan was refused, in which
-case no stack is guarded. `stack_free` is per thread slot (idle, load, hb, ping, pong today). The UART carries it now; with
-the SDIO slave (N3) the same line is the payload of lichen-link's Diag channel (1), for the P4's line-based diag
-console: a proposal for the P4 side (#636 / N1).
+appear with the heap). `guards` is how many stacks the PMP guards (11 today: 7 threads, the radio's 3 pool slots, the
+kernel's own; 9 in the recovery build, 12 with `ble`), or why the plan was refused, in which case no stack is guarded.
+`stack_free` is per thread slot (idle, hb, ping, pong, sdio, radio, lora today). The UART carries it now; with the SDIO
+slave (N3) the same line is the payload of lichen-link's Diag channel (1), for the P4's line-based diag console: a
+proposal for the P4 side (#636 / N1).
 - At start the heartbeat sleeps 5 ms and prints `c6 sched: running, first wake at tick N`: the vector, the first
   switch, a sleep and its wake work.
-- Bench build `--features starve` (`target/kernel-c6-starve.bin`): load never sleeps, idle never runs after start;
+- Bench build `--features starve` (`target/kernel-c6-starve.bin`): a thread above idle never sleeps, idle never runs after start;
   expect an MWDT0 reset about 7 s after start, `rst=7` in the next ID line, twice more, and then the stage's
   `boot record: watchdog resets in a row 3` and `END c6 stage: crash loop` (parked, no ID line, no `c6 up` ever).
 

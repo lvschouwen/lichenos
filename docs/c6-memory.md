@@ -31,7 +31,7 @@ both. "IRAM" below means "kept in SRAM when the rest moves to flash (XIP)".
 | kernel / trap stack | 16,384 |
 | static total (`sram_static`, printed at boot and in the diag line) | 36,080 |
 
-Thread stacks (bss): idle 1 KB, load 1 KB, ping 1 KB, pong 1 KB, heartbeat 3 KB. Their real use is the diag line's
+Thread stacks (bss): idle 1 KB, ping 1 KB, pong 1 KB, heartbeat 3 KB. Their real use is the diag line's
 `stack_free` (fill-pattern high-water marks); the bench reading sets the sizes, not this table. Guards (#754): each
 thread stack and the kernel stack carries a 256 B PMP guard at its low end (a locked NAPOT entry with no access,
 `lichen_c6_sched::guard`), on top of the sizes above: 256 B of SRAM and one of the 16 PMP entries per stack. An

@@ -3,9 +3,9 @@
 //!
 //! Boot: measure the CPU clock, print the UART ID line the P4's boot check reads (boot_core::c6::write_id_line) and
 //! the flash diag line when the flash runs DIO, with interrupts still off. Then the threads (lichen_c6_sched: fixed
-//! priorities, round robin among equals, 1 kHz timer preemption, sleep): idle (0), a 30 %-duty load thread (1) that
-//! shows preemption, and the heartbeat (3) printing the scheduler's diag line every 10 s. MWDT0 resets the chip when
-//! the idle thread starves (feature `starve`: the load thread never sleeps, for the bench). If the tick never goes
+//! priorities, round robin among equals, 1 kHz timer preemption, sleep): idle (0) and the heartbeat (3) printing the
+//! scheduler's diag line every 10 s, among others. MWDT0 resets the chip when the idle thread starves (feature `starve`: a
+//! thread above it never sleeps, for the bench). If the tick never goes
 //! pending, the kernel says so and stays in the single-threaded loop of the first increment.
 //!
 //! The radio (#735): `esp_hal::init` sets up the clock tree esp-radio reads (our trap entry and scheduler stay), the
@@ -266,14 +266,15 @@ const _: () = assert!(core::mem::align_of::<Stack<1>>() == lichen_c6_sched::guar
 const GUARD_WORDS: usize = lichen_c6_sched::guard::GUARD as usize / 4;
 const IDLE_WORDS: usize = 256 + GUARD_WORDS;
 const HB_WORDS: usize = 1024 + GUARD_WORDS;
-const LOAD_WORDS: usize = 256 + GUARD_WORDS;
+const TEST_WORDS: usize = 256 + GUARD_WORDS;
 const SDIO_WORDS: usize = 1024 + GUARD_WORDS;
 static mut IDLE_STACK: Stack<IDLE_WORDS> = Stack([0; IDLE_WORDS]);
 static mut HB_STACK: Stack<HB_WORDS> = Stack([0; HB_WORDS]);
-static mut LOAD_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+#[cfg(feature = "starve")]
+static mut STARVE_STACK: Stack<TEST_WORDS> = Stack([0; TEST_WORDS]);
 static mut SDIO_STACK: Stack<SDIO_WORDS> = Stack([0; SDIO_WORDS]);
-static mut PING_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
-static mut PONG_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+static mut PING_STACK: Stack<TEST_WORDS> = Stack([0; TEST_WORDS]);
+static mut PONG_STACK: Stack<TEST_WORDS> = Stack([0; TEST_WORDS]);
 /// The radio thread runs esp-radio's Wi-Fi init (the blob's own setup, deep frames) and the scans.
 #[cfg(feature = "radio")]
 const RADIO_WORDS: usize = 2048 + GUARD_WORDS;
@@ -285,7 +286,7 @@ const LORA_WORDS: usize = 1024 + GUARD_WORDS;
 #[cfg(feature = "radio")]
 static mut LORA_STACK: Stack<LORA_WORDS> = Stack([0; LORA_WORDS]);
 #[cfg(any(feature = "overflow", feature = "spi1"))]
-static mut SMASH_STACK: Stack<LOAD_WORDS> = Stack([0; LOAD_WORDS]);
+static mut SMASH_STACK: Stack<TEST_WORDS> = Stack([0; TEST_WORDS]);
 
 /// Bench build `spi1` (rev-735x M1): 200 ms after start this thread reads one SPI1 register, as a flash write or
 /// erase would have to. Pass: `c6 FAULT spi1 access ... addr 0x60003014`, then a watchdog reset.
@@ -371,7 +372,6 @@ fn sched_start(con: &mut Uart) -> ! {
     // SAFETY: before any thread runs, interrupts off; each static stack is handed out exactly once, here.
     let ok = unsafe {
         threads::spawn(stack(&raw mut IDLE_STACK), "idle", idle, None).is_some()
-            && threads::spawn(stack(&raw mut LOAD_STACK), "load", load, Some(1)).is_some()
             && threads::spawn(stack(&raw mut HB_STACK), "hb", heartbeat, Some(3)).is_some()
             && threads::spawn(stack(&raw mut PING_STACK), "ping", ping, Some(2)).is_some()
             && threads::spawn(stack(&raw mut PONG_STACK), "pong", pong, Some(2)).is_some()
@@ -385,6 +385,9 @@ fn sched_start(con: &mut Uart) -> ! {
     #[cfg(feature = "radio")]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut LORA_STACK), "lora", lora::thread, Some(3)).is_some() };
+    #[cfg(feature = "starve")]
+    // SAFETY: as above.
+    let ok = ok && unsafe { threads::spawn(stack(&raw mut STARVE_STACK), "starve", starve, Some(1)).is_some() };
     #[cfg(any(feature = "overflow", feature = "spi1"))]
     // SAFETY: as above.
     let ok = ok && unsafe { threads::spawn(stack(&raw mut SMASH_STACK), "smash", smash, Some(2)).is_some() };
@@ -442,7 +445,7 @@ fn sched_start(con: &mut Uart) -> ! {
         con.line("c6 sched: FAIL, staying single-threaded (no preemption, no MWDT0)");
         poll_loop(con)
     }
-    con.puts("c6 sched: threads idle/0 load/1 ping/2 pong/2 hb/3 sdio/4 radio/2, slice ");
+    con.puts("c6 sched: threads idle/0 hb/3 ping/2 pong/2 sdio/4 radio/2 lora/3, slice ");
     con.dec(lichen_c6_sched::SLICE_TICKS);
     con.puts(" ms, mwdt0 ");
     con.dec(lichen_c6_sched::wdt::MWDT0_TIMEOUT_MS);
@@ -499,15 +502,11 @@ fn idle() -> ! {
     }
 }
 
-/// 30 ms busy (SYSTIMER spin, preemptible), 70 ms asleep: the heartbeat preempts it, idle gets the rest. With
-/// `starve` it never sleeps, so idle never runs and MWDT0 must reset the chip.
-fn load() -> ! {
+/// Bench build `starve`: it never sleeps, so idle never runs and MWDT0 must reset the chip.
+#[cfg(feature = "starve")]
+fn starve() -> ! {
     loop {
-        let t0 = hw::systimer();
-        while hw::systimer().wrapping_sub(t0) < 30 * 16_000 {}
-        if !cfg!(feature = "starve") {
-            threads::sleep_ms(70);
-        }
+        core::hint::black_box(hw::systimer());
     }
 }
 
