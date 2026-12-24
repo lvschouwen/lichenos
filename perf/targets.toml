@@ -352,11 +352,12 @@ ratchet = false
 
 # ---- Kernel (p95) ----
 ["kernel.ctx_switch"]
+# Target from a measurement (#976, 2026-12-24): p95 13.8 us, median 13.1, three RAM loads of check-b at 360/120 MHz.
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no PMP"
-target = 20
+target = 16
 stretch = 5
 ratchet = false
 
@@ -370,34 +371,37 @@ stretch = 2
 ratchet = false
 
 ["kernel.syscall.xcore"]
+# Target from a measurement (#976, 2026-12-24): p95 9.3 us, median 7.8, three RAM loads of check-b at 360/120 MHz.
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a"
-target = 50
+target = 12
 stretch = 20
 ratchet = false
 
 ["kernel.ipc.svc_rtt"]
 # #625: an app on core 1 calls the echo service on core 0 through the IPC router (SVC_CONNECT, IPC_CALL), nothing
 # else running, so core 1 waits for each reply in the trap: kernel.syscall.xcore plus the router and the descriptor's
-# copy-in and copy-out. check-b ipc.svc. Not measured yet: the target is the xcore target until a bench run sets it.
+# copy-in and copy-out. check-b ipc.svc. Target from a measurement (#976, 2026-12-24): p95 13.4 us, median 12.7,
+# three RAM loads of check-b at 360/120 MHz.
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no IPC"
-target = 50
+target = 18
 stretch = 20
 ratchet = false
 
 ["kernel.ipc.app_rtt"]
 # #625: the app-to-app ping-pong through the router on core 0 (two apps on core 1, RECV/REPLY against CALL): the
-# caller's round trip, the server's receive and reply forwarded too. check-b ipc.app. Not measured yet.
+# caller's round trip, the server's receive and reply forwarded too. check-b ipc.app. Target from a measurement
+# (#976, 2026-12-24): p95 82.5-84.9 us, median 72.4, three RAM loads of check-b at 360/120 MHz.
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no IPC"
-target = 200
+target = 100
 stretch = 80
 ratchet = false
 
