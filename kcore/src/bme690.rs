@@ -14,7 +14,8 @@
 //!
 //! One measurement is a temperature at 2x, a pressure at 4x and a humidity at 1x: seven conversions. The datasheet gives
 //! 182 pressure samples per second at the lowest oversampling (table 9), so a conversion takes at most 5.5 ms and all of
-//! it under 39 ms, of the watch's 5 s. The sensor converts the temperature first, and as often as without the others.
+//! it under 39 ms, of the watch's 5 s (measured on the badge: 16 ms, and 5 ms for the temperature alone). The sensor
+//! converts the temperature first, and as often as without the others.
 //!
 //! The register layout and the temperature compensation follow Bosch Sensortec's BME69x SensorAPI (`bme69x.c`,
 //! BSD-3-Clause, see `NOTICE`), rewritten here for the temperature alone. Pressure and humidity are not from there: see

@@ -38,9 +38,18 @@ fn step(x: i64, t: i64, c: i64, up: u32, down: u32) -> i64 {
 
 /// The calibration of pressure (`p[0]` is par_p1) and humidity (`h[0]` is par_h1).
 ///
-/// The datasheet names the registers and does not say which values are signed. Taken here: a value that carries a whole
-/// quantity (the offset p1, its slope p2, the humidity's zero h1 and gain h5) is unsigned, a correction that may go
-/// either way is signed. The arithmetic below holds for both readings of every value.
+/// The datasheet names the registers and does not say which values are signed. The arithmetic below holds for both
+/// readings of every value; the choice is made in `parse`, and stands on this:
+/// - **p4 and p11 signed: likely.** Theirs are the only top bits set on the development badge (2026-12-24). All four
+///   readings of the two give a possible air pressure, but only as signed values do the corrections get smaller with each
+///   power: unsigned, p4's cube of the temperature would be some forty times p3's square at 65 C, and p11's cube of the raw
+///   value larger than p9's square.
+/// - **p1, h1 and h5 unsigned: by what they are.** 8 p1 is the pressure at a raw value of 0, from which the slope goes down:
+///   a negative one leaves no pressure. h5 is the gain of the humidity and 64 h1 its zero on a 16-bit scale: neither is
+///   negative in a sensor that works.
+/// - **Undecided: p2, p3, p5 to p10, h2 to h4 and h6.** Their top bit is clear on that badge, where both readings are the
+///   same number. Taken as p4 and p11 are, signed, except p2: the slope of the offset p1, unsigned as that is. On a badge
+///   where one of these is wrong the result is off, and not valid once it leaves the sensor's range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Calib {
     pub p: [i32; 11],
