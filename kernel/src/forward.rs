@@ -128,6 +128,7 @@ pub fn shm_free(token: u32) -> bool {
 
 /// The call of `cur` left for core 0: in a check build with nothing else to run, wait for its reply in the trap a
 /// little (`FAST_WAIT_US`). Returns whether the caller gives up the CPU (no reply yet).
+#[optimize(speed)]
 fn wait_fast(k: &mut Kernel, cur: usize) -> bool {
     // prod (#659, review M2): no spin. The push above rang core 0's doorbell, which ends its `wfi` in `serve` at once;
     // its reply rings core 1's, which ends the `wfi` in `nothing_runnable` (`sched::wait_ready`). So the caller
@@ -204,6 +205,7 @@ fn now_ms() -> u64 {
     lichen_kcore::timebase::ticks_to_us(crate::platform::hw::clint::mtime(), crate::timebase::hz()) / 1000
 }
 
+#[optimize(speed)]
 fn drain_replies(k: &mut Kernel) {
     loop {
         // SAFETY: core 1's trap path during a stage; the borrow ends with this statement.
@@ -259,6 +261,7 @@ fn drain_replies(k: &mut Kernel) {
 /// An IPC call of process `cur` to the router on core 0 (#625): its request is in its bounce buffer; begin a call in
 /// flight and push OP_SYS. A full queue answers EAGAIN on the spot (through `ipc::answered`, so a lent handle comes
 /// back), as for WRITE.
+#[optimize(speed)]
 pub fn ipc(k: &mut Kernel, cur: usize) {
     let Some(seq) = k.calls.begin(cur) else {
         let a = lichen_kcore::ipc::Answer { a0: err::EAGAIN, returned: true, ..Default::default() };

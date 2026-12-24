@@ -251,6 +251,7 @@ pub struct C1Ends {
 }
 impl C1Ends {
     /// Push a message for core 0 (forwarded calls, end reports, mailbox replies) and ring its doorbell.
+    #[optimize(speed)]
     pub fn send(&mut self, m: Msg) -> Result<(), Msg> {
         self.tx.push(m)?;
         ring(0);
@@ -456,6 +457,7 @@ impl Link {
         IDLE[0].publish_idle(self.idle.kcycles(), self.wakes.tick);
     }
     /// Queue a request; waits (bounded by `deadline`, an mtime value) while the queue is full.
+    #[optimize(speed)]
     pub fn send(&mut self, m: Msg, deadline: u64) -> bool {
         let mut m = m;
         loop {
@@ -505,6 +507,7 @@ impl Link {
     ///
     /// With core 0 sleeping on its doorbell, an empty queue clears the doorbell and looks again (`ipi::recv`), so the
     /// `wfi` that follows wakes for any message pushed after that look.
+    #[optimize(speed)]
     pub fn try_recv(&mut self) -> Option<Msg> {
         // The order (flag, pop, clear, pop, flag again, pop) is `lichen_kcore::ipi::recv`, host-tested there.
         let (m, ended) = ipi::recv(self);

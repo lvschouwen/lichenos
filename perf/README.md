@@ -20,8 +20,9 @@ Prints metric | v2 | v3 | target | % vs v2 | status | commit and writes `results
 `stretch`, `milestone` (the target missed, an interim `milestone` value met), `miss`, `REGRESS` or `-` (not
 measured: skipped, never a failure).
 
-Measure on a prod or bench image. Since #959 the two dev images, `sys-dev-prod` and `sys-dev-net`, build the kernel for size
-(opt-level z; prod stays at s), so timings from them are not release figures.
+Measure on a prod or bench image. Every image builds the kernel crate for size (#976; its hot functions carry
+`#[optimize(speed)]`). The two dev images, `sys-dev-prod` and `sys-dev-net`, build more crates for size than prod does,
+`lichen-kcore` among them (#959), so timings from them are not release figures.
 
 ## Ratchet
 

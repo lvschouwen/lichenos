@@ -28,6 +28,13 @@ opt-level = "z"
 [profile.release.package.hadris-fat-raw]
 opt-level = "z"
 
+# KCOLD (cold kernel code, 256 KiB, fixed) ran full (#976): the kernel crate is built for size, which gave 20 KB of KCOLD
+# and 12 KB of fast memory in prod. The few functions on the way of a switch and a service call are built for speed one by
+# one (#[optimize(speed)] in the sources), so those two stay as fast as with "s". lichen-kcore stays at "s": at "z" it
+# gives KCOLD but takes more than that of the fast memory.
+[profile.release.package.lichen-kernel]
+opt-level = "z"
+
 # The probe must fit the 32 KB load window below its U-mode page (probe-p4/link.ld).
 [profile.release.package.lichen-probe-p4]
 opt-level = "z"

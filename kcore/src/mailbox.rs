@@ -119,6 +119,7 @@ unsafe impl<T: Copy + Send, const N: usize> Send for Consumer<'_, T, N> {}
 
 impl<T: Copy, const N: usize> Producer<'_, T, N> {
     /// Queue `m`; gives it back when the queue is full. Never blocks.
+    #[inline]
     pub fn push(&mut self, m: T) -> Result<(), T> {
         let t = self.q.tail.load(Ordering::Relaxed);
         let h = self.q.head.load(Ordering::Acquire);
@@ -142,6 +143,7 @@ impl<T: Copy, const N: usize> Producer<'_, T, N> {
 
 impl<T: Copy, const N: usize> Consumer<'_, T, N> {
     /// The oldest message, if any. Never blocks.
+    #[inline]
     pub fn pop(&mut self) -> Option<T> {
         let h = self.q.head.load(Ordering::Relaxed);
         let t = self.q.tail.load(Ordering::Acquire);

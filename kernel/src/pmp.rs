@@ -378,6 +378,7 @@ pub fn checked(regions: &[Region]) -> View {
 /// The context-switch reload (#617): write only the registers where `v` differs from the shadow, then read back only
 /// those. `v` was checked when it was built, so nothing here walks all 16 entries. Returns the registers written.
 /// Fails closed on a readback mismatch, or on a view checked at another granularity than this hart's.
+#[optimize(speed)]
 pub fn switch(v: &View) -> u32 {
     if v.gran() != gran() {
         kprintln!("pmp: view checked at granularity {}, this hart has {}: halting", v.gran(), gran());

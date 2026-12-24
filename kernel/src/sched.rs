@@ -735,6 +735,7 @@ pub fn schedule_current(k: &mut Kernel) -> *mut Context {
     &mut k.procs[i].ctx
 }
 
+#[optimize(speed)]
 fn load_view(k: &mut Kernel, i: usize) {
     let Some(v) = k.procs[i].view.as_ref() else {
         kprintln!("sched: process {i} has no PMP view: halting");
@@ -754,6 +755,7 @@ fn load_view(k: &mut Kernel, i: usize) {
 
 /// Pick the next process (round robin, idle last) and load its PMP view. Only a change of process reloads the PMP.
 /// With nothing Ready the supervisor decides: prod waits for a process to become Ready, a check build ends the run.
+#[optimize(speed)]
 pub fn schedule(k: &mut Kernel) -> *mut Context {
     let i = loop {
         let idle = k.idle.filter(|&i| k.procs[i].state == State::Ready);

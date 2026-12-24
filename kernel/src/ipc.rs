@@ -148,6 +148,7 @@ pub enum Done {
 
 /// EP_CREATE, IPC_SEND/CALL/RECV/REPLY, SVC_CONNECT, EP_SIGNAL for process `cur`; None for any other call.
 #[inline(never)]
+#[optimize(speed)]
 pub fn syscall(k: &mut Kernel, cur: usize, nr: usize, a: [usize; 6], obj: Option<Obj>) -> Option<Done> {
     let kind = match nr {
         sys::EP_CREATE => return Some(Done::Now(k.objects.ep_create(cur, &mut k.handles))),
@@ -278,6 +279,7 @@ fn submit(k: &mut Kernel, cur: usize, req: Req, who: Caller) {
 /// The router's answer to place `p` arrived (`live`: the call's process still runs; else it ended and the answer is
 /// let go): commit what it carries, copy the reply and the out-words, wake the caller.
 #[inline(never)]
+#[optimize(speed)]
 pub fn answered(k: &mut Kernel, p: usize, a: Answer) {
     let Some(x) = k.ipc.apply(p, a, &mut k.handles, &mut k.objects) else { return };
     if let Some((ptr, len)) = x.copy.filter(|c| c.1 != 0) {
@@ -305,6 +307,7 @@ pub fn answered(k: &mut Kernel, p: usize, a: Answer) {
 
 /// After every trap on the client hart (and in core 1's idle wait): send the cancels and notices that are owed, as
 /// far as the way to the router has room. On the direct way they are handled at once.
+#[optimize(speed)]
 pub fn flush(k: &mut Kernel) {
     #[cfg(feature = "esp32p4")]
     if MAILBOX_ONLY || <crate::sched::Sup as crate::sched::Supervise>::forwards(k) {
@@ -461,6 +464,7 @@ pub mod serve {
             // SAFETY: place p's call is with the router (core 0) until its answer.
             unsafe { &mut bounce(p).buf }
         }
+        #[optimize(speed)]
         fn answer(&mut self, p: usize, a: Answer) {
             // SAFETY: as `buf`: the answer is written before the reply message hands the buffer back.
             let b = unsafe { bounce(p) };
@@ -482,6 +486,7 @@ pub mod serve {
     }
 
     /// Core 1's IPC request (OP_SYS with an IPC number; a[0] = place).
+    #[optimize(speed)]
     pub fn request(l: &mut Link, m: Msg) {
         let p = m.a[0] as usize;
         if p >= MAX_PROCS {
@@ -552,6 +557,7 @@ pub mod serve {
     }
 
     /// Between mailbox polls: refused answers again, then the services' deferred replies and signals.
+    #[optimize(speed)]
     pub fn poll(l: &mut Link) {
         // SAFETY: core 0's service loop; the reference ends with this call.
         unsafe { RETRY.get() }.flush(|m| l.answer(m));

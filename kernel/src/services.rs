@@ -143,6 +143,7 @@ pub fn request(l: &mut Link, m: Msg) {
 
 /// Between mailbox polls: serve the held WRITEs, oldest first, as far as the UART made room. With nothing held it
 /// touches no hardware, so core 0's wait loop stays what the timing rows measured.
+#[optimize(speed)]
 pub fn poll(l: &mut Link) {
     crate::ipc::serve::poll(l);
     #[cfg(shm_palloc)]

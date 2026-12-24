@@ -308,7 +308,7 @@ else
   # The two c6 bench kernels are RAM images and sit at the load-ram bound (#827): their cold or non-timing code (the
   # boot-time display text and shapes, platform init, the SHA-256 of the image table) is built for size. c6-link-bench
   # measures the SDIO link's throughput (#794), so there the link crates and the platform crate (sdmmc) stay at s. The dev images with the prod bundle size some crates too (sys_dev_prod,
-  # sys_dev_net below); prod keeps opt-level s.
+  # sys_dev_net below). The kernel crate is built for size in every image (the root Cargo.toml, #976).
   zsize() { local p; for p in "$@"; do printf -- '--config profile.release.package.%s.opt-level="z" ' "$p"; done; }
   # LICHEN_C6_MANIFEST (#734): the 64-byte file of `lichen-bench c6img manifest` for the C6 images this kernel's slot goes
   # with; kernel/build.rs embeds it. Unset: the kernel carries none. It reaches cargo through the environment.
@@ -383,9 +383,9 @@ else
     shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    # a bench image, never released: the kernel (#959), display, hash, signature and kcore code is built for size, so the dev
-    # words still fit LOAD (#836) and KCOLD (#864). Timings from it are not release figures; prod stays at opt-level s.
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore lichen-kernel) \
+    # a bench image, never released: on top of the kernel crate (every image, #976), the display, hash, signature and kcore
+    # code is built for size, so the dev words still fit LOAD (#836) and KCOLD (#864). Timings from it are not release figures.
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
       kernel sys-dev-prod esp32p4,kcold,blk,sys-dev,c6-mgr,dev-p4up,dev-screen kernel-sys-dev-prod kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-prod.bin" "$OUT/kernel-sys-dev-prod.slot.bin" "$OUT/kernel-sys-dev-prod.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-prod.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-prod.slot.bin") bytes)"
@@ -394,13 +394,13 @@ else
   # The #909 bench network image: sys-dev-prod's bundle with the wifi-bench credentials (build.rs: LICHEN_WIFI_FILE, refused for every
   # other image) and the console words fs, pkg, key, setting, power, c6up, wifi and screen. No `wifi join` argument exists: the
   # credentials are the image's own. Built through the `wifi-bench | sys-dev-net` case below (LICHEN_WIFI_OUT).
-  # Built for size as sys-dev-prod, the kernel included (#959): timings from it are not release figures.
+  # The same crates built for size as in sys-dev-prod: timings from it are not release figures.
   sys_dev_net() {
     local empty=$SYSTABLE
     shared_prod
     SYSTABLE=$PWD/$OUT/sysimg-prod.bin
     stable "$SYSTABLE" python3 -I tools/sysbundle.py table apps/sys-prod.json "$OUT"
-    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore lichen-kernel) \
+    KERNEL_CARGO_CFG=$(zsize lichen-gfx embedded-graphics embedded-graphics-core sha2 ed25519-compact lichen-abi lichen-link-host lichen-kcore) \
       kernel sys-dev-net esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-pkgapp,dev-screen kernel-sys-dev-net kcold
     python3 -I tools/sysbundle.py pack apps/sys-prod.json "$OUT" "$OUT/kernel-sys-dev-net.bin" "$OUT/kernel-sys-dev-net.slot.bin" "$OUT/kernel-sys-dev-net.kcold.blob"
     echo "slot image: $OUT/kernel-sys-dev-net.slot.bin ($(stat -c %s "$OUT/kernel-sys-dev-net.slot.bin") bytes)"

@@ -477,6 +477,8 @@ pub const fn ep_index(id: u32) -> usize {
     (id & 0xFF) as usize
 }
 
+// The router is generic, so it is compiled with the kernel crate, which is built for size: the functions every service call
+// goes through ask for speed themselves (`#[optimize(speed)]`, #976).
 impl<const P: usize> Router<P> {
     /// Evaluated in `new` and `init_at` (an associated const is checked only where it is used, rev-625b L2): a token's
     /// and a connection's client place is 8 bits, and `peers` keeps a place bitmask in a u32.
@@ -542,6 +544,7 @@ impl<const P: usize> Router<P> {
         self.waits[p].seq = self.seq;
         self.waits[p].gone = Moved::NONE;
     }
+    #[optimize(speed)]
     fn done(&mut self, p: usize, a: Answer, port: &mut impl Port) {
         self.waits[p].w = W::Idle;
         port.answer(p, a);
@@ -939,6 +942,7 @@ impl<const P: usize> Router<P> {
     /// A reply the caller can take is delivered with its handle. One it cannot (a SEND, a buffer too small, no free
     /// slot): the caller's own handle goes back to it, a handle of the service's is returned here for
     /// `Services::rejected`.
+    #[optimize(speed)]
     fn svc_reply(
         &mut self,
         p: usize,
@@ -966,6 +970,7 @@ impl<const P: usize> Router<P> {
     }
 
     /// The services' deferred replies and signals, and signals that found no room before.
+    #[optimize(speed)]
     pub fn poll(&mut self, svc: &mut impl Services, port: &mut impl Port) {
         // one slot per place: a service can answer each held call once per poll
         let mut rejected = [None; P];
@@ -1007,10 +1012,12 @@ impl<const P: usize> Router<P> {
     }
 
     /// Whether a signal still waits for room (`flush_signals`): the caller keeps polling the router while so.
+    #[optimize(speed)]
     pub fn signals_pending(&self) -> bool {
         self.conns.iter().any(|c| c.used && c.want && !c.sent) || self.sig.iter().any(|g| g.want && !g.sent)
     }
 
+    #[optimize(speed)]
     fn flush_signals(&mut self, port: &mut impl Port) {
         // an endpoint's readiness (EP_BIND): its id is signalled like a connection's (the client hart finds the bind)
         for g in self.sig.iter_mut().filter(|g| g.want && !g.sent) {

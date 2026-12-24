@@ -9,6 +9,9 @@
 //!   them from core 0 and runs for good. No row, harness or test stub is compiled in.
 //!
 //! Flash writes: only `bootstate` (bootstate A/B, #665). `perf` adds the scheduler's cycle samples to either profile.
+//!
+//! The crate is built for size (root Cargo.toml, #976). `#[optimize(speed)]` is for the functions every switch or service
+//! call goes through, and only for those: measure kernel.ctx_switch and kernel.ipc.svc_rtt before adding or removing one.
 #![no_std]
 #![no_main]
 
