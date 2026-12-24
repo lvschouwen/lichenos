@@ -34,6 +34,16 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(r[1][1][0][1]["build"], "abc12345-dirty")
         self.assertEqual(r[2][1][0][1]["enabled"], "0")
 
+    def test_the_clock_reply_has_the_temperatures_860(self):
+        head = "clk cpu_hz=360000000 psram_hz=120000000\n"
+        heat = "heat sensor=die mc=37400 peak_mc=52100 rise_mc=0\nheat sensor=board mc=0 peak_mc=0 rise_mc=0\n"
+        (_, records, verdict), = rep.parse_console(head + heat + "ok\n", ["clk"])
+        self.assertEqual((verdict, [tag for tag, _ in records]), ("ok", ["clk", "heat", "heat"]))
+        self.assertEqual(records[1][1]["peak_mc"], "52100")
+        # an image from before them
+        (_, records, verdict), = rep.parse_console(head + "ok\n", ["clk"])
+        self.assertEqual((verdict, len(records)), ("ok", 1))
+
     def test_the_boot_reply_has_apps_and_degraded_931(self):
         line = "boot slot=1 reset=poweron count=3 apps=none degraded=safe"
         r = rep.parse_console(line + "\nok\n", ["boot"])

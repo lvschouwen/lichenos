@@ -548,7 +548,8 @@ mod tests {
                 "boot" => "boot slot=0 reset=poweron count=0 apps=all degraded=-\n".into(),
                 "clk" => format!(
                     "clk cpu_hz=360000000 psram_hz=120000000\nheat sensor=die mc={} peak_mc=52100 rise_mc=9000\nheat sensor=board mc=0 peak_mc=0 rise_mc=0\n",
-                    37_000 + at % 1000
+                    // a busy bus now and then: no reading
+                    if at % 7 == 3 { 0 } else { 37_000 + at % 1000 }
                 ),
                 "mem" => format!("mem pools=1 procs=1\npool name=psram total=100000 used={used} peak=9000\n"),
                 "ps" => {
@@ -675,7 +676,7 @@ mod tests {
             "| since_feed_ms | 250 | 157 | 500 | 97 | ok |",
             "- cable: usb-c",
             // the board's sensor gave no reading and has no line
-            "## Temperature\n\n- die: 37.0 to 38.0 °C in the samples, highest 52.1 °C, steepest rise in a minute 9.0 K\n\n",
+            "## Temperature\n\n- die: 37.0 to 38.0 °C in the samples, highest 52.1 °C, steepest rise that the limit counts 9.0 K in a minute\n\n",
         ] {
             assert!(page.contains(want), "{want} not in {page}");
         }

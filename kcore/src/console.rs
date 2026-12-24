@@ -14,7 +14,8 @@
 //! ver kernel=<s> stage=<s> build=<s>          up ms=<n>
 //! boot slot=<n> reset=<s> count=<n> apps=<all|none> degraded=<-|safe|pma0|pma1|psram>   (#682)
 //! clk cpu_hz=<n> psram_hz=<n>   then 2 x  heat sensor=<die|board> mc=<n> peak_mc=<n> rise_mc=<n>   (since the start;
-//!                           the steepest rise in 60 s; 0 = no reading, #860)
+//!                           the steepest rise in 60 s that the limit counts, from 60 degrees on the die and 40 on the
+//!                           board; mc=0: no reading, #860)
 //! ipc sent=<n> recv=<n> dropped=<n> syscalls=<n>
 //!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
 //!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)

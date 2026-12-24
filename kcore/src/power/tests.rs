@@ -106,14 +106,16 @@ fn a_monitor_keeps_its_peak_and_its_steepest_rise_for_the_console() {
     assert_eq!(m.0.seen(), Seen::default());
     feed(&mut m, &[-3_000, -4_000]);
     assert_eq!(m.0.seen(), Seen { now_mc: -4_000, peak_mc: -3_000, rise_mc: 0 }, "a cold badge has a peak below zero");
-    feed(&mut m, &[30_000, 41_000, 39_000]);
-    assert_eq!(m.0.seen(), Seen { now_mc: 39_000, peak_mc: 41_000, rise_mc: 45_000 });
+    feed(&mut m, &[30_000, 59_999, 58_000]);
+    assert_eq!(m.0.seen(), Seen { now_mc: 58_000, peak_mc: 59_999, rise_mc: 0 }, "the limit counts from 60 degrees up");
     // no reading: nothing now, and the window starts again, so a jump over the gap is no rise
+    feed(&mut m, &[0, 61_000, 63_000, 62_000]);
+    assert_eq!(m.0.seen(), Seen { now_mc: 62_000, peak_mc: 63_000, rise_mc: 2_000 });
     feed(&mut m, &[0]);
-    assert_eq!(m.0.seen(), Seen { now_mc: 0, peak_mc: 41_000, rise_mc: 45_000 });
-    let mut m = (Thermal::new(), DIE);
-    feed(&mut m, &[20_000, 0, 50_000, 52_000]);
-    assert_eq!(m.0.seen(), Seen { now_mc: 52_000, peak_mc: 52_000, rise_mc: 2_000 });
+    assert_eq!(m.0.seen(), Seen { now_mc: 0, peak_mc: 63_000, rise_mc: 2_000 });
+    let mut b = (Thermal::new(), BOARD);
+    feed(&mut b, &[34_000, 39_000, 41_500]);
+    assert_eq!(b.0.seen(), Seen { now_mc: 41_500, peak_mc: 41_500, rise_mc: 7_500 }, "10 degrees would switch off");
 }
 
 #[test]

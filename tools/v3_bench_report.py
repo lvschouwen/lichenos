@@ -230,7 +230,7 @@ SCHEMA = {
     "ver": {"ver": ["kernel", "stage", "build"]},
     "boot": {"boot": ["slot", "reset", "count", "apps", "degraded"]},
     "up": {"up": ["ms"]},
-    "clk": {"clk": ["cpu_hz", "psram_hz"]},
+    "clk": {"clk": ["cpu_hz", "psram_hz"], "heat": ["sensor", "mc", "peak_mc", "rise_mc"]},
     "ipc": {
         "ipc": ["sent", "recv", "dropped", "syscalls"],
         "idle": ["core", "kcycles", "tick", "bell", "other", "held", "masked"],

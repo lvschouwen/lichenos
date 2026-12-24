@@ -386,10 +386,7 @@ fn reply_body(cmd: &Command, pools: &[PoolInfo], procs: &[ProcInfo], faults: &[F
         },
         uptime_ms: crate::timebase::now_us() / 1000,
         clock: ClockInfo { cpu_hz: CPU_HZ, psram_hz: PSRAM_HZ },
-        #[cfg(not(feature = "check"))]
         heat: crate::prod::temp::seen(),
-        #[cfg(feature = "check")]
-        heat: Default::default(),
         pools,
         procs,
         // Forwarded syscalls only: core 1 serves its own without core 0.

@@ -15,10 +15,9 @@ pub const BATT_WARN_CLEAR_MV: u16 = 3_500;
 /// Power off below this, once it has held for `BATT_OFF_DWELL_MS`, and never while charging.
 pub const BATT_OFF_MV: u16 = 3_300;
 pub const BATT_OFF_DWELL_MS: u32 = 10_000;
-/// One sensor's limits in milli-degrees C (v2 `thermal_rules.c`). A rise of `rise` inside the window also shuts down,
-/// from `rise_floor` up only: a cold badge warming in a pocket must not trip it.
 /// What a monitor saw since the start (the console's `clk`, #860): the newest reading, the highest one, and the steepest
-/// rise inside its window, which is what `Limits::rise` judges. In milli-degrees; all 0 before the first reading.
+/// rise that `Limits::rise` was compared with, so only at readings from `rise_floor` up. In milli-degrees; all 0 before the
+/// first reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub now_mc: i32,
@@ -26,6 +25,8 @@ pub struct Seen {
     pub rise_mc: i32,
 }
 
+/// One sensor's limits in milli-degrees C (v2 `thermal_rules.c`). A rise of `rise` inside the window also shuts down,
+/// from `rise_floor` up only: a cold badge warming in a pocket must not trip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub warn: i32,
@@ -199,8 +200,10 @@ impl Thermal {
     fn judge(&mut self, l: &Limits, temp_mc: i32) -> Event {
         let rise = temp_mc - self.push(temp_mc);
         let peak_mc = if self.seen.peak_mc == 0 { temp_mc } else { self.seen.peak_mc.max(temp_mc) };
+        // a cold badge that warms up is no near miss
+        let rise = if temp_mc >= l.rise_floor { rise } else { 0 };
         self.seen = Seen { now_mc: temp_mc, peak_mc, rise_mc: self.seen.rise_mc.max(rise) };
-        let crit = temp_mc >= l.off || (temp_mc >= l.rise_floor && rise >= l.rise);
+        let crit = temp_mc >= l.off || rise >= l.rise;
         self.crit = streak(self.crit, crit);
         self.hot = streak(self.hot, temp_mc >= l.warn);
         self.cool = streak(self.cool, temp_mc < l.clear);

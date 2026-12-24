@@ -398,14 +398,17 @@ fn heat(records: &[Json]) -> String {
                 seen.len() - 1
             });
             let x = &mut seen[at];
-            (x.1, x.2) = (x.1.min(mc), x.2.max(mc));
+            // 0: the sensor did not answer at that moment
+            if mc != 0.0 {
+                (x.1, x.2) = if x.1 == 0.0 { (mc, mc) } else { (x.1.min(mc), x.2.max(mc)) };
+            }
             (x.3, x.4) = (x.3.max(num(h, "peak_mc")), x.4.max(num(h, "rise_mc")));
         }
     }
     let c = |mc: f64| format!("{:.1}", mc / 1000.0);
     let line = |x: &(String, f64, f64, f64, f64)| {
         format!(
-            "- {}: {} to {} °C in the samples, highest {} °C, steepest rise in a minute {} K\n",
+            "- {}: {} to {} °C in the samples, highest {} °C, steepest rise that the limit counts {} K in a minute\n",
             x.0,
             c(x.1),
             c(x.2),
