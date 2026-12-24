@@ -3,7 +3,7 @@
 //! host-tested; `kernel/src/prod/entropydrv/rng_dump/capture.rs` reads the codes and prints. The host's end of the format is
 //! `tools/rng_capture.py`; its test and the one below pin the same two lines. No other image calls this module.
 //!
-//! Words: `rng capture`, `rng lines <first> <last>`, `rng restarts [<starts>]`, `rng probe`.
+//! Words: `rng capture`, `rng lines <first> <last>`, `rng restarts [<starts>]`, `rng probe`, `rng stop`.
 //!
 //! Lines (each after `rngdump `, `<crc>` = CRC-32 as zlib, eight hex digits, over the text before its space):
 //! - `n <line> <codes> <crc>`: codes `line * PER_LINE` and up of the one long capture;
@@ -36,6 +36,8 @@ pub enum Word {
     Restarts(u32),
     /// Reset once and run the older probe of #773 (it starts with the source still off).
     Probe,
+    /// End what runs, a run of restarts too, and behave like prod.
+    Stop,
 }
 
 /// Whether `line` is ours (well formed or not): this image's console answers it, everything else goes to the #660 one.
@@ -56,6 +58,7 @@ pub fn parse(line: &str) -> Result<Word, &'static str> {
     let word = match (it.next(), it.next(), it.next()) {
         (Some("capture"), None, _) => Word::Capture,
         (Some("probe"), None, _) => Word::Probe,
+        (Some("stop"), None, _) => Word::Stop,
         (Some("restarts"), None, _) => Word::Restarts(STARTS_DEFAULT),
         (Some("restarts"), Some(n), None) => Word::Restarts(num(n)?),
         (Some("lines"), Some(a), Some(b)) => Word::Lines(num(a)?, num(b)?),
@@ -231,6 +234,7 @@ mod tests {
         assert!(is_rng("rng") && is_rng("rng capture") && !is_rng("rngx") && !is_rng("ps"));
         assert_eq!(parse("rng capture"), Ok(Word::Capture));
         assert_eq!(parse("rng probe"), Ok(Word::Probe));
+        assert_eq!(parse("rng stop"), Ok(Word::Stop));
         assert_eq!(parse("rng lines 0 9999"), Ok(Word::Lines(0, 9999)));
         assert_eq!(parse("rng restarts"), Ok(Word::Restarts(STARTS_DEFAULT)));
         assert_eq!(parse("rng restarts 3"), Ok(Word::Restarts(3)));

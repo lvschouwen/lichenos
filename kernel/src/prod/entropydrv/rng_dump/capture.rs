@@ -8,7 +8,10 @@
 //! - `rng lines <first> <last>`: those lines once more, while the capture is in memory.
 //! - `rng restarts [<starts>]`: two minutes later the badge starts resetting itself. Every start prints its first 1,000 codes,
 //!   read on the first serve pass like any boot's bring-up, and resets. The plan lives in the LP SRAM, which a software
-//!   reset keeps (#764): nothing is written to flash, and an EN reset or a power-off ends the run.
+//!   reset keeps (#764): nothing is written to flash. An EN reset or a power cut clears it, and the image begins again
+//!   with the capture and start 1; the host tool adds the complete starts of both runs up.
+//! - `rng stop`: ends the capture's print or the restart run (not the older dump). In a restart run the console is read
+//!   once a start, right before the reset, so a word that fell into a reset has to be sent again.
 //! - `rng probe`: one reset into the older dump (the parent module), which must begin with the source still off.
 use super::*;
 use crate::kreplyln;
@@ -101,13 +104,17 @@ fn words(d: &mut Desk) {
             Feed::Pending => {}
             Feed::Error(e) => crate::diag::line(Err(e.reason())),
             Feed::Line(l) if rngcap::is_rng(l) => {
-                match take(rngcap::parse(l), d.probe || (d.job != Job::Idle && !d.auto), d.full) {
+                let word = rngcap::parse(l);
+                let busy = d.probe || (d.job != Job::Idle && !d.auto && word != Ok(Word::Stop));
+                match take(word, busy, d.full) {
                     Ok(job) => {
                         // `rng lines` answers when its lines are out, the others now
                         if !matches!(job, Job::Print { .. }) {
                             kreplyln!("ok");
                         }
                         (d.job, d.auto) = (job, false);
+                        // a restart run does not go on after a word
+                        rng::set_bench_store([0; 4]);
                     }
                     Err(e) => kreplyln!("err reason={}", e),
                 }
@@ -124,6 +131,7 @@ fn take(word: Result<Word, &'static str>, busy: bool, full: bool) -> Result<Job,
     }
     let asked = crate::timebase::now_us();
     Ok(match word {
+        Word::Stop => Job::Idle,
         Word::Capture => Job::Capture { asked },
         Word::Lines(..) if !full => return Err("no_capture"),
         Word::Lines(next, last) => Job::Print { next, last, passes: 1, word: true },
@@ -145,6 +153,9 @@ fn work(s: &mut Source, d: &mut Desk) {
         Job::Print { next, last, passes, word } => d.job = print(d, next, last, passes, word),
         Job::Reset { plan, asked, after } => {
             if settled && now - asked >= after && !crate::prod::blk::programming() {
+                if let Plan::Restarts { last, .. } = plan {
+                    kreplyln!("rngdump restarts begin {}", last);
+                }
                 rng::set_bench_store(plan.encode());
                 reset();
             } else if !settled && now - asked >= SETTLE_US {
@@ -263,10 +274,15 @@ fn start(s: &mut Source, d: &mut Desk, next: u32, last: u32) {
             Err(n) => kreplyln!("rngdump dead start {} after {} codes", next, n),
         }
     }
+    // the whole receive FIFO (128 bytes)
+    words(d);
+    words(d);
     if over {
         kreplyln!("rngdump restarts done {}", last);
-    } else {
+    } else if Plan::decode(rng::bench_store()).is_some() {
         reset();
+    } else {
+        kreplyln!("rngdump restarts stopped after {}", next);
     }
 }
 
