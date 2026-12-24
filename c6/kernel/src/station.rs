@@ -15,7 +15,7 @@ use esp_radio::wifi::{
     AuthenticationMethodConfig, Config, ConnectionError, ControllerConfig, DisconnectReason, Password, Ssid,
     WifiController,
 };
-use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_LIMIT_MS, Stop};
+use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_CHANNEL_MS, SCAN_LIMIT_MS, Stop};
 use lichen_c6_sdio::station::{Do, Station};
 use lichen_link::wifi::{Auth, Creds, ScanEntry, StaState, Status};
 
@@ -103,7 +103,8 @@ pub fn run() -> ! {
 /// A scan the host asked for (#871): the radio is started if it is not (a scan transmits probe requests, so it is only done on
 /// the host's word), the networks heard are sent strongest first, and a radio that nothing else wanted is stopped again.
 fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
-    use esp_radio::wifi::scan::ScanConfig;
+    use esp_hal::time::Duration;
+    use esp_radio::wifi::scan::{ScanConfig, ScanTypeConfig};
     let started_here = ctl.is_none();
     if started_here {
         match start(st.tx().level()) {
@@ -115,7 +116,9 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
         }
     }
     let Some(w) = ctl.as_mut() else { return sdio::scan_fault() };
-    let cfg = ScanConfig::default().with_max(lichen_link::wifi::SCAN_MAX_APS);
+    // no minimum: the driver stays the whole time on every channel, whether somebody has answered yet or not
+    let listen = ScanTypeConfig::Active { min: Duration::ZERO, max: Duration::from_millis(SCAN_CHANNEL_MS.into()) };
+    let cfg = ScanConfig::default().with_scan_type(listen).with_max(lichen_link::wifi::SCAN_MAX_APS);
     let found = match within(w.scan_async(&cfg), SCAN_LIMIT_MS, sdio::leave_waits) {
         Ok(found) => found,
         Err(why) => {

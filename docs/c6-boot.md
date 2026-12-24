@@ -322,8 +322,11 @@ clears status and notifies it.
 - **How soon the station stops.** A LEAVE also ends a join or a scan that runs: the radio thread looks every 10 ms, gives the
   driver 1 s at most to confirm the disconnect, and stops Wi-Fi either way. Only a start of the driver is not interrupted.
   Without a LEAVE a join is given up after 10 s (then the usual backoff) and a scan after 10 s (answered `Fault`), so an event
-  the driver never sends does not keep the radio on. On the bench the slowest of 51 joins took 3.1 s, a scan about 2.2 s
+  the driver never sends does not keep the radio on. On the bench the slowest of 51 joins took 3.1 s
   (`lichen_c6_sdio::attempt`).
+- **How long a scan listens.** 120 ms on every channel (`SCAN_CHANNEL_MS`), the driver's own value, so about 1.6 s for the
+  13 channels allowed here. The library's default (10 to 20 ms) missed nearly every network: an access point needs longer to
+  answer, and with a minimum set the driver leaves a channel on which nobody has answered by then (#871).
 - **The end of a session** (a counter resync, a new HELLO): LoRa stops at once. The station keeps its association for 5 s at
   most (`lichen_c6_sdio::wish`), so a host that comes back and sends its JOIN again keeps the connection; without that JOIN
   the station leaves, also when the new session is alive. A JOIN the radio had not yet taken is void. A scan ends with its

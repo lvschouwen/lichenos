@@ -4,8 +4,14 @@
 
 /// The longest a join may take. On the bench the slowest of 51 took 3.1 s; a failed one is tried again after its backoff.
 pub const JOIN_LIMIT_MS: u32 = 10_000;
-/// The longest a scan may take. On the bench a scan of all channels took about 2.2 s.
+/// The longest a scan may take.
 pub const SCAN_LIMIT_MS: u32 = 10_000;
+/// How long a scan listens on each channel (#871): what the driver takes when nobody gives a time. The library's default is
+/// a minimum of 10 ms and a maximum of 20 ms, and a driver with a minimum leaves a channel on which nobody answered in it: a
+/// scan of all channels took 0.17 s on the bench and found 0, 1 or 2 networks, never the one that the badge joins there.
+pub const SCAN_CHANNEL_MS: u32 = 120;
+/// 14 channels, and 30 ms back on the joined network's own channel after each: a third of the limit is enough.
+const _: () = assert!(14 * (SCAN_CHANNEL_MS + 30) * 3 < SCAN_LIMIT_MS);
 /// How long the driver has to confirm a disconnect. After that the controller is dropped all the same, which stops Wi-Fi.
 pub const LEAVE_LIMIT_MS: u32 = 1_000;
 
