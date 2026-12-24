@@ -7,6 +7,7 @@
 //! - [`engine`]: `lichen_link::Link` as the device end, the channels served (control, diag, backlight), credits as
 //!   backpressure, priority, host-loss handling.
 //! - [`attempt`]: when the radio thread gives up a join or a scan that runs (#638).
+//! - [`scanlist`]: which networks of a scan the host gets, strongest first (#871).
 //! - [`station`]: the Wi-Fi station's policy (#770): join, leave, backoff, what to report.
 //! - [`txpower`]: the Wi-Fi TX power ladder (#770).
 //! - [`stats`]: the counters directive §7 asks for.
@@ -34,6 +35,7 @@ pub mod fifo;
 pub mod lora;
 pub mod pool;
 pub mod rx;
+pub mod scanlist;
 pub mod station;
 pub mod stats;
 pub mod sx1262;

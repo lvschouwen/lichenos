@@ -16,6 +16,7 @@ use esp_radio::wifi::{
     WifiController,
 };
 use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_CHANNEL_MS, SCAN_LIMIT_MS, Stop};
+use lichen_c6_sdio::scanlist::Strongest;
 use lichen_c6_sdio::station::{Do, Station};
 use lichen_link::wifi::{Auth, Creds, ScanEntry, StaState, Status};
 
@@ -132,11 +133,11 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
         }
     };
     match found {
-        Ok(mut aps) => {
-            aps.sort_by_key(|a| core::cmp::Reverse(a.signal_strength));
-            let list: alloc::vec::Vec<ScanEntry> = aps
-                .iter()
-                .filter_map(|a| {
+        Ok(aps) => {
+            let list: alloc::vec::Vec<ScanEntry> = Strongest::of(aps.iter().map(|a| a.signal_strength))
+                .indices()
+                .filter_map(|i| {
+                    let a = aps.get(i)?;
                     ScanEntry::new(
                         a.ssid.as_str().as_bytes(),
                         a.bssid,
