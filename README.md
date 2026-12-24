@@ -5,7 +5,8 @@ both: the ESP32-P4 has the kernel, the system services and the apps, the ESP32-C
 messenger for LoRa, is an app on top.
 
 **Status: before the first release.** What this page describes runs on the badge today; the checklist of the first release,
-[#724](https://github.com/lvschouwen/lichenos/issues/724), says what is still open. There are no files to download yet.
+[#724](https://github.com/lvschouwen/lichenos/issues/724), says what is still open. There are no files to download yet; what you
+will do with them, and how the badge is used, is in the guide for its owner, [`docs/guide.md`](docs/guide.md).
 
 <p>
   <img src="docs/img/home.png" width="360" alt="Home: six large coloured cards named Apps, Status, Settings, Updater, Wi-Fi and Files">
@@ -88,6 +89,9 @@ the same id: `LICHEN_PIN_BUILD_ID=pinned00 ./build.sh esp32p4 prod`.
 
 ## More to read
 
+- [`docs/guide.md`](docs/guide.md): install Lichen, set it up, add apps, update it, get a badge back that does not start
+- [`docs/first-installation.md`](docs/first-installation.md): what the files of a release do to a badge; `tools/release.py`
+  makes them
 - [`docs/v3-engineering-policy.md`](docs/v3-engineering-policy.md): what counts here, and in which order
 - [`docs/v3-memory-map.md`](docs/v3-memory-map.md), [`docs/psram-architecture.md`](docs/psram-architecture.md),
   [`docs/c6-memory.md`](docs/c6-memory.md): the memory of both processors
@@ -110,4 +114,4 @@ The firmware before this one (v1, BadgeVMS, and v2, both in C on ESP-IDF) is kep
 and is no longer developed. None of its code is in here; two tables of facts about the hardware are, `NOTICE` names them.
 
 Apache-2.0 (`LICENSE`, `NOTICE`). `THIRD_PARTY_NOTICES.txt` has the licences of everything that is linked into the images; it is
-generated (`tools/gen_notices.py`), checked with every commit, and part of every release.
+generated (`tools/gen_notices.py`), checked with every commit, and `tools/release.py` puts it into every release.
