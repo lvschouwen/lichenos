@@ -29,6 +29,14 @@ fn command_words() {
     let r = cmd_word(&Cmd::new(53, 0, Resp::Short), Slot::C6, Some(false));
     let wr = cmd_word(&Cmd::new(53, 0, Resp::Short), Slot::C6, Some(true));
     assert_eq!((r & (CMD_DATA | CMD_WRITE), wr & (CMD_DATA | CMD_WRITE)), (CMD_DATA, CMD_DATA | CMD_WRITE));
+    // An open-ended transfer ends with the host's own CMD12 (bit 12); CMD12 as a command ends one at once (bit 14, no wait).
+    for (index, write) in [(READ_MULTIPLE, false), (WRITE_MULTIPLE, true)] {
+        let w = cmd_word(&Cmd::new(index, 0, Resp::Short), Slot::Card, Some(write));
+        assert_eq!((w & CMD_AUTO_STOP != 0, w & CMD_WRITE != 0, w & CMD_WAIT_COMPLETE != 0), (true, write, true));
+    }
+    assert_eq!((r | wr) & CMD_AUTO_STOP, 0, "SDIO names its length");
+    let w = cmd_word(&Cmd::new(STOP, 0, Resp::Short), Slot::Card, None);
+    assert_eq!(w & (CMD_STOP_ABORT | CMD_WAIT_COMPLETE | CMD_AUTO_STOP), CMD_STOP_ABORT);
     // CMD2 (R2): long.
     assert_ne!(cmd_word(&Cmd::new(2, 0, Resp::Long), Slot::Card, None) & CMD_RESP_LONG, 0);
     assert_eq!(clock_update_word(Slot::C6), CMD_START | CMD_UPDATE_CLK | CMD_WAIT_COMPLETE | CMD_USE_HOLD | 1 << 16);
@@ -224,8 +232,17 @@ fn a_read_lands_in_the_buffer_with_cache_syncs() {
     assert_eq!(h.bus.reg(BLKSIZ), 512);
     assert_eq!(h.bus.reg(DBADDR), TABLE);
     // buffer and table before START, the buffer again after the read.
-    assert_eq!(h.bus.syncs, [(BUF, 8192), (TABLE, TABLE_BYTES), (BUF, 8192)]);
+    // Only the lines of the transfer: the rest of a large buffer costs nothing.
+    assert_eq!(h.bus.syncs, [(BUF, 4608), (TABLE, TABLE_BYTES), (BUF, 4608)]);
     assert_eq!(h.bus.resets, 1);
+}
+
+#[test]
+fn the_sync_covers_every_line_the_transfer_touches() {
+    let b = kbuf(BUF, 512).unwrap();
+    for (off, len, want) in [(0, 4, (0, 64)), (60, 8, (0, 128)), (64, 64, (64, 64)), (448, 64, (448, 64))] {
+        assert_eq!(data(&b, off, len, 4, false).lines(), (BUF + want.0, want.1), "{len} bytes at {off}");
+    }
 }
 
 #[test]

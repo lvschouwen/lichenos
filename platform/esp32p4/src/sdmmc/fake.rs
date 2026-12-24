@@ -35,6 +35,10 @@ pub trait Card {
     fn data(&mut self, _slot: u32, _index: u8, _arg: u32, _write: bool, _bytes: &mut [u8]) -> DataReply {
         DataReply::Ok
     }
+    /// The host's own CMD12 after an open-ended data phase that went well.
+    fn auto_stop(&mut self) -> Reply {
+        Reply::Short(0)
+    }
 }
 
 /// A card that answers every command with `Short(0)`.
@@ -142,12 +146,12 @@ impl<C: Card> FakeBus<C> {
         }
         self.regs[RINTSTS / 4] |= st;
         if w & (1 << 9) != 0 && st == INT_CMD_DONE {
-            self.dma(slot, index, arg, w & (1 << 10) != 0);
+            self.dma(slot, index, arg, w & (1 << 10) != 0, w & (1 << 12) != 0);
         }
     }
 
     /// Walk the descriptors from DBADDR, as the IDMAC would.
-    fn dma(&mut self, slot: u32, index: u8, arg: u32, write: bool) {
+    fn dma(&mut self, slot: u32, index: u8, arg: u32, write: bool, auto_stop: bool) {
         let mut segs = Vec::new();
         let mut at = self.reg(DBADDR);
         let mut total = 0;
@@ -190,11 +194,19 @@ impl<C: Card> FakeBus<C> {
             }
         }
         let id = if write { ID_TI } else { ID_RI };
+        let mut rint = INT_DATA_OVER;
+        if auto_stop {
+            rint |= match self.card.auto_stop() {
+                Reply::Timeout => INT_RTO,
+                Reply::Crc(_) => INT_RCRC | INT_ACD,
+                _ => INT_ACD,
+            };
+        }
         if self.data_lag > 0 {
-            self.pending = Some((self.now + self.data_lag, INT_DATA_OVER, id));
+            self.pending = Some((self.now + self.data_lag, rint, id));
             return;
         }
-        self.regs[RINTSTS / 4] |= INT_DATA_OVER;
+        self.regs[RINTSTS / 4] |= rint;
         self.regs[IDSTS / 4] |= id;
     }
 }

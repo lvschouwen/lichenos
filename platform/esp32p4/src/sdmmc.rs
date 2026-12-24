@@ -56,7 +56,9 @@ const CMD_RESP_LONG: u32 = 1 << 7;
 const CMD_CHECK_CRC: u32 = 1 << 8;
 const CMD_DATA: u32 = 1 << 9;
 const CMD_WRITE: u32 = 1 << 10;
+const CMD_AUTO_STOP: u32 = 1 << 12;
 const CMD_WAIT_COMPLETE: u32 = 1 << 13;
+const CMD_STOP_ABORT: u32 = 1 << 14;
 const CMD_SEND_INIT: u32 = 1 << 15;
 const CMD_CARD_SHIFT: u32 = 16;
 pub(crate) const CMD_UPDATE_CLK: u32 = 1 << 21;
@@ -75,12 +77,16 @@ pub(crate) const INT_HTO: u32 = 1 << 10;
 pub(crate) const INT_FRUN: u32 = 1 << 11;
 pub(crate) const INT_HLE: u32 = 1 << 12;
 pub(crate) const INT_SBE: u32 = 1 << 13;
+/// The command the host sent by itself (the auto-stop) is done.
+pub(crate) const INT_ACD: u32 = 1 << 14;
 pub(crate) const INT_EBE: u32 = 1 << 15;
 /// SDIO interrupt of slot n (bits 16, 17): kept across clears, the caller reads it (`io_int_pending`).
 pub const fn int_io(slot: Slot) -> u32 {
     1 << (16 + slot as u32)
 }
 const INT_IO_BOTH: u32 = 0b11 << 16;
+/// The auto-stop ended, or it got no good response.
+const INT_STOP_END: u32 = INT_ACD | INT_RTO | INT_RCRC | INT_RESP_ERR;
 const INT_DATA_ERRS: u32 = INT_DRTO | INT_DCRC | INT_HTO | INT_FRUN | INT_HLE | INT_SBE | INT_EBE;
 
 // IDSTS / IDINTEN (sdhost_idsts_reg_t): TI 0, RI 1, FBE 2, DU 4, CES 5, NI 8, AI 9.
@@ -131,6 +137,8 @@ pub const CMD_US: u64 = 50_000;
 pub const DATA_US: u64 = 250_000;
 pub const RESET_US: u64 = 100_000;
 pub const BUSY_US: u64 = 500_000;
+/// The wait for the auto-stop's end: CMD12 and its response are 160 card clocks, 8 us at 20 MHz.
+pub const STOP_US: u64 = 1_000;
 /// Polls per microsecond of a deadline: a poll is at least one MMIO read (tens of ns), so the deadline ends the wait
 /// first; the count only matters when the SYSTIMER does not answer.
 const POLLS_PER_US: u64 = 50;
@@ -238,6 +246,12 @@ pub enum Resp {
     Long,
 }
 
+/// The commands with an open-ended data phase (CMD18, CMD25) and the one that ends it. The host sends CMD12 by itself after
+/// the last block (`cmd_word`); `STOP` is sent as a command only to get a card out of a transfer that failed.
+pub const STOP: u8 = 12;
+pub const READ_MULTIPLE: u8 = 18;
+pub const WRITE_MULTIPLE: u8 = 25;
+
 /// A command on the bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cmd {
@@ -251,14 +265,23 @@ impl Cmd {
     pub const fn new(index: u8, arg: u32, resp: Resp) -> Cmd {
         Cmd { index, arg, resp, busy: false }
     }
+    /// IDF `cmd_needs_auto_stop`. SDIO's CMD53 is not one of them: it names its length.
+    const fn open_ended(&self) -> bool {
+        self.index == READ_MULTIPLE || self.index == WRITE_MULTIPLE
+    }
 }
 
 /// IDF `make_hw_cmd` plus `sd_host_slot_start_command`'s fixed bits: index, response kind, data direction, the
 /// 80-clock init sequence for CMD0, wait for a running data transfer to end otherwise, the slot, and use_hold_reg
-/// (outputs synchronised to cclk_out). No auto-stop: SDIO has none and #630 adds it with its multi-block commands.
+/// (outputs synchronised to cclk_out), and the auto-stop of an open-ended transfer. CMD12 does not wait for the data path: it is
+/// what ends it.
 pub const fn cmd_word(c: &Cmd, slot: Slot, data: Option<bool>) -> u32 {
     let mut w = (c.index as u32 & 0x3F) | CMD_START | CMD_USE_HOLD | (slot as u32) << CMD_CARD_SHIFT;
-    w |= if c.index == 0 { CMD_SEND_INIT } else { CMD_WAIT_COMPLETE };
+    w |= match c.index {
+        0 => CMD_SEND_INIT,
+        STOP => CMD_STOP_ABORT,
+        _ => CMD_WAIT_COMPLETE,
+    };
     w |= match c.resp {
         Resp::None => 0,
         Resp::Short => CMD_RESP_EXPECT | CMD_CHECK_CRC,
@@ -269,6 +292,9 @@ pub const fn cmd_word(c: &Cmd, slot: Slot, data: Option<bool>) -> u32 {
         w |= CMD_DATA;
         if write {
             w |= CMD_WRITE;
+        }
+        if c.open_ended() {
+            w |= CMD_AUTO_STOP;
         }
     }
     w
@@ -362,6 +388,15 @@ pub struct Data<'a> {
     /// Bytes per block (BLKSIZ): the block length of a block transfer, the byte count of a byte-mode one.
     pub block: u32,
     pub write: bool,
+}
+
+impl Data<'_> {
+    /// The cache lines the bytes lie in, as (address, length). The buffer owns whole lines (`check_buf`), so they are its own.
+    /// A short transfer in a large buffer costs no more than its own lines.
+    fn lines(&self) -> (u32, u32) {
+        let lo = self.off & !(DMA_ALIGN - 1);
+        (self.buf.addr() + lo, (self.off + self.len).next_multiple_of(DMA_ALIGN) - lo)
+    }
 }
 
 /// One IDMAC descriptor's words: des0 control, des1 buffer1 size, des2 buffer1, des3 next.
@@ -695,7 +730,9 @@ impl<B: Bus> Host<B> {
                 self.bus.mem_write(t + DESC_BYTES * i as u32 + 4 * j as u32, v);
             }
         }
-        if !self.bus.cache_sync(d.buf.addr(), d.buf.len()) || !self.bus.cache_sync(t, TABLE_BYTES) {
+        // `chain` checked the range
+        let (lines, len) = d.lines();
+        if !self.bus.cache_sync(lines, len) || !self.bus.cache_sync(t, TABLE_BYTES) {
             return Err(Error::Cache);
         }
         let b = &mut self.bus;
@@ -743,7 +780,7 @@ impl<B: Bus> Host<B> {
             return Err(e);
         }
         if let Some(d) = data {
-            self.finish_data(slot, d)?;
+            self.finish_data(slot, d, c.open_ended())?;
         }
         if c.busy {
             poll(&mut self.bus, BUSY_US, |b| (b.read(STATUS) & STATUS_DATA_BUSY == 0).then_some(()))
@@ -752,10 +789,14 @@ impl<B: Bus> Host<B> {
         Ok(resp)
     }
 
-    /// Wait for the data phase, then make the buffer visible to the CPU.
-    fn finish_data(&mut self, slot: Slot, d: &Data) -> Result<(), Error> {
+    /// Wait for the data phase, then make the buffer visible to the CPU. `open`: the host ends it with CMD12.
+    fn finish_data(&mut self, slot: Slot, d: &Data, open: bool) -> Result<(), Error> {
         let st = self.slots[slot as usize];
-        let us = data_us(d.len, st.want.hz(), st.width);
+        let mut us = data_us(d.len, st.want.hz(), st.width);
+        if open && d.write {
+            // between two blocks of a run the card may program what it has: the same bound as after a write
+            us += BUSY_US;
+        }
         let st = poll(&mut self.bus, us, |b| data_status(b.read(RINTSTS), b.read(IDSTS), d.write));
         match st {
             Some(Ok(())) => {}
@@ -765,7 +806,13 @@ impl<B: Bus> Host<B> {
             }
             None => return Err(self.recover(slot)),
         }
-        if !d.write && !self.bus.cache_sync(d.buf.addr(), d.buf.len()) {
+        if open {
+            // The next command must not meet the CMD12. IDF waits for nothing here and asks the card how it is, which is
+            // what counts: a stop that got lost leaves the card outside its transfer state (`sdcard::ready`).
+            let _ = poll(&mut self.bus, STOP_US, |b| (b.read(RINTSTS) & INT_STOP_END != 0).then_some(()));
+        }
+        let (lines, len) = d.lines();
+        if !d.write && !self.bus.cache_sync(lines, len) {
             return Err(Error::Cache);
         }
         Ok(())

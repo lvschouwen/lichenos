@@ -5,14 +5,14 @@
 //! `RETRY_MS`; it is never a fault, and nothing in the boot or in GOOD waits for it.
 //!
 //! The block service (`lichen_kcore::blksvc`, one instance in the router's service table) answers the fs system process
-//! only. Its transfers go through `BOUNCE`, 512 bytes of kernel .bss checked by the DMA map (internal RAM, never PSRAM:
-//! #121), and `sdhost`'s descriptor table; `STAGE` is the sector the parts of one request build up
-//! or are served from. A card that kept failing is `Failed` until fs asks for a reset (`Host::reprobe`): the card is
+//! only. Its transfers go through `BOUNCE`, one run of sectors (16 KB, #830) of kernel .bss checked by the DMA map (internal
+//! RAM, never PSRAM: #121), and `sdhost`'s descriptor table; the parts of one request build up in its first sector or are
+//! served from there. No check image has this module: their .bss has no room for the run. A card that kept failing is `Failed` until fs asks for a reset (`Host::reprobe`): the card is
 //! probed again from CMD0 and comes back as a new generation.
 //!
 //! One transfer is bounded by the host core's own deadlines (platform `sdmmc`: a command 50 ms, a data phase at least 250
 //! ms, a busy wait 500 ms), so a card that stops answering stalls core 0's serve loop for at most about 0.8 s per
-//! transfer, and the service gives the card up after `FAULT_LIMIT` such faults in a row.
+//! transfer of one sector, and the service gives the card up after `FAULT_LIMIT` such faults in a row.
 //!
 //! The linker puts every function whose path names `sdmmc`, `sdcard`, `blksvc` or this module (`prod::blkdrv`) into KCOLD (kernel/build.rs);
 //! the resident shims are in `prod::blk`, whose path matches none of those, so a compiler that stops inlining them cannot move them.
@@ -32,15 +32,18 @@ use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 /// A card that is absent or failed to come up is probed again this often.
 const RETRY_MS: u64 = 2_000;
 
+/// The longest run of sectors one card command moves.
+const RUN: usize = sdcard::RUN_MAX as usize;
+
 #[repr(C, align(64))]
-struct Bounce([u8; sdcard::BLOCK as usize]);
+struct Bounce([[u8; SECTOR]; RUN]);
 const _: () = assert!(
     sdmmc::DMA_ALIGN == 64 && sdcard::BLOCK.is_multiple_of(sdmmc::DMA_ALIGN) && sdcard::BLOCK as usize == SECTOR
 );
 
-static BOUNCE: Global<Bounce> = Global::new(Bounce([0; sdcard::BLOCK as usize]));
-/// The sector the service stages (not DMA: the driver copies between it and `BOUNCE`).
-static STAGE: Global<[u8; SECTOR]> = Global::new([0; SECTOR]);
+/// What the card's DMA reads and writes. Nothing holds a reference into it while a transfer runs: `buffer`'s ends with the
+/// service call that asked for it, and the transfers are calls of their own.
+static BOUNCE: Global<Bounce> = Global::new(Bounce([[0; SECTOR]; RUN]));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -147,7 +150,7 @@ fn poll_card() {
 fn claim(d: &mut Driver) -> bool {
     // SAFETY: only the static's address is taken; the DMA map checks it lies in kernel RAM outside every process.
     let b = unsafe { BOUNCE.get() as *mut Bounce as u32 };
-    let Ok(bounce) = crate::dma::map().buf(b, sdcard::BLOCK, sdmmc::DMA_ALIGN) else {
+    let Ok(bounce) = crate::dma::map().buf(b, (RUN * SECTOR) as u32, sdmmc::DMA_ALIGN) else {
         off(1);
         return false;
     };
@@ -259,7 +262,7 @@ impl Host for Board {
     }
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
         // SAFETY: core 0's service call, one at a time; the reference ends with the call that asked for it.
-        unsafe { STAGE.get() }
+        unsafe { &mut BOUNCE.get().0[0] }
     }
     fn read(&mut self, lba: u64) -> Result<(), IoError> {
         card_read(lba)
@@ -358,8 +361,7 @@ fn card_read(lba: u64) -> Result<(), IoError> {
     if inject::read_hangs() {
         return Err(IoError::Fault);
     }
-    // SAFETY: core 0's service call, one at a time; the reference ends with the call.
-    sdcard::read_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
+    sdcard::read_run(h, &c, lba, 1, b).map_err(|_| IoError::Fault)
 }
 
 #[cfg(not(feature = "sd-image"))]
@@ -368,8 +370,7 @@ fn card_write(lba: u64) -> Result<(), IoError> {
     let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
         return Err(IoError::Fault);
     };
-    // SAFETY: as `card_read`.
-    sdcard::write_block(h, &c, lba, b, unsafe { STAGE.get() }).map_err(|_| IoError::Fault)
+    sdcard::write_run(h, &c, lba, 1, b).and_then(|()| sdcard::settle(h, &c)).map_err(|_| IoError::Fault)
 }
 
 /// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).
@@ -486,7 +487,7 @@ mod ramdisk {
         let p = at(lba)?;
         // SAFETY: `at` checked the sector lies inside the live, kernel-owned disk block; core 0's service call alone, one
         // at a time, and the stage reference ends with the call.
-        unsafe { super::STAGE.get() }.copy_from_slice(unsafe { core::slice::from_raw_parts(p, SECTOR) });
+        unsafe { &mut super::BOUNCE.get().0[0] }.copy_from_slice(unsafe { core::slice::from_raw_parts(p, SECTOR) });
         Ok(())
     }
 
@@ -494,7 +495,7 @@ mod ramdisk {
     pub(super) fn write(lba: u64) -> Result<(), IoError> {
         let p = at(lba)?;
         // SAFETY: as `read`.
-        unsafe { core::slice::from_raw_parts_mut(p, SECTOR) }.copy_from_slice(unsafe { super::STAGE.get() });
+        unsafe { core::slice::from_raw_parts_mut(p, SECTOR) }.copy_from_slice(unsafe { &super::BOUNCE.get().0[0] });
         Ok(())
     }
 }

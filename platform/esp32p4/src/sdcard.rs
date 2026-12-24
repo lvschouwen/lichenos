@@ -7,12 +7,14 @@
 //!   wait before the next, so core 0's serve loop never spins through ACMD41's up-to-a-second power-up.
 //! - No card-detect line on this slot (CD is tied to "present", `route_pins`): a card that never answers CMD55 is
 //!   `Error::Absent`, a normal outcome the kernel reports, never a fault.
-//! - Single-block transfers only (CMD17 / CMD24): the host core has no auto-stop (`sdmmc::cmd_word`), so no CMD18 /
-//!   CMD25 until it does. One 512-byte block moves per transaction.
-//! - Data moves only through a caller's 512-byte `KernelBuf` (kernel internal RAM, never PSRAM: #121, #260); the
-//!   block's bytes are copied in and out with word accesses (`Bus::mem_read` / `mem_write`).
-//! - Default speed only: 20 MHz (PLL_F160M / 8) over four lines, no CMD6 high-speed switch and no SDIO PLL. VO4 is the
-//!   card's VDD too, so there is no 1.8 V UHS-I switch either (v2 #60).
+//! - A transfer is a run of 1 to `RUN_MAX` blocks (#830): CMD17 / CMD24 for one, CMD18 / CMD25 for more, which the host
+//!   core ends with CMD12 by itself. Nothing is refilled on the way: the descriptor table bounds the run.
+//! - Data moves only through a caller's `KernelBuf` (kernel internal RAM, never PSRAM: #121, #260).
+//! - A run that fails is stopped on the card too (`stop`), so that the next command finds the card in its transfer state.
+//!   How much of a failed write the card has is not known.
+//! - Default speed only: 20 MHz (PLL_F160M / 8) over four lines. High speed (CMD6 function 1, then 40 MHz; v2 #583) would
+//!   go into `finish`, behind the status read that proves this clock: not done yet, it needs bench rows of its own (#830).
+//!   VO4 is the card's VDD too, so there is no 1.8 V UHS-I switch either (v2 #60).
 use crate::dma::KernelBuf;
 use crate::sdmmc::{self, Bus, Cmd, Data, Host, Resp, Slot, Width};
 
@@ -24,8 +26,10 @@ pub const PIN_D: [u32; 4] = [39, 40, 41, 42];
 /// SDMMC_LL_IOMUX_FUNC: slot 0's IO_MUX function on its pads.
 pub const IOMUX_FUNC: u32 = 0;
 
-/// Bytes per block: every transfer is one block (SDHC/SDXC fix it, an SDSC card is set to it with CMD16).
+/// Bytes per block (SDHC/SDXC fix it, an SDSC card is set to it with CMD16).
 pub const BLOCK: u32 = 512;
+/// The most blocks of one run: what the host's descriptor table carries.
+pub const RUN_MAX: u32 = sdmmc::XFER_MAX / BLOCK;
 
 // SD commands (Physical Layer Simplified Specification 4.7.4).
 pub const GO_IDLE: u8 = 0;
@@ -55,6 +59,12 @@ pub const OCR_READY: u32 = 1 << 31;
 pub const R1_ERRORS: u32 = 0xFDF9_8008;
 /// R1 CURRENT_STATE [12:9]: transfer.
 pub const R1_STATE_TRAN: u32 = 4;
+/// R1 CURRENT_STATE: programming what was written.
+pub const R1_STATE_PRG: u32 = 7;
+/// R1 READY_FOR_DATA [8].
+pub const R1_READY: u32 = 1 << 8;
+/// The pause between two looks at a card that programs.
+const LOOK_PAUSE_US: u32 = 50;
 /// R6's error bits (its status part: CRC 15, illegal command 14, error 13).
 pub const R6_ERRORS: u32 = 0xE000;
 /// ACMD6's argument for four data lines.
@@ -283,56 +293,108 @@ pub const fn csd_sectors(r: &[u32; 4]) -> Option<u64> {
     }
 }
 
-/// The address CMD17 / CMD24 take for block `lba`: the block number on a high-capacity card, the byte offset on SDSC.
-pub const fn block_arg(card: &Card, lba: u64) -> Result<u32, Error> {
-    if lba >= card.sectors {
+/// The address a run of `count` blocks from `lba` starts at: the block number on a high-capacity card, the byte offset on
+/// SDSC. `Range` for a run that is empty, longer than `RUN_MAX`, or not wholly inside the card.
+pub fn run_arg(card: &Card, lba: u64, count: u32) -> Result<u32, Error> {
+    let end = lba.checked_add(count as u64).ok_or(Error::Range)?;
+    if count == 0 || count > RUN_MAX || end > card.sectors {
         return Err(Error::Range);
     }
-    let a = if card.high_capacity { lba } else { lba * BLOCK as u64 };
-    if a > u32::MAX as u64 {
-        return Err(Error::Range);
+    let unit = if card.high_capacity { 1 } else { BLOCK as u64 };
+    // the last block's address has to fit as well: the card counts on from the first
+    match (end - 1).checked_mul(unit) {
+        Some(last) if last <= u32::MAX as u64 => Ok((lba * unit) as u32),
+        _ => Err(Error::Range),
     }
-    Ok(a as u32)
 }
 
-/// Read block `lba` through `bounce` (a `KernelBuf` of at least one block) into `out`.
-pub fn read_block<B: Bus>(
+/// One run through `bounce`, its data phase done. The card may still be programming what it was sent.
+fn run<B: Bus>(
     h: &mut Host<B>,
     card: &Card,
     lba: u64,
+    count: u32,
     bounce: &KernelBuf,
-    out: &mut [u8; BLOCK as usize],
+    write: bool,
 ) -> Result<(), Error> {
-    let arg = block_arg(card, lba)?;
-    let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: false };
-    r1(h.transact(SLOT, &Cmd::new(READ_SINGLE, arg, Resp::Short), Some(&d))?[0])?;
-    for (i, w) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        w.copy_from_slice(&h.bus().mem_read(bounce.addr() + 4 * i as u32).to_le_bytes());
+    let arg = run_arg(card, lba, count)?;
+    let index = match (write, count) {
+        (false, 1) => READ_SINGLE,
+        (false, _) => sdmmc::READ_MULTIPLE,
+        (true, 1) => WRITE_SINGLE,
+        (true, _) => sdmmc::WRITE_MULTIPLE,
+    };
+    let d = Data { buf: bounce, off: 0, len: count * BLOCK, block: BLOCK, write };
+    let r = h.transact(SLOT, &Cmd::new(index, arg, Resp::Short), Some(&d)).map_err(Error::from);
+    let r = r.and_then(|r| r1(r[0]).map(|_| ()));
+    if r.is_err() && count > 1 {
+        stop(h, card);
+    }
+    r
+}
+
+/// Read `count` blocks from `lba` into the start of `bounce`.
+pub fn read_run<B: Bus>(h: &mut Host<B>, card: &Card, lba: u64, count: u32, bounce: &KernelBuf) -> Result<(), Error> {
+    run(h, card, lba, count, bounce, false)?;
+    // one block has its CRC; the end of a longer run is the card's word that it took the stop
+    if count > 1 {
+        settle(h, card)?;
     }
     Ok(())
 }
 
-/// Write `data` to block `lba` through `bounce`, wait for the card to finish programming (DAT0 high), and check its
-/// status: Ok means the card took the block.
-pub fn write_block<B: Bus>(
-    h: &mut Host<B>,
-    card: &Card,
-    lba: u64,
-    bounce: &KernelBuf,
-    data: &[u8; BLOCK as usize],
-) -> Result<(), Error> {
-    let arg = block_arg(card, lba)?;
-    if bounce.len() < BLOCK {
-        return Err(Error::Host(sdmmc::Error::Buffer(crate::dma::DmaError::TooLong)));
+/// Send the first `count` blocks of `bounce` to `lba`. `bounce` is free again after this, but the blocks are written only
+/// once `ready` (or `settle`) says so, and until then the card takes no other transfer.
+pub fn write_run<B: Bus>(h: &mut Host<B>, card: &Card, lba: u64, count: u32, bounce: &KernelBuf) -> Result<(), Error> {
+    run(h, card, lba, count, bounce, true)
+}
+
+/// Is the card done with what it was sent? One look, for a caller that has other work meanwhile. Any error it met on the way
+/// is `Status`, and it is in its transfer state again after that too.
+pub fn ready<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<bool, Error> {
+    look(h, card).inspect_err(|_| stop(h, card))
+}
+
+/// Wait until the card is `ready`, at most about `sdmmc::BUSY_US`.
+pub fn settle<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
+    let r = wait(h, card);
+    // one that is still busy had its time: not the same wait again
+    if r.is_err_and(|e| e != Error::Host(sdmmc::Error::Busy)) {
+        stop(h, card);
     }
-    for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
-        let v = u32::from_le_bytes(*w);
-        h.bus().mem_write(bounce.addr() + 4 * i as u32, v);
+    r
+}
+
+/// The card's own word (CMD13), and not the controller's busy bit: STATUS shows the DAT0 of the slot that was used last,
+/// which is the C6's as soon as its driver ran in between, and it says nothing of how the programming ended. IDF asks the
+/// same way (`sdmmc_wait_for_idle`).
+fn look<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<bool, Error> {
+    let r = r1(h.transact(SLOT, &Cmd::new(SEND_STATUS, (card.rca as u32) << 16, Resp::Short), None)?[0])?;
+    match (r >> 9) & 0xF {
+        R1_STATE_TRAN => Ok(r & R1_READY != 0),
+        R1_STATE_PRG => Ok(false),
+        _ => Err(Error::Status(r)),
     }
-    let d = Data { buf: bounce, off: 0, len: BLOCK, block: BLOCK, write: true };
-    let cmd = Cmd { index: WRITE_SINGLE, arg, resp: Resp::Short, busy: true };
-    r1(h.transact(SLOT, &cmd, Some(&d))?[0])?;
-    status(h, card.rca).map(|_| ())
+}
+
+/// The count of the pauses is the bound, so it holds without a clock too.
+fn wait<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
+    for _ in 0..sdmmc::BUSY_US / LOOK_PAUSE_US as u64 {
+        if look(h, card)? {
+            return Ok(());
+        }
+        h.bus().delay_us(LOOK_PAUSE_US);
+    }
+    Err(Error::Host(sdmmc::Error::Busy))
+}
+
+/// Get the card out of a run that failed: the controller was reset, but the card still sends, or waits for more. What it
+/// answers does not matter, a card that is gone answers nothing: the run failed anyway. The first look after CMD12 also takes
+/// the error bits with it that would otherwise be in the next command's response.
+fn stop<B: Bus>(h: &mut Host<B>, card: &Card) {
+    let _ = h.transact(SLOT, &Cmd::new(sdmmc::STOP, 0, Resp::Short), None);
+    let _ = look(h, card);
+    let _ = wait(h, card);
 }
 
 /// Slot 0's pads on their IO_MUX function (IDF `configure_pin_iomux`: no pull-down, input on, drive 3), the internal

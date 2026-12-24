@@ -16,11 +16,21 @@ struct Sd {
     /// Command index -> the R1 it answers instead (error injection).
     r1_faults: HashMap<u8, u32>,
     data_fault: Option<DataReply>,
+    /// The data fault comes after this many good blocks.
+    fault_after: usize,
+    /// The host's CMD12 at the end of a run does not reach the card.
+    stop_lost: bool,
+    /// R1 CURRENT_STATE, and how many looks a written card programs for.
+    state: u32,
+    programs: u32,
     app: bool,
 }
 
 const RCA: u32 = 0x1234;
-const TRAN: u32 = R1_STATE_TRAN << 9 | 1 << 8; // transfer state, READY_FOR_DATA
+const TRAN: u32 = R1_STATE_TRAN << 9 | R1_READY;
+/// CURRENT_STATE while a run is open: the card sends, or takes.
+const DATA: u32 = 5;
+const RCV: u32 = 6;
 
 fn set_bits(r: &mut [u32; 4], start: u32, len: u32, v: u32) {
     for i in 0..len {
@@ -59,8 +69,32 @@ impl Sd {
             blocks: HashMap::new(),
             r1_faults: HashMap::new(),
             data_fault: None,
+            fault_after: 0,
+            stop_lost: false,
+            state: R1_STATE_TRAN,
+            programs: 0,
             app: false,
         }
+    }
+    /// CMD12, the host's or a command: nothing to stop is an illegal command, which gets no answer.
+    fn stop(&mut self) -> Reply {
+        self.state = match self.state {
+            DATA => R1_STATE_TRAN,
+            RCV => R1_STATE_PRG,
+            _ => return Reply::Timeout,
+        };
+        Reply::Short(TRAN)
+    }
+    /// CMD13: a card that programs is done after `programs` looks.
+    fn status(&mut self) -> Reply {
+        if self.state == R1_STATE_PRG {
+            if self.programs > 0 {
+                self.programs -= 1;
+                return Reply::Short(R1_STATE_PRG << 9);
+            }
+            self.state = R1_STATE_TRAN;
+        }
+        Reply::Short(self.state << 9 | R1_READY)
     }
     fn sdsc() -> Sd {
         Sd { v2: false, hc: false, csd: csd_v1(4095, 7, 10), ..Sd::sdhc() } // 4096 << 9 blocks of 1 KiB: 2 GiB
@@ -69,7 +103,9 @@ impl Sd {
 
 impl FakeCard for Sd {
     fn cmd(&mut self, slot: u32, index: u8, arg: u32) -> Reply {
-        assert_eq!(slot, 0, "the SD card is slot 0");
+        if slot == 1 {
+            return Reply::Short(0); // the C6, in the tests that drive both
+        }
         // CMD0 expects no response, so the controller raises no timeout for it even with no card.
         if !self.present {
             return if index == GO_IDLE { Reply::Short(0) } else { Reply::Timeout };
@@ -99,25 +135,56 @@ impl FakeCard for Sd {
             (_, ALL_SEND_CID) => Reply::Long([1, 2, 3, 4]),
             (_, SEND_RELATIVE_ADDR) => Reply::Short(RCA << 16 | 0x0500),
             (_, SEND_CSD) => Reply::Long(self.csd),
-            (_, SELECT_CARD | SET_BLOCKLEN | SEND_STATUS | READ_SINGLE | WRITE_SINGLE) => Reply::Short(TRAN),
+            (_, SEND_STATUS) => self.status(),
+            (_, sdmmc::STOP) => self.stop(),
+            // a card that is not in its transfer state takes no transfer
+            (_, READ_SINGLE | WRITE_SINGLE | sdmmc::READ_MULTIPLE | sdmmc::WRITE_MULTIPLE)
+                if self.state != R1_STATE_TRAN =>
+            {
+                Reply::Timeout
+            }
+            (_, sdmmc::READ_MULTIPLE | sdmmc::WRITE_MULTIPLE) => {
+                self.state = if index == sdmmc::READ_MULTIPLE { DATA } else { RCV };
+                Reply::Short(TRAN)
+            }
+            (_, SELECT_CARD | SET_BLOCKLEN | READ_SINGLE | WRITE_SINGLE) => Reply::Short(TRAN),
             _ => Reply::Timeout,
         }
     }
-    fn data(&mut self, _slot: u32, index: u8, arg: u32, write: bool, bytes: &mut [u8]) -> DataReply {
-        if let Some(f) = self.data_fault {
-            return f;
-        }
-        assert_eq!(bytes.len(), 512);
-        match (index, write) {
-            (WRITE_SINGLE, true) => {
-                let mut b = [0; 512];
-                b.copy_from_slice(bytes);
-                self.blocks.insert(arg, b);
-            }
-            (READ_SINGLE, false) => bytes.copy_from_slice(&self.blocks.get(&arg).copied().unwrap_or([0xEE; 512])),
+    fn data(&mut self, slot: u32, index: u8, arg: u32, write: bool, bytes: &mut [u8]) -> DataReply {
+        assert_eq!(slot, 0);
+        let (multi, writes) = match index {
+            READ_SINGLE => (false, false),
+            WRITE_SINGLE => (false, true),
+            sdmmc::READ_MULTIPLE => (true, false),
+            sdmmc::WRITE_MULTIPLE => (true, true),
             _ => panic!("data on CMD{index}"),
+        };
+        assert_eq!((write, multi), (writes, bytes.len() > 512), "CMD{index}");
+        let unit = if self.hc { 1 } else { 512 };
+        for (i, b) in bytes.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            if let Some(f) = self.data_fault
+                && i >= self.fault_after
+            {
+                return f;
+            }
+            let at = arg + i as u32 * unit;
+            if write {
+                self.blocks.insert(at, *b);
+            } else {
+                *b = self.blocks.get(&at).copied().unwrap_or([0xEE; 512]);
+            }
+        }
+        if index == WRITE_SINGLE {
+            self.state = R1_STATE_PRG;
         }
         DataReply::Ok
+    }
+    fn auto_stop(&mut self) -> Reply {
+        if self.stop_lost {
+            return Reply::Timeout;
+        }
+        self.stop()
     }
 }
 
@@ -171,7 +238,7 @@ fn a_v1_card_gets_byte_addresses_and_a_block_length() {
     assert_eq!(card.sectors, 4096 << 9 << 1, "1 KiB blocks count twice");
     assert!(h.bus().cmds.contains(&(0, SET_BLOCKLEN, 512)));
     assert!(h.bus().cmds.iter().filter(|c| c.1 == ACMD_SEND_OP_COND).all(|c| c.2 == OCR_VOLTAGES), "no HCS for v1");
-    assert_eq!(block_arg(&card, 3), Ok(3 * 512));
+    assert_eq!(run_arg(&card, 3, 1), Ok(3 * 512));
 }
 
 #[test]
@@ -207,42 +274,186 @@ fn a_wrong_if_cond_echo_is_unusable() {
     assert_eq!(p.step(&mut h), Step::Failed(Error::Unusable));
 }
 
-#[test]
-fn a_block_written_reads_back_through_the_bounce_buffer() {
-    let mut h = host(Sd::sdhc());
-    let card = bring_up(&mut h).0.unwrap();
-    let bounce = kbuf(BUF, 512).unwrap();
-    let mut data = [0u8; 512];
-    for (i, b) in data.iter_mut().enumerate() {
-        *b = (i * 7 + 3) as u8;
+/// Block `n` of the test pattern.
+fn block(n: u32) -> [u8; 512] {
+    core::array::from_fn(|i| (i as u32 * 7 + n * 13 + 3) as u8)
+}
+
+fn fill(h: &mut Host<FakeBus<Sd>>, first: u32, count: u32) {
+    for n in 0..count {
+        for (i, b) in block(first + n).iter().enumerate() {
+            h.bus().set_byte(BUF + n * BLOCK + i as u32, *b);
+        }
     }
-    write_block(&mut h, &card, 9, &bounce, &data).unwrap();
-    assert_eq!(h.bus().card.blocks.get(&9), Some(&data), "block addressing: the argument is the block");
-    let mut out = [0u8; 512];
-    read_block(&mut h, &card, 9, &bounce, &mut out).unwrap();
-    assert_eq!(out, data);
-    // the bounce buffer was written back before the write and invalidated after the read
-    assert!(h.bus().syncs.iter().filter(|s| **s == (BUF, 512)).count() >= 3);
+}
+
+fn held(h: &mut Host<FakeBus<Sd>>, n: u32) -> [u8; 512] {
+    core::array::from_fn(|i| h.bus().byte(BUF + n * BLOCK + i as u32))
+}
+
+fn up(sd: Sd) -> (Host<FakeBus<Sd>>, Card, KernelBuf) {
+    let mut h = host(sd);
+    let card = bring_up(&mut h).0.unwrap();
+    h.bus().cmds.clear();
+    h.bus().syncs.clear();
+    (h, card, kbuf(BUF, RUN_MAX * BLOCK).unwrap())
 }
 
 #[test]
-fn transfers_outside_the_card_or_flagged_by_it_fail() {
-    let mut h = host(Sd::sdhc());
-    let card = bring_up(&mut h).0.unwrap();
-    let bounce = kbuf(BUF, 512).unwrap();
-    let mut out = [0u8; 512];
-    let n = h.bus().cmds.len();
-    assert_eq!(read_block(&mut h, &card, card.sectors, &bounce, &mut out), Err(Error::Range));
-    assert_eq!(h.bus().cmds.len(), n, "refused before the bus");
+fn a_run_is_one_command_and_reads_back_whole() {
+    for (count, w, rd) in [
+        (1, WRITE_SINGLE, READ_SINGLE),
+        (2, sdmmc::WRITE_MULTIPLE, sdmmc::READ_MULTIPLE),
+        (RUN_MAX, sdmmc::WRITE_MULTIPLE, sdmmc::READ_MULTIPLE),
+    ] {
+        for (sd, unit) in [(Sd::sdhc(), 1), (Sd::sdsc(), 512)] {
+            let (mut h, card, bounce) = up(sd);
+            fill(&mut h, 100, count);
+            write_run(&mut h, &card, 9, count, &bounce).unwrap();
+            settle(&mut h, &card).unwrap();
+            assert_eq!(h.bus().cmds, [(0, w, 9 * unit), (0, SEND_STATUS, RCA << 16)], "{count} blocks, one command");
+            for n in 0..count {
+                assert_eq!(h.bus().card.blocks.get(&((9 + n) * unit)), Some(&block(100 + n)));
+            }
+            assert_eq!(h.bus().card.blocks.len(), count as usize, "nothing outside the run");
+            fill(&mut h, 500, RUN_MAX);
+            h.bus().cmds.clear();
+            read_run(&mut h, &card, 9, count, &bounce).unwrap();
+            assert_eq!(h.bus().cmds[0], (0, rd, 9 * unit));
+            assert_eq!(h.bus().cmds.len(), if count > 1 { 2 } else { 1 });
+            for n in 0..RUN_MAX {
+                let want = if n < count { block(100 + n) } else { block(500 + n) };
+                assert_eq!(held(&mut h, n), want, "block {n} of a run of {count}");
+            }
+            // the lines of the run and no more, before both transfers and after the read
+            let len = count * BLOCK;
+            assert_eq!(h.bus().syncs.iter().filter(|s| **s == (BUF, len)).count(), 3);
+            assert_eq!(h.bus().reg(sdmmc::BYTCNT), len);
+            assert_eq!(h.bus().reg(sdmmc::BLKSIZ), BLOCK);
+        }
+    }
+}
+
+#[test]
+fn a_card_that_programs_is_busy_until_it_says_so() {
+    let (mut h, card, bounce) = up(Sd { programs: 3, ..Sd::sdhc() });
+    write_run(&mut h, &card, 0, 4, &bounce).unwrap();
+    assert_eq!(indices(&mut h), [sdmmc::WRITE_MULTIPLE], "the write returns without a wait");
+    for want in [false, false, false, true, true] {
+        assert_eq!(ready(&mut h, &card), Ok(want));
+    }
+    // a card that never ends is given up after the bound, with and without a clock
+    for clock_ok in [true, false] {
+        h.bus().card.state = R1_STATE_PRG;
+        h.bus().card.programs = u32::MAX;
+        h.bus().clock_ok = clock_ok;
+        let t0 = h.bus().delays;
+        assert_eq!(settle(&mut h, &card), Err(Error::Host(sdmmc::Error::Busy)));
+        assert_eq!(h.bus().delays - t0, sdmmc::BUSY_US);
+    }
+}
+
+#[test]
+fn a_fault_in_the_middle_of_a_run_leaves_a_card_that_works() {
+    for (fault, why) in [(DataReply::Crc, sdmmc::Error::DataCrc), (DataReply::Hang, sdmmc::Error::Stuck)] {
+        for write in [false, true] {
+            let (mut h, card, bounce) = up(Sd { data_fault: Some(fault), fault_after: 3, programs: 2, ..Sd::sdhc() });
+            fill(&mut h, 0, 8);
+            let go = if write { write_run } else { read_run };
+            assert_eq!(go(&mut h, &card, 20, 8, &bounce), Err(Error::Host(why)));
+            assert!(indices(&mut h).contains(&sdmmc::STOP), "the card is told, not only the controller");
+            assert_eq!(h.bus().card.state, R1_STATE_TRAN);
+            assert!(h.bus().card.blocks.keys().all(|b| (20..28).contains(b)), "never outside the run");
+            assert!(!h.is_dead());
+            h.bus().card.data_fault = None;
+            fill(&mut h, 40, 8);
+            write_run(&mut h, &card, 20, 8, &bounce).unwrap();
+            settle(&mut h, &card).unwrap();
+            read_run(&mut h, &card, 24, 2, &bounce).unwrap();
+            assert_eq!(held(&mut h, 1), block(45));
+        }
+    }
+}
+
+#[test]
+fn a_stop_that_the_card_did_not_get_is_an_error_of_the_run() {
+    for write in [false, true] {
+        let (mut h, card, bounce) = up(Sd { stop_lost: true, ..Sd::sdhc() });
+        h.bus().data_lag = 100; // the stop's own timeout comes after the command's good response
+        let (got, state) = if write {
+            write_run(&mut h, &card, 0, 2, &bounce).unwrap();
+            (ready(&mut h, &card).map(|_| ()), RCV)
+        } else {
+            (read_run(&mut h, &card, 0, 2, &bounce), DATA)
+        };
+        assert_eq!(got, Err(Error::Status(state << 9 | R1_READY)));
+        assert_eq!(h.bus().card.state, R1_STATE_TRAN, "stopped by a command of its own");
+        h.bus().card.stop_lost = false;
+        read_run(&mut h, &card, 0, 2, &bounce).unwrap();
+    }
+}
+
+#[test]
+fn the_c6_finds_its_own_clock_and_width_after_a_run() {
+    use sdmmc::Source;
+    let c6 = |h: &mut Host<FakeBus<Sd>>| {
+        h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None).unwrap();
+        let (div, width) = (h.bus().reg(sdmmc::CLKDIV) >> 8 & 0xFF, h.bus().reg(sdmmc::CTYPE));
+        assert_eq!(
+            (h.bus().host_clocks.last(), div, width),
+            (Some(&(Source::Pll160, 4)), 0, 0b11),
+            "40 MHz, four lines"
+        );
+    };
+    for data_fault in [None, Some(DataReply::Crc)] {
+        let (mut h, card, bounce) = up(Sd { data_fault, programs: 5, ..Sd::sdhc() });
+        assert_eq!(h.set_clock(Slot::C6, 40_000_000), Ok(40_000_000));
+        h.set_width(Slot::C6, Width::Four);
+        c6(&mut h);
+        assert_eq!(write_run(&mut h, &card, 0, 8, &bounce).is_ok(), data_fault.is_none());
+        // the C6 works while the card programs, and the card is asked at its own clock again
+        for _ in 0..3 {
+            c6(&mut h);
+            assert_eq!(ready(&mut h, &card), Ok(data_fault.is_some()));
+            assert_eq!(h.bus().host_clocks.last(), Some(&(Source::Pll160, 8)));
+        }
+    }
+}
+
+#[test]
+fn runs_outside_the_card_or_flagged_by_it_fail() {
+    let (mut h, card, bounce) = up(Sd::sdhc());
+    for (lba, count) in [
+        (card.sectors, 1),
+        (card.sectors - 1, 2),
+        (card.sectors - RUN_MAX as u64 + 1, RUN_MAX),
+        (u64::MAX, 1),
+        (u64::MAX, 2),
+        (0, 0),
+        (0, RUN_MAX + 1),
+        (0, u32::MAX),
+    ] {
+        assert_eq!(read_run(&mut h, &card, lba, count, &bounce), Err(Error::Range), "{count} at {lba}");
+        assert_eq!(write_run(&mut h, &card, lba, count, &bounce), Err(Error::Range), "{count} at {lba}");
+    }
+    assert!(h.bus().cmds.is_empty(), "refused before the bus");
+    read_run(&mut h, &card, card.sectors - 2, 2, &bounce).unwrap();
     h.bus().card.r1_faults.insert(WRITE_SINGLE, 1 << 26 | TRAN);
-    assert_eq!(write_block(&mut h, &card, 1, &bounce, &[0; 512]), Err(Error::Status(1 << 26 | TRAN)));
-    h.bus().card.data_fault = Some(DataReply::Crc);
-    assert_eq!(read_block(&mut h, &card, 1, &bounce, &mut out), Err(Error::Host(sdmmc::Error::DataCrc)));
-    assert!(!h.is_dead());
-    let small = kbuf(BUF, 64).unwrap();
-    h.bus().card.data_fault = None;
-    assert!(write_block(&mut h, &card, 1, &small, &[0; 512]).is_err(), "a bounce smaller than a block");
-    assert!(read_block(&mut h, &card, 1, &small, &mut out).is_err());
+    assert_eq!(write_run(&mut h, &card, 1, 1, &bounce), Err(Error::Status(1 << 26 | TRAN)));
+    h.bus().card.r1_faults.clear();
+    let small = kbuf(BUF, 512).unwrap();
+    for f in [read_run, write_run] {
+        let e = f(&mut h, &card, 1, 2, &small).unwrap_err();
+        assert_eq!(
+            e,
+            Error::Host(sdmmc::Error::Buffer(crate::dma::DmaError::TooLong)),
+            "a bounce smaller than the run"
+        );
+    }
+    // an error that the card found while it programmed is an error of the write
+    write_run(&mut h, &card, 1, 2, &bounce).unwrap();
+    h.bus().card.r1_faults.insert(SEND_STATUS, 1 << 21 | TRAN);
+    assert_eq!(settle(&mut h, &card), Err(Error::Status(1 << 21 | TRAN)));
 }
 
 #[test]
@@ -280,10 +491,14 @@ fn block_addresses_beyond_32_bits_are_refused() {
         cid: [0; 4],
         write_protected: false,
     };
-    assert_eq!(block_arg(&card, (1 << 23) - 1), Ok(((1u64 << 23) - 1) as u32 * 512));
-    assert_eq!(block_arg(&card, 1 << 23), Err(Error::Range), "byte address past 4 GiB");
+    assert_eq!(run_arg(&card, (1 << 23) - 1, 1), Ok(((1u64 << 23) - 1) as u32 * 512));
+    assert_eq!(run_arg(&card, (1 << 23) - 32, 32), Ok(((1u64 << 23) - 32) as u32 * 512));
+    assert_eq!(run_arg(&card, 1 << 23, 1), Err(Error::Range), "byte address past 4 GiB");
+    assert_eq!(run_arg(&card, (1 << 23) - 1, 2), Err(Error::Range), "its last block is past 4 GiB");
     let hc = Card { high_capacity: true, sectors: u64::MAX, ..card };
-    assert_eq!(block_arg(&hc, u32::MAX as u64 + 1), Err(Error::Range));
+    assert_eq!(run_arg(&hc, u32::MAX as u64 + 1, 1), Err(Error::Range));
+    assert_eq!(run_arg(&hc, u32::MAX as u64, 1), Ok(u32::MAX));
+    assert_eq!(run_arg(&hc, u32::MAX as u64, 2), Err(Error::Range));
 }
 
 #[test]
