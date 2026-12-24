@@ -211,9 +211,17 @@ pub enum Step {
     WaitUs(u32),
 }
 
-/// Deep power-down, ultra-deep power-down, out of it, the time that takes, release from power-down.
-pub const XMC_START: [Step; 6] =
-    [Step::Op(0xB9), Step::Op(0x79), Step::Op(0xFF), Step::WaitUs(2000), Step::Op(0xAB), Step::WaitUs(20)];
+/// Deep power-down and the time it takes (the flow in IDF does not wait here; a command that comes too early is not
+/// heard), ultra-deep power-down, out of it, the time that takes, release from power-down.
+pub const XMC_START: [Step; 7] = [
+    Step::Op(0xB9),
+    Step::WaitUs(5),
+    Step::Op(0x79),
+    Step::Op(0xFF),
+    Step::WaitUs(2000),
+    Step::Op(0xAB),
+    Step::WaitUs(20),
+];
 
 /// An ID that an XMC part gives when it started well (IDF `is_xmc_chip_strict`).
 pub fn is_xmc(jedec: u32) -> bool {
@@ -280,10 +288,10 @@ mod tests {
         };
         assert!(run(None));
         use Step::{Op, WaitUs};
-        assert_eq!(*log.borrow(), [Op(0xB9), Op(0x79), Op(0xFF), WaitUs(2000), Op(0xAB), WaitUs(20)]);
+        assert_eq!(*log.borrow(), [Op(0xB9), WaitUs(5), Op(0x79), Op(0xFF), WaitUs(2000), Op(0xAB), WaitUs(20)]);
         // a controller that hangs gets no further command
         assert!(!run(Some(0x79)));
-        assert_eq!(*log.borrow(), [Op(0xB9), Op(0x79)]);
+        assert_eq!(*log.borrow(), [Op(0xB9), WaitUs(5), Op(0x79)]);
     }
 
     #[test]
