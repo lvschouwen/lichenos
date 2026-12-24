@@ -313,7 +313,9 @@ def build_images(tree, tmp):
     run([*c6img, "pack-lichen", C6_STAGE, C6_KERNEL, "--label", tree.id, "-o", bundle])
     run([*c6img, "pack-lichen", C6_STAGE, ROOT / "c6/target/kernel-c6-rec.bin",
          "--label", f"{int(tree.id, 16) ^ 0xFFFFFFFF:08x}", "-o", rescue])
-    run(["./build.sh", "esp32p4", "prod"], LICHEN_C6_MANIFEST=manifest)
+    # through yard where it runs: a direct build waits behind its jobs. The two above are direct on purpose: yard answers
+    # them from an earlier verdict, and then builds nothing
+    run(["tools/managed.sh", "image-esp32p4", "prod"], LICHEN_C6_MANIFEST=manifest)
     elf = P4 / "kernel.elf"
     run(["python3", "-I", "tools/check_image.py", "--prod", "--kcold", "--flash-only", elf, P4 / "kernel.bin"])
     run(["python3", "-I", "tools/kcold_pack.py", "verify-slot", P4 / "kernel.slot.bin", elf])
