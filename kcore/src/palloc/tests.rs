@@ -1155,6 +1155,33 @@ fn free_shm_accepts_only_a_live_shm_object_block() {
     assert!(a.kernel_block(again).is_some());
 }
 
+/// #874: the range the audio process names for the kernel to read is inside a data block of its own, whole.
+#[test]
+fn a_process_owns_only_its_own_data_and_only_until_the_reap() {
+    let (mut a, mut mem) = (fresh(1 << 20), Mem::new());
+    let (_, b) = a.alloc(3, Kind::Data, 2 * PAGE, &mut mem).unwrap();
+    let (_, x) = a.alloc(3, Kind::Exec, PAGE, &mut mem).unwrap();
+    let (_, other) = a.alloc(4, Kind::Data, PAGE, &mut mem).unwrap();
+    let (_, k) = a.alloc_kernel(Kind::Data, PAGE, Purpose::ShmObject, Life::Service, &mut mem).unwrap();
+    let (_, shared) = a.alloc_with(3, Kind::Data, PAGE, Purpose::Shm, Life::Process, &mut mem).unwrap();
+    let at = |b: &Block| CACHED_BASE + b.off;
+    let (lo, hi) = (at(&b), at(&b) + b.len);
+    assert!(a.owns_data(3, lo, b.len) && a.owns_data(3, lo + 4, 964) && a.owns_data(3, hi - 964, 964));
+    for (addr, len) in [(lo, b.len + 1), (hi - 963, 964), (lo - 1, 2), (hi, 1), (lo, 0), (lo, usize::MAX)] {
+        assert!(!a.owns_data(3, addr, len), "{addr:#x}+{len:#x}");
+    }
+    for (what, b) in [("code", &x), ("another's", &other), ("a shared object", &k), ("shared", &shared)] {
+        assert!(!a.owns_data(3, at(b), 4), "{what}");
+    }
+    assert!(!a.owns_data(KERNEL, at(&k), 4), "the kernel is no process");
+    // an address that is an offset, the uncached alias, null
+    for addr in [b.off, 0, lo.wrapping_add(0x4000_0000)] {
+        assert!(!a.owns_data(3, addr, 4), "{addr:#x}");
+    }
+    a.release_owner(3, &NONE, &mut mem).unwrap();
+    assert!(!a.owns_data(3, lo, 4));
+}
+
 /// #630: the system services' staging block (kernel/src/prod/svc.rs: a 256 KiB ELF file part and a 128 KiB flat image part,
 /// rounded to 512 KiB) is a kernel Data block like any: it must come from the P4's data arena, aligned to itself, zeroed,
 /// clear of every fixed range, with room left for the gfx surfaces' 1 MiB blocks after it.

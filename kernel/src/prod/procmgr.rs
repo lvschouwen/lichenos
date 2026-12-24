@@ -83,6 +83,8 @@ pub(super) fn ended(i: usize, end: End) {
 /// An end (or a refused start) of process `i`: a launch-only app's goes to the proc service, anything else to the
 /// supervisor.
 fn gone(i: usize, end: End) {
+    // first of all: the kernel reads no memory of an ended audio process (#874). Its place is freed later, by the reaper.
+    super::blk::process_ended(i);
     // a question the process had asked ends with it (the place may be another app's next, #864)
     super::pkginstall::process_ended(i);
     if super::plaunch::owns(i) {

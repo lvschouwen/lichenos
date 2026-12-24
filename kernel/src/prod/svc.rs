@@ -349,6 +349,10 @@ fn bound(l: Option<&mut crate::smp::Link>, index: usize, service: u16, ep: u32, 
         if service == lichen_abi::svc::id::RNG {
             super::blk::rng_started(pid);
         }
+        // its end is `blk::process_ended`, by process index: on every way out, before the supervisor hears of it (#874)
+        if service == lichen_abi::svc::id::AUDIO {
+            super::blk::audio_started(index, pid);
+        }
         #[cfg(feature = "c6-mgr")]
         if service == lichen_abi::svc::id::NET {
             super::blk::net_started(pid);

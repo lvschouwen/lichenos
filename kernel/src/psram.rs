@@ -413,6 +413,13 @@ pub fn writeback(off: usize, len: usize) -> bool {
     map::cached_range(off, len).is_some_and(|a| unsafe { map::cache_writeback(a, len) } == 0)
 }
 
+/// Do `len` bytes at the cached address `addr` lie wholly inside one data block of process `owner`'s own (`Palloc::owns_data`,
+/// #874)? Core 0 only.
+#[cfg_attr(not(feature = "blk"), allow(dead_code))] // the sound output, cold code of the images with `blk`, asks
+pub fn owns_data(owner: usize, addr: usize, len: usize) -> bool {
+    with(|a| a.owns_data(owner, addr, len))
+}
+
 /// Does either hart's loaded view (per the shadows) reach `b` through either alias?
 fn reachable(b: &Block) -> bool {
     let c = palloc::CACHED_BASE + b.off;

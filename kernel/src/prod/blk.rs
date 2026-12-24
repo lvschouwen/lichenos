@@ -6,7 +6,7 @@
 //! The kernel window (#740) has no room for the driver otherwise: it is about 15 KB of text. The module exists only with the
 //! `blk` feature (`prod/mod.rs`): prod's. Every other image has the stub and no card.
 use super::blkdrv::{poll_driver, svc};
-use super::entropydrv;
+use super::{entropydrv, snddrv};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::*};
 use lichen_abi::err;
 use lichen_abi::svc::id;
@@ -35,6 +35,13 @@ pub(super) fn synced() -> bool {
     SHUTDOWN.load(Acquire) == 2
 }
 
+/// The audio process: its pid (0: none runs) and process index (#874). The sound output serves this pid only and reads no
+/// other process's memory; `process_ended` clears it.
+pub(super) static AUDIO_PID: AtomicU32 = AtomicU32::new(0);
+pub(super) static AUDIO_INDEX: AtomicU8 = AtomicU8::new(0);
+/// The connection the sound output wants signalled, plus one; 0: none.
+static SND_SIGNAL: AtomicU8 = AtomicU8::new(0);
+
 /// What a cold entry call asks.
 const OP_CALL: u32 = 0;
 const OP_CLOSED: u32 = 1;
@@ -51,6 +58,11 @@ const OP_NETLINK_CLOSED: u32 = 5;
 const OP_LORA: u32 = 6;
 #[cfg(feature = "c6-mgr")]
 const OP_LORA_CLOSED: u32 = 7;
+
+/// The sound output (#874): a call, a closed connection, and the end of the audio process (its index in `len`).
+const OP_SND: u32 = 8;
+const OP_SND_CLOSED: u32 = 9;
+const OP_SND_ENDED: u32 = 10;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -72,9 +84,15 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
             OP_LORA => *out = crate::c6::cold::lora::call(&*c, &mut *buf, len),
             #[cfg(feature = "c6-mgr")]
             OP_LORA_CLOSED => crate::c6::cold::lora::closed(&*c),
+            OP_SND => *out = snddrv::call(&*c, &mut *buf, len),
+            OP_SND_CLOSED => snddrv::closed(&*c),
+            OP_SND_ENDED => snddrv::ended(len),
             _ => {
                 poll_driver();
                 entropydrv::poll();
+                if let Some(conn) = snddrv::poll() {
+                    SND_SIGNAL.store(conn + 1, Relaxed);
+                }
             }
         }
     }
@@ -96,6 +114,7 @@ impl Services for ColdBlk {
     fn exists(&self, service: u16) -> bool {
         service == id::BLK
             || service == id::ENTROPY
+            || service == id::SNDOUT
             || (cfg!(feature = "c6-mgr") && (service == id::NETLINK || service == id::LORA))
             || (service == id::PROC && super::plaunch::exists())
     }
@@ -123,12 +142,17 @@ impl Services for ColdBlk {
         #[cfg(feature = "c6-mgr")]
         let op = match s {
             id::ENTROPY => OP_ENTROPY,
+            id::SNDOUT => OP_SND,
             id::NETLINK => OP_NETLINK,
             id::LORA => OP_LORA,
             _ => OP_CALL,
         };
         #[cfg(not(feature = "c6-mgr"))]
-        let op = if s == id::ENTROPY { OP_ENTROPY } else { OP_CALL };
+        let op = match s {
+            id::ENTROPY => OP_ENTROPY,
+            id::SNDOUT => OP_SND,
+            _ => OP_CALL,
+        };
         let _ = cold(op, c, buf, len, &mut out);
         out
     }
@@ -152,11 +176,30 @@ impl Services for ColdBlk {
             let _ = cold(OP_LORA_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
             return;
         }
-        let _ = cold(OP_CLOSED, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
+        let op = if s == id::SNDOUT { OP_SND_CLOSED } else { OP_CLOSED };
+        let _ = cold(op, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
     }
     fn rejected(&mut self, _s: u16, _give: Moved) {}
     fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
         super::plaunch::poll(each);
+        if let Some(conn) = SND_SIGNAL.swap(0, Relaxed).checked_sub(1) {
+            each(id::SNDOUT, SvcEvent::Signal { conn });
+        }
+    }
+}
+
+/// The audio process (process `i`, pid `pid`) is bound and running: it, and only it, is served the sound output (#874).
+pub(super) fn audio_started(i: usize, pid: u32) {
+    AUDIO_INDEX.store(i as u8, Relaxed);
+    AUDIO_PID.store(pid, Release);
+}
+
+/// Process `i` ended, whichever way. If it was the audio process, the sound output forgets its memory in this very step,
+/// before its place can be given to anything else.
+pub(super) fn process_ended(i: usize) {
+    if AUDIO_PID.load(Acquire) != 0 && AUDIO_INDEX.load(Relaxed) as usize == i {
+        AUDIO_PID.store(0, Release);
+        let _ = cold(OP_SND_ENDED, core::ptr::null(), core::ptr::null_mut(), i, core::ptr::null_mut());
     }
 }
 

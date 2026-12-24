@@ -70,6 +70,11 @@ mod entropydrv;
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
 pub(crate) use entropydrv::key_material;
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
+mod snddrv;
 /// An image without the noise source cannot make a key (the saved Wi-Fi networks are then not kept).
 #[cfg(not(all(
     feature = "blk",
@@ -108,6 +113,11 @@ pub(crate) mod blk {
     pub(in crate::prod) fn rng_started(_: u32) {}
     #[allow(dead_code)]
     pub(in crate::prod) fn rng_ended() {}
+    /// No sound output in this image (#874).
+    #[allow(dead_code)]
+    pub(in crate::prod) fn audio_started(_: usize, _: u32) {}
+    #[allow(dead_code)]
+    pub(in crate::prod) fn process_ended(_: usize) {}
     #[allow(dead_code)]
     pub(in crate::prod) fn fs_touched() -> bool {
         false

@@ -983,6 +983,15 @@ impl Palloc {
                 && (CACHED_BASE + b.off).wrapping_sub(at).wrapping_sub(1) < STACK_STEP
         })
     }
+
+    /// Do the `len` bytes at the cached address `addr` lie wholly inside one data block that process `owner` holds for
+    /// itself? Not shared memory, not code, and never the kernel's (#874: a service names memory for the kernel to read).
+    pub fn owns_data(&self, owner: usize, addr: usize, len: usize) -> bool {
+        let Some(off) = addr.checked_sub(CACHED_BASE) else { return false };
+        let Some(end) = off.checked_add(len) else { return false };
+        let own = |b: &Block| b.owner == owner && b.owner != KERNEL && b.purpose == Purpose::AppData;
+        len != 0 && self.blocks().any(|b| own(&b) && b.off <= off && end <= b.off + b.len)
+    }
 }
 /// The furthest a stack is taken to step below its block at once: twice the largest frame of the core apps (Logs, 14 KiB).
 pub const STACK_STEP: usize = 32 * 1024;

@@ -157,6 +157,11 @@ impl<H: Host> SndOut<H> {
         &mut self.host
     }
 
+    /// The audio process's pid, as `started` gave it and until `ended`.
+    pub fn owner(&self) -> Option<u32> {
+        self.owner.map(|o| o.pid)
+    }
+
     /// The audio service runs as process `index` with pid `pid`.
     pub fn started(&mut self, index: usize, pid: u32) {
         self.forget();

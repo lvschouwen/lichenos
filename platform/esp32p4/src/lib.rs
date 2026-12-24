@@ -19,6 +19,8 @@ pub mod dsi;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+// #874: sound out, I2S0 and AHB-DMA to the amplifier.
+pub mod i2s;
 pub mod icm;
 // #628: peripheral sources to core 0's CLIC lines.
 pub mod intmtx;
