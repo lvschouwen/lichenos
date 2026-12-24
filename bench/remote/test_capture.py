@@ -1375,6 +1375,20 @@ class P4UpTests(unittest.TestCase):
         self.assertEqual(capture.Reply("p4up verify").feed("p4up verified key=1 version=2"), "ok")
         self.assertEqual(capture.Reply("p4up verify").feed("p4up err reason=sig_bad"), "err")
 
+    def test_an_install_from_the_card_is_answered_by_its_end(self):
+        for word, end in (("p4up sd /up/k.slot.bin", "p4up written slot=b sha8=00 c6fw=0000c0c0: next p4up c6 sd|usb"),
+                          ("p4up c6 sd /up/fw.c6img", "p4up trial slot=b sha8=00 c6fw=0000c0c0 seq=2: reboot to try it")):
+            reply = capture.Reply(word)
+            for early in ("p4up begin slot=b len=2048", "c6up begin slot=b", "p4up read back slot=b: sha256 ok"):
+                self.assertIsNone(reply.feed(early), early)
+            self.assertEqual(reply.feed(end), "ok")
+            self.assertEqual(capture.Reply(word).feed("p4up err reason=read (header not erased)"), "err")
+
+    def test_a_word_that_starts_a_write_is_never_sent_twice(self):
+        for word in ("p4up sd /up/k.slot.bin", "p4up c6 sd /up/fw.c6img", "c6up sd /c6/fw.c6img", "pkg add 00"):
+            self.assertFalse(capture.retry_ok(word), word)
+        self.assertTrue(capture.retry_ok("ver"))
+
 
 class StorageTests(unittest.TestCase):
     def upload(self, payload, dev, word="fs upload /apps/a/app.elf", rounds=2000):

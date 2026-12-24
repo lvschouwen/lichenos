@@ -185,8 +185,13 @@ fn sysdev_prefixes(word: &str) -> Option<&'static [&'static str]> {
         "time" => &["time "],
         // #836: `fs <verb> ok|err ...`; an upload's reply is its commit's
         "fs" => &["fs "],
-        // #640, #866: `p4up <what> ...`, an upload's reply its last line; `pkg ...`
-        "p4up" => &["p4up "],
+        // #640, #866: `p4up <what> ...`; an install is answered by its end, not by the line that says it began (#930)
+        "p4up" => match parts.next() {
+            Some("sd" | "upload") => &["p4up written ", "p4up err "],
+            Some("c6") => &["p4up trial ", "p4up err "],
+            _ => &["p4up "],
+        },
+        // `pkg ...`
         "pkg" => &["pkg "],
         // #916, #972: the capture's reply is its end line
         "screen" => &["screen end ", "screen err "],
@@ -500,7 +505,7 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
             ("c6up status", &["c6up status step=idle state=running"]),
             ("p4up put ab", &["p4up put have=40/168"]),
             ("p4up verify", &["p4up verified key=0000000000000000 version=3 link=1 len=2048 sha8=00000000"]),
-            ("p4up sd /up/kernel.slot.bin", &["p4up begin slot=b len=2048"]),
+            ("p4up sd /up/kernel.slot.bin", &["p4up written slot=b sha8=00000000 c6fw=0000abcd: next p4up c6 sd|usb"]),
             ("p4up c6 upload 2048", &["p4up trial slot=b sha8=00000000 c6fw=0000abcd seq=2: reboot to try it"]),
             ("p4up status", &["p4up status phase=idle slot=a taken=0/0"]),
             ("pkg list", &["pkg publishers=0"]),
@@ -523,12 +528,14 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
             assert!(pick_reply(word, &[line]).is_some_and(|r| r.err.is_some()), "{word}: {line}");
         }
         // an unknown reply never passes: another word's line, a half one, or the old `boot` without its new keys
-        let unknown: [(&str, &[&str]); 9] = [
+        let unknown: [(&str, &[&str]); 11] = [
             ("boot", &["boot slot=1 reset=poweron count=3", "ok"]),
             ("c6up sd /c6/fw.c6img", &["c6up begin slot=b"]),
             ("c6up sd /c6/fw.c6img", &["p4up ok"]),
             ("c6up status", &["c6up ok fw=0000abcd slot=b"]),
             ("p4up verify", &["c6up ok fw=0000abcd slot=b"]),
+            ("p4up sd /up/kernel.slot.bin", &["p4up begin slot=b len=2048"]),
+            ("p4up c6 sd /up/fw.c6img", &["c6up begin slot=b"]),
             ("p4up status", &["unknown command"]),
             ("pkg list", &["pkgs=0"]),
             ("wifi status", &["wifi status state=2 rssi=-60 kind=none halted=false"]),

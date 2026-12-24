@@ -292,7 +292,7 @@ SCHEMA = {
 KV = re.compile(r"(\w+)=(\S*)")
 # commands that change state (review-674 L4): a silent one may still have run, so it is never written twice; the c6
 # dev commands (#732) are never written twice either
-NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "wifi", "bt", "screen"}
+NO_RETRY = {"run", "kill", "c6", "c6link", "c6up", "p4up", "pkg", "svckill", "key", "keys", "power", "setting", "time", "fs", "wifi", "bt", "screen"}
 
 # The dev images' own words (#794 c6-link-bench, #797 svc-kill; #809): no ok/err grammar, one reply line each. A
 # `c6link <sub> ...` word is answered by the line `c6link <sub> ...` (or `c6link err ...`), a `svckill <n>` by the
@@ -302,6 +302,8 @@ NO_RETRY = {"run", "kill", "c6", "c6link", "svckill", "key", "keys", "power", "s
 LINE_REPLY = {"c6link", "svckill", "key", "keys", "power", "setting", "time", "fs", "screen"}
 SYSDEV_PREFIX = {"key": "key ", "keys": "key ", "power": "power ", "setting": "setting ", "time": "time ", "p4up": "p4up ", "pkg": "pkg "}
 LINE_ERR = re.compile(r"(^| )err[ =]")
+# an install from the card is answered by its end, not by the line that says it began (#930)
+P4UP_ENDS = {"p4up sd ": "p4up written ", "p4up c6 sd ": "p4up trial "}
 
 # The #720 C6 dev commands (#732): the records that are a reply, and the progress lines that are not.
 C6_END = {"c6status", "c6info", "c6read", "c6write", "c6fail", "c6sdio", "c6rom", "c6reset"}
@@ -474,6 +476,8 @@ class Reply:
         if parts[0] == "fs":
             # `fs <verb> ok|err ...` once fs is done, or `fs err reason=<x>` at once
             self.line_prefixes = (f"fs {parts[1] if len(parts) > 1 else ''} ", "fs err ", "err reason=")
+        elif end := next((e for p, e in P4UP_ENDS.items() if word.startswith(p)), None):
+            self.line_prefixes = (end, "p4up err ", "err reason=")
         elif parts[0] in SYSDEV_PREFIX:
             self.line_prefixes = (SYSDEV_PREFIX[parts[0]], "err reason=")
         elif parts[0] == "c6up":
