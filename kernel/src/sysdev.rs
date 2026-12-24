@@ -156,7 +156,7 @@ fn command(line: &str) {
     if keycmd::is_key(line) {
         return key(line);
     }
-    if line.starts_with("fs ") {
+    if STORE_WORDS && line.starts_with("fs ") {
         return fs(line);
     }
     #[cfg(feature = "dev-screen")]
