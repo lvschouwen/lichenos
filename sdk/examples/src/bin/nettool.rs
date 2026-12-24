@@ -4,7 +4,7 @@
 //! **Nothing about the target is in the app.** The host and port come from `/sd/data/target` (the app's own directory, the
 //! card's `/data/nettool/target`): one line, `<host> <port> [cases]`, written before the run by the dev console's fs words.
 //! `cases` is a comma list of `any`, `v4`, `v6`, `udp4`, `udp6` and the network-shape rows `dual`, `only6`, `reconnect` and `bulk`,
-//! and `wait` (default `any`); each is its own acceptance case: the
+//! `rate` and `wait` (default `any`); each is its own acceptance case: the
 //! name must resolve to an address of that family, and the TCP echo (or the UDP echo) is run against that very address.
 //! The echo server of a lab often has no name: `<v4 address>+<v6 address>` as the host gives both, and the family chooses.
 //! `names` is the other half, a lookup alone: the host must have an address of each family, and nothing is connected, so
@@ -150,6 +150,9 @@ enum Case {
     /// A TCP echo of `BULK_BYTES` of a known pattern, interleaved (a send, a receive), each byte checked where it lands: the
     /// throughput and the link's drops under a stream, not a single packet.
     Bulk,
+    /// How fast the network is (#986): a TCP echo of `RATE_BYTES` moved as far as it goes at each signal, the rate and the
+    /// time in which nothing moved.
+    Rate,
     /// One wait for keys, a timer and two sockets (#766): how often it ends when nothing happens and during a transfer.
     Wait,
     /// The network's own name server gives the host an address of each family.
@@ -167,6 +170,7 @@ fn case_of(name: &str) -> Option<Case> {
         "only6" => Case::Only6,
         "reconnect" => Case::Reconnect,
         "bulk" => Case::Bulk,
+        "rate" => Case::Rate,
         "wait" => Case::Wait,
         "names" => Case::Names,
         _ => return None,
@@ -408,6 +412,63 @@ fn bulk_on(net: &mut Net, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// The stream of the `rate` row, the standstill that is worth counting, and the one after which the row has failed: longer
+/// than a TCP that lost several frames in a row waits before it tries again.
+const RATE_BYTES: usize = 512 * 1024;
+const RATE_GAP_MS: u64 = 1_000;
+const RATE_STALL_MS: u64 = 60_000;
+
+/// `rate`: `RATE_BYTES` out and back at once over one TCP connection, moved by the service's signals alone, so what limits
+/// it is the network and the service, not how often this app looks.
+fn rate_case(net: &mut Net, hub: &mut Hub, t: &Target<'_>) -> Result<()> {
+    let limit = Duration::from_secs(10);
+    let addr = net.lookup_on(hub, t.host, Family::Any, limit)?.first().ok_or(Error::NOENT)?;
+    let s = net.tcp(if addr.is_ipv6() { Family::V6 } else { Family::V4 })?;
+    let r = rate_on(net, hub, s, addr, t.port);
+    let _ = net.close(s);
+    let _ = net.release(s);
+    r
+}
+
+fn rate_on(net: &mut Net, hub: &Hub, s: Socket, addr: IpAddr, port: u16) -> Result<()> {
+    net.connect_addr(s, addr, port)?;
+    net.wait_on(hub, Duration::from_secs(10), |n| {
+        let st = n.status(s)?;
+        st.failed().map_or(Ok(st.established().then_some(())), Err)
+    })?;
+    let mut stream = Stream::new(RATE_BYTES);
+    let t0 = now_ms();
+    let (mut moved_at, mut longest, mut gaps) = (t0, 0, 0u32);
+    loop {
+        let (before, woken) = (stream.moved(), now_ms());
+        if let Err(e) = stream.pump(net, s) {
+            println!("nettool:   {e} at {} sent, {} back", stream.sent, stream.got);
+            return Err(e);
+        }
+        // from the last byte that moved to the wake that moved the next one
+        let gap = woken.saturating_sub(moved_at);
+        if stream.moved() > before {
+            longest = longest.max(gap);
+            gaps += u32::from(gap > RATE_GAP_MS);
+            moved_at = now_ms();
+        } else if gap > RATE_STALL_MS {
+            println!("nettool:   stalled at {} sent, {} back", stream.sent, stream.got);
+            return Err(Error::TIMEDOUT);
+        }
+        if stream.got >= RATE_BYTES {
+            break;
+        }
+        // the timeout only ends a stall: a wait without news moves nothing
+        hub.wait(RATE_GAP_MS as u32 * 1000)?;
+    }
+    let ms = (now_ms() - t0).max(1);
+    println!(
+        "nettool:   rate: {RATE_BYTES} bytes out and back in {ms} ms, {} KB/s each way, longest standstill {longest} ms, {gaps} over 1 s",
+        RATE_BYTES as u64 * 1000 / 1024 / ms
+    );
+    Ok(())
+}
+
 /// `wait`: the idle part, the stream of the busy part, and the ticks without a byte after which that has failed.
 const WAIT_IDLE_TICKS: u32 = 10;
 const WAIT_BYTES: usize = 128 * 1024;
@@ -463,19 +524,28 @@ impl Sources<'_> {
     }
 }
 
-/// The stream of the `wait` case: `WAIT_BYTES` of the pattern out and back, moved as far as it goes at each call.
-#[derive(Default)]
+/// The stream of the `rate` and `wait` cases: `total` bytes of the pattern out and back, moved as far as it goes at each call.
 struct Stream {
+    total: usize,
     sent: usize,
     got: usize,
 }
 
 impl Stream {
+    const fn new(total: usize) -> Self {
+        Stream { total, sent: 0, got: 0 }
+    }
+
+    /// Bytes moved so far, both ways together.
+    const fn moved(&self) -> usize {
+        self.sent + self.got
+    }
+
     /// Sends and reads until both say AGAIN: from there on the service tells when there is more to do.
     fn pump(&mut self, net: &mut Net, s: Socket) -> Result<()> {
         let mut buf = [0u8; BULK_CHUNK];
-        while self.sent < WAIT_BYTES {
-            let n = BULK_CHUNK.min(WAIT_BYTES - self.sent);
+        while self.sent < self.total {
+            let n = BULK_CHUNK.min(self.total - self.sent);
             for (k, b) in buf[..n].iter_mut().enumerate() {
                 *b = pattern(self.sent + k);
             }
@@ -485,7 +555,7 @@ impl Stream {
                 Err(e) => return Err(e),
             }
         }
-        while self.got < WAIT_BYTES {
+        while self.got < self.total {
             match net.recv(s, &mut buf) {
                 Ok(0) => return Err(Error::PROTO),
                 Ok(k) if buf[..k].iter().enumerate().all(|(j, &b)| b == pattern(self.got + j)) => self.got += k,
@@ -539,16 +609,16 @@ fn wait_on_both(src: &mut Sources<'_>, (tcp, udp): (Socket, Socket), addr: IpAdd
     let idle = core::mem::take(&mut src.wakes);
     idle.print("idle", now_ms() - t0);
 
-    let (mut stream, mut stalled) = (Stream::default(), 0);
+    let (mut stream, mut stalled) = (Stream::new(WAIT_BYTES), 0);
     let (mut pings, mut echoes) = (0u32, 0u32);
     let t0 = now_ms();
     stream.pump(src.net, tcp)?;
     while stream.got < WAIT_BYTES || echoes == 0 {
         let (net, tick) = src.next()?;
         if net {
-            let before = stream.got + stream.sent;
+            let before = stream.moved();
             stream.pump(src.net, tcp)?;
-            stalled = if stream.got + stream.sent > before { 0 } else { stalled };
+            stalled = if stream.moved() > before { 0 } else { stalled };
             while let Ok((n, from, _)) = src.net.recv_from(udp, &mut [0u8; 64]) {
                 echoes += u32::from(from == addr && n == PAYLOAD.len());
             }
@@ -629,7 +699,7 @@ fn main(_: Args) -> Result<()> {
         Ok(t) => t,
         Err(_) => {
             println!(
-                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,names,reconnect,bulk,wait]' to /data/nettool/target on the card"
+                "nettool: no target; write '<host> <port> [any,v4,v6,udp4,udp6,dual,only6,names,reconnect,bulk,rate,wait]' to /data/nettool/target on the card"
             );
             println!("nettool: RESULT NOT RUN");
             return Err(Error::INVAL);
@@ -651,6 +721,7 @@ fn main(_: Args) -> Result<()> {
             Case::Only6 => shape_case(&mut net, &t, true),
             Case::Reconnect => reconnect_case(&mut net, &t),
             Case::Bulk => bulk_case(&mut net, &t),
+            Case::Rate => rate_case(&mut net, &mut hub, &t),
             Case::Wait => wait_case(&mut net, &mut hub, &t),
             Case::Names => names_case(&mut net, &t),
         };
