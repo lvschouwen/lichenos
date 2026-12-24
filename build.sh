@@ -69,6 +69,8 @@
 # The banner's build id is the git sha, "-dirty" when the repository has uncommitted changes (the whole repo since the #776 lift to the root; it was v3/ only): rebuild after every commit or rebase.
 set -euo pipefail
 cd "$(dirname "$0")"
+# set by this script for one image at a time: whatever the caller's shell has under these names reaches no kernel
+KERNEL_RUSTFLAGS='' KERNEL_CARGO_CFG='' KERNEL_TARGET_DIR=''
 # #865: a word instead of a variable, because yard passes a task none. Whatever the caller had set, only the dummy is used.
 case ${2:-} in sys-dev-net-dummy | sys-dev-bt-dummy)
   set -- "$1" "${2%-dummy}" "${@:3}"

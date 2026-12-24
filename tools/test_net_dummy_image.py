@@ -8,6 +8,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The first tool build.sh calls after its guards: it says what the build would have used and stops it there.
 STUB = ('#!/bin/sh\necho "file=${LICHEN_WIFI_FILE:-none} out=${LICHEN_WIFI_OUT:-none} c6=${LICHEN_C6_MANIFEST:-none}" >&2\n'
+        'echo "kernel=[${KERNEL_RUSTFLAGS:-}${KERNEL_CARGO_CFG:-}${KERNEL_TARGET_DIR:-}]" >&2\n'
         'exit 1\n')
 
 
@@ -37,6 +38,10 @@ class NetDummy(unittest.TestCase):
     def test_the_other_images_keep_what_the_caller_set(self):
         r = build("esp32p4", "sys-dev-net", LICHEN_WIFI_FILE="/some/real/file", LICHEN_WIFI_OUT="/some/folder")
         self.assertIn("file=/some/real/file out=/some/folder c6=none", r.stderr)
+
+    def test_kernel_settings_of_the_callers_shell_reach_no_image(self):
+        r = build("esp32p4", "prod", KERNEL_RUSTFLAGS="-Cx", KERNEL_CARGO_CFG="--config=x", KERNEL_TARGET_DIR="/x")
+        self.assertIn("kernel=[]", r.stderr)
 
 
 if __name__ == "__main__":
