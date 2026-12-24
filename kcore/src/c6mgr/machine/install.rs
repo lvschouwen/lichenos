@@ -293,6 +293,8 @@ impl Manager {
             Err(e) => return self.up_end(Err(e)),
         }
         (self.verified, self.up_stage) = (self.verified | STAGE, false);
+        // the record in force names this stage, whatever the boot check's session wrote before it (`rec_stage`)
+        self.forget_stage = false;
         self.diag.written = self.diag.written.saturating_add(1);
         if self.up_repair {
             self.up_erased = false;

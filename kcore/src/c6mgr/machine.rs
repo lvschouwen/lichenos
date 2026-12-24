@@ -329,7 +329,7 @@ pub struct Manager {
     up_erased: bool,
     /// The install rewrites the stage after the kernel: the C6's is neither the new pair's nor the recovery bundle's.
     up_stage: bool,
-    /// This boot wrote c6rec's stage: the recorded stage is gone (`rec_stage`).
+    /// This boot wrote c6rec's stage, and no install has written another since: the recorded stage is gone (`rec_stage`).
     forget_stage: bool,
     /// The repair from the card (#938, `auto`): armed by a kernel that can read it, once per boot.
     auto: Auto,

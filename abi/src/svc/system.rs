@@ -422,7 +422,8 @@ pub struct Update<'a> {
 /// `C6::fw` while the radio chip stays on its recovery image (#984): the state is then `Fault`, because the link works
 /// and Wi-Fi and LoRa do not. An update helps (#988). A name and not a state of its own: a client may be older than this.
 pub const C6_RECOVERY: &str = "recovery";
-/// As `C6_RECOVERY`, with what helps: the chip is held after a failed write, and a restart tries again.
+/// As `C6_RECOVERY`, but only a restart helps: the chip is held after a failed write, or this start tries a new version that it
+/// cannot confirm without the chip.
 pub const C6_RECOVERY_HELD: &str = "recovery-held";
 /// As `C6_RECOVERY_HELD`, but the tries are used up: only a new installation over USB helps.
 pub const C6_RECOVERY_SPENT: &str = "recovery-spent";

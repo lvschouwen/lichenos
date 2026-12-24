@@ -51,7 +51,8 @@ fn a_repair_that_never_began_leaves_c6rec_and_does_not_retry() {
         assert_eq!((m.auto_repair(), m.auto_due(), m.gate()), (None, None, Gate::Wait), "one at a time");
         m.auto_over(); // the kernel's end: `sd_read`, `fw_id`, `kernel`, ...
     }
-    assert_eq!((m.gate(), m.on_recovery()), (Gate::Closed(Closed::Rescue), Some(Recovery::Stays)));
+    // a trial start of the P4 that can no longer be confirmed: a restart goes back to the pair before it
+    assert_eq!((m.gate(), m.on_recovery()), (Gate::Closed(Closed::Rescue), Some(Recovery::Held)));
     assert_eq!(m.auto_repair(), None, "no second try this boot");
     assert_eq!((s.boot_writes.len(), m.diag().rescue), (writes, true));
     // the next boot tries once more

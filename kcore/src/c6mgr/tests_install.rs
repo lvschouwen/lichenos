@@ -553,6 +553,26 @@ fn an_update_on_c6rec_writes_the_other_slot_and_the_new_pair_runs() {
     assert_eq!((running(&s), s.slots), (Some((T, 0)), [Cell::Whole(T), Cell::Whole(N)]));
 }
 
+/// The boot check wrote c6rec's stage, and an update in the same boot wrote its own over it: the record names that one, so
+/// the old pair takes it after a rollback without a session of its own.
+#[test]
+fn the_stage_of_an_update_is_known_after_c6recs_was_written_in_the_same_boot() {
+    let mut s = Sim::new(Cell::Torn, Cell::Whole(O), Some(0), 0);
+    s.stage = Cell::Torn;
+    let mut m = boot(&mut s, true);
+    assert!(m.diag().rescue && s.boot_writes.contains(&0), "the session wrote c6rec's stage: {:x?}", s.boot_writes);
+    install(&mut s, &mut m, target_staged(1, N, STAGE_NEW));
+    assert_eq!(m.diag().up, Up::Done);
+    let named = s.record().and_then(|(_, r)| r.stage).map(|r| r.md5);
+    assert_eq!(named, Some(target_staged(1, N, STAGE_NEW).stage.md5));
+    // the P4 goes back to the old pair: nothing but the selector is written
+    (s.slot, s.pair, s.pair_stage, s.p4_trial) = (1, N, STAGE_NEW, true);
+    let _ = boot(&mut s, false);
+    (s.slot, s.pair, s.pair_stage, s.p4_trial) = (0, T, STAGE_OK, false);
+    let m = boot(&mut s, true);
+    assert!(m.diag().rescue && !s.boot_writes.contains(&0), "the stage written once more: {:x?}", s.boot_writes);
+}
+
 /// The slot rule beside the other refusals: off c6rec every install takes the other slot; on trial an update waits,
 /// the repair does not; without a pair of its own nothing is written.
 #[test]
@@ -563,6 +583,7 @@ fn the_slot_of_an_install() {
     s.p4_trial = true;
     let mut m = boot(&mut s, false);
     assert_eq!((m.install_slot(true), m.install_slot(false)), (Err("p4_trial"), Ok(0)));
+    assert_eq!(m.on_recovery(), Some(Recovery::Held), "no update starts here, so the advice is a restart");
     let _ = m.install(target_fw(0, T)).unwrap();
     assert_eq!((m.install_slot(true), m.install_slot(false)), (Err("busy"), Err("busy")));
     s.no_manifest = true;
