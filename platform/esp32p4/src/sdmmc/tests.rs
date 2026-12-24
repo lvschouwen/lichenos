@@ -45,7 +45,7 @@ fn command_words() {
 #[test]
 fn dividers_never_exceed_the_target() {
     let d = |s, hz| dividers(s, hz).map(|d| (d.host, d.card, d.hz()));
-    assert_eq!(d(Source::Pll160, 400_000), Some((2, 100, 400_000)));
+    assert_eq!(d(Source::Pll160, 400_000), Some((4, 50, 400_000)));
     assert_eq!(d(Source::Pll160, 20_000_000), Some((4, 1, 20_000_000))); // the C6's host divider
     assert_eq!(d(Source::Pll160, 40_000_000), Some((4, 0, 40_000_000)));
     assert_eq!(d(Source::Sdio200, 50_000_000), Some((4, 0, 50_000_000)));
@@ -149,7 +149,7 @@ fn init_resets_and_masks_everything() {
     assert_eq!(b.reg(INTMASK), 0);
     assert_eq!(b.reg(CTRL) & CTRL_INT_ENABLE, 0);
     assert_eq!(b.reg(FIFOTH) & FIFOTH_MSIZE_MASK, FIFOTH_MSIZE_16);
-    assert_eq!(b.host_clocks, [(Source::Pll160, 2)]);
+    assert_eq!(b.host_clocks, [(Source::Pll160, 4)]);
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn a_command_programs_the_slot_clock_once() {
     let b = &h.bus;
     assert_eq!(b.cmds, [(1, 52, 0x1234)]);
     assert_eq!(b.clock_updates, 3); // clock off, dividers, clock on
-    assert_eq!((b.reg(CLKDIV) >> 8) & 0xFF, 100); // slot 1's divider: 400 kHz
+    assert_eq!((b.reg(CLKDIV) >> 8) & 0xFF, 50); // slot 1's divider: 400 kHz
     assert_eq!(b.reg(CLKSRC), 1 << 2);
     assert_eq!(b.reg(CLKENA), 1 << 1 | 1 << 17);
     assert_eq!(b.reg(TMOUT), tmout_word(PROBE_HZ));
@@ -357,8 +357,8 @@ fn a_command_left_standing_while_the_card_programs_waits_for_it() {
     assert_eq!(h.bus.cmds.iter().map(|c| (c.0, c.1)).collect::<std::vec::Vec<_>>(), [(1, 52), (0, 24), (1, 52)]);
 }
 
-/// The long wait is the programming's alone: with nothing being written, and once a run had its time, a command that is not
-/// taken ends in the reset as ever.
+/// The first long wait is the programming's alone: with nothing being written, a command that is not taken resets the controller
+/// at once. The clock update after the reset has the time of a busy card, whoever holds it.
 #[test]
 fn without_programming_a_command_left_standing_is_reset_at_once() {
     let mut h = host(Quiet);
@@ -366,18 +366,39 @@ fn without_programming_a_command_left_standing_is_reset_at_once() {
     c6(&mut h).unwrap();
     write_one(&mut h);
     h.programmed();
-    h.bus.stuck_take = true;
     let t = h.bus.now;
-    assert_eq!(c6(&mut h), Err(Error::Dead));
-    assert!(h.bus.now - t < BUSY_US && h.troubles().0 == 0);
+    h.bus.untaken_until = t + 200_000;
+    assert_eq!(c6(&mut h), Err(Error::Stuck));
+    assert!(h.bus.now - t < 200_000 + TAKE_US);
+    assert_eq!(h.troubles(), (1, 1));
+    assert_eq!(c6(&mut h), Ok([0; 4]));
+}
 
+/// A card that is busy for longer than it may be costs the C6 the command that waited, and not its link: the controller is
+/// reset, its clock comes back when the card lets go, and both slots go on.
+#[test]
+fn a_card_that_is_busy_past_the_wait_does_not_end_the_c6() {
     let mut h = host(Quiet);
+    let c6 = |h: &mut Host<FakeBus<Quiet>>| h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None);
     c6(&mut h).unwrap();
+    write_one(&mut h);
+    h.bus.untaken_until = h.bus.now + BUSY_US + 200_000;
+    assert_eq!(c6(&mut h), Err(Error::Stuck));
+    assert!(!h.is_dead());
+    assert_eq!(h.troubles(), (2, 1));
+    assert_eq!(c6(&mut h), Ok([0; 4]));
+    write_one(&mut h);
+}
+
+/// Both long waits have an end: a controller that takes nothing any more is given up after them.
+#[test]
+fn a_controller_held_for_good_is_given_up_after_both_waits() {
+    let mut h = host(Quiet);
     write_one(&mut h);
     h.bus.stuck_take = true;
     let t = h.bus.now;
-    assert_eq!(c6(&mut h), Err(Error::Dead));
-    assert!(h.bus.now - t < BUSY_US + 5 * TAKE_US && h.troubles().0 == 1);
+    assert_eq!(h.transact(Slot::Card, &Cmd::new(13, 0, Resp::Short), None), Err(Error::Dead));
+    assert!(h.bus.now - t < 2 * BUSY_US + 5 * TAKE_US);
 }
 
 /// #830: the card's clock stays what it is while the C6 is spoken to, and each slot has its own timeouts.

@@ -37,6 +37,11 @@ pub(super) fn synced() -> bool {
     SHUTDOWN.load(Acquire) == 2
 }
 
+/// The card programs what it was sent, as far as the last look knows.
+pub(super) fn programming() -> bool {
+    CARD_BUSY.load(Relaxed)
+}
+
 /// The audio process: its pid (0: none runs) and process index (#874). The sound output serves this pid only and reads no
 /// other process's memory; `process_ended` clears it.
 pub(super) static AUDIO_PID: AtomicU32 = AtomicU32::new(0);

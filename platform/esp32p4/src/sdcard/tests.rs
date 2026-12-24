@@ -23,6 +23,8 @@ struct Sd {
     /// R1 CURRENT_STATE, and how many looks a written card programs for.
     state: u32,
     programs: u32,
+    /// Error bits of the next status, which takes them with it.
+    flags: u32,
     app: bool,
 }
 
@@ -73,6 +75,7 @@ impl Sd {
             stop_lost: false,
             state: R1_STATE_TRAN,
             programs: 0,
+            flags: 0,
             app: false,
         }
     }
@@ -94,7 +97,7 @@ impl Sd {
             }
             self.state = R1_STATE_TRAN;
         }
-        Reply::Short(self.state << 9 | R1_READY)
+        Reply::Short(self.state << 9 | R1_READY | core::mem::take(&mut self.flags))
     }
     fn sdsc() -> Sd {
         Sd { v2: false, hc: false, csd: csd_v1(4095, 7, 10), ..Sd::sdhc() } // 4096 << 9 blocks of 1 KiB: 2 GiB
@@ -166,6 +169,9 @@ impl FakeCard for Sd {
             if let Some(f) = self.data_fault
                 && i >= self.fault_after
             {
+                if index == WRITE_SINGLE {
+                    self.state = RCV;
+                }
                 return f;
             }
             let at = arg + i as u32 * unit;
@@ -311,7 +317,7 @@ fn a_run_is_one_command_and_reads_back_whole() {
             let (mut h, card, bounce) = up(sd);
             fill(&mut h, 100, count);
             write_run(&mut h, &card, 9, count, &bounce).unwrap();
-            settle(&mut h, &card).unwrap();
+            settle(&mut h, &card, 0).unwrap();
             assert_eq!(h.bus().cmds, [(0, w, 9 * unit), (0, SEND_STATUS, RCA << 16)], "{count} blocks, one command");
             for n in 0..count {
                 assert_eq!(h.bus().card.blocks.get(&((9 + n) * unit)), Some(&block(100 + n)));
@@ -349,7 +355,7 @@ fn a_card_that_programs_is_busy_until_it_says_so() {
         h.bus().card.programs = u32::MAX;
         h.bus().clock_ok = clock_ok;
         let t0 = h.bus().delays;
-        assert_eq!(settle(&mut h, &card), Err(Error::Host(sdmmc::Error::Busy)));
+        assert_eq!(settle(&mut h, &card, 0), Err(Error::Host(sdmmc::Error::Busy)));
         assert_eq!(h.bus().delays - t0, sdmmc::BUSY_US);
     }
 }
@@ -369,12 +375,62 @@ fn a_fault_in_the_middle_of_a_run_leaves_a_card_that_works() {
             h.bus().card.data_fault = None;
             fill(&mut h, 40, 8);
             write_run(&mut h, &card, 20, 8, &bounce).unwrap();
-            settle(&mut h, &card).unwrap();
+            settle(&mut h, &card, 0).unwrap();
             read_run(&mut h, &card, 24, 2, &bounce).unwrap();
             assert_eq!(held(&mut h, 1), block(45));
         }
     }
 }
+
+/// How long core 0's serve loop stands still for a write that breaks off, on a card that never ends its programming: the numbers
+/// in ADR-001 and in the block service's head, under the 3 s after which the kernel calls core 0 hung.
+#[test]
+fn a_write_that_breaks_off_has_a_bound() {
+    // the data phase's own bound, the controller held (not at all, or as long as it is waited for), the time in all
+    for (holds, most) in [(0, 1_350_000), (750_000 + sdmmc::BUSY_US, 1_900_000)] {
+        let (mut h, card, bounce) = up(Sd { data_fault: Some(DataReply::Hang), programs: u32::MAX, ..Sd::sdhc() });
+        (h.bus().hang_holds, h.bus().card.fault_after) = (holds, 3);
+        let t = h.bus().now;
+        assert_eq!(write_run(&mut h, &card, 0, 32, &bounce), Err(Error::Host(sdmmc::Error::Stuck)));
+        let took = h.bus().now - t;
+        assert!(took < most && took > most - 200_000, "{took}");
+        assert!(!h.is_dead());
+    }
+}
+
+/// A write of one block that breaks off leaves the card waiting for the rest of it, as a run does.
+#[test]
+fn a_block_that_breaks_off_leaves_a_card_that_works() {
+    let (mut h, card, bounce) = up(Sd { data_fault: Some(DataReply::Crc), ..Sd::sdhc() });
+    fill(&mut h, 0, 1);
+    assert_eq!(write_run(&mut h, &card, 20, 1, &bounce), Err(Error::Host(sdmmc::Error::DataCrc)));
+    assert_eq!(h.bus().card.state, R1_STATE_TRAN);
+    h.bus().card.data_fault = None;
+    write_run(&mut h, &card, 20, 1, &bounce).unwrap();
+}
+
+/// A card reads ahead until the stop reaches it. After its last sector that is past its end, and it may say so in its next
+/// status: no fault of the read. Anywhere else, and after a write, the same bit is one.
+#[test]
+fn out_of_range_after_the_last_sector_is_no_fault_of_a_read() {
+    let (mut h, card, bounce) = up(Sd::sdhc());
+    let last = card.sectors - 4;
+    for _ in 0..FAULTS {
+        h.bus().card.flags = R1_OUT_OF_RANGE;
+        read_run(&mut h, &card, last, 4, &bounce).unwrap();
+    }
+    h.bus().card.flags = R1_OUT_OF_RANGE;
+    assert!(matches!(read_run(&mut h, &card, last - 1, 4, &bounce), Err(Error::Status(_))));
+    h.bus().card.flags = R1_OUT_OF_RANGE;
+    write_run(&mut h, &card, last, 4, &bounce).unwrap();
+    assert!(matches!(ready(&mut h, &card), Err(Error::Status(_))));
+    // and at the end of the card every other bit still counts
+    h.bus().card.flags = 1 << 21;
+    assert!(matches!(read_run(&mut h, &card, last, 4, &bounce), Err(Error::Status(_))));
+}
+
+/// Two in a row give the card up (`kcore::blksvc::FAULT_LIMIT`).
+const FAULTS: u32 = 2;
 
 #[test]
 fn a_stop_that_the_card_did_not_get_is_an_error_of_the_run() {
@@ -455,15 +511,17 @@ fn runs_outside_the_card_or_flagged_by_it_fail() {
     // an error that the card found while it programmed is an error of the write
     write_run(&mut h, &card, 1, 2, &bounce).unwrap();
     h.bus().card.r1_faults.insert(SEND_STATUS, 1 << 21 | TRAN);
-    assert_eq!(settle(&mut h, &card), Err(Error::Status(1 << 21 | TRAN)));
+    assert_eq!(settle(&mut h, &card, 0), Err(Error::Status(1 << 21 | TRAN)));
 }
 
 #[test]
 fn a_status_outside_the_transfer_state_fails() {
-    let mut h = host(Sd::sdhc());
-    let card = bring_up(&mut h).0.unwrap();
-    h.bus().card.r1_faults.insert(SEND_STATUS, 7 << 9); // programming
-    assert_eq!(status(&mut h, card.rca), Err(Error::Status(7 << 9)));
+    // the last step of the bring-up: not selected is an error at once, a card that stays busy one after the bounded wait
+    for (state, why) in [(3, Error::Status(3 << 9)), (R1_STATE_PRG, Error::Host(sdmmc::Error::Busy))] {
+        let mut h = host(Sd::sdhc());
+        h.bus().card.r1_faults.insert(SEND_STATUS, state << 9);
+        assert_eq!(bring_up(&mut h).0, Err(why));
+    }
 }
 
 #[test]

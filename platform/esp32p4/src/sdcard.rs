@@ -57,6 +57,7 @@ pub const OCR_READY: u32 = 1 << 31;
 /// 28, erase parameter 27, write protect 26, lock 24, CRC 23, illegal command 22, ECC 21, CC 20, error 19, CSD
 /// overwrite 16, WP erase skip 15, AKE sequence 3).
 pub const R1_ERRORS: u32 = 0xFDF9_8008;
+const R1_OUT_OF_RANGE: u32 = 1 << 31;
 /// R1 CURRENT_STATE [12:9]: transfer.
 pub const R1_STATE_TRAN: u32 = 4;
 /// R1 CURRENT_STATE: programming what was written.
@@ -225,15 +226,16 @@ fn finish<B: Bus>(h: &mut Host<B>, high_capacity: bool) -> Result<Card, Error> {
     let arg = (rca as u32) << 16;
     let csd = h.transact(SLOT, &Cmd::new(SEND_CSD, arg, Resp::Long), None)?;
     let sectors = csd_sectors(&csd).ok_or(Error::Csd)?;
-    r1(h.transact(SLOT, &Cmd { index: SELECT_CARD, arg, resp: Resp::Short, busy: true }, None)?[0])?;
-    if !high_capacity {
-        r1(h.transact(SLOT, &Cmd::new(SET_BLOCKLEN, BLOCK, Resp::Short), None)?[0])?;
+    // (one place that sends and checks, for KCOLD's sake)
+    for (index, arg) in [(SELECT_CARD, arg), (SET_BLOCKLEN, BLOCK), (APP_CMD, arg), (ACMD_SET_BUS_WIDTH, BUS_WIDTH_4)] {
+        if index != SET_BLOCKLEN || !high_capacity {
+            let c = Cmd { index, arg, resp: Resp::Short, busy: index == SELECT_CARD };
+            r1(h.transact(SLOT, &c, None)?[0])?;
+        }
     }
-    r1(h.transact(SLOT, &Cmd::new(APP_CMD, arg, Resp::Short), None)?[0])?;
-    r1(h.transact(SLOT, &Cmd::new(ACMD_SET_BUS_WIDTH, BUS_WIDTH_4, Resp::Short), None)?[0])?;
     h.set_width(SLOT, Width::Four);
     let hz = h.set_clock(SLOT, DATA_HZ)?;
-    status(h, rca)?;
+    wait(h, rca, 0)?;
     Ok(Card {
         rca,
         high_capacity,
@@ -252,15 +254,6 @@ pub const fn r1(r: u32) -> Result<u32, Error> {
     } else {
         Ok(r)
     }
-}
-
-/// CMD13: the card's status, which must be error-free and in the transfer state.
-pub fn status<B: Bus>(h: &mut Host<B>, rca: u16) -> Result<u32, Error> {
-    let r = r1(h.transact(SLOT, &Cmd::new(SEND_STATUS, (rca as u32) << 16, Resp::Short), None)?[0])?;
-    if (r >> 9) & 0xF != R1_STATE_TRAN {
-        return Err(Error::Status(r));
-    }
-    Ok(r)
 }
 
 /// `len` bits of a 128-bit register (CID, CSD) from bit `start`, in the specification's numbering: `r[0]` holds bits
@@ -328,7 +321,8 @@ fn run<B: Bus>(
     let d = Data { buf: bounce, off: 0, len: count * BLOCK, block: BLOCK, write };
     let r = h.transact(SLOT, &Cmd::new(index, arg, Resp::Short), Some(&d)).map_err(Error::from);
     let r = r.and_then(|r| r1(r[0]).map(|_| ()));
-    if r.is_err() && count > 1 {
+    // a write of one block that breaks off leaves the card waiting for the rest as well
+    if r.is_err() && (write || count > 1) {
         stop(h, card);
     }
     r
@@ -339,13 +333,16 @@ pub fn read_run<B: Bus>(h: &mut Host<B>, card: &Card, lba: u64, count: u32, boun
     run(h, card, lba, count, bounce, false)?;
     // one block has its CRC; the end of a longer run is the card's word that it took the stop
     if count > 1 {
-        settle(h, card)?;
+        // The card reads ahead until the stop reaches it. After the last sector that is past its end, which it may report, and
+        // which the specification tells hosts to ignore there: every block of the run has come, with its CRC.
+        let ignore = if lba + count as u64 == card.sectors { R1_OUT_OF_RANGE } else { 0 };
+        settle(h, card, ignore)?;
     }
     Ok(())
 }
 
 /// Send the first `count` blocks of `bounce` to `lba`. `bounce` is free again after this, but the blocks are written only
-/// once `ready` (or `settle`) says so, and until then the card takes no other transfer.
+/// once `ready` says so, and until then the card takes no other transfer.
 pub fn write_run<B: Bus>(h: &mut Host<B>, card: &Card, lba: u64, count: u32, bounce: &KernelBuf) -> Result<(), Error> {
     run(h, card, lba, count, bounce, true)
 }
@@ -353,14 +350,14 @@ pub fn write_run<B: Bus>(h: &mut Host<B>, card: &Card, lba: u64, count: u32, bou
 /// Is the card done with what it was sent? One look, for a caller that has other work meanwhile. Any error it met on the way
 /// is `Status`, and it is in its transfer state again after that too.
 pub fn ready<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<bool, Error> {
-    look(h, card).inspect_err(|_| stop(h, card))
+    look(h, card.rca, 0).inspect_err(|_| stop(h, card))
 }
 
-/// Wait until the card is `ready`, at most about `sdmmc::BUSY_US`.
-pub fn settle<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
-    let r = wait(h, card);
+/// Wait until the card is `ready`, at most about `sdmmc::BUSY_US`. The error bits in `ignore` are none here.
+fn settle<B: Bus>(h: &mut Host<B>, card: &Card, ignore: u32) -> Result<(), Error> {
+    let r = wait(h, card.rca, ignore);
     // one that is still busy had its time: not the same wait again
-    if r.is_err_and(|e| e != Error::Host(sdmmc::Error::Busy)) {
+    if !matches!(r, Ok(()) | Err(Error::Host(sdmmc::Error::Busy))) {
         stop(h, card);
     }
     r
@@ -369,23 +366,23 @@ pub fn settle<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
 /// The card's own word (CMD13), and not the controller's busy bit: STATUS shows the DAT0 of the slot that was used last,
 /// which is the C6's as soon as its driver ran in between, and it says nothing of how the programming ended. IDF asks the
 /// same way (`sdmmc_wait_for_idle`).
-fn look<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<bool, Error> {
-    let r = r1(h.transact(SLOT, &Cmd::new(SEND_STATUS, (card.rca as u32) << 16, Resp::Short), None)?[0])?;
+fn look<B: Bus>(h: &mut Host<B>, rca: u16, ignore: u32) -> Result<bool, Error> {
+    let r = h.transact(SLOT, &Cmd::new(SEND_STATUS, (rca as u32) << 16, Resp::Short), None)?[0];
+    let r = r1(r & !ignore)?;
     match (r >> 9) & 0xF {
         R1_STATE_TRAN if r & R1_READY != 0 => {
             h.programmed();
             Ok(true)
         }
-        R1_STATE_TRAN => Ok(false),
-        R1_STATE_PRG => Ok(false),
+        R1_STATE_TRAN | R1_STATE_PRG => Ok(false),
         _ => Err(Error::Status(r)),
     }
 }
 
 /// The count of the pauses is the bound, so it holds without a clock too.
-fn wait<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
-    for _ in 0..sdmmc::BUSY_US / LOOK_PAUSE_US as u64 {
-        if look(h, card)? {
+fn wait<B: Bus>(h: &mut Host<B>, rca: u16, ignore: u32) -> Result<(), Error> {
+    for _ in 0..sdmmc::BUSY_US as u32 / LOOK_PAUSE_US {
+        if look(h, rca, ignore)? {
             return Ok(());
         }
         h.bus().delay_us(LOOK_PAUSE_US);
@@ -395,11 +392,16 @@ fn wait<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
 
 /// Get the card out of a run that failed: the controller was reset, but the card still sends, or waits for more. What it
 /// answers does not matter, a card that is gone answers nothing: the run failed anyway. The first look after CMD12 also takes
-/// the error bits with it that would otherwise be in the next command's response.
+/// the error bits with it that would otherwise be in the next command's response. A controller that had to be reset again on
+/// the way ends it: each reset may take 0.6 s, and the serve loop waits here.
 fn stop<B: Bus>(h: &mut Host<B>, card: &Card) {
-    let _ = h.transact(SLOT, &Cmd::new(sdmmc::STOP, 0, Resp::Short), None);
-    let _ = look(h, card);
-    let _ = wait(h, card);
+    let r = h.transact(SLOT, &Cmd::new(sdmmc::STOP, 0, Resp::Short), None);
+    if matches!(r, Err(sdmmc::Error::Stuck | sdmmc::Error::Dead)) {
+        return;
+    }
+    if !matches!(look(h, card.rca, 0), Err(Error::Host(sdmmc::Error::Stuck | sdmmc::Error::Dead))) {
+        let _ = wait(h, card.rca, 0);
+    }
 }
 
 /// Slot 0's pads on their IO_MUX function (IDF `configure_pin_iomux`: no pull-down, input on, drive 3), the internal

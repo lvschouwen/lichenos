@@ -226,6 +226,14 @@ fn a_pass_that_could_not_run_parks_and_never_requests_an_unprepared_sleep() {
 }
 
 #[test]
+fn a_booked_op_waits_for_a_card_that_programs_and_not_for_ever() {
+    assert!(!card_holds(false, 0), "an idle card holds nothing");
+    assert!(card_holds(true, 0) && card_holds(true, crate::blksvc::BUSY_MS as u32), "as long as the card may take");
+    assert!(card_holds(true, CARD_GRACE_MS - 1) && !card_holds(true, CARD_GRACE_MS));
+    assert!(!card_holds(true, u32::MAX));
+}
+
+#[test]
 fn a_bus_that_never_frees_does_not_stop_the_die_readings() {
     assert_eq!(watch_due(4_999, 5_000, true), None, "not due");
     assert_eq!(watch_due(5_000, 5_000, true), Some((true, 10_000)));

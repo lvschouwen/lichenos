@@ -11,9 +11,9 @@
 //! probed again from CMD0 and comes back as a new generation.
 //!
 //! One transfer is bounded by the host core's own deadlines (platform `sdmmc`: a command 50 ms, a data phase at least 250
-//! ms, a busy wait 500 ms), so a card that stops answering stalls core 0's serve loop for at most about 0.8 s per
-//! transfer, and for up to half a second more when a run breaks off in the middle. The service gives the card up after
-//! `FAULT_LIMIT` such faults in a row. While the card programs a run it was sent, the serve loop goes on
+//! ms and 500 ms more for a written run, a reset 100 ms, a busy wait 500 ms). The worst is a written run that breaks off in the
+//! middle: with the stop after it core 0's serve loop stands still for about 1.5 s, and for about 2 s when the controller
+//! leaves a command standing as well (ADR-001). The service gives the card up after `FAULT_LIMIT` such faults in a row. While the card programs a run it was sent, the serve loop goes on
 //! (`blksvc::BlkSvc::poll` looks once per pass, #830).
 //!
 //! The linker puts every function whose path names `sdmmc`, `sdcard`, `blksvc` or this module (`prod::blkdrv`) into KCOLD (kernel/build.rs);
@@ -47,7 +47,7 @@ const _: () = assert!(sdmmc::BUSY_US == BUSY_MS * 1000);
 /// service call that asked for it, and the transfers are calls of their own.
 static BOUNCE: Global<Bounce> = Global::new(Bounce([[0; SECTOR]; RUN_MAX]));
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Phase {
     /// Not started, or waiting for `next` to probe again.
     Idle,
@@ -60,7 +60,7 @@ enum Phase {
 }
 
 /// How the last probe ended, for the state an idle driver reports.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Last {
     None,
     Absent,
@@ -80,8 +80,8 @@ struct Driver {
     write_protected: bool,
     /// Bumped each time a card comes up.
     generation: u32,
-    /// The last failure logged, so a card that stays out is logged once, not every retry.
-    logged: Option<sdcard::Error>,
+    /// The last failure logged (`code`; 0: none), so a card that stays out is logged once, not every retry.
+    logged: u32,
 }
 
 /// In .bss until first use (`drv`): `Driver`'s const form is not all zero bytes, and a static of it would take 152 B of the
@@ -105,7 +105,7 @@ fn drv() -> &'static mut Driver {
                 sectors: 0,
                 write_protected: false,
                 generation: 0,
-                logged: None,
+                logged: 0,
             });
             DRV_SET.store(true, Relaxed);
         }
@@ -195,7 +195,7 @@ fn step(d: &mut Driver, now: u64) {
             d.phase = Phase::Up(c);
             #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
             inject::card_up();
-            d.logged = None;
+            d.logged = 0;
             d.generation = d.generation.wrapping_add(1).max(1);
             d.sectors = c.sectors;
             d.write_protected = c.write_protected;
@@ -208,14 +208,16 @@ fn step(d: &mut Driver, now: u64) {
                 d.phase = Phase::Off;
                 return;
             }
-            if d.logged != Some(e) {
-                match e {
-                    sdcard::Error::Absent => kprintln!("blk: no card"),
-                    _ => kprintln!("blk: unusable {}", code(e)),
+            let (why, absent) = (code(e), matches!(e, sdcard::Error::Absent));
+            if d.logged != why {
+                if absent {
+                    kprintln!("blk: no card");
+                } else {
+                    kprintln!("blk: unusable {why}");
                 }
-                d.logged = Some(e);
+                d.logged = why;
             }
-            d.last = if e == sdcard::Error::Absent { Last::Absent } else { Last::Unusable };
+            d.last = if absent { Last::Absent } else { Last::Unusable };
             d.phase = Phase::Idle;
             d.next = now + RETRY_MS * 1000;
         }
@@ -312,7 +314,7 @@ impl Host for Board {
     }
     fn reprobe(&mut self) {
         let d = drv();
-        if d.phase != Phase::Off {
+        if !matches!(d.phase, Phase::Off) {
             d.phase = Phase::Idle;
             d.last = Last::None;
             d.next = 0;
@@ -384,32 +386,37 @@ fn card_info() -> Info {
     }
 }
 
+/// What a transfer needs: the host, a card that is up, and `BOUNCE`. One function for the three below, for KCOLD's sake.
+#[cfg(not(feature = "sd-image"))]
+#[inline(never)]
+fn up() -> Result<(&'static mut sdmmc::Host<sdmmc::Mmio>, &'static sdcard::Card, &'static KernelBuf), IoError> {
+    let d = drv();
+    match (&d.phase, crate::sdhost::host(), &d.bounce) {
+        (Phase::Up(c), Ok(h), Some(b)) => Ok((h, c, b)),
+        _ => Err(IoError::Fault),
+    }
+}
+
 #[cfg(not(feature = "sd-image"))]
 fn card_read(lba: u64, count: u32) -> Result<(), IoError> {
-    let d = drv();
-    let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
-        return Err(IoError::Fault);
-    };
+    let (h, c, b) = up()?;
     #[cfg(any(feature = "sd-fault-absent", feature = "sd-fault-init", feature = "sd-fault-read"))]
     if inject::read_hangs() {
         return Err(IoError::Fault);
     }
-    sdcard::read_run(h, &c, lba, count, b).map_err(|_| IoError::Fault)
+    sdcard::read_run(h, c, lba, count, b).map_err(|_| IoError::Fault)
 }
 
 #[cfg(not(feature = "sd-image"))]
 fn card_write(lba: u64, count: u32) -> Result<(), IoError> {
-    let d = drv();
-    let (Phase::Up(c), Ok(h), Some(b)) = (d.phase, crate::sdhost::host(), d.bounce.as_ref()) else {
-        return Err(IoError::Fault);
-    };
-    sdcard::write_run(h, &c, lba, count, b).map_err(|_| IoError::Fault)
+    let (h, c, b) = up()?;
+    sdcard::write_run(h, c, lba, count, b).map_err(|_| IoError::Fault)
 }
 
 #[cfg(not(feature = "sd-image"))]
 fn card_written() -> Result<bool, IoError> {
-    let (Phase::Up(c), Ok(h)) = (drv().phase, crate::sdhost::host()) else { return Err(IoError::Fault) };
-    sdcard::ready(h, &c).map_err(|_| IoError::Fault)
+    let (h, c, _) = up()?;
+    sdcard::ready(h, c).map_err(|_| IoError::Fault)
 }
 
 /// The block service's state: one instance, core 0's, in .bss (`BlkSvc::new` is all zero bytes or small data).

@@ -356,9 +356,15 @@ reconnect costs with the P4's own session code).
 
 - **One SDMMC host, two slots** (`kernel/src/sdhost.rs`): slot 0 is the SD card, slot 1 the C6. Both run only from the
   serve loop, one whole transaction at a time. The C6 slot is held to 40 MHz, from the same PLL as the card's and with the
-  same host divider, so a change of slot leaves both clocks alone.
+  same host divider (4, the probing clock too), so a change of slot leaves both clocks alone.
+- **The card's data hold is thin on paper** (#830). At host divider 4 the lines change a quarter of the 40 MHz host clock
+  after the card's clock edge: 6.25 ns, where the card needs 5 ns, so 1.25 ns is left for the pads and the traces. The
+  phase field is shared by both slots, and the next edge would leave the C6 too little setup time. A bad write fails its CRC
+  and shows as an error; the bench decides (a long write, read back and compared). If it is too little, the way out is the
+  card's high-speed mode (CMD6), which needs 2 ns and also allows 40 MHz.
 - **The C6 is spoken to while the card programs a run** (#830). A command that the controller does not take in that time waits
-  for the card, at most 0.5 s, before the controller is reset. The dev console's `fs check` counts both since the boot,
+  for the card, at most 0.5 s, before the controller is reset, and the clock update after that reset waits as long again before
+  the host is given up for both slots. The dev console's `fs check` counts both since the boot,
   `bus_waits=` and `bus_resets=`; both stay 0 on a bus that works.
 - **Nothing waits for the C6.** The card init is stepped (`sdio::Probe`); a C6 that does not answer is probed again after
   0.7 s, doubling to 11 s. Boot and the services do not depend on the link, and it never touches the C6's EN line. GOOD

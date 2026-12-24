@@ -60,6 +60,8 @@ pub struct FakeBus<C: Card> {
     pub stuck_take: bool,
     /// Until then the controller leaves a command standing, and takes it by itself afterwards (0: takes all at once).
     pub untaken_until: u64,
+    /// A data phase that hangs makes the controller leave commands standing for this long (0: not).
+    pub hang_holds: u64,
     /// CTRL's reset bits never clear.
     pub stuck_reset: bool,
     pub pll200: bool,
@@ -90,6 +92,7 @@ impl<C: Card> FakeBus<C> {
             clock_ok: true,
             stuck_take: false,
             untaken_until: 0,
+            hang_holds: 0,
             stuck_reset: false,
             pll200: true,
             pll200_dead: false,
@@ -183,7 +186,8 @@ impl<C: Card> FakeBus<C> {
             DataReply::Ok => {}
             DataReply::Timeout => return self.regs[RINTSTS / 4] |= INT_DRTO,
             DataReply::Crc => return self.regs[RINTSTS / 4] |= INT_DCRC,
-            DataReply::Hang => return,
+            DataReply::Hang if self.hang_holds == 0 => return,
+            DataReply::Hang => return self.untaken_until = self.now + self.hang_holds,
         }
         if !write {
             let mut k = 0;

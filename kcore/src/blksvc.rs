@@ -17,7 +17,7 @@
 //! - **Bounds:** every request names the card generation it was made for (ESTALE otherwise), the sector must be inside the
 //!   card (ERANGE), a write needs a writable card (EROFS), and no hardware is touched unless the request is in order.
 //! - **A bad card never wedges the kernel.** Each transfer is bounded by the host core's deadlines (the platform: at most
-//!   about 0.8 s for a card that stops answering). `FAULT_LIMIT` device faults in a row mark the card `Failed`: every later
+//!   about 1.5 s for a run that breaks off, about 2 s if the controller leaves a command standing too; ADR-001). `FAULT_LIMIT` device faults in a row mark the card `Failed`: every later
 //!   transfer answers EIO at once, with no hardware access, until a RESET probes the card again. RESET is allowed only in
 //!   `Failed`, at most once per `RESET_MIN_MS` and `RESET_MAX` times per boot (the rev-630 L5 rate limit), so a dead card
 //!   costs the serve loop at most `FAULT_LIMIT` stalls per reset, a few resets a minute at worst.
@@ -120,23 +120,17 @@ pub trait Host {
     fn job_lost(&mut self, _job: Job) {}
 }
 
-/// What `Host::buffer` holds.
+/// What `Host::buffer` holds of a sector in parts: those below `next` were answered (a read) or are in it (`write`). `next` 0:
+/// nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Staged {
-    Nothing,
-    /// Sector `lba` was read; parts below `next` were answered.
-    Read {
-        generation: u32,
-        lba: u64,
-        next: u8,
-    },
-    /// Parts below `next` of a write to `lba` are in the buffer.
-    Write {
-        generation: u32,
-        lba: u64,
-        next: u8,
-    },
+struct Staged {
+    write: bool,
+    generation: u32,
+    lba: u64,
+    next: u8,
 }
+
+const NOTHING: Staged = Staged { write: false, generation: 0, lba: 0, next: 0 };
 
 /// The card programs what it was sent.
 #[derive(Clone, Copy, Debug)]
@@ -165,16 +159,7 @@ pub struct BlkSvc<H: Host> {
 
 impl<H: Host> BlkSvc<H> {
     pub const fn new(host: H) -> Self {
-        BlkSvc {
-            host,
-            busy: None,
-            staged: Staged::Nothing,
-            owner: 0,
-            faults: 0,
-            last_reset: None,
-            resets: 0,
-            touched: false,
-        }
+        BlkSvc { host, busy: None, staged: NOTHING, owner: 0, faults: 0, last_reset: None, resets: 0, touched: false }
     }
 
     pub fn host(&mut self) -> &mut H {
@@ -274,7 +259,7 @@ impl<H: Host> BlkSvc<H> {
             return Err(err::EFAULT);
         }
         // the buffer is the run's now
-        self.staged = Staged::Nothing;
+        self.staged = NOTHING;
         if write {
             self.host.copy_in(addr, len);
         }
@@ -288,7 +273,7 @@ impl<H: Host> BlkSvc<H> {
 
     /// A device fault: counted, and the card is `Failed` after `FAULT_LIMIT` in a row.
     fn fault(&mut self) -> isize {
-        self.staged = Staged::Nothing;
+        self.staged = NOTHING;
         self.faults += 1;
         if self.faults >= FAULT_LIMIT {
             self.faults = 0;
@@ -297,41 +282,39 @@ impl<H: Host> BlkSvc<H> {
         err::EIO
     }
 
+    /// Part `now.next` of a sector is asked or sent: it must be the first one, or the one after the last.
+    fn part(&mut self, now: Staged) -> Result<(), isize> {
+        let follows = now.next == 0 || self.staged == now;
+        let goes_on = follows && now.next + 1 < PARTS;
+        self.staged = if goes_on { Staged { next: now.next + 1, ..now } } else { NOTHING };
+        if follows {
+            Ok(())
+        } else {
+            Err(err::EINVAL)
+        }
+    }
+
     fn read(&mut self, generation: u32, lba: u64, part: u8) -> Result<Reply<'_>, isize> {
         self.range(generation, lba, 1, false)?;
         if part == 0 {
-            self.staged = Staged::Nothing;
+            self.staged = NOTHING;
             self.transfer(lba, 1, false)?;
-            self.staged = Staged::Read { generation, lba, next: 1 };
-        } else if self.staged != (Staged::Read { generation, lba, next: part }) {
-            self.staged = Staged::Nothing;
-            return Err(err::EINVAL);
-        } else {
-            self.staged =
-                if part + 1 < PARTS { Staged::Read { generation, lba, next: part + 1 } } else { Staged::Nothing };
         }
+        self.part(Staged { write: false, generation, lba, next: part })?;
         let at = part as usize * PART_BYTES;
         Ok(Reply::Part { data: &self.host.buffer()[at..at + PART_BYTES] })
     }
 
     fn write(&mut self, generation: u32, lba: u64, part: u8, data: &[u8]) -> Result<Reply<'static>, isize> {
         self.range(generation, lba, 1, true)?;
-        if part == 0 {
-            self.staged = Staged::Nothing;
-        } else if self.staged != (Staged::Write { generation, lba, next: part }) {
-            self.staged = Staged::Nothing;
-            return Err(err::EINVAL);
-        }
+        self.part(Staged { write: true, generation, lba, next: part })?;
         let at = part as usize * PART_BYTES;
         self.host.buffer()[at..at + PART_BYTES].copy_from_slice(data);
         self.touched = true;
-        if part + 1 < PARTS {
-            self.staged = Staged::Write { generation, lba, next: part + 1 };
-            return Ok(Reply::Written);
+        if part + 1 == PARTS {
+            self.transfer(lba, 1, true)?;
+            self.settle()?;
         }
-        self.staged = Staged::Nothing;
-        self.transfer(lba, 1, true)?;
-        self.settle()?;
         Ok(Reply::Written)
     }
 
@@ -389,7 +372,7 @@ impl<H: Host> BlkSvc<H> {
         if info.read_only {
             return Err(err::EROFS);
         }
-        self.staged = Staged::Nothing;
+        self.staged = NOTHING;
         match what {
             Volume::Blank => self.fill_sector(info, 0, 0),
             Volume::Foreign => self.fill_sector(info, 0, 0xA7),
@@ -424,9 +407,11 @@ impl<H: Host> BlkSvc<H> {
     fn shutdown(&mut self, done: bool) -> Reply<'static> {
         // a `done` nobody asked for changes nothing: the next power-off asks again
         if done && self.host.shutdown() == Shutdown::Wanted {
-            // a write that fs gave up on may still be in the card, which must not lose its power now
-            let _ = self.settle();
-            self.host.synced();
+            // A write that fs gave up on may still be in the card, which must not lose its power now. One that fails here was not
+            // synced: fs is asked again, and what it holds goes out once more.
+            if self.settle().is_ok() {
+                self.host.synced();
+            }
         }
         Reply::Shutdown { wanted: self.host.shutdown() == Shutdown::Wanted }
     }
@@ -447,7 +432,7 @@ impl<H: Host> BlkSvc<H> {
         }
         self.last_reset = Some(now);
         self.resets += 1;
-        self.staged = Staged::Nothing;
+        self.staged = NOTHING;
         self.faults = 0;
         self.host.reprobe();
         Ok(Reply::Reset)
@@ -556,7 +541,7 @@ impl<H: Host> Services for BlkSvc<H> {
     /// Another process's connection (a refused caller, a second one) ending leaves it alone.
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
         if c.pid == self.owner {
-            self.staged = Staged::Nothing;
+            self.staged = NOTHING;
             if let Some(job) = self.host.jobs().and_then(|(q, _)| {
                 q.erase_done();
                 q.consumer_gone()

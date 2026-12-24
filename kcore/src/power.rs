@@ -348,6 +348,17 @@ pub fn end_of(pass: Option<bool>) -> Option<End> {
     }
 }
 
+/// How long a booked op waits for a card that programs: twice what the card may take (`blksvc::BUSY_MS`).
+pub const CARD_GRACE_MS: u32 = 1_000;
+const _: () = assert!(CARD_GRACE_MS as u64 == 2 * crate::blksvc::BUSY_MS);
+
+/// Whether a booked op that is `late_ms` past its time waits another pass, because the card still programs what it was sent
+/// (#830): a reset or a power cut now could cost more than the write. Bounded by itself: nobody looks at the card any more once
+/// the file service's connection is gone, and its last word would hold the op for good.
+pub const fn card_holds(programming: bool, late_ms: u32) -> bool {
+    programming && late_ms < CARD_GRACE_MS
+}
+
 /// The booked power op: at most one, and the stronger wins. Power-off beats reboot beats sleep, so a power-off asked
 /// after a reboot replaces it, and a reboot asked after a power-off stays off (v2 #292).
 #[derive(Clone, Copy, Debug, Default)]

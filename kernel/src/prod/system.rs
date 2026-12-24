@@ -22,6 +22,7 @@ use lichen_abi::{err, Errno, ABI_VERSION};
 #[cfg(feature = "blk")]
 use lichen_kcore::backlight;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
+use lichen_kcore::power::card_holds;
 use lichen_kcore::sched::End;
 use lichen_kcore::settings::{self, Flash};
 use lichen_kcore::sysdata::SETTINGS;
@@ -401,10 +402,11 @@ pub(super) fn thermal_off() {
     REBOOT_AT_MS.store(now_ms().max(1), Ordering::Relaxed);
 }
 
-/// The serve pass: a booked op, once its reply had time to go out.
+/// The serve pass: a booked op, once its reply had time to go out and the card is not programming.
 pub(super) fn poll() {
     let at = REBOOT_AT_MS.load(Ordering::Relaxed);
-    if at == 0 || (now_ms().wrapping_sub(at) as i32) < 0 {
+    let late = now_ms().wrapping_sub(at);
+    if at == 0 || (late as i32) < 0 || card_holds(super::blk::programming(), late) {
         return;
     }
     match poweroff::book().booked() {

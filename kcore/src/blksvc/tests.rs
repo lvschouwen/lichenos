@@ -705,6 +705,20 @@ fn the_power_goes_only_when_the_card_is_done() {
 }
 
 #[test]
+fn a_write_that_fails_at_the_end_is_not_reported_synced() {
+    let mut s = svc();
+    (s.host().lasts, s.host().spoils) = (9, true);
+    held(&mut s, 8, 1);
+    s.cancel(id::BLK, PLACE);
+    s.host().shutdown = Shutdown::Wanted;
+    assert_eq!(wanted(&mut s, FS, true), Ok(true), "still wanted: fs flushes and says so again");
+    assert_eq!(s.host().shutdown, Shutdown::Wanted);
+    s.host().spoils = false;
+    assert_eq!(wanted(&mut s, FS, true), Ok(false));
+    assert_eq!(s.host().shutdown, Shutdown::Synced);
+}
+
+#[test]
 fn a_run_ends_a_sector_that_was_moving_in_parts() {
     let d = [9u8; PART_BYTES];
     for write in [false, true] {

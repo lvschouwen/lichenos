@@ -196,7 +196,7 @@ pub const fn dividers(src: Source, target_hz: u32) -> Option<Divs> {
     if total <= 16 {
         return Some(Divs { src, host: if total == 0 { 1 } else { total }, card: 0 });
     }
-    let mut h = 2;
+    let mut h = 4; // as above: a slot that is probed at 400 kHz leaves the other one's clock alone too
     while h <= 16 {
         let c = (s / h).div_ceil(2 * target_hz);
         if c <= 255 {
@@ -484,13 +484,15 @@ pub trait Bus {
     fn delay_us(&mut self, us: u32);
 }
 
-/// Wait until `done` returns Some, at most `us` microseconds and `us * POLLS_PER_US` polls (whichever ends first).
-pub(crate) fn poll<B: Bus, T>(b: &mut B, us: u64, mut done: impl FnMut(&mut B) -> Option<T>) -> Option<T> {
+/// Wait until `done`, at most `us` microseconds and `us * POLLS_PER_US` polls (whichever ends first). False: not in time. One
+/// function for every wait, and so no generic one, because the code's memory is scarce (KCOLD).
+#[inline(never)]
+fn within<B: Bus>(b: &mut B, us: u64, done: &mut dyn FnMut(&mut B) -> bool) -> bool {
     let t0 = b.now_us();
     let mut polls = us.saturating_mul(POLLS_PER_US).max(1);
     loop {
-        if let Some(v) = done(b) {
-            return Some(v);
+        if done(b) {
+            return true;
         }
         polls -= 1;
         let late = match (t0, b.now_us()) {
@@ -498,16 +500,25 @@ pub(crate) fn poll<B: Bus, T>(b: &mut B, us: u64, mut done: impl FnMut(&mut B) -
             _ => false,
         };
         if polls == 0 || late {
-            return None;
+            return false;
         }
     }
 }
 
-/// Wait until a bit of `mask` in register `off` is set (`set`), or all of them are clear. False: not within `us`. One function
-/// for every such wait, because the code's memory is scarce (KCOLD).
+/// Wait until `done` returns Some.
+fn poll<B: Bus, T>(b: &mut B, us: u64, mut done: impl FnMut(&mut B) -> Option<T>) -> Option<T> {
+    let mut got = None;
+    within(b, us, &mut |b| {
+        got = done(b);
+        got.is_some()
+    });
+    got
+}
+
+/// Wait until a bit of `mask` in register `off` is set (`set`), or all of them are clear. False: not within `us`.
 #[inline(never)]
 fn reg_wait<B: Bus>(b: &mut B, us: u64, off: usize, mask: u32, set: bool) -> bool {
-    poll(b, us, |b| ((b.read(off) & mask != 0) == set).then_some(())).is_some()
+    within(b, us, &mut |b| (b.read(off) & mask != 0) == set)
 }
 
 /// What one slot asked for. Clock and width are applied at the start of each of its transactions when they differ
@@ -530,8 +541,8 @@ pub struct Host<B: Bus> {
     dead: bool,
     /// The SD card was sent blocks and has not said yet that they are written (`programmed`).
     programming: bool,
-    /// Commands that were not taken in time while the card programmed, and resets after an error, since the boot. Both are 0
-    /// on a bus that works (#830).
+    /// Commands that got a busy card's time because they were not taken at once (`taken`), and resets after an error, since the
+    /// boot. Both are 0 on a bus that works (#830).
     waits: u32,
     resets: u32,
 }
@@ -545,11 +556,11 @@ const PROBE: Divs = match dividers(Source::Pll160, PROBE_HZ) {
 
 impl<B: Bus> Host<B> {
     /// Bring the controller up on `bus` (IDF `sd_host_create_sdmmc_controller` after the bus clock): host clock
-    /// PLL_F160M / 2, reset controller, FIFO and DMA, every interrupt masked and cleared, the IDMAC reset and set
+    /// PLL_F160M / 4, reset controller, FIFO and DMA, every interrupt masked and cleared, the IDMAC reset and set
     /// for 16-beat bursts. `table` is the descriptor table (`check_table`).
     pub fn new(mut bus: B, table: KernelBuf) -> Result<Host<B>, Error> {
         check_table(&table).map_err(Error::Buffer)?;
-        if !bus.host_clock(Source::Pll160, 2) {
+        if !bus.host_clock(Source::Pll160, PROBE.host) {
             return Err(Error::Clock);
         }
         bus.delay_us(10);
@@ -557,7 +568,7 @@ impl<B: Bus> Host<B> {
             bus,
             table,
             slots: [SlotState { want: PROBE, width: Width::One }; 2],
-            host: Some((Source::Pll160, 2)),
+            host: Some((Source::Pll160, PROBE.host)),
             card: [None; 2],
             width: [None; 2],
             dead: false,
@@ -687,16 +698,26 @@ impl<B: Bus> Host<B> {
         }
         self.bus.delay_us(10);
         self.host = Some((Source::Pll160, PROBE.host));
-        match self.reset() {
-            Ok(()) => {}
-            Err(e) => return e,
+        self.restart(slot)
+    }
+
+    /// Reset the controller, clear the status and reload the clock: what both ways back end with. `Stuck` when it works again. A
+    /// card that is busy may be what holds the clock update (`taken`), so the update gets the time such a card may take, whoever
+    /// sent the command that failed: a host given up here is gone for the C6 as well, until the next boot.
+    fn restart(&mut self, slot: Slot) -> Error {
+        if let Err(e) = self.reset() {
+            return e;
         }
         self.bus.write(RINTSTS, !INT_IO_BOTH);
-        if self.start(clock_update_word(slot), 0).is_err() {
-            self.dead = true;
-            return Error::Dead;
+        self.bus.write(IDSTS, u32::MAX);
+        let was = core::mem::replace(&mut self.programming, true);
+        let r = self.start(clock_update_word(slot), 0);
+        self.programming &= was;
+        if r.is_ok() {
+            return Error::Stuck;
         }
-        Error::Stuck
+        self.dead = true;
+        Error::Dead
     }
 
     fn apply_clock_steps(&mut self, slot: Slot, d: Divs) -> Result<(), Error> {
@@ -750,18 +771,7 @@ impl<B: Bus> Host<B> {
         self.bus.write(CTRL, c | CTRL_DMA_RESET);
         let m = self.bus.read(BMOD) & !(BMOD_FB | BMOD_DE);
         self.bus.write(BMOD, m | BMOD_SWR);
-        if let Err(e) = self.reset() {
-            return e;
-        }
-        self.bus.write(RINTSTS, !INT_IO_BOTH);
-        self.bus.write(IDSTS, u32::MAX);
-        match self.start(clock_update_word(slot), 0) {
-            Ok(()) => Error::Stuck,
-            Err(_) => {
-                self.dead = true;
-                Error::Dead
-            }
-        }
+        self.restart(slot)
     }
 
     /// Hand `d` to the IDMAC: chain, sync, program, enable (IDF `sd_host_dma_prepare`).

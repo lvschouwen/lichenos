@@ -37,8 +37,9 @@ use lichen_fs::{HybridBackend, HybridToken};
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
-/// How long one call to the block service may take: a run is bounded by the kernel's host core at about 1.3 s at worst
-/// (platform sdmmc deadlines) and what the card programs after it at 0.5 s, and a margin. A call that is not answered by then ends with ETIMEDOUT, the card is `Io` for the engine and the next request goes on.
+/// How long one call to the block service may take: a run that breaks off takes the kernel's host core about 1.5 s,
+/// about 2 s at worst (platform sdmmc deadlines, ADR-001); one that went well is programmed for at most 0.5 s after it; and a
+/// margin. A call that is not answered by then ends with ETIMEDOUT, the card is `Io` for the engine and the next request goes on.
 const BLK_TIMEOUT_US: usize = 2_500_000;
 /// How long the serve loop waits for a request before it looks at the card again (microseconds).
 const IDLE_WAIT_US: usize = 1_000_000;
