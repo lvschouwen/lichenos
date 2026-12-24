@@ -30,8 +30,9 @@ opt-level = "z"
 
 # KCOLD (cold kernel code, 256 KiB, fixed) ran full (#976): the kernel crate is built for size, which gave 20 KB of KCOLD
 # and 12 KB of fast memory in prod. The few functions on the way of a switch and a service call are built for speed one by
-# one (#[optimize(speed)] in the sources), so those two stay as fast as with "s". lichen-kcore stays at "s": at "z" it
-# gives KCOLD but takes more than that of the fast memory.
+# one (#[optimize(speed)] in the sources). Measured against all "s" (check-b, median and p95): a switch got slower, 12.2 to
+# 13.1 us and 13.1 to 13.8 us, which is accepted; a service call got faster, 15.3 to 12.7 us and 16.0 to 13.4 us.
+# lichen-kcore stays at "s": at "z" it gives KCOLD but takes more than that of the fast memory.
 [profile.release.package.lichen-kernel]
 opt-level = "z"
 

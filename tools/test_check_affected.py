@@ -63,6 +63,15 @@ class Plan(unittest.TestCase):
         p = ca.plan(["tools/check_image.py"], PKGS)
         self.assertTrue(any("unittest" in c for c in p["commands"]))
 
+    def test_a_kernel_or_kcore_source_checks_the_hot_functions(self):
+        self.assertTrue(os.path.exists(os.path.join(ca.ROOT, ca.HOT_TEST[-1])))
+        for f in ("kernel/src/sched.rs", "kcore/src/ipc.rs"):
+            self.assertIn(ca.HOT_TEST, ca.plan([f], PKGS)["commands"], f)
+            both = ca.plan([f, "tools/check_image.py"], PKGS)["commands"]  # every test of tools/ runs, this one too
+            self.assertNotIn(ca.HOT_TEST, both)
+            self.assertTrue(any("discover" in c for c in both))
+        self.assertNotIn(ca.HOT_TEST, ca.plan(["abi/src/lib.rs", "kernel/build.rs"], PKGS)["commands"])
+
     def test_littlefs_change_runs_its_tests_and_its_users(self):
         fs = pkg("lichen-fs", "fs", deps=["littlefs"])
         pkgs = [p for p in PKGS if p["name"] != "lichen-fs"] + [fs, pkg("littlefs", "third_party/littlefs", ws="third_party/littlefs")]

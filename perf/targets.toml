@@ -353,6 +353,7 @@ ratchet = false
 # ---- Kernel (p95) ----
 ["kernel.ctx_switch"]
 # Target from a measurement (#976, 2026-12-24): p95 13.8 us, median 13.1, three RAM loads of check-b at 360/120 MHz.
+# The size build of the kernel crate made a switch slower, from 12.2 us in the median and 13.1 at p95; accepted (Cargo.toml).
 key = "p95_us"
 direction = "lower"
 v2 = "todo"
@@ -377,7 +378,6 @@ direction = "lower"
 v2 = "todo"
 v2_source = "n/a"
 target = 12
-stretch = 20
 ratchet = false
 
 ["kernel.ipc.svc_rtt"]
@@ -390,7 +390,6 @@ direction = "lower"
 v2 = "todo"
 v2_source = "n/a, v2 has no IPC"
 target = 18
-stretch = 20
 ratchet = false
 
 ["kernel.ipc.app_rtt"]

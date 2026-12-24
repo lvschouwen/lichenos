@@ -151,6 +151,8 @@ class RealFiles(unittest.TestCase):
                 self.assertFalse("target" in m or "target_pct" in m, f"{name}: pending with a target")
             else:
                 self.assertTrue("target" in m or "target_pct" in m, name)
+            if "stretch" in m and "target" in m:  # the report tests stretch first: a looser one hides a miss (#976)
+                self.assertTrue(pr.worse(m["direction"], m["target"], m["stretch"]), f"{name}: stretch is not stricter")
             if isinstance(m["v2"], str):
                 self.assertEqual(m["v2"], "todo", name)
 

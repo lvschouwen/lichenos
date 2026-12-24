@@ -32,6 +32,9 @@ SDK_WORKSPACE = ("sdk/Cargo.", "sdk/check.sh")  # its manifest, lock file and ch
 BUILD_EXAMPLES = ["bash", "-c", "cd sdk/examples && cargo build --locked -q --release"]
 # The image crates (the library crates reach them through the reverse closure): build the two main profiles and run the image check.
 IMAGE_CRATES = {"lichen-kernel", "heartbeat", "attacker", "worker", "rogue", "echo-svc", "gfx-svc", "rogue-svc", "fs-svc", "rng-svc", "net-svc"}
+# The list of functions built for speed reads these sources (#976).
+HOT_SOURCES = ("kernel/src/", "kcore/src/")
+HOT_TEST = ["python3", "-I", "tools/test_hot_functions.py"]
 INFRA = ("check.sh", "build.sh", "tools/gate/", ".claude/hooks/", ".claude/settings", ".claude/agent-wt.conf", "orchestration/tools/", "tools/gate_clippy.sh", "tools/par.py", "tools/pool.sh", "tools/service-profiles.txt", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock")
 
 
@@ -110,6 +113,8 @@ def plan(files, pkgs):
     cmds = []
     if rs:
         cmds.append(["cargo", "fmt", "--all", "--", "--check"])
+    if any(f.startswith(HOT_SOURCES) for f in files) and not py:  # `py` runs every test of tools/
+        cmds.append(HOT_TEST)
     host = [c for c in HOST_TESTED if c in affected]
     if host:
         pa = [a for c in host for a in ("-p", c)]
