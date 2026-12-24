@@ -259,6 +259,11 @@ class Sources(unittest.TestCase):
         self.assertIn("bad_p4up_cmd", tree.forbidden[0])
         self.assertIn("LICHEN-WIFI-BENCH-BUILD", tree.forbidden[1])
 
+    def test_the_kernel_looks_for_the_bundle_where_an_update_has_it(self):
+        path = r.one(r'^pub const UPDATE_BUNDLE: &str = "([^"]+)";', "kcore/src/c6mgr/machine/auto.rs")
+        self.assertEqual(path, r.one(r'^pub const C6_BUNDLE: &str = "([^"]+)";', "coreapps/updater/src/platform.rs"))
+        self.assertEqual(path, "/update/c6.bundle")
+
     def test_a_tree_with_changes_makes_no_release(self):
         with mock.patch.object(r, "git", lambda *a: " M build.sh"), self.assertRaisesRegex(r.Refused, "clean commit"):
             r.read_tree()

@@ -51,6 +51,7 @@ impl Manager {
         (self.up_repair, self.up_erased) = (repair, false);
         (self.diag.up, self.diag.up_slot, self.diag.up_fw, self.diag.up_reason) = (Up::Writing, t.slot, t.fw_id, None);
         if repair {
+            self.auto_begins();
             return self.up_record(t);
         }
         self.diag.link_up = false;

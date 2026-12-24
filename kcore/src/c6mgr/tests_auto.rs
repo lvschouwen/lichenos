@@ -39,14 +39,18 @@ fn on_c6rec_the_repair_comes_once_and_puts_the_pair_back() {
     assert_eq!(m.auto_repair(), None);
 }
 
-/// A missing file or a bundle that does not match: no install began, the C6 stays on c6rec and the gate closes on it;
-/// nothing comes again this boot.
+/// Missing files or bundles that do not match, in every source (#984): no install began, the C6 stays on c6rec and the
+/// gate closes on it after the last; nothing comes again this boot.
 #[test]
 fn a_repair_that_never_began_leaves_c6rec_and_does_not_retry() {
     let (mut s, mut m) = on_rescue(true, true);
-    assert!(matches!(m.auto_repair(), Some(Ok(_))));
     let writes = s.boot_writes.len();
-    m.auto_over(); // the kernel's end: `sd_read`, `fw_id`, `kernel`, ...
+    for from in [RepairSource::Slot, RepairSource::System, RepairSource::Update] {
+        assert_eq!((m.auto_due(), m.gate()), (Some(from), Gate::Wait));
+        assert!(matches!(m.auto_repair(), Some(Ok(_))));
+        assert_eq!((m.auto_repair(), m.auto_due(), m.gate()), (None, None, Gate::Wait), "one at a time");
+        m.auto_over(); // the kernel's end: `sd_read`, `fw_id`, `kernel`, ...
+    }
     assert_eq!(m.gate(), Gate::Closed(Closed::Rescue));
     assert_eq!(m.auto_repair(), None, "no second try this boot");
     assert_eq!((s.boot_writes.len(), m.diag().rescue), (writes, true));

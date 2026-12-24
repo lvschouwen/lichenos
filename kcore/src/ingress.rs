@@ -309,6 +309,25 @@ impl Ingress {
         Ok(())
     }
 
+    /// A window the kernel reads by itself, not through fs (#984: from the P4's flash): `read` fills its `len` bytes at
+    /// the start of the staging memory, and it is held at once. `Length` when `read` says it could not: nothing is held.
+    pub fn read_window(
+        &mut self,
+        staging: &mut [u8],
+        at: u32,
+        len: u32,
+        read: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<(), Refusal> {
+        self.begin_window_put(at, len, staging.len())?;
+        let ok = staging.get_mut(..len as usize).is_some_and(read);
+        (self.got, self.phase) = if ok { (len, Phase::Held) } else { (0, Phase::Idle) };
+        if ok {
+            Ok(())
+        } else {
+            Err(Refusal::Length)
+        }
+    }
+
     /// The held window: the file offset its bytes start at and how many there are (None when there is none).
     pub fn window(&self) -> Option<(u32, u32)> {
         (self.phase == Phase::Held && self.job == Job::Window).then_some((self.arg, self.got))
@@ -574,6 +593,28 @@ mod tests {
         q.take();
         q.write(&mut big, 0, &std::vec![0u8; JOB_WINDOW as usize]).unwrap();
         assert_eq!(q.write(&mut big, JOB_WINDOW, &[0]), Err(err::ENOSPC));
+    }
+
+    /// #984: a window from flash is held at once, exactly its bytes; it never takes the memory of a job under way.
+    #[test]
+    fn a_window_the_kernel_reads_itself_is_held_at_once() {
+        let mut q = Ingress::new();
+        let mut st = [0u8; 8];
+        q.read_window(&mut st, 0x1000, 4, |b| {
+            b.fill(7);
+            true
+        })
+        .unwrap();
+        assert_eq!((q.window(), q.held(), st), (Some((0x1000, 4)), None, [7, 7, 7, 7, 0, 0, 0, 0]));
+        assert_eq!(q.read_window(&mut st, 0, 4, |_| panic!("the last window is still held")), Err(Refusal::Busy));
+        q.release();
+        assert_eq!(q.read_window(&mut st, 0, 4, |_| false), Err(Refusal::Length), "a read that failed");
+        assert_eq!((q.window(), q.window_open()), (None, false));
+        for len in [0, 9] {
+            assert_eq!(q.read_window(&mut st, 0, len, |_| panic!("no room")), Err(Refusal::Size));
+        }
+        q.request_load("/apps/a/app.elf").unwrap();
+        assert_eq!(q.read_window(&mut st, 0, 4, |_| panic!("a load is under way")), Err(Refusal::Busy));
     }
 
     /// #836: a format over IPC is not a job, so it asks for the card.

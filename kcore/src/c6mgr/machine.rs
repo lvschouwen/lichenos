@@ -10,7 +10,7 @@ mod auto;
 mod install;
 
 use auto::Auto;
-pub use auto::{card_path, CARD_PATH_LEN};
+pub use auto::{card_path, RepairSource, CARD_PATH_LEN, UPDATE_BUNDLE};
 
 /// What a running C6 said about itself: its link HELLO (fw_id and major only) or its UART ID line (boot-core
 /// `c6::IdLine`: fw_id, major, whether it came up from a watchdog reset, its slot and selector state).

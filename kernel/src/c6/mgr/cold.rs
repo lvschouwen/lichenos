@@ -11,8 +11,9 @@
 //!    that manifest's image (`c6mgr::matches`) before the C6 is touched.
 //! 3. **The stream.** The manager writes the kernel part in one pass (`Action::Stream`); a block that is not in the
 //!    window held makes the stream wait and the next window is asked for: from the card a `Job::Window` (fs reads it),
-//!    over USB a window upload the host is asked for with `c6up want off=<n> len=<m>` and sends as `fs data` lines and
-//!    `fs commit <sha256>` (the storage words' upload, held for the kernel instead of written to the card).
+//!    from the slot's tail the kernel reads it itself (`SLOT_WINDOW`), over USB a window upload the host is asked for
+//!    with `c6up want off=<n> len=<m>` and sends as `fs data` lines and `fs commit <sha256>` (the storage words'
+//!    upload, held for the kernel instead of written to the card).
 //!
 //! One window in the staging memory at a time (no image in RAM, no staging partition). The result line is
 //! `c6up ok fw=<id> slot=<s>` or `c6up err reason=<r>`; the selector moves to the slot only when the paired P4 slot
@@ -22,12 +23,12 @@
 //! and the storage jobs' cold report only. Core 0 only.
 use super::{begin, slot_name, Work, WORK};
 use crate::platform::hw::flash::SpiFlash;
-use crate::prod::jobs::{queue, stage_ready, staging, STAGE_LEN};
+use crate::prod::jobs::{queue, slot, stage_ready, staging, STAGE_LEN};
 use crate::{kprintln, kreplyln};
-use boot_core::{c6, c6img, c6man, c6sel, layout, md5::Md5};
+use boot_core::{c6, c6img, c6man, c6sel, flash::FlashRead, layout, md5::Md5};
 use core::sync::atomic::Ordering::Relaxed;
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
-use lichen_kcore::c6mgr::{self, feed::Feed, Target, Up};
+use lichen_kcore::c6mgr::{self, feed::Feed, RepairSource, Target, Up};
 use lichen_kcore::c6rom::{Checked, Part, PreRead};
 #[cfg(feature = "dev-c6up")]
 use lichen_kcore::c6upcmd::{self, C6Up};
@@ -45,12 +46,24 @@ const SD_IDLE_US: u64 = 60_000_000;
 const AUTO_FS_US: u64 = 30_000_000;
 /// How often an asked window may go away without arriving before the install ends.
 const WINDOW_TRIES: u8 = 3;
+/// A window from the P4's own flash (#984), read within one pass; the first one holds the header and the whole stage.
+const SLOT_WINDOW: u32 = 64 * 1024;
+const _: () = assert!(c6img::HEADER_LEN as u32 + c6::STAGE_SLOT <= SLOT_WINDOW);
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "dev-c6up"), allow(dead_code))]
 enum Source {
-    Sd { path: [u8; JOB_PATH_MAX], len: u8 },
-    Usb { total: u32 },
+    Sd {
+        path: [u8; JOB_PATH_MAX],
+        len: u8,
+    },
+    Usb {
+        total: u32,
+    },
+    /// The tail of the booted P4 slot, at this flash offset (#984).
+    Slot {
+        at: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +114,7 @@ pub(in crate::c6) struct Inst {
     failed: Option<i32>,
     /// A signed update's hashes (`start`'s `signed`); None for the sys-dev `c6up` words' own install.
     pub(super) sig: Option<SigCheck>,
-    /// The manager's own repair from the card (#938, `auto`): its lines are the manager's log, not a word's replies.
+    /// The manager's own repair (#938, `auto`): its lines are the manager's log, not a word's replies.
     auto: bool,
     /// The repair has said that it waits for the card (#951).
     waiting: bool,
@@ -289,7 +302,7 @@ fn open(w: &mut Work, src: Source) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// One line of an install: a `c6up` word's reply, or the manager's log for its own repair from the card (`auto`).
+/// One line of an install: a `c6up` word's reply, or the manager's log for its own repair (`auto`).
 #[inline(never)]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn say(auto: bool, a: core::fmt::Arguments<'_>) {
@@ -300,9 +313,10 @@ fn say(auto: bool, a: core::fmt::Arguments<'_>) {
     }
 }
 
-/// The manager's own repair from the card (#938, `c6mgr::Manager::auto_repair`): at rest on c6rec, once the card and
-/// the staging memory are there, the working pair's bundle from `c6mgr::card_path`. Once per boot: a refusal here, a
-/// missing file or a mismatch leaves the C6 on c6rec with the reason on the console (`end`).
+/// The manager's own repair (#938, #984, `c6mgr::Manager::auto_repair`): at rest on c6rec, once the staging memory is
+/// there, the working pair's bundle from the booted slot's tail, then from the card's files once the card is there too.
+/// Each source once per boot: a refusal here, a missing bundle or a mismatch says its reason on the console (`end`) and
+/// the next pass takes the next source; after the last the C6 stays on c6rec.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn auto(w: &mut Work, now: u64) {
     if w.s.inst.src.is_some() || queue().window_open() || !stage_ready() {
@@ -313,31 +327,57 @@ pub(super) fn auto(w: &mut Work, now: u64) {
     if crate::p4up::busy() {
         return;
     }
-    // without the fs service by `AUTO_FS_US` the start below ends at once (`nofs`)
-    let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
-    if !fs_up && now < AUTO_FS_US {
-        return;
-    }
-    // not into an upload: the boot's one try waits until the slot has been quiet (#951)
-    if !queue().settled(now) {
-        if w.s.mgr.auto_due() && !core::mem::replace(&mut w.s.inst.waiting, true) {
-            say(true, format_args!("wait reason=card_busy"));
-        }
+    let Some(from) = w.s.mgr.auto_due() else { return };
+    if from.on_card() && !card_ready(w, now) {
         return;
     }
     let Some(r) = w.s.mgr.auto_repair() else { return };
     let r = r.and_then(|fw| {
-        let path = c6mgr::card_path(fw);
-        let path = core::str::from_utf8(&path).unwrap_or("");
         w.s.inst.auto = true;
-        sd_source(path).and_then(|src| open(w, src))
+        let src = auto_source(w, from, fw)?;
+        open(w, src)
     });
-    // a refusal (`card_failed`, `nofs`, ...): the C6 stays on c6rec, the gate decides
+    // a refusal (`card_failed`, `nofs`, ...): the next source, or the C6 stays on c6rec and the gate decides
     if let Err(e) = r {
         w.s.inst.auto = false;
         w.s.mgr.auto_over();
         say(true, format_args!("err reason={e}"));
     }
+}
+
+/// Where `from` has the bundle of `fw`, said on the console.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn auto_source(w: &Work, from: RepairSource, fw: u32) -> Result<Source, &'static str> {
+    let path = c6mgr::card_path(fw);
+    let path = match from {
+        RepairSource::Slot => {
+            let slot = w.s.mgr.target().ok_or("no_target")?.slot;
+            say(true, format_args!("from slot={}", slot_name(slot)));
+            return Ok(Source::Slot {
+                at: layout::KERNEL_SLOTS[usize::from(slot & 1)].offset + layout::SLOT_C6_OFFSET,
+            });
+        }
+        RepairSource::System => core::str::from_utf8(&path).unwrap_or(""),
+        RepairSource::Update => c6mgr::UPDATE_BUNDLE,
+    };
+    say(true, format_args!("from {path}"));
+    sd_source(path)
+}
+
+/// Whether a repair may read the card now: fs is there and nobody writes.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn card_ready(w: &mut Work, now: u64) -> bool {
+    // without the fs service by `AUTO_FS_US` the start ends at once (`nofs`)
+    let fs_up = crate::prod::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) != 0;
+    if !fs_up && now < AUTO_FS_US {
+        return false;
+    }
+    // not into an upload: the source's one try waits until the slot has been quiet (#951)
+    let quiet = queue().settled(now);
+    if !quiet && !core::mem::replace(&mut w.s.inst.waiting, true) {
+        say(true, format_args!("wait reason=card_busy"));
+    }
+    quiet
 }
 
 /// A card window failed (`prod::jobs`): the next pass ends the install.
@@ -413,6 +453,7 @@ fn header(w: &mut Work, now: u64) {
     let Some(t) = w.s.inst.target else { return end(w, Err("no_target")) };
     let avail = match w.s.inst.src {
         Some(Source::Usb { total }) => total,
+        Some(Source::Slot { .. }) => layout::SLOT_C6_LEN,
         _ => c6img::BUNDLE_MAX,
     };
     let held = &staging()[..(len as usize).min(STAGE_LEN)];
@@ -610,8 +651,14 @@ fn arrival(w: &mut Work, now: u64) -> Result<(), &'static str> {
 /// Ask the source for the window from bundle byte `at`.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn ask(w: &mut Work, at: u32, now: u64) {
-    let q = queue();
+    let (q, staging) = slot();
     let asked = match w.s.inst.src {
+        // read here: the window is held when the next pass looks (`arrival`)
+        Some(Source::Slot { at: base }) => {
+            let n = layout::SLOT_C6_LEN.saturating_sub(at).min(SLOT_WINDOW);
+            let Some(mut f) = SpiFlash::take() else { return }; // busy: the next pass asks again
+            q.read_window(staging, at, n, |b| f.read(base + at, b).is_ok())
+        }
         Some(Source::Sd { path, len }) => {
             let path = core::str::from_utf8(&path[..usize::from(len)]).unwrap_or("");
             q.request_window(path, at)
