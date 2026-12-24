@@ -10,13 +10,16 @@ decides trust.
 Fixed 124 bytes, little-endian, no trailing bytes: magic `LSUM`, format 1, key id, link major (u16), version (u32),
 min-version (u32), then length (u32) + SHA-256 for the P4 slot image, the C6 image (the bundle's kernel part) and the
 C6 stage. The 64-byte signature covers `Domain::Firmware.tag() || manifest`, the manifest bytes exactly as received (`sigdomain`: the tag is why an app-package signature is never a firmware signature). `tools/sign_update.py` builds and signs one.
+A release is signed on a machine without a network, in three steps (#886): `sign_update.py --prepare` writes the 124 bytes,
+`release_key.py sign` shows what they say and signs them, `sign_update.py --attach` checks the signature and the images.
 
 ## Keys and rotation
 The kernel holds two trusted public keys (`TRUSTED_KEYS` in `kernel/src/p4up/cold.rs`); the manifest's key id picks the
 one that must verify it, so the old and the new key are both accepted during a rotation, and a kernel drops one by
 emptying its slot. An empty slot (`None`) verifies nothing.
 - Slot 0: the release key. A **placeholder** (None) until the owner generates the pair offline and replaces it. The
-  private half never enters the repository or a build host.
+  private half never enters the repository or a build host. How the owner makes, copies, uses and replaces it:
+  `docs/release-key.md` (`tools/release_key.py`).
 - Slot 1: the development key, compiled only into `sys-dev` images. Its private seed lives outside the repository
   (the owner's and the bench's); a production image has no key in slot 1.
 
@@ -71,7 +74,8 @@ dev override for a deliberate downgrade is not implemented; a sys-dev image buil
 ## Review notes (security review of 1e490e1d..7dc6611e)
 - The signature check refuses a non-canonical S and low-order keys (KATs in `updsig/tests.rs`).
 - A retried or reordered block of the C6 image poisons its hash (`StreamCheck`): the install fails and TRIAL is not set.
-- `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes.
+- `check_update_images.py` fails the gate when a non-sys-dev image holds the development key bytes, and when release key
+  slot 0 holds that key, zeros, a key of small order or no key at all by the curve. An empty slot 0 passes and is said aloud.
 - `apppkg::verify` also loads the ELF as the installer would (`elf::load_installed`) and compares its manifest name with
   the signed one; `verify_signature` is the signature-and-hash part alone (the packer's self-check).
 - (Superseded 2026-12-18.) The store used to live on the card, so the card holder chose the publishers. It does not:
