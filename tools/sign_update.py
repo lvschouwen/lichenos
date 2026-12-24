@@ -13,6 +13,7 @@ A release, whose key is on a machine without a network (docs/release-key.md), ta
 and signature together only when the manifest names these image files and the signature is by the key that badges have in
 the slot it names (boot/boot-esp32p4/release-keys.txt). Both refuse what no badge could install: an empty slot N, a key N
 that this very release refuses (REFUSED_KEYS), a --p4 image that does not carry the C6 manifest of --c6 and --stage.
+--prepare also refuses an image of another version than this tree's IMAGE_VERSION.
 
 A development image is signed in one step, with a seed on this machine:
 
@@ -83,6 +84,13 @@ def check_pair(p4, c6, stage, link_major):
             raise Refused(f"the --p4 image was built for another {name} file")
 
 
+def check_current(p4):
+    """A new request is for an image of this tree's version: an older build may lack what this tree refuses."""
+    built, want = find_version(p4), check_update_images.tree_version()
+    if built != want:
+        raise Refused(f"the --p4 image is version {built}, this tree is version {want} (IMAGE_VERSION): build it again")
+
+
 def signing_key(key_id):
     """The public release key that badges have in slot `key_id`, when this release may be signed with it."""
     slots, refused, _dev, problems = check_update_images.tree_keys()
@@ -92,7 +100,8 @@ def signing_key(key_id):
     if key is None:
         raise Refused(f"release key slot {key_id} is empty in release-keys.txt: no badge would take this update")
     if key in refused:
-        raise Refused(f"this release refuses the key of slot {key_id} (REFUSED_KEYS): it cannot be signed with that key")
+        raise Refused(f"this release refuses the key of slot {key_id} (REFUSED_KEYS). Is the right key on the "
+                      "list? Never sign with the leaked one")
     return key
 
 
@@ -194,6 +203,7 @@ def run(o):
     if o.prepare:
         key = signing_key(o.key_id)
         check_pair(p4, c6, stage, o.link_major)
+        check_current(p4)
         text = release_key.summary(m)
         with open(o.out, "wb") as f:
             f.write(m)

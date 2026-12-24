@@ -42,12 +42,19 @@ class Release(t.Bench):
         self.seed, public = self.new_key()
         self.public = bytes.fromhex(public)
         self.keys([self.public, None])
+        self.tree(VERSION)
         self.files = ["--p4", self.path("p4", P4), "--c6", self.path("c6", C6), "--stage", self.path("stage", STAGE)]
         self.req, self.sig, self.out = (str(self.dir / n) for n in ("r.req", "r.sig", "signed.bin"))
 
     def keys(self, slots, refused=(), problems=()):
         """What the tree's release-keys.txt and REFUSED_KEYS say, for this test only: no test key is ever in the tree."""
         p = mock.patch.object(check_update_images, "tree_keys", lambda: (slots, list(refused), bytes(32), list(problems)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tree(self, version):
+        """The IMAGE_VERSION of the tree, for this test only."""
+        p = mock.patch.object(check_update_images, "tree_version", lambda: version)
         p.start()
         self.addCleanup(p.stop)
 
@@ -159,7 +166,7 @@ class Release(t.Bench):
         os.unlink(self.req + ".txt")
         prepare = ("--prepare", "--key-id", 0, "--link-major", 2, *self.files, "--out", self.dir / "again")
         for keys, words in ((([None, self.public],), "slot 0 is empty"),
-                            (([self.public, None], [self.public]), "refuses the key of slot 0"),
+                            (([self.public, None], [self.public]), "Never sign with the leaked one"),
                             (([self.public, None], [], ["slot 0 is broken"]), "slot 0 is broken")):
             self.keys(*keys)
             self.refused(self.su(*prepare), words)
@@ -190,6 +197,18 @@ class Release(t.Bench):
     def test_a_version_the_image_does_not_have_is_refused(self):
         r = self.su("--prepare", "--key-id", 0, "--link-major", 2, "--version", 8, *self.files, "--out", self.req)
         self.refused(r, "not the version compiled into the image (7)")
+
+    def test_an_image_of_another_version_than_the_tree_is_not_prepared(self):
+        for version in (VERSION - 1, VERSION + 1):
+            self.tree(version)
+            r = self.su("--prepare", "--key-id", 0, "--link-major", 2, *self.files, "--out", self.req)
+            self.refused(r, f"version 7, this tree is version {version}")
+        self.assertFalse(os.path.exists(self.req))
+
+    def test_the_tree_names_one_version(self):
+        self.doCleanups()  # the real one
+        src = (HERE.parent / "kcore/src/updsig.rs").read_text()
+        self.assertEqual(check_update_images.tree_version(), check_update_images.image_version(src))
 
     def test_arguments_of_the_other_step_are_refused(self):
         for args in (["--prepare", "--link-major", 2], ["--prepare", "--key-id", 0, "--link-major", 2, "--request", "r"],

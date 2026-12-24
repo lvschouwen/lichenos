@@ -28,6 +28,9 @@ So keep them in **two different places**, where no fire and no thief gets both.
 
     curl -sL https://raw.githubusercontent.com/lvschouwen/lichenos/main/tools/release_key.py | sha256sum
 
+Then open the history of that file, https://github.com/lvschouwen/lichenos/commits/main/tools/release_key.py, and look at
+the last change. Do you not know it? Stop: do not use the file until you know who made that change, and why.
+
 **On the offline machine:**
 
     mkdir -m 700 ~/key
@@ -79,8 +82,8 @@ To make the file again from the paper: `python3 -I ~/key/release_key.py restore 
 
     ./boot/check.sh
 
-Look for the lines `release key slot 0` and `release key slot 1`. Compare their fingerprints with the ones you wrote down. A wrong paste, one key twice or the
-development key stops it. Commit the file: it holds nothing secret.
+Look for the lines `release key slot 0` and `release key slot 1`. Compare their fingerprints with the ones you wrote down.
+A wrong paste, one key twice or the development key stops it. Commit the file: it holds nothing secret.
 
 The keys reach a badge with the **boot stage**, over the USB cable. Write it to every badge before it leaves your hands:
 
@@ -109,8 +112,8 @@ above, is `VERSION_MAJOR` in `link/src/frame.rs`.
       --p4 target/lichen/esp32p4/kernel.slot.bin --c6 c6/target/kernel-c6.bin \
       --stage boot/target/c6stage/stage-c6.bin --out target/release.req
 
-It stops when no badge could install this. Leave the summary on the screen. Copy `target/release.req` and
-`target/release.req.txt` to the carry stick.
+It stops when no badge could install this. Leave the summary on the screen. Empty the carry stick, then
+copy `target/release.req` and `target/release.req.txt` to it.
 
 **On the offline machine.** It was off, so first bring back the key and the tool, both from the **key stick**:
 

@@ -145,6 +145,11 @@ def image_version(src):
     return int(m.group(1))
 
 
+def tree_version():
+    """The version a kernel image built from the sources as they are now carries."""
+    return image_version(read_text("kcore/src/updsig.rs"))
+
+
 def versions(data):
     tag, out, at = b"lichen-fw-ver-v1", [], 0
     while (at := data.find(tag, at)) >= 0:
@@ -199,7 +204,7 @@ def main(argv):
         done = f"{len(stages)} stage image(s) checked"
     else:
         d = argv[1] if len(argv) > 1 else os.path.join(ROOT, "target", "lichen", "esp32p4")
-        found, n = check(d, key, image_version(read_text("kcore/src/updsig.rs")))
+        found, n = check(d, key, tree_version())
         problems += found
         done = f"{n} kernel files scanned in {d}"
     for p in problems:
