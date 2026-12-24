@@ -2,6 +2,7 @@
 //! the host with proptest. The kernel and the platform crates only glue it to the machine.
 #![no_std]
 
+pub mod accents;
 pub mod account;
 pub mod backlight;
 pub mod backoff;

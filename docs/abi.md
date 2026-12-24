@@ -207,6 +207,10 @@ The rules each row implies, which wave 2 implements and tests:
     the next one is queued only when the app has taken everything before it, so a slow app is never flooded and nothing
     runs on after the release. Enter, Esc, Tab, the modifiers and the badge's own keys never repeat. An app acts on a
     REPEAT only where doing it again does no harm (moving, typing), never where a key asks or decides: `Key::acts`.
+    `text` is what the key types, any Unicode character. The right Alt key is AltGr (#881, `kcore::accents`, the layout "US
+    International" with the accents on AltGr): a key that has a character there comes with that `text` and without
+    `mods::ALT`; an accent comes with `text` 0, and the next letter carries it. The wire is what it was, so an app that
+    reads `text` gets these letters without being built again.
 - Bulk data goes through shared memory, not messages: a gfx surface's pixels come as an SHM handle with SURFACE_CREATE's reply (created by the service). fs moves at most `IO_MAX` = 224 bytes inline per call. Paths are at most `PATH_MAX` = 116 bytes, so that RENAME's two paths fit in one message; this stays for the Core Release (decision 2).
 - Status messages carry state and numbers only: no address, MAC, SSID or key.
 

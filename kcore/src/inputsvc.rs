@@ -24,8 +24,14 @@
 //! something decides once. After `REPEAT_FOR_MS` it ends, so a key held down in a pocket does not keep an app busy.
 //! While the kernel was held up nobody looked at the keyboard: that time does not count, or a tap would come twice.
 //!
+//! **AltGr and accents** (#881, `accents`): with the right Alt key a key types another character, and the app sees that as
+//! `text` without `mods::ALT`, or the key would count as a shortcut. An accent types nothing: it waits for the app's next
+//! key and goes onto that letter. A letter that does not take it comes as it is; any other key but a modifier, and the
+//! loss of the focus, drops the accent. A key without a character of its own there is with Alt what it always was.
+//!
 //! The key layout (matrix code to HID usage and text) is data the badge hardware defines; `Keymap` is its seam and
 //! `PassThrough` the placeholder that names keys `0xF000 + code` until that table exists.
+use crate::accents::{is_accent, with_accent};
 use crate::input::{KeyEvent, Raw};
 use lichen_abi::svc::input::{mods, Event, Key, KeyAction, Reply, Request};
 
@@ -41,6 +47,9 @@ pub const REPEAT_EVERY_MS: u32 = 50;
 pub const REPEAT_FOR_MS: u32 = 14_000;
 /// Two polls further apart than this: the kernel was held up.
 const STALL_MS: u32 = 100;
+/// The right Alt key in `Mapped::modifier`, beside `mods::ALT`. Never on the wire, whose decoder refuses bits it does not know.
+pub const ALTGR: u16 = 1 << 15;
+const _: () = assert!(ALTGR & mods::ALL == 0);
 /// HID usage of Escape (page 7).
 pub const HID_ESC: u16 = 0x29;
 const HID_BACKSPACE: u16 = 0x2A;
@@ -56,7 +65,7 @@ pub struct Mapped {
     pub text: u32,
     /// What it types under Shift, 0 for the same as `text`.
     pub shifted: u32,
-    /// The `mods` bit this key holds while down, 0 for a plain key.
+    /// The `mods` bit this key holds while down (and `ALTGR`), 0 for a plain key.
     pub modifier: u16,
 }
 
@@ -77,6 +86,11 @@ impl Mapped {
 pub trait Keymap {
     /// `code` is the chip's key number 1..=80.
     fn map(&self, code: u8) -> Mapped;
+    /// What the key that types `plain` types with AltGr (`shift`: and Shift), if it has a character there. A combining one
+    /// is an accent for the letter that follows.
+    fn third(&self, _plain: char, _shift: bool) -> Option<char> {
+        None
+    }
 }
 
 /// The placeholder layout: key `n` is usage `0xF000 + n`, typing nothing.
@@ -116,6 +130,8 @@ struct Client {
     down: u128,
     /// The press of an Esc that is still down: the client's only when it is let go before `HOLD_ESC_MS`.
     esc: Option<Key>,
+    /// The accent typed last, which waits for its letter.
+    accent: Option<char>,
     /// The queue lost an event: when it drains, every key still down is released.
     resync: bool,
     /// Events waited since the last signal.
@@ -141,6 +157,7 @@ impl Client {
             len: 0,
             down: 0,
             esc: None,
+            accent: None,
             resync: false,
             signal: false,
             tag: 0,
@@ -170,6 +187,28 @@ impl Client {
         } else {
             self.signal = true;
         }
+    }
+    /// What a press of `m` types with `held` modifiers down, and the modifiers the app is told of.
+    fn types(&mut self, keymap: &impl Keymap, m: &Mapped, held: u16) -> (u32, u16) {
+        let mods = held & mods::ALL;
+        if m.modifier != 0 {
+            // Shift between an accent and its letter
+            return (0, mods);
+        }
+        let accent = self.accent.take();
+        let own = if held & ALTGR != 0 { char::from_u32(m.text) } else { None };
+        let Some(third) = own.and_then(|c| keymap.third(c, held & mods::SHIFT != 0)) else {
+            let plain = m.typed(held);
+            let made = accent.and_then(|a| with_accent(char::from_u32(plain)?, a));
+            return (made.map_or(plain, u32::from), mods);
+        };
+        // AltGr has chosen the character: for the app it is no Alt
+        let mods = mods & !mods::ALT;
+        if is_accent(third) {
+            self.accent = Some(third);
+            return (0, mods);
+        }
+        (third.into(), mods)
     }
     fn pop(&mut self) -> Option<Event> {
         if self.len == 0 {
@@ -218,6 +257,9 @@ struct Again {
     code: u8,
     since: u32,
     due: u32,
+    /// The character that AltGr or an accent made of the press: it stays, whatever is let go meanwhile. 0: what the key
+    /// types with the modifiers of the moment.
+    made: u32,
 }
 
 impl<K: Keymap, const C: usize> InputSvc<K, C> {
@@ -361,7 +403,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         if (now_ms.wrapping_sub(a.due) as i32) < 0 {
             return;
         }
-        let (m, mods, bit) = (self.keymap.map(a.code), self.mods(), 1u128 << (a.code - 1));
+        let (m, held, bit) = (self.keymap.map(a.code), self.modifiers(), 1u128 << (a.code - 1));
         // only who saw it go down; after a change of focus that is nobody
         let c = self.clients.iter_mut().flatten().find(|c| c.focused && c.announced && c.down & bit != 0);
         let Some(c) = c.filter(|_| now_ms.wrapping_sub(a.since) < REPEAT_FOR_MS) else {
@@ -370,7 +412,9 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         };
         if c.len == 0 && !c.resync {
             let time_us = now_ms as u64 * 1000;
-            c.push(Event::Key(Key { code: m.code, mods, action: KeyAction::Repeat, text: m.typed(mods), time_us }));
+            let mods = held & mods::ALL;
+            let (text, mods) = if a.made != 0 { (a.made, mods & !mods::ALT) } else { (m.typed(held), mods) };
+            c.push(Event::Key(Key { code: m.code, mods, action: KeyAction::Repeat, text, time_us }));
             self.again = Some(Again { due: now_ms.wrapping_add(REPEAT_EVERY_MS), ..a });
         }
     }
@@ -410,8 +454,9 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
         }
     }
 
-    fn mods(&self) -> u16 {
-        (1..=80u8).filter(|c| self.held >> (c - 1) & 1 != 0).fold(0, |m, c| m | self.keymap.map(c).modifier) & mods::ALL
+    /// The modifiers that are down: `mods`, and `ALTGR`.
+    fn modifiers(&self) -> u16 {
+        (1..=80u8).filter(|c| self.held >> (c - 1) & 1 != 0).fold(0, |m, c| m | self.keymap.map(c).modifier)
     }
 
     /// What an edge does to the keyboard's own state: what the key means, its bit, and whether it was down already. None
@@ -438,12 +483,14 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
     fn key(&mut self, k: KeyEvent, now_ms: u32, owner: Option<ClientId>) {
         self.sync(now_ms, owner);
         let Some((m, bit, was_down)) = self.track(k) else { return };
-        let mods = self.mods();
+        let held = self.modifiers();
+        let mods = held & mods::ALL;
         let Some(c) = self.clients.iter_mut().flatten().find(|c| c.focused && c.announced) else {
             self.unfocused = self.unfocused.saturating_add(1);
             return;
         };
         if m.code == HID_ESC {
+            c.accent = None;
             let edge = |action| Key { code: m.code, mods, action, text: 0, time_us: k.t_ms as u64 * 1000 };
             if k.pressed {
                 // The press that opened the app is not the app's.
@@ -467,15 +514,17 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
             (false, false) => return,
             (false, true) => KeyAction::Up,
         };
-        let text = if k.pressed && !was_down { m.typed(mods) } else { 0 };
+        let (text, mods) = if k.pressed && !was_down { c.types(&self.keymap, &m, held) } else { (0, mods) };
         let queued = c.push(Event::Key(Key { code: m.code, mods, action, text, time_us: k.t_ms as u64 * 1000 }));
         // A press the queue lost was never seen (its release is dropped too); a release it lost stays owed, and the
         // resync at the next drain pays it.
         if queued {
             c.down = if k.pressed { c.down | bit } else { c.down & !bit };
-            if k.pressed && m.repeats() {
+            // an accent that is held stays one accent
+            if k.pressed && m.repeats() && c.accent.is_none() {
                 let (code, since) = (k.code, k.t_ms);
-                self.again = Some(Again { code, since, due: since.wrapping_add(REPEAT_AFTER_MS) });
+                let made = if text == m.typed(held) { 0 } else { text };
+                self.again = Some(Again { code, since, due: since.wrapping_add(REPEAT_AFTER_MS), made });
                 self.polled = now_ms;
             }
         }
@@ -485,7 +534,7 @@ impl<K: Keymap, const C: usize> InputSvc<K, C> {
 /// Every key the client saw go down is released, so no consumer keeps one held across a focus change. An Esc still down
 /// was not seen and never will be.
 fn release_all<K: Keymap>(c: &mut Client, keymap: &K) {
-    c.esc = None;
+    (c.esc, c.accent) = (None, None);
     let mut d = c.down;
     while d != 0 {
         let n = d.trailing_zeros() as u8;
@@ -1083,6 +1132,145 @@ mod tests {
             last = Some(k);
         }
         assert_eq!(last.map(|k| (k.text, k.mods)), Some(('Q' as u32, mods::SHIFT)));
+    }
+
+    /// The badge's own layout, with app A in front, and the chip's numbers of the keys these tests press.
+    mod altgr {
+        use super::*;
+        use crate::keymap::Badge;
+
+        const ALTGR_KEY: u8 = 0x44;
+        const ALT: u8 = 0x3f;
+        const SHIFT: u8 = 0x29;
+        const QUOTE: u8 = 0x3a;
+        const SLASH: u8 = 0x36;
+        const E: u8 = 0x18;
+        const N: u8 = 0x2f;
+
+        struct Desk {
+            s: InputSvc<Badge, 2>,
+            t: u32,
+            front: ClientId,
+        }
+
+        impl Desk {
+            fn new() -> Desk {
+                let mut s = InputSvc::new(Badge);
+                for id in [A, B] {
+                    s.connect(id).unwrap();
+                    s.request(id, Request::Focus, 0, Some(A)).unwrap();
+                }
+                Desk { s, t: 1000, front: A }
+            }
+            fn edge(&mut self, code: u8, pressed: bool) {
+                self.t += 10;
+                self.s.feed(k(code, pressed, self.t), self.t, Some(self.front));
+            }
+            /// Press and let go, with `with` held around it.
+            fn tap(&mut self, with: &[u8], code: u8) -> &mut Self {
+                with.iter().for_each(|c| self.edge(*c, true));
+                self.edge(code, true);
+                self.edge(code, false);
+                with.iter().rev().for_each(|c| self.edge(*c, false));
+                self
+            }
+            fn events(&mut self) -> Vec<Key> {
+                let mut v = Vec::new();
+                while let Ok(Reply::Next(Some(e))) =
+                    self.s.request(self.front, Request::NextEvent, self.t, Some(self.front))
+                {
+                    v.extend(if let Event::Key(k) = e { Some(k) } else { None });
+                }
+                v
+            }
+            /// What the app in front reads: the character and the modifiers of every press that types one.
+            fn read(&mut self) -> Vec<(char, u16)> {
+                let v = self.events();
+                v.iter().filter(|k| k.text != 0).map(|k| (char::from_u32(k.text).unwrap(), k.mods)).collect()
+            }
+        }
+
+        #[test]
+        fn altgr_types_the_other_letter_and_is_no_alt_for_the_app() {
+            let mut d = Desk::new();
+            assert_eq!(d.tap(&[ALTGR_KEY], E).read(), [('é', 0)]);
+            assert_eq!(d.tap(&[ALTGR_KEY, SHIFT], E).read(), [('É', mods::SHIFT)]);
+            assert_eq!(d.tap(&[ALTGR_KEY], 0x10).read(), [('€', 0)]);
+            // a key without a letter of its own there, and the left Alt key: as before
+            assert_eq!(d.tap(&[ALTGR_KEY], 0x27).read(), [('k', mods::ALT)]);
+            assert_eq!(d.tap(&[ALT], E).read(), [('e', mods::ALT)]);
+            assert_eq!(d.tap(&[], E).read(), [('e', 0)]);
+            // the key itself is what it was: an app that shows the keyboard sees it go down and up
+            d.tap(&[], ALTGR_KEY);
+            let v: Vec<_> = d.events().iter().map(|k| (k.code, k.action, k.mods, k.text)).collect();
+            assert_eq!(v, [(0xE6, KeyAction::Down, mods::ALT, 0), (0xE6, KeyAction::Up, 0, 0)]);
+        }
+
+        #[test]
+        fn an_accent_waits_for_its_letter() {
+            let mut d = Desk::new();
+            d.tap(&[ALTGR_KEY], QUOTE);
+            let accent = d.events().into_iter().find(|k| k.code == 0x34 && k.action == KeyAction::Down).unwrap();
+            assert_eq!((accent.text, accent.mods), (0, 0), "the app sees the key, and nothing to type");
+            assert_eq!(d.tap(&[], N).tap(&[], N).read(), [('ń', 0), ('n', 0)], "it is for one letter");
+            // Shift for the letter comes in between
+            assert_eq!(d.tap(&[ALTGR_KEY], QUOTE).tap(&[SHIFT], N).read(), [('Ń', mods::SHIFT)]);
+            assert_eq!(d.tap(&[ALTGR_KEY, SHIFT], SLASH).tap(&[], 0x28).read(), [('ł', 0)]);
+            // the plain keys are no accents: an apostrophe is typed at once
+            assert_eq!(d.tap(&[], QUOTE).tap(&[], N).read(), [('\'', 0), ('n', 0)]);
+        }
+
+        #[test]
+        fn an_accent_that_finds_no_letter_is_gone() {
+            let mut d = Desk::new();
+            assert_eq!(d.tap(&[ALTGR_KEY], QUOTE).tap(&[], 0x16).tap(&[], E).read(), [('q', 0), ('e', 0)]);
+            // the newest of two counts
+            assert_eq!(d.tap(&[ALTGR_KEY], QUOTE).tap(&[ALTGR_KEY], 0x0b).tap(&[], E).read(), [('è', 0)]);
+            for other in [0x33u8, 0x3b, 0x08, 0x01, 0x15] {
+                let v = d.tap(&[ALTGR_KEY], QUOTE).tap(&[], other).tap(&[], E).read();
+                assert_eq!(v, [('e', 0)], "after key {other:#x}");
+            }
+            d.tap(&[ALTGR_KEY], QUOTE).s.reset_keys();
+            assert_eq!(d.tap(&[], E).read(), [('e', 0)], "the keyboard was read anew");
+        }
+
+        #[test]
+        fn an_accent_is_for_the_app_it_was_typed_in() {
+            let mut d = Desk::new();
+            d.tap(&[ALTGR_KEY], QUOTE).front = B;
+            assert_eq!(d.tap(&[], E).read(), [('e', 0)]);
+            d.front = A;
+            assert_eq!(d.tap(&[], E).read(), [('e', 0)], "nor does it come back later");
+        }
+
+        #[test]
+        fn a_held_key_repeats_the_letter_it_typed_and_an_accent_does_not_repeat() {
+            let mut d = Desk::new();
+            let mut held = |with: &[u8], before: Option<u8>, code: u8| {
+                if let Some(c) = before {
+                    d.tap(&[ALTGR_KEY], c);
+                }
+                with.iter().for_each(|c| d.edge(*c, true));
+                d.edge(code, true);
+                with.iter().for_each(|c| d.edge(*c, false));
+                d.events();
+                let mut v = Vec::new();
+                for _ in 0..70 {
+                    d.t += 10;
+                    d.s.poll(d.t, Some(A));
+                    v.extend(d.events().iter().map(|k| (k.action, char::from_u32(k.text).unwrap(), k.mods)));
+                }
+                d.edge(code, false);
+                d.events();
+                v.dedup();
+                v
+            };
+            // AltGr is let go before the letter, as hands do
+            assert_eq!(held(&[ALTGR_KEY], None, E), [(KeyAction::Repeat, 'é', 0)]);
+            assert_eq!(held(&[], Some(QUOTE), N), [(KeyAction::Repeat, 'ń', 0)]);
+            assert_eq!(held(&[], None, N), [(KeyAction::Repeat, 'n', 0)]);
+            assert_eq!(held(&[ALTGR_KEY], None, QUOTE), [], "not as the apostrophe either");
+        }
     }
 
     mod props {

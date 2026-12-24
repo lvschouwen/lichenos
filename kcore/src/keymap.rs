@@ -6,8 +6,9 @@
 //! are `0xF000 + n`. Positions 0x47..=0x4F are not wired to a key.
 //!
 //! A key's `text` is what it types; `shifted` what it types under Shift (0: the same). Keys that type nothing
-//! (modifiers, Esc, arrows, the badge keys) have 0 for both. Esc is key 0x01: with this table hold-Esc works.
-use crate::inputsvc::{Keymap, Mapped};
+//! (modifiers, Esc, arrows, the badge keys) have 0 for both. Esc is key 0x01: with this table hold-Esc works. The right Alt
+//! key is AltGr; what the keys type with it is in `accents` (#881).
+use crate::inputsvc::{Keymap, Mapped, ALTGR};
 use lichen_abi::svc::input::mods;
 
 /// HID usage ids the OS itself reacts to, and the badge keys.
@@ -90,7 +91,7 @@ const LAYOUT: [Option<Mapped>; 80] = [
     Some(Mapped { code: 0x002c, text: 0x20, shifted: 0x20, modifier: 0 }), // 41 SPACE
     Some(Mapped { code: 0x002c, text: 0x20, shifted: 0x20, modifier: 0 }), // 42 SPACE
     Some(Mapped { code: 0x002c, text: 0x20, shifted: 0x20, modifier: 0 }), // 43 SPACE
-    Some(Mapped { code: 0x00e6, text: 0x0, shifted: 0x0, modifier: mods::ALT }), // 44 RALT
+    Some(Mapped { code: 0x00e6, text: 0x0, shifted: 0x0, modifier: mods::ALT | ALTGR }), // 44 RALT
     Some(Mapped { code: 0x0013, text: 0x70, shifted: 0x50, modifier: 0 }), // 45 p
     Some(Mapped { code: 0x002f, text: 0x5b, shifted: 0x7b, modifier: 0 }), // 46 [
     None,                                                                // 47
@@ -119,6 +120,9 @@ impl Keymap for Badge {
             Some(Some(m)) => *m,
             _ => unwired(code),
         }
+    }
+    fn third(&self, plain: char, shift: bool) -> Option<char> {
+        crate::accents::third(plain, shift)
     }
 }
 
@@ -155,7 +159,7 @@ mod tests {
             (0x3d, mods::CTRL),
             (0x3e, mods::META),
             (0x3f, mods::ALT),
-            (0x44, mods::ALT),
+            (0x44, mods::ALT | ALTGR),
             (0x1f, mods::FN),
         ] {
             assert_eq!((at(c).modifier, at(c).text), (bit, 0), "{c:#x}");

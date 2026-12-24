@@ -58,7 +58,9 @@ pub struct Key {
     pub code: u16,
     pub mods: u16,
     pub action: KeyAction,
-    /// The Unicode scalar value the key types under the current layout, 0 for none; a REPEAT types it again.
+    /// The Unicode scalar value the key types under the current layout, 0 for none; a REPEAT types it again. Any character,
+    /// not only ASCII: with the right Alt key (AltGr, then without `mods::ALT`) or after an accent, which types nothing
+    /// itself (#881).
     pub text: u32,
     /// TIME_MONO when the key changed, or repeated.
     pub time_us: u64,

@@ -49,6 +49,34 @@ You see **Home**. The arrows move, Enter opens, and Esc goes back (the screen ca
 To turn the badge off, open **Status**, then **Power**, choose **Power off** and press Enter twice. It can stay lit for
 half a minute. On USB power it stays on. **Pocket lock** in Settings locks the keys once the screen has gone dark.
 
+### Letters with accents, and other signs
+
+Hold the <kbd>Alt</kbd> key to the right of the space bar. With it, and Shift for a capital, one key types one letter:
+<kbd>e</kbd> é, <kbd>r</kbd> ë, <kbd>a</kbd> á, <kbd>q</kbd> ä, <kbd>w</kbd> å, <kbd>i</kbd> í, <kbd>j</kbd> ï,
+<kbd>o</kbd> ó, <kbd>p</kbd> ö, <kbd>u</kbd> ú, <kbd>y</kbd> ü, <kbd>n</kbd> ñ, <kbd>,</kbd> ç, <kbd>s</kbd> ß,
+<kbd>l</kbd> ø, <kbd>z</kbd> æ, <kbd>x</kbd> œ, <kbd>d</kbd> ð, <kbd>t</kbd> þ, and signs too: <kbd>5</kbd> €,
+<kbd>/</kbd> ¿, <kbd>1</kbd> ¹, <kbd>;</kbd> ¶.
+
+Every other letter takes two steps: first an accent with that same Alt key, which shows nothing yet, then the letter.
+
+| Alt and | Accent | For example |
+|---|---|---|
+| <kbd>'</kbd> | acute | ć ń ś ý ź |
+| <kbd>&#96;</kbd> | grave | à è ì ò ù |
+| <kbd>6</kbd> | circumflex | â ê î ô û |
+| <kbd>.</kbd> | dot above | ė ż, and on an i the ı without a dot |
+| <kbd>Shift</kbd> <kbd>'</kbd> | two dots | ä ë ï ö ü ÿ |
+| <kbd>Shift</kbd> <kbd>&#96;</kbd> | tilde | ã õ |
+| <kbd>Shift</kbd> <kbd>.</kbd> | caron | č ě ř š ž |
+| <kbd>Shift</kbd> <kbd>2</kbd> | double acute | ő ű |
+| <kbd>Shift</kbd> <kbd>3</kbd> | line above | ā ē ī ū |
+| <kbd>Shift</kbd> <kbd>5</kbd> | cedilla | ş ķ ļ |
+| <kbd>Shift</kbd> <kbd>6</kbd> | comma below | ș ț |
+| <kbd>Shift</kbd> <kbd>8</kbd> | ogonek | ą ę į ų |
+| <kbd>Shift</kbd> <kbd>9</kbd> | breve | ă ğ ŭ |
+| <kbd>Shift</kbd> <kbd>0</kbd> | ring | ů |
+| <kbd>Shift</kbd> <kbd>/</kbd> | stroke | đ ł |
+
 ## 4. The apps that come with it
 
 | App | For |
