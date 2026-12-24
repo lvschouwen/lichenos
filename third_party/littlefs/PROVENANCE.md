@@ -45,6 +45,8 @@
    (`Counting::follow`) where a pair is dropped or replaced. `Volume::held_blocks` is what only open files hold, `Volume::blocks_of` what a size takes,
    `Volume::visit_blocks` LittleFS's own walk (for tests), `Volume::emptied` how much an open with `TRUNC` threw away;
    `previous_tag` and the fields of `OpenEntry` are `pub(crate)`.
+11. `src/file.rs` (`create_file_entry`): making a file on a full volume answers `NoSpace` where the name fits a directory
+   pair (always, with 4 KiB blocks). Upstream says `NameTooLong` for both.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).

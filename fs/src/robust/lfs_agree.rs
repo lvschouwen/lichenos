@@ -234,8 +234,7 @@ fn mix<D: BlockDevice + 'static>(dev: D, seed: u64, changes: usize) -> (u32, u32
     for n in 0..changes {
         match change(&mut b, n, &mut next, &mut files, &mut open) {
             Ok(()) => {}
-            // LittleFS says "name too long" when it has no room for a new entry
-            Err(FsError::NoSpace | FsError::NameTooLong) => {
+            Err(FsError::NoSpace) => {
                 refused += 1;
                 files.retain(|f| b.stat(f).is_ok());
                 let gone = files.len() / 2;

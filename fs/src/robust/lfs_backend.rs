@@ -247,3 +247,20 @@ fn closing_a_file_that_lost_a_write_is_an_error() {
     assert_eq!(b.close(h), Err(FsError::NoSpace), "what went wrong, once more");
     assert_eq!(b.stat("/f").unwrap().size, 3);
 }
+
+/// No room for one more name in a folder is a full volume, whatever the name is.
+#[test]
+fn a_new_file_on_a_full_volume_finds_no_space() {
+    let mut token = LfsToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    let h = b.open("/all", OpenMode::Create).unwrap();
+    while b.write(&h, &[2; 4096]).is_ok() {
+        b.sync_file(&h).unwrap();
+    }
+    drop(b.close(h));
+    let first = (0..2000).find_map(|i| {
+        let h = b.open(&format!("/{i:0100}"), OpenMode::Create);
+        h.and_then(|h| b.close(h)).err()
+    });
+    assert_eq!(first, Some(FsError::NoSpace));
+}

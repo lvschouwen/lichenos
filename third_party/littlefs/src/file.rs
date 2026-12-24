@@ -85,6 +85,20 @@ fn attribute_validation_survives_only_compatible_limits() {
     assert_eq!(checkpoint.resume_at(12), 72);
 }
 
+/// LOCAL: a name that no block of 128 bytes can hold is too long, on an empty volume; a short one is not.
+#[cfg(test)]
+#[test]
+fn only_a_name_that_fits_nowhere_is_too_long() {
+    use crate::{ram::RamStorage, Filesystem, OpenFlags};
+    let mut image = std::vec![0u8; 128 * 64];
+    let mut flash = RamStorage::<128>::new(&mut image);
+    Filesystem::<_>::format(&mut flash).unwrap();
+    let fs = Filesystem::<_>::mount(&mut flash).unwrap();
+    let mut new = |len: usize| fs.open(std::string::String::from_utf8(std::vec![b'n'; len]).unwrap().as_str(), OpenFlags::WRITE | OpenFlags::CREATE).map(drop);
+    assert_eq!(new(120), Err(Error::NameTooLong));
+    assert_eq!(new(10), Ok(()));
+}
+
 impl<B: Buffer> FileState<B> {
     pub fn new(slot: usize) -> Self {
         FileState { slot, pos: 0, off: 0, checkpoint: FileCheckpoint::IDLE, cache: Cache::new() }
@@ -247,8 +261,11 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             Attr::mem(Tag::new(REG, entry, name.len() as u32), name),
             Attr::tag(Tag::new(INLINESTRUCT, entry, 0)),
         ];
+        // LOCAL: only a name that may not fit a pair of its own is to blame, which takes tiny blocks. 64: the entry's other
+        // records and the end of the commit.
+        let fits = name.len() + 64 <= Self::META_MAX as usize / 2;
         match self.commit_reach(m, &a) {
-            Err(Error::NoSpace) => Err(Error::NameTooLong),
+            Err(Error::NoSpace) if !fits => Err(Error::NameTooLong),
             Err(e) => Err(e),
             Ok(crate::dir::Reach::Local) => self.follow_split(m, id),
             Ok(_) => self.find_with_id(m, &mut { path }, id, true).map(|_| ()),
