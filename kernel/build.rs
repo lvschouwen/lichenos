@@ -5,7 +5,8 @@ fn main() {
     // cold section's rule.
     let globs = cold_globs(plat);
     let script = if globs.is_empty() {
-        format!("{dir}/link-{plat}.ld")
+        // relative to the workspace root, where rustc links: a build directory that moves to another checkout stays good (#737)
+        format!("kernel/link-{plat}.ld")
     } else {
         let base = std::fs::read_to_string(format!("{dir}/link-{plat}.ld")).expect("link script");
         let anchor = "KEEP(*(.kcold.entry .kcold.entry.*))";

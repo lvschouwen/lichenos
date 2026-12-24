@@ -1,5 +1,5 @@
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    // relative to the workspace root, where rustc links: a build directory that moves to another checkout stays good (#737)
     println!("cargo::rustc-check-cfg=cfg(low_load)");
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=link-runtime.ld");
@@ -10,9 +10,9 @@ fn main() {
     assert!(matches!(mode.as_str(), "load" | "arm" | "verify"), "LICHEN_PROBE_LOW_MODE: load | arm | verify");
     if mode == "load" {
         println!("cargo:rustc-cfg=low_load");
-        println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+        println!("cargo:rustc-link-arg=-Tprobe-low/link.ld");
     } else {
-        println!("cargo:rustc-link-arg=-T{dir}/link-runtime.ld");
+        println!("cargo:rustc-link-arg=-Tprobe-low/link-runtime.ld");
     }
     println!("cargo:rustc-env=LICHEN_PROBE_LOW_MODE={mode}");
 }

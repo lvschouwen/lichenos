@@ -1,8 +1,8 @@
 //! Link script for the binary only (a link-arg for the host test builds of the workspace would break them), and the build-time
 //! options of the matrix (see build.sh): they reach the code as `env!` strings and are validated in `main.rs` at compile time.
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rustc-link-arg-bins=-T{dir}/link.ld");
+    // relative to the workspace root, where rustc links: a build directory that moves to another checkout stays good (#737)
+    println!("cargo:rustc-link-arg-bins=-Tprobe-perf/link.ld");
     println!("cargo:rerun-if-changed=link.ld");
     for (var, default) in [
         ("LICHEN_PERF_CPU", "360"),

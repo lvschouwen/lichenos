@@ -22,5 +22,6 @@ fn main() {
     let slots = boot_core::fwkeys::parse_source(&keys).unwrap_or_else(|e| panic!("release-keys.txt: {e}"));
     std::fs::write(format!("{out}/fwkeys.bin"), boot_core::fwkeys::record(&slots)).unwrap();
     println!("cargo:rustc-link-search={out}");
-    println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+    // relative to the workspace root, where rustc links: a build directory that moves to another checkout stays good (#737)
+    println!("cargo:rustc-link-arg=-Tboot-esp32p4/link.ld");
 }
