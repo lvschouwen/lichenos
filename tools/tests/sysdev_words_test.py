@@ -223,10 +223,13 @@ def check(text: str) -> tuple[list[str], int]:
     reader = Reader(text)
     accepts = reader.test(body(text, "fn is_word(l: &str) -> bool"))
     answers, families = command(reader, body(text, "fn command(line: &str)"))
+    if text.count("Feed::Line(l) if is_word(l) =>") != 1:
+        raise Unread("the console no longer asks is_word() alone whether a line is its own")
     wrong = {}
     for on, word in itertools.product(mixes(reader.features), sorted(reader.words)):
         image = f"in an image with {', '.join(sorted(on)) or 'no feature'}"
-        for line in (word, f"{word} x"):
+        # the word alone, with an argument, and a longer word that begins like it
+        for line in (word, f"{word} x", f"{word}x", f"{word}x x"):
             if accepts(line, on) and not answers(line, on):
                 wrong.setdefault(word, f"{word}: is_word() takes {line!r} and command() has no answer, {image}")
         # a word alone may stay out: `is_word` asks some for an argument, their parsers are cold code
@@ -259,6 +262,8 @@ CHANGES = {
     "a constant on one side only": (FS_IF, 'if cfg!(feature = "blk") && STORE_WORDS && line.starts_with("fs ") {'),
     "a test inside another": (CLOCK, 'if cfg!(feature = "dev-bt") {\n    ' + CLOCK),
     "an equality that nobody answers": (FS_ARM, FS_ARM + ' || l == "bogus"'),
+    "a prefix without its space": ('l.starts_with("c6up ")', 'l.starts_with("c6up")'),
+    "a condition at the caller": ("if is_word(l)", "if STORE_WORDS && is_word(l)"),
     "a return before a test": (CLOCK, "if !STORE_WORDS {\n        return;\n    }\n    " + CLOCK),
     "a test that goes on": ("return key(line);", "key(line);"),
 }
