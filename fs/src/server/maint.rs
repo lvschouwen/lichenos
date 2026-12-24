@@ -190,6 +190,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     #[inline(never)]
     pub fn check(&mut self, deep: bool) -> Result<(VolumeState, Option<CheckReport>), isize> {
         self.current_card()?;
+        self.medium.look_again();
         let state = self.probe();
         let report = self.vol.as_mut().map(|v| v.check(deep));
         Ok((state, report))

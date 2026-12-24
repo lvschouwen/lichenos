@@ -3,7 +3,8 @@
 //!
 //! The card holds the truth. A line is a copy of what one good read of this card brought, never of what was written:
 //! LittleFS reads back what it wrote, and that check has to see the card. The client keeps the rest of the rule
-//! (`super::BlkClient`): a write forgets its sector before it is sent, and a failure, another card or a mount empties all.
+//! (`super::BlkClient`): a write forgets its sector before it is sent, a failure, a mount and a check empty all, and a
+//! device reads only while its own card is up.
 use crate::block::SECTOR;
 
 /// Sectors kept, 12 KiB. Measured on the host: 16 are enough for a folder of any length, 24 for the records of all apps

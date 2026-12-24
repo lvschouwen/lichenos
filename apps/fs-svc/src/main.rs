@@ -72,8 +72,8 @@ struct Wire {
 }
 
 impl Transport for Wire {
-    fn now_us(&mut self) -> u64 {
-        abi::time_mono().unwrap_or(0)
+    fn now_us(&mut self) -> Option<u64> {
+        abi::time_mono().ok()
     }
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
         if self.ep.get() == 0 {

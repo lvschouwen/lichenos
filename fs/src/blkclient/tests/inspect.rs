@@ -146,8 +146,7 @@ fn a_card_put_back_or_exchanged_during_the_check_gets_no_write() {
 #[test]
 fn the_device_tells_its_card_and_its_writes_and_nothing_while_it_does_not_know() {
     let j = jobs_rig(true);
-    let mut dev = BlkDev(j.client);
-    assert_eq!(dev.stamp(), None, "nobody asked the kernel yet");
+    let mut dev = j.attached();
     let mut s = [0u8; SECTOR];
     dev.read_sectors(1, &mut s).unwrap();
     let first = dev.stamp().unwrap();
@@ -157,6 +156,6 @@ fn the_device_tells_its_card_and_its_writes_and_nothing_while_it_does_not_know()
     j.card.borrow_mut().info.generation += 1;
     assert!(dev.read_sectors(1, &mut s).is_err());
     assert_eq!(dev.stamp(), None, "after a failure");
-    dev.read_sectors(1, &mut s).unwrap();
+    assert!(dev.read_sectors(1, &mut s).is_err(), "it is not a device of the new card");
     assert_eq!(dev.stamp().unwrap().generation, first.generation + 1);
 }

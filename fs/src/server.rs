@@ -88,9 +88,11 @@ pub trait Medium<'m> {
     /// What `attach` lends for the mount: the backend's `Token`.
     type Token;
     fn card(&self) -> CardState;
-    /// A device for the card that is up now, and a token for its mount. Called only while nothing is mounted (the
-    /// previous mount's service and files are gone, so a token may be reused).
+    /// A device for the card that is up now, and for that one only, and a token for its mount. Called only while nothing is
+    /// mounted (the previous mount's service and files are gone, so a token may be reused).
     fn attach(&mut self) -> Option<(Self::Dev, &'m mut Self::Token)>;
+    /// The next reads are about the card itself: nothing that was read before may answer for it.
+    fn look_again(&mut self) {}
     /// The mounted volume failed for good (repeated device faults): the driver may re-probe the card.
     fn failed(&mut self);
     /// Block transfers that failed in the device (not refusals such as a write-protected card or an out-of-range
@@ -496,7 +498,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.vol.as_mut().is_none_or(|v| v.sync().is_ok())
     }
 
-    /// Drop the volume and everything granted on it, flushing what it can.
+    /// Drop the volume and everything granted on it, flushing what it can: nothing, when its card is not the one that is up
+    /// (`Medium::attach`).
     fn drop_mount(&mut self) {
         if let Some(v) = self.vol.take() {
             let _ = v.unmount();

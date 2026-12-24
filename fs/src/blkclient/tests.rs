@@ -19,6 +19,8 @@ use std::vec::Vec;
 
 const FS_PID: u32 = 7;
 const SECTORS: usize = 8192;
+/// `Card::now` of a badge whose clock does not answer.
+const NO_CLOCK: u64 = u64::MAX;
 
 struct Card {
     disk: Vec<u8>,
@@ -111,8 +113,9 @@ struct Wire {
     calls: Rc<Cell<u32>>,
 }
 impl Transport for Wire {
-    fn now_us(&mut self) -> u64 {
-        self.svc.borrow_mut().host().0.borrow().now * 1000
+    fn now_us(&mut self) -> Option<u64> {
+        let now = self.svc.borrow_mut().host().0.borrow().now;
+        (now != NO_CLOCK).then(|| now * 1000)
     }
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
         self.calls.set(self.calls.get() + 1);
@@ -369,6 +372,14 @@ impl Jobs {
         }
         assert_eq!(self.srv.serve_job(self.client, &JOB_LAY), Ok(true));
         self.card.borrow_mut().reports.pop().unwrap()
+    }
+
+    /// A device for the card that is up now, as a mount gets it.
+    fn attached(&self) -> BlkDev<'static, Wire> {
+        let token = || -> &'static mut MountToken { Box::leak(Box::new(MountToken::new())) };
+        let mut m = BlkMedium::new(self.client, token);
+        assert!(m.card().present);
+        m.attach().unwrap().0
     }
 }
 
@@ -746,4 +757,5 @@ fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
 }
 
 mod cache;
+mod exchanged;
 mod inspect;

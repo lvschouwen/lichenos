@@ -80,7 +80,7 @@ fn a_card_that_was_pulled_is_missed_within_a_second() {
 #[test]
 fn after_a_write_the_next_read_is_the_cards_own_word() {
     let j = jobs_rig(true);
-    let mut dev = BlkDev(j.client);
+    let mut dev = j.attached();
     let mut s = [0u8; SECTOR];
     dev.read_sectors(5, &mut s).unwrap();
     dev.clone().write_sectors(5, &[1; SECTOR]).unwrap();
@@ -98,9 +98,9 @@ fn after_a_write_the_next_read_is_the_cards_own_word() {
 }
 
 #[test]
-fn a_mount_a_failure_and_another_card_begin_without_copies() {
+fn after_a_mount_a_failure_a_reset_and_without_a_clock_the_card_is_read() {
     let j = jobs_rig(true);
-    let mut dev = BlkDev(j.client);
+    let mut dev = j.attached();
     let mut s = [0u8; SECTOR];
     let look = |dev: &mut BlkDev<'static, Wire>, s: &mut [u8; SECTOR]| {
         let before = reads(&j);
@@ -108,8 +108,7 @@ fn a_mount_a_failure_and_another_card_begin_without_copies() {
         reads(&j) - before
     };
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0));
-    let token = || -> &'static mut MountToken { Box::leak(Box::new(MountToken::new())) };
-    let _ = BlkMedium::new(j.client, token).attach().unwrap();
+    let _ = j.attached();
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "a mount");
     j.card.borrow_mut().broken = true;
     assert!(dev.read_sectors(4, &mut [0; SECTOR]).is_err());
@@ -117,18 +116,41 @@ fn a_mount_a_failure_and_another_card_begin_without_copies() {
     // the card is well again before anybody asks for the kept sector
     dev.clone().read_sectors(9, &mut [0; SECTOR]).unwrap();
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "a failure");
-    // the kernel tells of another card before a transfer runs into it
-    j.card.borrow_mut().info.generation += 1;
-    j.client.borrow_mut().refresh();
-    assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "another card");
+    // asked to look at the card again, the kernel may find another one
+    j.client.borrow_mut().reset();
+    assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "a reset");
+    j.card.borrow_mut().now = NO_CLOCK;
+    assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 1), "no clock");
+}
+
+/// A sector that went bad under the mounted volume, after it was read: a check is about the card, not about the copies.
+#[test]
+fn a_check_reads_the_card_itself() {
+    let mut j = with_apps(40);
+    assert_eq!(list(&mut j, "/sd/pictures"), Ok(40));
+    {
+        // the folder's sectors, where the names stand
+        let mut c = j.card.borrow_mut();
+        let name = b"p\0i\0c\0t\0u\0";
+        let at: Vec<usize> = (0..c.disk.len() / SECTOR)
+            .filter(|i| c.disk[i * SECTOR..(i + 1) * SECTOR].windows(name.len()).any(|w| w == name))
+            .collect();
+        assert!(at.len() > 2);
+        for i in at {
+            c.disk[i * SECTOR..(i + 1) * SECTOR].fill(0xFF);
+        }
+    }
+    assert_eq!(list(&mut j, "/sd/pictures"), Ok(40), "from the copies");
+    let (_, report) = j.srv.check(false).unwrap();
+    assert!(!report.unwrap().clean());
 }
 
 /// Thousands of reads, writes, failures and exchanged cards in any order, through two handles: a read that succeeds
-/// brings what the card in the slot holds.
+/// brings what the card in the slot holds, and an old card's handle neither reads nor writes the new one.
 #[test]
 fn whatever_happens_a_read_is_what_the_card_holds() {
     let j = jobs_rig(true);
-    let mut devs = [BlkDev(j.client), BlkDev(j.client)];
+    let mut devs = [j.attached(), j.attached()];
     let mut seed = 0x2545_F491u32;
     let mut any = |n: u32| {
         seed ^= seed << 13;
@@ -167,11 +189,20 @@ fn whatever_happens_a_read_is_what_the_card_holds() {
             }
             _ => {
                 // another card, noticed at the latest when the copies are too old
-                let mut c = j.card.borrow_mut();
-                c.disk[..70 * SECTOR].fill(any(256) as u8);
-                c.info.generation += 1;
-                drop(c);
+                let fill = any(256) as u8;
+                {
+                    let mut c = j.card.borrow_mut();
+                    c.disk[..70 * SECTOR].fill(fill);
+                    c.info.generation += 1;
+                }
                 pass(&j, FRESH_US);
+                for _ in 0..3 {
+                    assert!(dev.write_sectors(lba, &[!fill; SECTOR]).is_err());
+                    assert!(dev.read_sectors(any(60).into(), &mut buf[..SECTOR]).is_err());
+                    assert!(dev.read_sectors(lba, &mut buf[..2 * SECTOR]).is_err());
+                }
+                assert!(j.card.borrow().disk[..70 * SECTOR].iter().all(|b| *b == fill), "step {step}");
+                devs = [j.attached(), j.attached()];
             }
         }
     }
