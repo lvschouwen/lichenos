@@ -9,5 +9,5 @@ pub mod model;
 pub mod port;
 pub mod screen;
 
-pub use model::{press_of, FilePort, Files, Press};
+pub use model::{press_of, FilePort, Files, Press, Room};
 pub use screen::FilesScreen;

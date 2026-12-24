@@ -6,7 +6,7 @@
 extern crate alloc;
 
 use lichen_files::port::SdkFiles;
-use lichen_files::{press_of, FilesScreen, Press};
+use lichen_files::{press_of, FilesScreen, Press, Room};
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::cap;
 use lichen_sdk::abi::svc::id;
@@ -47,7 +47,8 @@ fn main(_: Args) -> Result<()> {
     let mut surface = gfx.create_surface(info.width, info.height, PixelFormat::Rgb565Panel)?;
     input.focus()?;
     let clock = lichen_sdk::time::Clock(Sys);
-    let mut screen = FilesScreen::new(SdkFiles::connect(Sys));
+    let mut room = Room::new();
+    let mut screen = FilesScreen::new(SdkFiles::connect(Sys), &mut room);
     loop {
         if show(&mut screen, &mut gfx, &mut surface, None)? {
             return Ok(());
@@ -102,4 +103,4 @@ fn show(
     }
     Ok(exit)
 }
-entry!(main, stack = 49 * 1024);
+entry!(main, stack = 30 * 1024);

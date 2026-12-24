@@ -2,7 +2,7 @@
 //! delete asks first and a refusal says why, R5 a notice ends with the next key, R6 one pinned hint, R10 every key shows
 //! something, R11 an empty folder and a missing card say what to do).
 use crate::check::{words, Step};
-use crate::model::{is_text, view_lines, FilePort, Files, FilesError, Mode, Press, LINES, ROOT};
+use crate::model::{is_text, view_lines, FilePort, Files, FilesError, Mode, Press, Room, LINES, ROOT};
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_ui::{Hue, Key, Rect, Scroll, State, Surface, TextSize, Ui, NOTE_H, SHADOW};
@@ -56,17 +56,17 @@ fn note(err: Option<FilesError>, empty: bool, more: usize) -> Line {
     l
 }
 
-pub struct FilesScreen<P: FilePort> {
-    files: Files<P>,
+pub struct FilesScreen<'a, P: FilePort> {
+    files: Files<'a, P>,
     ui: State,
     scroll: Scroll,
 }
 
-impl<P: FilePort> FilesScreen<P> {
-    pub fn new(port: P) -> Self {
-        FilesScreen { files: Files::new(port), ui: State::new(), scroll: Scroll::default() }
+impl<'a, P: FilePort> FilesScreen<'a, P> {
+    pub fn new(port: P, room: &'a mut Room) -> Self {
+        FilesScreen { files: Files::new(port, room), ui: State::new(), scroll: Scroll::default() }
     }
-    pub fn files(&mut self) -> &mut Files<P> {
+    pub fn files(&mut self) -> &mut Files<'a, P> {
         &mut self.files
     }
     pub fn refocus(&mut self) {

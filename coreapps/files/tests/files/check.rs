@@ -9,10 +9,10 @@ fn at(state: InspectState, unclosed: bool) -> Result<Inspection, FilesError> {
 }
 
 /// Files on a card that answers the check with `answers`, the first at once (the top folder asks for the mark).
-fn files(answers: Vec<Result<Inspection, FilesError>>) -> (Files<Card>, Rc<RefCell<Vec<Inspect>>>) {
+fn files(answers: Vec<Result<Inspection, FilesError>>) -> (Files<'static, Card>, Rc<RefCell<Vec<Inspect>>>) {
     let c = Card { answers, ..card() };
     let asked = c.asked.clone();
-    (Files::new(c), asked)
+    (Files::new(c, room()), asked)
 }
 
 fn enter(f: &mut Files<Card>) {
@@ -132,7 +132,7 @@ fn the_words_fit_their_card() {
 fn the_pages_draw() {
     let run = Ok(Inspection { state: InspectState::Running, unclosed: true, permille: 420, findings: 0, first: 0 });
     let found = Ok(Inspection { state: InspectState::Found, unclosed: true, permille: 0, findings: 3, first: 12 });
-    let mut s = FilesScreen::new(Card { answers: vec![at(InspectState::None, true), run, found], ..card() });
+    let mut s = FilesScreen::new(Card { answers: vec![at(InspectState::None, true), run, found], ..card() }, room());
     let mut px = vec![0u16; 720 * 720];
     let mut shot = |s: &mut FilesScreen<Card>, p: Option<Press>, name: &str| {
         let mut surf = Surface::new_panel(&mut px, 720, 720).unwrap();

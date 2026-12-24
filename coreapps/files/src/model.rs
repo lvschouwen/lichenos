@@ -147,15 +147,32 @@ pub fn protected(path: &str) -> bool {
     ["/sys", "/apps", "/data"].iter().any(|t| rest.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
 }
 
-pub struct Files<P: FilePort> {
+/// The two large blocks of the app, about 8 KiB. The caller makes them once and `Files` borrows them: as fields they were
+/// copied with every move of the value on its way to its place, and each copy was one more 8 KiB of stack (#980).
+pub struct Room {
+    list: Listing,
+    /// The open file's bytes.
+    view: [u8; VIEW_MAX],
+}
+impl Room {
+    pub const fn new() -> Self {
+        Room { list: Listing::new(), view: [0; VIEW_MAX] }
+    }
+}
+impl Default for Room {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Files<'a, P: FilePort> {
     port: P,
+    room: &'a mut Room,
     path: [u8; PATH],
     plen: usize,
-    list: Listing,
     mode: Mode,
     notice: Line,
-    /// The open file's bytes and its name, size.
-    view: [u8; VIEW_MAX],
+    /// How much of `room.view` the open file fills, the first line shown, and its name and size.
     vlen: usize,
     vtop: usize,
     vname: Item,
@@ -168,16 +185,15 @@ pub struct Files<P: FilePort> {
     unclosed: bool,
 }
 
-impl<P: FilePort> Files<P> {
-    pub fn new(port: P) -> Self {
+impl<'a, P: FilePort> Files<'a, P> {
+    pub fn new(port: P, room: &'a mut Room) -> Self {
         let mut f = Files {
             port,
+            room,
             path: [0; PATH],
             plen: 0,
-            list: Listing::new(),
             mode: Mode::Browse,
             notice: Line::new(),
-            view: [0; VIEW_MAX],
             vlen: 0,
             vtop: 0,
             vname: Item::new("", false, 0),
@@ -199,7 +215,7 @@ impl<P: FilePort> Files<P> {
         core::str::from_utf8(&self.path[..self.plen]).unwrap_or(ROOT)
     }
     pub fn list(&self) -> &Listing {
-        &self.list
+        &self.room.list
     }
     pub fn mode(&self) -> Mode {
         self.mode
@@ -215,7 +231,7 @@ impl<P: FilePort> Files<P> {
         core::mem::take(&mut self.reset)
     }
     pub fn viewing(&self) -> (&Item, &[u8], usize) {
-        (&self.vname, &self.view[..self.vlen], self.vtop)
+        (&self.vname, &self.room.view[..self.vlen], self.vtop)
     }
 
     pub fn at_top(&self) -> bool {
@@ -264,10 +280,10 @@ impl<P: FilePort> Files<P> {
         if self.mode == Mode::Check {
             return;
         }
-        self.list.clear();
+        self.room.list.clear();
         let path = self.path;
         let path = core::str::from_utf8(&path[..self.plen]).unwrap_or(ROOT);
-        self.err = self.port.list(path, &mut self.list).err();
+        self.err = self.port.list(path, &mut self.room.list).err();
         if self.at_top() {
             self.unclosed = self.err.is_none() && self.port.inspect(Inspect::Status).is_ok_and(|i| i.unclosed);
         }
@@ -332,7 +348,7 @@ impl<P: FilePort> Files<P> {
     }
 
     fn open(&mut self, at: usize) {
-        let Some(item) = self.list.get(at).copied() else { return };
+        let Some(item) = self.room.list.get(at).copied() else { return };
         let mut buf = [0; PATH];
         let Some(n) = self.join(item.name(), &mut buf) else { return self.say("That name is too long to open.") };
         let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
@@ -342,7 +358,7 @@ impl<P: FilePort> Files<P> {
             self.reset = true;
             return;
         }
-        match self.port.read(path, &mut self.view) {
+        match self.port.read(path, &mut self.room.view) {
             Ok(len) => {
                 self.vlen = len;
                 self.vtop = 0;
@@ -354,7 +370,7 @@ impl<P: FilePort> Files<P> {
     }
 
     fn ask(&mut self, at: usize) {
-        let Some(item) = self.list.get(at) else { return };
+        let Some(item) = self.room.list.get(at) else { return };
         if protected(self.path()) {
             self.say("This folder belongs to the system: it can be looked at, not changed.");
             return;
@@ -367,7 +383,7 @@ impl<P: FilePort> Files<P> {
 
     fn delete(&mut self, at: usize) {
         self.mode = Mode::Browse;
-        let Some(item) = self.list.get(at).copied() else { return };
+        let Some(item) = self.room.list.get(at).copied() else { return };
         let mut buf = [0; PATH];
         let Some(n) = self.join(item.name(), &mut buf) else { return self.say("That name is too long to delete.") };
         let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
@@ -384,7 +400,7 @@ impl<P: FilePort> Files<P> {
     }
 
     fn scroll(&mut self, by: isize) {
-        let lines = view_lines(&self.view[..self.vlen]).count();
+        let lines = view_lines(&self.room.view[..self.vlen]).count();
         let top = self.vtop as isize + by;
         self.vtop = top.clamp(0, lines.saturating_sub(LINES) as isize) as usize;
     }
