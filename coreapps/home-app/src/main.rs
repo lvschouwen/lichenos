@@ -92,7 +92,12 @@ fn main(_: Args) -> Result<()> {
             continue;
         }
         for key in keys.iter() {
+            let asked = home.asking();
             draw(&mut home, &mut gfx, &mut surface, key)?;
+            // a question ends an app: it is answered by a key pressed after it showed, not by one that came with this
+            if !asked && home.asking() {
+                break;
+            }
             // a card app takes seconds to start: show "Starting" first, then start it
             if home.launch_waits() {
                 draw(&mut home, &mut gfx, &mut surface, None)?;

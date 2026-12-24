@@ -1,6 +1,7 @@
 //! The Home screen (#635): a poster-wall grid of the installed apps, a status strip and one pinned hint line
 //! (docs/ui-standard.md R1 heading, R5 status lines that end, R6 hint and focus by key, R11 empty states).
 use crate::apps::{AppList, AppName, NAME_MAX};
+use crate::ask;
 use crate::clock;
 use crate::platform::{Child, LaunchError, LoraBar, Platform, Radio, Sd, Status, WifiBar, NOTICES};
 use core::fmt::Write;
@@ -207,6 +208,15 @@ enum Shade {
     Clock,
 }
 
+/// The open question (#880): may the app in front end, so that another one opens?
+struct Question {
+    /// The process the question names: no other is stopped by its answer.
+    pid: u32,
+    next: AppName,
+    /// The page is on the surface.
+    drawn: bool,
+}
+
 pub struct Home<P: Platform> {
     platform: P,
     ui: State,
@@ -250,6 +260,9 @@ pub struct Home<P: Platform> {
     /// reads no key and draws nothing. The frame that chose it only says "Starting" (`starting`); the loop presents that frame
     /// and then calls `finish_launch`, so the person sees that the press worked.
     starting: Option<AppName>,
+    question: Option<Question>,
+    /// The app just stopped for another one, said until that one is up or a key is pressed.
+    stopped: Option<AppName>,
 }
 
 /// Ticks between full re-reads of the app list while nothing else asks for one: reading 24 installed apps takes about a
@@ -288,6 +301,8 @@ impl<P: Platform> Home<P> {
             since_list: 0,
             whole_list: false,
             starting: None,
+            question: None,
+            stopped: None,
         };
         h.refresh();
         h
@@ -338,6 +353,7 @@ impl<P: Platform> Home<P> {
         }
         self.visible = gained;
         if !gained {
+            self.close_question();
             self.app_shows();
             return;
         }
@@ -366,7 +382,8 @@ impl<P: Platform> Home<P> {
 
     /// Home has the screen back while the child still runs (hold-Esc): a child that holds `cap::BACKGROUND` is parked at
     /// once, so the strip shows its count now and not only after another app is opened (#880). One app is parked at a
-    /// time; a child that cannot run behind, or a second one, stays the child ("still running", Back stops it).
+    /// time; a child that cannot run behind, or a second one, stays the child ("still running": Back stops it, and so
+    /// does the answer to the question that opening another app asks).
     fn park_child(&mut self) {
         let Some((pid, name)) = self.child else { return };
         if self.parked.is_some() || !self.platform.background_ok(name.as_str()) {
@@ -405,6 +422,8 @@ impl<P: Platform> Home<P> {
         self.drawn = None;
         self.ui.invalidate();
         if want.is_some() {
+            // nothing is asked and nothing opens under a cover
+            self.question = None;
             self.visible = true;
             // a raise not sent yet would put the app over the cover: `resume` sends it afterwards
             self.raise = None;
@@ -443,8 +462,13 @@ impl<P: Platform> Home<P> {
         self.notice = Line::new();
         let _ = write!(self.notice, "{}{ended}", name.as_str());
         self.visible = true;
-        self.regain = true;
         self.ui.invalidate();
+        // With the question up Home has the keys already, and asking for them now could take them back from the app
+        // that opens: there is nothing left to ask about, so it opens as if chosen now.
+        match self.close_question() {
+            Some(next) => self.choose(next),
+            None => self.regain = true,
+        }
     }
 
     /// Carries out the hand-over requests: raise a launched child, ask for the focus again after it ended. Home never
@@ -581,6 +605,12 @@ impl<P: Platform> Home<P> {
             Some(Shade::Clock) => return self.clock_frame(s),
             None => {}
         }
+        if self.question.is_some() {
+            return self.question_frame(s, key);
+        }
+        if key.is_some() {
+            self.stopped = None;
+        }
         let key = if self.page_key(key) { None } else { key };
         let b = s.bounds();
         let grid = Grid::new(
@@ -597,7 +627,16 @@ impl<P: Platform> Home<P> {
             b.w - 2 * MARGIN,
         );
         let hint_line = hint(self.pages(), self.child().or_else(|| self.parked.as_ref().map(|(_, n)| n.as_str())));
-        let (apps, page, notice) = (&self.apps, self.page, self.notice);
+        let (apps, page) = (&self.apps, self.page);
+        // after a stop the notice says first what ended, then how the other app fared
+        let mut said = Line::new();
+        let (notice, then) = match self.stopped {
+            Some(name) => {
+                let _ = write!(said, "Stopped {}.", name.as_str());
+                (said, self.notice)
+            }
+            None => (self.notice, Line::new()),
+        };
         let ready = self.status.sd == Sd::Ready && self.whole_list;
         let installed = apps.len().saturating_sub(crate::platform::CORE_APPS.len());
         let line = |row: i32| Rect::new(MARGIN, b.h - 150 + row * 30, b.w - 2 * MARGIN, 20);
@@ -620,10 +659,17 @@ impl<P: Platform> Home<P> {
             }
             parts(ui, line(0), strip_line.as_str(), 0);
             ui.label(line(1), notice.as_str(), TextSize::Body, false);
+            if !then.as_str().is_empty() {
+                ui.label(line(2), then.as_str(), TextSize::Body, false);
+            }
             parts(ui, line(3), hint_line.as_str(), 8);
         });
         if let Some(name) = out.activated.and_then(|slot| self.apps.get(self.page * PER_PAGE + slot as usize)) {
             self.choose(AppName::new(name));
+            // the question shows in the frame of the key that asked for it
+            if self.question.is_some() {
+                return self.question_frame(s, None);
+            }
         }
         if out.back {
             self.stop_child();
@@ -634,6 +680,11 @@ impl<P: Platform> Home<P> {
     /// An app was chosen. A slow start (a card app that is not running yet) is announced first and done by `finish_launch`
     /// after the announcement was presented; everything else (a core app, an app that only needs raising) goes at once.
     fn choose(&mut self, app: AppName) {
+        if let Some((pid, front)) = self.child.filter(|(_, n)| *n != app)
+            && !self.stays(front, app)
+        {
+            return self.ask(pid, app);
+        }
         let name = app.as_str();
         let running = self.child().is_some_and(|n| n == name) || self.parked().is_some_and(|(n, _)| n == name);
         if running || crate::platform::CORE_APPS.contains(&name) {
@@ -643,6 +694,83 @@ impl<P: Platform> Home<P> {
         let _ = write!(self.notice, "Starting {name}: a card app takes a few seconds.");
         self.starting = Some(app);
         self.ui.invalidate();
+    }
+
+    /// Whether `front` goes on when `next` is opened: it waits behind, in the free place or in the one `next` leaves.
+    fn stays(&mut self, front: AppName, next: AppName) -> bool {
+        self.parked.is_none_or(|(_, n)| n == next) && self.platform.background_ok(front.as_str())
+    }
+
+    /// Something has to end for `next`: ask first. What can be seen to fail is said now, and costs no app its life.
+    fn ask(&mut self, pid: u32, next: AppName) {
+        let waits = self.parked.is_some_and(|(_, n)| n == next);
+        if waits || self.platform.can_start(next.as_str()) {
+            self.question = Some(Question { pid, next, drawn: false });
+        } else {
+            self.notice = launch_failure(next.as_str(), LaunchError::NotFound);
+        }
+        self.ui.invalidate();
+    }
+
+    /// The app that was stopped for another one, while the screen still says so.
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.as_ref().map(AppName::as_str)
+    }
+
+    /// Whether the question is up. The app loop drops the keys that came with the one that opened it.
+    pub fn asking(&self) -> bool {
+        self.question.is_some()
+    }
+
+    /// The app the question was about to open, if there was one.
+    fn close_question(&mut self) -> Option<AppName> {
+        let q = self.question.take()?;
+        self.ui.invalidate();
+        Some(q.next)
+    }
+
+    fn question_frame(&mut self, s: &mut Surface, key: Option<Key>) -> Output {
+        let mut out = Output { activated: None, back: false, damage: None, overflow: false };
+        match key {
+            Some(Key::Enter) => self.answer(),
+            Some(Key::Back) => {
+                self.close_question();
+            }
+            _ => {}
+        }
+        let parked = self.parked;
+        let front = self.child;
+        match (&mut self.question, front) {
+            (Some(q), Some((_, running))) if !q.drawn => {
+                q.drawn = true;
+                let waiting = parked.as_ref().filter(|(_, n)| *n != q.next).map(|(_, n)| n.as_str());
+                let page = ask::Question { running: running.as_str(), next: q.next.as_str(), waiting };
+                out.damage = Some(ask::draw(s, &page));
+            }
+            (Some(_), _) => {}
+            // answered or dropped: the grid comes back in the same frame
+            (None, _) => return self.frame(s, None),
+        }
+        out
+    }
+
+    /// Enter on the question: stop the app it named, then open the other as if it was chosen now.
+    fn answer(&mut self) {
+        let Some(q) = self.question.take() else { return };
+        self.ui.invalidate();
+        self.notice = Line::new();
+        if let Some((pid, name)) = self.child.filter(|c| c.0 == q.pid) {
+            match self.platform.stop(pid) {
+                Ok(()) => self.stopped = Some(name),
+                Err(LaunchError::NotFound) => {}
+                Err(_) => {
+                    let _ = write!(self.notice, "{} did not stop. Try again.", name.as_str());
+                    return;
+                }
+            }
+            self.forget(false);
+        }
+        self.choose(q.next);
     }
 
     /// The start `choose` announced is waiting: present the announcement, then call `finish_launch`.
@@ -690,18 +818,20 @@ impl<P: Platform> Home<P> {
     /// Home stops drawing until the input service gives the focus back.
     ///
     /// An app that is already running is raised, not started again. One that holds `cap::BACKGROUND` (a mesh app listening
-    /// for messages) is parked, not refused, when another app is opened: it keeps running behind at the background share
-    /// and its count shows on the strip (#880). One app is parked at a time; any other running app is stopped with Back first.
+    /// for messages) is parked when another app is opened: it keeps running behind at the background share and its count
+    /// shows on the strip (#880). One app is parked at a time; `choose` asks before any other running app is stopped.
     fn launch(&mut self, name: AppName) {
-        if self.reopen(name) || !self.make_room() {
+        if self.reopen(name) {
             self.ui.invalidate();
             return;
         }
+        self.park_front();
         match self.platform.launch(name.as_str()) {
             Ok(pid) => {
                 self.child = Some((pid, name));
                 self.poll_noted = false;
                 self.notice = Line::new();
+                self.stopped = None;
                 self.give_screen(pid);
             }
             Err(e) => self.notice = launch_failure(name.as_str(), e),
@@ -714,41 +844,27 @@ impl<P: Platform> Home<P> {
         let running = match (self.child, self.parked) {
             (Some((pid, n)), _) if n == name => Some(pid),
             (_, Some((pid, n))) if n == name => {
-                // the parked app comes to the front; a child in front of it (a core app) is still there, so only
-                // the focus moves: the child is parked in its turn when it can be, else it must be stopped first
-                if let Some((_, front)) = self.child {
-                    self.notice = Line::new();
-                    let _ = write!(self.notice, "Close {} first, then open {}.", front.as_str(), name.as_str());
-                    return true;
-                }
-                self.child = self.parked.take();
+                // the parked app comes to the front, and one in front of it takes its place (`choose` saw that it can)
+                let parked = self.parked.take();
                 self.parked_count = 0;
+                self.park_front();
+                self.child = parked;
                 Some(pid)
             }
             _ => None,
         };
         let Some(pid) = running else { return false };
         self.notice = Line::new();
+        self.stopped = None;
         self.give_screen(pid);
         true
     }
 
-    /// Room for a new child: nothing runs, or what runs can wait behind. False (and says why) when it cannot.
-    fn make_room(&mut self) -> bool {
-        let Some((pid, running)) = self.child else { return true };
-        self.notice = Line::new();
-        if self.parked.is_some() {
-            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
-            return false;
-        }
-        if !self.platform.background_ok(running.as_str()) {
-            let _ = write!(self.notice, "{} is still running. Press Back to stop it first.", running.as_str());
-            return false;
-        }
-        self.parked = Some((pid, running));
+    /// The app in front, if any, waits behind from now on: `choose` has let only one through that can.
+    fn park_front(&mut self) {
+        let Some((pid, name)) = self.child.take() else { return };
+        self.parked = Some((pid, name));
         self.parked_count = self.platform.notice(pid);
-        self.child = None;
-        true
     }
 
     /// Back while a child runs: kill it. "Already gone" is as good as stopped.
@@ -847,6 +963,10 @@ impl<P: Platform> Home<P> {
             self.notice = Line::new();
             let _ = write!(self.notice, "{}{how}", name.as_str());
             self.ui.invalidate();
+            // the place behind is free now: perhaps nothing has to end
+            if let Some(next) = self.close_question() {
+                self.choose(next);
+            }
             return;
         }
         let count = self.platform.notice(pid);

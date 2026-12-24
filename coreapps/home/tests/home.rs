@@ -24,6 +24,8 @@ struct Fake {
     ended: std::collections::BTreeMap<u32, Child>,
     lock: lichen_home::platform::Cover,
     unread: u16,
+    /// Apps whose files are not whole.
+    broken: Vec<String>,
 }
 
 impl Fake {
@@ -43,6 +45,7 @@ impl Fake {
             ended: Default::default(),
             lock: Default::default(),
             unread: 0,
+            broken: vec![],
         }
     }
 }
@@ -74,6 +77,9 @@ impl Platform for Fake {
     }
     fn background_ok(&mut self, name: &str) -> bool {
         self.background.iter().any(|b| b == name)
+    }
+    fn can_start(&mut self, name: &str) -> bool {
+        !self.broken.iter().any(|b| b == name)
     }
     fn notice(&mut self, pid: u32) -> u16 {
         self.counts.get(&pid).copied().unwrap_or(0)
@@ -267,11 +273,11 @@ fn a_second_launch_waits_for_the_first_to_stop() {
     assert_eq!(h.platform().launched.len(), 1);
     assert_eq!(h.notice(), "");
     assert!(h.needs_retry(), "the raise is pending");
-    // another one cannot start while it runs, and the reason says what to do
+    // another one waits for an answer
     h.on_focus(true);
     run(&mut h, &mut b, &[Key::Right, Key::Enter]);
+    assert!(h.asking());
     assert_eq!(h.platform().launched.len(), 1);
-    assert_eq!(h.notice(), "app0 is still running. Press Back to stop it first.");
 }
 
 #[test]
@@ -667,12 +673,12 @@ fn an_app_without_the_capability_is_never_parked() {
     run(&mut h, &mut b, &[Key::Enter]);
     h.on_focus(true);
     run(&mut h, &mut b, &[Key::Right, Key::Enter]);
+    assert!(h.asking());
     assert_eq!(h.platform().launched, ["app0"]);
-    assert_eq!(h.notice(), "app0 is still running. Press Back to stop it first.");
 }
 
 #[test]
-fn only_one_app_is_parked_and_a_core_app_in_front_of_it_must_close_first() {
+fn only_one_app_is_parked_and_a_third_one_asks_about_the_one_in_front() {
     let mut f = Fake::new(3);
     f.background = vec!["app0".into(), "app1".into()];
     let mut h = Home::new(f);
@@ -682,18 +688,14 @@ fn only_one_app_is_parked_and_a_core_app_in_front_of_it_must_close_first() {
     run(&mut h, &mut b, &[Key::Right, Key::Enter]); // app1 in front, app0 parked
     h.on_focus(true);
     assert_eq!(h.notice(), "Only one app waits behind Home. Running: app1");
-    // app1 may stay behind too, but the one place is taken: the third cannot start
+    // app1 may stay behind too, but the one place is taken: the third asks about app1
     run(&mut h, &mut b, &[Key::Left, Key::Down]);
     assert_eq!(h.focused(), Some(2));
     run(&mut h, &mut b, &[Key::Enter]);
-    assert_eq!(h.platform().launched, ["app0", "app1"]);
-    assert_eq!(h.notice(), "app1 is still running. Press Back to stop it first.");
-    // the parked app cannot be raised over the one in front of it
-    run(&mut h, &mut b, &[Key::Up]);
-    assert_eq!(h.focused(), Some(0));
+    assert!(h.asking());
     run(&mut h, &mut b, &[Key::Enter]);
-    assert_eq!(h.platform().launched.len(), 2);
-    assert_eq!(h.notice(), "Close app1 first, then open app0.");
+    assert_eq!(h.platform().stopped, [42], "the one in front goes, the parked one stays");
+    assert_eq!((h.child(), h.parked()), (Some("app2"), Some(("app0", 0))));
 }
 
 #[test]
@@ -1461,4 +1463,235 @@ fn an_app_chosen_in_notices_that_shows_nothing_gives_the_keys_back() {
         h.poll_unseen(LATE);
         assert_eq!((h.visible(), h.notice()), (true, said));
     }
+}
+
+// ---- another app over one that has to end for it (#880) ----
+
+/// `app0` (pid 41) runs in front of Home, which has the keys back, and `app1` was chosen.
+fn asked(background: bool) -> Home<Fake> {
+    let mut h = with_child_in_front(background);
+    h.on_focus(false);
+    h.on_focus(true);
+    run(&mut h, &mut buf(), &[Key::Right, Key::Enter]);
+    h
+}
+
+#[test]
+fn another_app_asks_first_and_esc_changes_nothing() {
+    let mut h = asked(false);
+    let notice = h.notice().to_string();
+    assert!(h.asking() && h.visible());
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Right, Key::Down, Key::Back]);
+    assert!(!h.asking());
+    assert_eq!((h.child(), h.notice(), h.focused()), (Some("app0"), notice.as_str(), Some(1)));
+    assert!(h.platform().stopped.is_empty());
+    assert_eq!(h.platform().launched, ["app0"]);
+}
+
+#[test]
+fn enter_stops_the_app_in_front_and_opens_the_chosen_one() {
+    let mut h = asked(false);
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    assert_eq!(h.platform().stopped, [41]);
+    assert_eq!(h.platform().launched, ["app0", "app1"]);
+    assert_eq!((h.child(), h.asking(), h.visible(), h.stopped()), (Some("app1"), false, false, None));
+    assert_eq!(raised_after(&mut h), [42]);
+}
+
+#[test]
+fn the_question_is_a_page_of_its_own_drawn_once() {
+    let mut h = asked(false);
+    let mut px = buf();
+    let mut s = Surface::new(&mut px, N, N, N as usize).unwrap();
+    assert!(h.frame(&mut s, None).damage.is_none(), "already on the surface");
+    let mut h = asked(false);
+    h.on_focus(false);
+    assert!(!h.asking(), "a question nobody sees is not answered");
+}
+
+#[test]
+fn a_core_app_asks_like_a_card_app() {
+    let mut f = Fake::new(1);
+    f.apps.push("Settings".into());
+    let mut h = Home::new(f);
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Right, Key::Enter]);
+    assert!(h.asking());
+    run(&mut h, &mut px, &[Key::Enter]);
+    assert_eq!(h.platform().stopped, [41]);
+    assert_eq!(h.child(), Some("Settings"));
+    // and the other way round: a card app over the core app
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Left, Key::Enter]);
+    assert!(h.asking());
+}
+
+#[test]
+fn a_stop_that_fails_keeps_the_app_and_says_so() {
+    let mut h = asked(false);
+    h.platform().stop_result = Err(LaunchError::Other);
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    assert_eq!((h.child(), h.asking(), h.notice()), (Some("app0"), false, "app0 did not stop. Try again."));
+    assert_eq!(h.platform().launched, ["app0"]);
+}
+
+#[test]
+fn a_start_that_fails_after_the_stop_says_both() {
+    let mut h = asked(false);
+    h.platform().fail = Some(LaunchError::NoMemory);
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    assert_eq!((h.child(), h.stopped(), h.visible()), (None, Some("app0"), true));
+    assert_eq!(h.notice(), "app1: not enough memory. Close an app, try again.");
+    run(&mut h, &mut px, &[Key::Right]);
+    assert_eq!(h.stopped(), None, "said until a key is pressed");
+}
+
+#[test]
+fn what_cannot_start_costs_no_app_its_life() {
+    let mut h = with_child_in_front(false);
+    h.on_focus(false);
+    h.on_focus(true);
+    h.platform().broken = vec!["app1".into()];
+    run(&mut h, &mut buf(), &[Key::Right, Key::Enter]);
+    assert!(!h.asking());
+    assert_eq!((h.child(), h.notice()), (Some("app0"), "app1 did not start: it is gone. Check the SD card."));
+    assert!(h.platform().stopped.is_empty());
+}
+
+#[test]
+fn an_app_that_ends_while_asked_about_is_not_stopped_and_the_chosen_one_opens() {
+    for gone_by_the_answer in [false, true] {
+        let mut h = asked(false);
+        let mut px = buf();
+        if gone_by_the_answer {
+            h.platform().stop_result = Err(LaunchError::NotFound);
+            run(&mut h, &mut px, &[Key::Enter]);
+        } else {
+            h.platform().ended.insert(41, Child::Exited);
+            h.poll_child();
+            assert!(!h.asking() && h.launch_waits());
+            h.finish_launch();
+            assert!(h.platform().stopped.is_empty());
+        }
+        assert_eq!((h.child(), h.stopped()), (Some("app1"), None));
+    }
+}
+
+#[derive(Default)]
+struct Taken {
+    raised: Vec<u32>,
+    focus_asked: usize,
+}
+impl Focus for Taken {
+    fn focus(&mut self) -> Result<bool, lichen_sdk::Error> {
+        self.focus_asked += 1;
+        Ok(true)
+    }
+    fn raise(&mut self, pid: u32) -> Result<(), lichen_sdk::Error> {
+        self.raised.push(pid);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_core_app_opened_because_the_asked_one_ended_keeps_the_keys() {
+    let mut f = Fake::new(1);
+    f.apps.push("Settings".into());
+    let mut h = Home::new(f);
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Right, Key::Enter]);
+    h.platform().ended.insert(41, Child::Exited);
+    h.poll_child();
+    let mut f = Taken::default();
+    h.sync_focus(&mut f);
+    assert_eq!((f.raised.as_slice(), f.focus_asked), (&[42][..], 0), "Home does not take the keys back");
+}
+
+#[test]
+fn a_cover_drops_the_question_and_nothing_opens() {
+    for cover in [SAVER, lichen_home::platform::Cover { locked: true, ..Default::default() }] {
+        let mut h = asked(false);
+        h.platform().lock = cover;
+        h.poll_cover();
+        assert!(!h.asking());
+        h.platform().lock = Default::default();
+        h.poll_cover();
+        run(&mut h, &mut buf(), &[]);
+        assert_eq!((h.child(), h.asking()), (Some("app0"), false));
+        assert_eq!(h.platform().launched, ["app0"]);
+        assert!(h.platform().stopped.is_empty());
+    }
+}
+
+/// `app0` parked (pid 41) and `app1` (pid 42) in front, Home with the keys and the focus on `app0`.
+fn parked_and_front(front_waits: bool) -> Home<Fake> {
+    let mut h = bg_home(3);
+    if front_waits {
+        h.platform().background.push("app1".into());
+    }
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Right, Key::Enter]);
+    h.on_focus(true);
+    run(&mut h, &mut px, &[Key::Left]);
+    h
+}
+
+#[test]
+fn the_parked_app_swaps_places_with_one_that_can_wait() {
+    let mut h = parked_and_front(true);
+    run(&mut h, &mut buf(), &[Key::Enter]);
+    assert!(!h.asking());
+    assert_eq!((h.child(), h.parked()), (Some("app0"), Some(("app1", 0))));
+    assert_eq!(h.platform().launched.len(), 2);
+    assert!(h.platform().stopped.is_empty());
+    assert_eq!(raised_after(&mut h), [41]);
+}
+
+#[test]
+fn the_parked_app_over_one_that_cannot_wait_asks_and_then_comes_forward() {
+    let mut h = parked_and_front(false);
+    // nothing about its files matters: it runs already
+    h.platform().broken = vec!["app0".into()];
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Enter]);
+    assert!(h.asking());
+    run(&mut h, &mut px, &[Key::Enter]);
+    assert_eq!(h.platform().stopped, [42]);
+    assert_eq!((h.child(), h.parked(), h.stopped()), (Some("app0"), None, None));
+    assert_eq!(h.platform().launched.len(), 2, "raised, not started again");
+}
+
+#[test]
+fn the_parked_app_ending_while_asked_frees_its_place() {
+    let mut h = parked_and_front(true);
+    let mut px = buf();
+    run(&mut h, &mut px, &[Key::Right, Key::Down]);
+    run(&mut h, &mut px, &[Key::Enter]);
+    assert!(h.asking(), "a third app");
+    h.platform().ended.insert(41, Child::Exited);
+    h.poll_parked();
+    assert!(!h.asking() && h.launch_waits());
+    h.finish_launch();
+    assert_eq!((h.child(), h.parked()), (Some("app2"), Some(("app1", 0))));
+    assert!(h.platform().stopped.is_empty());
+}
+
+/// #956: a notice of the parked app, read while another app that can wait was in front: no question.
+#[test]
+fn a_notice_of_the_parked_app_brings_it_forward_without_a_question() {
+    let mut h = in_notices();
+    let mut f = Chosen { open: Some("app0"), ..Default::default() };
+    end_notices(&mut h);
+    h.on_focus(true);
+    h.sync_focus(&mut f);
+    assert!(!h.asking());
+    assert_eq!((h.child(), f.raised.as_slice()), (Some("app0"), &[41][..]));
 }

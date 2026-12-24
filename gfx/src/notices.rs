@@ -27,7 +27,8 @@ pub const BUDGET: u8 = 5;
 pub const WINDOW_US: u64 = 10_000_000;
 /// How long the app to open waits for the shell: the list has to end and the shell to get the screen back first.
 pub const OPEN_US: u64 = 5_000_000;
-/// Posting processes the rate limit tells apart: more than can hold a name and `cap::BACKGROUND` at once (one card app).
+/// Posting processes the rate limit tells apart: more than can hold a name and `cap::BACKGROUND` at once (two apps
+/// from the card).
 const SENDERS: usize = 4;
 /// The sender of a notice posted while the kernel did not answer.
 const UNKNOWN: &str = "Unknown app";

@@ -391,3 +391,14 @@ fn status_reads_the_radios_from_the_system_service() {
     let s = SdkPlatform::connect(&os).status();
     assert_eq!((s.radio.wifi, s.radio.lora), (None, Some(LoraBar::Airplane)), "an unanswered part claims nothing");
 }
+
+/// #880: asked before a running app is stopped for `name`.
+#[test]
+fn only_a_whole_app_or_a_core_app_can_start() {
+    let os = MockOs::new();
+    serve_fs(&os, READY, &[]);
+    let mut p = SdkPlatform::connect(&os);
+    for (name, can) in [("fine", true), ("doom", true), (CORE_APPS[0], true), ("half", false), ("gone", false)] {
+        assert_eq!(p.can_start(name), can, "{name}");
+    }
+}

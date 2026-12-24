@@ -171,6 +171,11 @@ pub trait Platform {
     fn background_ok(&mut self, _name: &str) -> bool {
         false
     }
+    /// Whether a start of `name` can be expected to work, asked before a running app is stopped for it (#880): a core
+    /// app, or an app whose files are whole. Room in memory cannot be asked.
+    fn can_start(&mut self, _name: &str) -> bool {
+        true
+    }
     /// The count the background process `pid` left for the strip (the system notices, `cap::SHELL`), 0 for none.
     fn notice(&mut self, _pid: u32) -> u16 {
         0
@@ -349,6 +354,11 @@ impl<O: Os> Platform for SdkPlatform<O> {
             .ok()
             .and_then(|i| i.record().map(|r| r.grants.caps & lichen_sdk::abi::manifest::cap::BACKGROUND != 0))
             .unwrap_or(false)
+    }
+
+    fn can_start(&mut self, name: &str) -> bool {
+        let whole = |i: apps::AppInfo| matches!(i.health, Health::Ready | Health::Unregistered);
+        CORE_APPS.contains(&name) || self.fs.as_mut().is_some_and(|fs| apps::info(fs, name).is_ok_and(whole))
     }
 
     fn notice(&mut self, pid: u32) -> u16 {
