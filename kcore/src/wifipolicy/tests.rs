@@ -322,7 +322,7 @@ fn an_up_after_a_joining_or_an_off_is_believed() {
 
 /// #965: the C6 keeps only its newest unsent status, and says nothing to a JOIN for the network it has.
 #[test]
-fn an_up_that_still_stands_ten_seconds_after_the_join_is_believed() {
+fn an_up_that_still_stands_after_the_settling_time_is_believed() {
     let mut p = up_with_wish();
     p.status(Sta::Up, 0, 0, 0);
     p.switched();
@@ -345,8 +345,38 @@ fn an_up_that_still_stands_ten_seconds_after_the_join_is_believed() {
     assert!(p.joined());
 }
 
+/// #770: the C6 goes on with the old network's join for as long as a join may take, and leaves it only then.
 #[test]
-fn the_ten_seconds_start_when_the_join_can_go_out() {
+fn a_late_up_of_the_old_network_never_passes_for_the_new_one() {
+    let asked = 500;
+    for after in (100..=JOIN_LIMIT_MS).step_by(100) {
+        let mut p = Policy::new();
+        p.want(Want::New);
+        p.link_up();
+        p.status(Sta::Joining, 0, 0, 0);
+        p.switched();
+        p.want(Want::New);
+        for now in (asked..asked + after).step_by(50) {
+            p.tick(now);
+        }
+        let up = asked + after;
+        p.status(Sta::Up, 0, 0, up);
+        for now in (up..=up + LEAVE_LIMIT_MS).step_by(50) {
+            p.tick(now);
+            assert!(!p.joined(), "the old one came up {after} ms after the new one was asked for");
+        }
+        // so the new one's wrong passphrase is recognised
+        p.status(Sta::Off, 0, 0, up + LEAVE_LIMIT_MS);
+        for n in 1..=AUTH_FAILS_MAX {
+            p.status(Sta::Joining, 0, u16::from(n) - 1, up + LEAVE_LIMIT_MS);
+            p.status(Sta::Retry, 15, u16::from(n), up + LEAVE_LIMIT_MS);
+        }
+        assert_eq!(p.halted(), Some(Halt::BadPassphrase), "{after}");
+    }
+}
+
+#[test]
+fn the_settling_time_starts_when_the_join_can_go_out() {
     let mut p = up_with_wish();
     p.status(Sta::Up, 0, 0, 0);
     p.link_down();

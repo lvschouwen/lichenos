@@ -2,11 +2,11 @@
 //! radio must not stay on for one that nobody waits for any more, nor for an event that never comes. The thread asks
 //! [`stop`] at every look at the running attempt (every 10 ms); on `Some` it drops the attempt and the controller with it.
 
-/// The longest a join may take, for all access points with the network's name together: the driver looks at every channel first
-/// (about 1.5 s), then tries them one after the other. On the bench the slowest of 51 joins took 3.1 s. An attempt that this limit
-/// ends has no reason: the power ladder does not climb on it and a wrong passphrase is not recognised, so it leaves room for a few
-/// access points that refuse or stay silent (#770). A failed attempt is tried again after its backoff.
-pub const JOIN_LIMIT_MS: u32 = 15_000;
+/// The host counts on both, so they stand in the link's contract. On the bench the slowest of 51 joins took 3.1 s. An attempt
+/// that the limit ends has no reason: the power ladder does not climb on it and a wrong passphrase is not recognised, so there is
+/// room for a few access points that refuse or stay silent (#770). A failed attempt is tried again after its backoff. When the
+/// driver does not confirm a disconnect in time, the controller is dropped all the same, which stops Wi-Fi.
+pub use lichen_link::wifi::{JOIN_LIMIT_MS, LEAVE_LIMIT_MS};
 /// The longest a scan may take.
 pub const SCAN_LIMIT_MS: u32 = 10_000;
 /// How long a scan listens on each channel (#871): what the driver takes when nobody gives a time. The library's default is
@@ -15,8 +15,6 @@ pub const SCAN_LIMIT_MS: u32 = 10_000;
 pub const SCAN_CHANNEL_MS: u32 = 120;
 /// 14 channels, and 30 ms back on the joined network's own channel after each: a third of the limit is enough.
 const _: () = assert!(14 * (SCAN_CHANNEL_MS + 30) * 3 < SCAN_LIMIT_MS);
-/// How long the driver has to confirm a disconnect. After that the controller is dropped all the same, which stops Wi-Fi.
-pub const LEAVE_LIMIT_MS: u32 = 1_000;
 
 /// Why an attempt was given up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

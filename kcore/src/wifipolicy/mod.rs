@@ -21,6 +21,8 @@
 //! losses of a link that was up; 203 association failed, 205 connection failed and 2 authentication expired are other failures (2 is a weak
 //! uplink the C6's TX power ladder answers, never a reason to stop asking).
 
+use lichen_link::wifi::{JOIN_LIMIT_MS, LEAVE_LIMIT_MS};
+
 /// The station's state as the C6 reports it (`lichen_link::wifi::StaState`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sta {
@@ -76,8 +78,9 @@ pub const FAULT_BACKOFF_MS: [u32; 4] = [1_000, 4_000, 16_000, 60_000];
 /// How long a known network whose passphrase keeps failing is left alone before the next round of tries.
 pub const AUTH_WAIT_MS: u32 = 5 * 60 * 1_000;
 
-/// How long after a JOIN an "up" that nothing contradicted is taken for the new network's.
-pub const JOIN_SETTLE_MS: u32 = 10_000;
+/// How long after a JOIN an "up" that nothing contradicted is taken for the new network's: the C6 may still finish the old
+/// network's join, and only then leaves it. The last second is for the status on its way.
+pub const JOIN_SETTLE_MS: u32 = JOIN_LIMIT_MS + LEAVE_LIMIT_MS + 1_000;
 
 /// What is wanted of the station.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

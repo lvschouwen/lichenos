@@ -32,6 +32,12 @@ pub const PSK_MAX: usize = 64;
 pub const BODY_MAX: usize = 3 + SSID_MAX + PSK_MAX;
 /// A STATUS body's length.
 pub const STATUS_LEN: usize = 15;
+/// The longest a join runs on the device, for all access points with the network's name together: its driver looks at every
+/// channel first (about 1.5 s), then tries them one after the other. A LEAVE ends it at once, a JOIN for another network waits
+/// for its end: until then an "up" can still be the old network's, and the host counts on this limit (#965, #770).
+pub const JOIN_LIMIT_MS: u32 = 15_000;
+/// The longest the device waits for its driver to confirm that it left a network.
+pub const LEAVE_LIMIT_MS: u32 = 1_000;
 
 /// A network to join. Compared whole (a JOIN for the same network is a no-op); never printed.
 #[derive(Clone, PartialEq, Eq)]
