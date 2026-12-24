@@ -465,6 +465,8 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     #[inline(never)]
     pub fn force_consistency(&mut self) -> Result<()> {
         if self.interrupted() {
+            // LOCAL: the root and the pending move come from the card again, and this may write nothing.
+            self.changed();
             self.rcache.drop();
             self.forget_parent();
             // Preserve the active allocation window while the superblock

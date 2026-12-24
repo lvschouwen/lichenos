@@ -48,8 +48,8 @@
 11. `src/file.rs` (`create_file_entry`): making a file on a full volume answers `NoSpace` where the name fits a directory
    pair (always, with 4 KiB blocks). Upstream says `NameTooLong` for both.
 12. A listing goes on where it stopped (#983): `Volume::read_dir` keeps the directory cursor in a `DirPlace` of the caller.
-   It holds while `Fs::changes` stands, which every remount and every commit to a directory pair raises (`write_changes`,
-   before anything else); otherwise the walk starts at the directory's first pair, as it always did.
+   It holds while `Fs::changes` stands, which every remount, every commit to a directory pair (`write_changes`, before
+   anything else) and the re-read after a failed change (`force_consistency`) raise; otherwise the walk starts at the directory's first pair, as it always did.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).

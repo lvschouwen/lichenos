@@ -23,6 +23,8 @@ struct State {
     tear_at: Option<usize>,
     /// `cut_after` leaves any part of the write call it falls in, by this seed: a card programs a run in its own order (#830).
     mix: Option<u64>,
+    /// The write call that holds this sector write lands, and answers `Io` all the same. The power stays on.
+    no_answer_at: Option<usize>,
     /// The read call with this index fails once with `Io`.
     read_err_at: Option<usize>,
     /// The read call with this index returns with one bit flipped: (call, byte, mask).
@@ -79,6 +81,10 @@ impl Disk {
 
     pub fn tear_at(&self, n: usize) {
         self.0.borrow_mut().tear_at = Some(n);
+    }
+
+    pub fn no_answer_at(&self, n: usize) {
+        self.0.borrow_mut().no_answer_at = Some(n);
     }
 
     pub fn fail_read(&self, call: usize) {
@@ -211,6 +217,9 @@ impl BlockDevice for Disk {
             }
             s.data[dst..dst + chunk.len()].copy_from_slice(chunk);
             s.writes += 1;
+        }
+        if s.no_answer_at.is_some_and(|n| run.contains(&n)) {
+            return Err(BlockError::Io);
         }
         Ok(())
     }

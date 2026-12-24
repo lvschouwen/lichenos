@@ -307,3 +307,36 @@ fn listings_that_go_on_say_what_a_walk_from_the_start_says() {
         }
     }
 }
+
+/// A rename whose last write lands but gets no answer: the engine takes the move for unfinished and hides the old entry,
+/// until its next change reads the volume again. A place from before that is not the place any more, whatever that change
+/// itself does.
+#[test]
+fn a_place_ends_when_the_volume_is_read_again_after_a_failed_change() {
+    let whole = volume();
+    let mut token = LfsToken::new();
+    let mut b = B::mount(whole.clone(), &mut token).unwrap();
+    ["/d", "/z"].iter().for_each(|d| b.mkdir(d).unwrap());
+    (0..6).for_each(|i| put(&mut b, &format!("/d/f{i}"), b"x"));
+    b.unmount().unwrap();
+    let mut failed = 0;
+    for (write, stop) in (0..12).flat_map(|w| (1..6).map(move |s| (w, s))) {
+        let disk = whole.fork();
+        let mut token = LfsToken::new();
+        let mut b = B::mount(disk.clone(), &mut token).unwrap();
+        disk.no_answer_at(disk.writes() + write);
+        failed += u32::from(b.rename("/d/f1", "/z/f1").is_err());
+        let (mut place, mut cursor, mut one) = (Place::none(), 0, [DirEntry::EMPTY; 1]);
+        for _ in 0..stop {
+            cursor = b.readdir_from("/d", cursor, &mut place, &mut one).unwrap().next.unwrap_or(cursor);
+        }
+        assert_eq!(b.mkdir("/d"), Err(FsError::Exists));
+        let mut walk = [DirEntry::EMPTY; 1];
+        let want = b.readdir("/d", cursor, &mut walk).unwrap();
+        let got = b.readdir_from("/d", cursor, &mut place, &mut one).unwrap();
+        let named = |n: usize, e: &DirEntry| (n > 0).then(|| e.name().to_string());
+        assert_eq!(named(got.count, &one[0]), named(want.count, &walk[0]), "write {write}, after {stop} entries");
+        assert_eq!(got.next, want.next, "write {write}, after {stop} entries");
+    }
+    assert!(failed > 5, "{failed}");
+}
