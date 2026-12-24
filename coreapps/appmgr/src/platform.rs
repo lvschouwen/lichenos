@@ -253,16 +253,18 @@ impl<O: Os> Platform for SdkPlatform<O> {
     }
 }
 
-/// How many packages the install page shows.
-pub const MAX_PACKAGES: usize = 16;
+/// How many packages the install page shows: as many as the page of installed apps.
+pub const MAX_PACKAGES: usize = MAX_APPS;
+/// An app's id, which is the name of its folder on the card.
+pub type AppId = Short<NAME_MAX>;
 /// A publisher id as the pages show it.
 pub type PublisherId = [u8; lichen_sdk::abi::svc::pkginstall::ID_LEN];
 
 /// What the install page reads and asks of the kernel: the packages on the card and the install job. Nothing here
 /// answers the trust question: that is the kernel's own key scan, so there is no method for it (#864).
 pub trait Installer {
-    /// The app ids whose `/apps/<id>/app.pkg` is on the card (at most `MAX_PACKAGES`).
-    fn packages(&mut self) -> Result<Vec<Line>, Error>;
+    /// The app ids whose `/apps/<id>/app.pkg` is on the card: at most `MAX_PACKAGES`, and one more when there are more.
+    fn packages(&mut self) -> Result<Vec<AppId>, Error>;
     /// Start installing `id`'s package; Ok only means it started.
     fn install(&mut self, id: &str) -> Result<(), Error>;
     fn status(&mut self) -> Result<PkgStatus, Error>;
@@ -320,8 +322,8 @@ impl<O: Os> SdkSystem<O> {
     }
 }
 
-fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<Line>) -> Result<(), Error> {
-    while out.len() < MAX_PACKAGES {
+fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<AppId>) -> Result<(), Error> {
+    while out.len() <= MAX_PACKAGES {
         let Some(e) = fs.read_dir(dir)? else { break };
         if e.kind != FileKind::Dir || e.truncated {
             continue;
@@ -329,16 +331,16 @@ fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<Line>) -> Res
         let mut p = [0u8; PATH_CAP];
         let Ok(path) = app_path(e.name(), "app.pkg", &mut p) else { continue };
         if fs.stat(path).is_ok() {
-            out.push(line(e.name()));
+            out.push(Short::new(e.name()));
         }
     }
     Ok(())
 }
 
 impl<O: Os> Installer for SdkSystem<O> {
-    fn packages(&mut self) -> Result<Vec<Line>, Error> {
+    fn packages(&mut self) -> Result<Vec<AppId>, Error> {
         card_ready(self.fs.as_mut())?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(MAX_PACKAGES + 1); // 3 KB, in one block
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
         let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
             Ok(d) => d,

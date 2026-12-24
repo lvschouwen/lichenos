@@ -2,7 +2,7 @@
 //! question has no widget and no key handling here: the kernel answers it from its own key scan (an Enter press at the
 //! badge trusts, any other key or 30 s of silence declines), so this page can only show it (option A, fail closed).
 use crate::browse::{say, Browse, Detail, Items, Meta};
-use crate::platform::Installer;
+use crate::platform::{line, AppId, Installer, MAX_PACKAGES};
 use crate::rights;
 use crate::screen::Frame;
 use crate::text;
@@ -15,6 +15,9 @@ use lichen_sdk::Error;
 use lichen_ui::{Key, Rect, State, Surface};
 
 pub const HINT: &str = "Enter: install. Back: close.";
+/// The words under a list that is longer than the page.
+const _: () = assert!(MAX_PACKAGES == 128);
+const MORE: &str = "Only the first 128 packages are shown.";
 
 /// What the page shows over the list while an install runs.
 #[derive(Clone, Copy)]
@@ -28,7 +31,7 @@ struct Running {
     asked: Option<Question>,
     /// The last read failed: the page goes on following, and Back may leave it.
     lost: bool,
-    /// A Back came while the state could not be read and the last thing known was an open question.
+    /// A Back came while the state could not be read, so a question may be open that nobody was shown.
     back: bool,
 }
 
@@ -48,7 +51,7 @@ impl Running {
 /// The packages on the card, as list rows that act at once (Enter starts that install).
 struct Packages<I: Installer> {
     inst: I,
-    pkgs: Vec<Line>,
+    pkgs: Vec<AppId>,
     /// The act's outcome for the page: the id that started, or that another install already runs.
     started: Option<(Line, bool)>,
     busy: bool,
@@ -61,7 +64,7 @@ impl<I: Installer> Items for Packages<I> {
             subject: "Install from the card",
             detail_kind: "",
             empty: ["No package is on the card.", "Copy app.pkg to /apps/<name>/ on it."],
-            aux: "",
+            aux: if self.pkgs.len() > MAX_PACKAGES { MORE } else { "" },
             hint: HINT,
             detail_hint: "",
             act: "",
@@ -74,18 +77,18 @@ impl<I: Installer> Items for Packages<I> {
         Ok(())
     }
     fn count(&self) -> usize {
-        self.pkgs.len()
+        self.pkgs.len().min(MAX_PACKAGES)
     }
     fn row(&self, i: usize) -> (Line, Line) {
         let mut v = Line::new();
         let _ = v.write_str("app.pkg");
-        (self.pkgs[i], v)
+        (line(self.pkgs[i].as_str()), v)
     }
     fn detail(&self, _: usize) -> Option<Detail> {
         None
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
-        let id = *self.pkgs.get(i).ok_or("That did not work. Try again.")?;
+        let id = line(self.pkgs.get(i).ok_or("That did not work. Try again.")?.as_str());
         let update = self.inst.installed(id.as_str());
         match self.inst.install(id.as_str()) {
             Ok(()) => {
@@ -136,7 +139,7 @@ impl<I: Installer> InstallScreen<I> {
         self.painted = false;
     }
 
-    pub fn packages(&self) -> &[Line] {
+    pub fn packages(&self) -> &[AppId] {
         &self.items.pkgs
     }
 
@@ -201,8 +204,7 @@ impl<I: Installer> InstallScreen<I> {
             // With the status lost too, once no question can be open any more. The press of a Back at an open question is
             // the kernel's (it says no) and never comes here, so a Back that comes was pressed with none open; but the
             // key comes when it is let go, and a question may have come up in between. The second Back is past that.
-            let doubt = run.lost && !run.back && run.status.is_some_and(|st| st.phase == Phase::Asking);
-            if key == Some(Key::Back) && doubt {
+            if key == Some(Key::Back) && run.lost && !writing && !run.back {
                 self.run = Some(Running { back: true, ..run });
                 return Frame { damage: self.draw_run(s), exit: false };
             }

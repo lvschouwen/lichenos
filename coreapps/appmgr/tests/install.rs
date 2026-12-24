@@ -1,9 +1,8 @@
 //! The install page, the publishers page and the top page over scripted platforms: the packages listed, an install
 //! followed to its end, the trust question shown and never answered by the page, refusals in words, Revoke asked twice
 //! and its effect said, and that the pages offer no way to add a publisher.
-use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust};
+use lichen_appmgr::platform::{AppId, Installer, Make, Platform, PublisherId, Trust, MAX_PACKAGES};
 use lichen_appmgr::{rights, text, App, Frame, InstallScreen, PublishersScreen, Root};
-use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::{cap, told_services};
 use lichen_sdk::abi::svc::id;
@@ -12,17 +11,10 @@ use lichen_sdk::system::Label;
 use lichen_sdk::Error;
 use lichen_ui::{Key, Surface, TextSize};
 use std::cell::RefCell;
-use std::fmt::Write;
 use std::rc::Rc;
 
 const N: u16 = 720;
 const ID: PublisherId = [0xab, 0, 1, 2, 3, 4, 5, 0xff];
-
-fn line(s: &str) -> Line {
-    let mut l = Line::new();
-    l.write_str(s).unwrap();
-    l
-}
 
 fn status(phase: Phase, reason: &str) -> PkgStatus {
     let asking = phase == Phase::Asking;
@@ -63,8 +55,8 @@ struct World {
 struct Fake(Rc<RefCell<World>>);
 
 impl Installer for Fake {
-    fn packages(&mut self) -> Result<Vec<Line>, Error> {
-        Ok(self.0.borrow().packages.iter().map(|p| line(p)).collect())
+    fn packages(&mut self) -> Result<Vec<AppId>, Error> {
+        Ok(self.0.borrow().packages.iter().map(|p| AppId::new(p)).collect())
     }
     fn install(&mut self, id: &str) -> Result<(), Error> {
         let mut w = self.0.borrow_mut();
@@ -170,6 +162,22 @@ fn packages_on_the_card_are_listed_and_an_empty_card_says_so() {
     let mut s = InstallScreen::new(world(|_| {}));
     inst(&mut s, &mut px, None);
     assert!(s.packages().is_empty());
+}
+
+#[test]
+fn the_page_lists_as_many_packages_as_there_can_be_apps() {
+    let ids: Vec<&'static str> = (0..MAX_PACKAGES + 1).map(|i| &*format!("p{i:03}").leak()).collect();
+    for (on_card, last) in [(17, "p016"), (MAX_PACKAGES + 1, "p127")] {
+        let w = world(|w| w.packages = ids[..on_card].to_vec());
+        let mut px = buf();
+        let mut s = InstallScreen::new(w.clone());
+        inst(&mut s, &mut px, None);
+        for _ in 1..on_card.min(MAX_PACKAGES) {
+            inst(&mut s, &mut px, Some(Key::Down));
+        }
+        inst(&mut s, &mut px, Some(Key::Enter));
+        assert_eq!(w.0.borrow().started, [last], "the last row can be installed");
+    }
 }
 
 #[test]
@@ -485,6 +493,22 @@ fn a_status_that_cannot_be_read_does_not_drop_the_question() {
     inst(&mut s, &mut px, Some(Key::Back));
     assert!(!s.busy());
     assert_eq!(s.notice(), "The install could not be followed.");
+    // The same when the page never read the question: the kernel may have put it, and the answer that said so was lost.
+    // An install that writes has no question left, so the first Back leaves.
+    for (phase, stays) in [(Phase::Reading, true), (Phase::Writing, false)] {
+        let w = world(|w| {
+            w.packages = vec!["tetris"];
+            w.script = vec![status(phase, "")];
+        });
+        let mut s = InstallScreen::new(w.clone());
+        inst(&mut s, &mut px, None);
+        inst(&mut s, &mut px, Some(Key::Enter));
+        w.0.borrow_mut().deaf = true;
+        inst(&mut s, &mut px, Some(Key::Back));
+        assert_eq!(s.busy(), stays);
+        inst(&mut s, &mut px, Some(Key::Back));
+        assert!(!s.busy());
+    }
 }
 
 #[test]

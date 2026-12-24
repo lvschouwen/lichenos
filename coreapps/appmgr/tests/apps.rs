@@ -294,7 +294,7 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
 mod card {
     //! A scripted fs service: files by path, for the real platform.
     use super::listed_by;
-    use lichen_appmgr::platform::{ByHand, Platform, MAX_APPS};
+    use lichen_appmgr::platform::{ByHand, Installer, Platform, SdkSystem, MAX_APPS};
     use lichen_appmgr::text;
     use lichen_appmgr::SdkPlatform;
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
@@ -508,17 +508,19 @@ mod card {
         }
     }
 
-    /// #975: far more than Home lists, and one past the page's end so it can tell.
+    /// #975: far more than Home lists, and one past the page's end so it can tell. The packages on the card alike.
     #[test]
     fn the_real_platform_lists_more_apps_than_home_does() {
         for (on_card, listed) in [(40, 40), (MAX_APPS + 40, MAX_APPS + 1)] {
             let files: Files = Rc::default();
             for i in 0..on_card {
                 files.borrow_mut().insert(format!("/sd/apps/a{i:03}/app.elf"), vec![0; 10]);
+                files.borrow_mut().insert(format!("/sd/apps/a{i:03}/app.pkg"), vec![0; 10]);
             }
             let os = MockOs::new();
             serve(&os, files);
             assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), Ok(listed));
+            assert_eq!(SdkSystem::connect(&os).packages().map(|p| p.len()), Ok(listed));
         }
     }
 }
