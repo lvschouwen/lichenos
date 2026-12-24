@@ -590,8 +590,9 @@ guard_the_wifi_bench_credentials_and_marker_st() {
   # The bench network's credentials are built into kernel-wifi-bench only (kernel/build.rs refuses LICHEN_WIFI_FILE for any
   # other image). Proof with the gate's dummy values: both, and the marker, are in that image (the self-test) and in no
   # other kernel image, slot image or KCOLD blob.
-  wb_text='LICHEN-WIFI-BENCH-BUILD|lichen-gate-dummy-ssid|lichen-gate-dummy-psk'
-  for v in LICHEN-WIFI-BENCH-BUILD lichen-gate-dummy-ssid lichen-gate-dummy-psk; do
+  # LICHEN-WIFI-NET: is the mark of the block that tools/wifi_image.py fills in, so an empty block counts too.
+  wb_text='LICHEN-WIFI-BENCH-BUILD|LICHEN-WIFI-NET:|lichen-gate-dummy-ssid|lichen-gate-dummy-psk'
+  for v in LICHEN-WIFI-BENCH-BUILD LICHEN-WIFI-NET: lichen-gate-dummy-ssid lichen-gate-dummy-psk; do
     for w in kernel-wifi-bench kernel-sys-dev-net kernel-sys-dev-bt; do
       grep -aq "$v" target/lichen/esp32p4/$w.slot.bin || { echo "guard self-test failed: $w lacks $v" >&2; exit 1; }
     done
@@ -604,6 +605,14 @@ guard_the_wifi_bench_credentials_and_marker_st() {
       exit 1
     fi
   done
+  # tools/wifi_image.py fills the bench's network into these images (#770): with the dummy's own values it gives the same bytes,
+  # so it finds the block and seals an image as esptool does
+  wb_tmp=$(mktemp -d)
+  for w in kernel-wifi-bench kernel-sys-dev-net kernel-sys-dev-bt; do
+    python3 -I tools/wifi_image.py target/lichen/esp32p4/$w.slot.bin "$WIFI_DUMMY" "$wb_tmp/$w" >/dev/null &&
+      cmp "$wb_tmp/$w" target/lichen/esp32p4/$w.slot.bin || { rm -r "$wb_tmp"; echo "wifi_image.py does not understand $w" >&2; exit 1; }
+  done
+  rm -r "$wb_tmp"
   echo "wifi-bench: credentials and marker only in kernel-wifi-bench, kernel-sys-dev-net and kernel-sys-dev-bt (#909)"
 }
 

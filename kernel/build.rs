@@ -259,6 +259,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
 /// `ssid=...` and `psk=...` lines (the bench host's, never in the repository). Fails closed both ways: `wifi-bench` without
 /// the file stops the build, and the file named for any other image stops it too, so no other image can carry them.
 /// Nothing here prints a value (cargo shows build-script panics; the messages name the variable and the rule only).
+///
+/// The network is one block with a mark in front (16 bytes, the two lengths, 32 and 64 bytes): `tools/wifi_image.py` fills another
+/// one into the finished image, so the build itself needs only the gate's dummy.
 fn wifi_creds(out_dir: &std::path::Path) {
     println!("cargo:rerun-if-env-changed=LICHEN_WIFI_FILE");
     let bench = std::env::var("CARGO_FEATURE_WIFI_BENCH").is_ok();
@@ -290,6 +293,10 @@ fn wifi_creds(out_dir: &std::path::Path) {
             (ssid, psk)
         }
     };
-    let rs = format!("pub const SSID: &[u8] = &{ssid:?};\npub const PSK: &[u8] = &{psk:?};\n");
+    let mut block = b"LICHEN-WIFI-NET:".to_vec();
+    block.extend([ssid.len() as u8, psk.len() as u8]);
+    block.extend(ssid.iter().copied().chain(std::iter::repeat(0)).take(32));
+    block.extend(psk.iter().copied().chain(std::iter::repeat(0)).take(64));
+    let rs = format!("pub const NET: [u8; {}] = {block:?};\n", block.len());
     std::fs::write(out_dir.join("wifi-creds.rs"), rs).unwrap();
 }

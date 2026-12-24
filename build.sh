@@ -56,9 +56,11 @@
 #                                key, setting, power, c6up, wifi and screen words (no p4up and no `pkg app` words, no `wifi join` argument: the
 #                                credentials are the image's own, never printed). The image that runs nettool (docs/sdk.md).
 #                                Output and archive rules as wifi-bench: kernel-sys-dev-net.* in LICHEN_WIFI_OUT only
-#   ./build.sh esp32p4 sys-dev-net-dummy
-#                                the same image with the gate's dummy credentials, for a lane's checks: one plain word, so
-#                                that yard can queue it (`tools/managed.sh image-esp32p4 sys-dev-net-dummy`, #865)
+#   ./build.sh esp32p4 sys-dev-net-dummy     (or: sys-dev-net-v6only-dummy)
+#                                the same image with the gate's dummy credentials: one plain word, so that yard can queue it
+#                                (`tools/managed.sh image-esp32p4 sys-dev-net-dummy`, #865). `tools/wifi_image.py` makes the bench's
+#                                image from it, with the real network, in a moment and without a build (#770). v6only: as with
+#                                LICHEN_NET_V6_ONLY=1
 #   LICHEN_WIFI_FILE=<file> LICHEN_WIFI_OUT=<dir> ./build.sh esp32p4 sys-dev-bt     (or: ./build.sh esp32p4 sys-dev-bt-dummy)
 #                                (#873) sys-dev-net with the `bt` words (the C6's Bluetooth controller; needs its `ble` build)
 #                                instead of fs, pkg and setting; key, power, c6up, wifi and screen stay. A test aid until the
@@ -73,12 +75,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # set by this script for one image at a time: whatever the caller's shell has under these names reaches no kernel
 KERNEL_RUSTFLAGS='' KERNEL_CARGO_CFG='' KERNEL_TARGET_DIR=''
-# #865: a word instead of a variable, because yard passes a task none. Whatever the caller had set, only the dummy is used.
-case ${2:-} in sys-dev-net-dummy | sys-dev-bt-dummy)
+# #865: a word instead of a variable, because yard passes a task none. Whatever network the caller had set, only the dummy is used.
+case ${2:-} in sys-dev-net-dummy | sys-dev-net-v6only-dummy | sys-dev-bt-dummy)
+  unset LICHEN_NET_V6_ONLY
+  case $2 in *-v6only-dummy) export LICHEN_NET_V6_ONLY=1; set -- "$1" "${2/-v6only/}" "${@:3}" ;; esac
   set -- "$1" "${2%-dummy}" "${@:3}"
   export LICHEN_WIFI_FILE=$PWD/tools/tests/wifi-gate-dummy
-  # the gate's own manifest too: without it this image is smaller than the one the gate judges
-  export LICHEN_C6_MANIFEST=$PWD/tools/tests/c6-gate-manifest
+  # the gate's own manifest, unless the caller names one: without any this image is smaller than the one the gate judges
+  export LICHEN_C6_MANIFEST=${LICHEN_C6_MANIFEST:-$PWD/tools/tests/c6-gate-manifest}
   unset LICHEN_WIFI_OUT ;;
 esac
 # #770: the IPv6-only bench build is the dev network image's alone; a variable left in the shell never reaches prod

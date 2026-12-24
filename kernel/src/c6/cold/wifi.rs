@@ -23,8 +23,24 @@ use lichen_link_host::Session;
 
 #[cfg(feature = "wifi-bench")]
 mod creds {
-    // SSID and PSK, written by build.rs from LICHEN_WIFI_FILE (empty in every other image, and then not compiled in).
+    // NET, written by build.rs from LICHEN_WIFI_FILE (empty in every other image, and then not compiled in).
     include!(concat!(env!("OUT_DIR"), "/wifi-creds.rs"));
+}
+
+/// The bench image's own network: a mark, the two lengths, the name and the passphrase. `tools/wifi_image.py` finds it in the finished
+/// image and fills in another one.
+#[cfg(feature = "wifi-bench")]
+#[used]
+static BENCH_NET: [u8; creds::NET.len()] = creds::NET;
+
+#[cfg(feature = "wifi-bench")]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn bench_net() -> Option<Creds> {
+    // SAFETY: a static of this image. Volatile, because the bytes in flash may differ from the ones that were compiled.
+    let b = unsafe { core::ptr::read_volatile(&raw const BENCH_NET) };
+    let (&[ssid_len, psk_len], fields) = b.get(16..)?.split_first_chunk::<2>()?;
+    let (ssid, psk) = fields.split_at_checked(WIFI_SSID_MAX)?;
+    Creds::new(ssid.get(..usize::from(ssid_len))?, psk.get(..usize::from(psk_len))?)
 }
 
 /// The bench image's marker: check.sh finds it in kernel-wifi-bench and refuses it anywhere else.
@@ -103,7 +119,7 @@ fn wanted() -> Request {
         return Request::Join(c);
     }
     #[cfg(feature = "wifi-bench")]
-    if let Some(c) = lichen_link::wifi::Creds::new(creds::SSID, creds::PSK) {
+    if let Some(c) = bench_net() {
         return Request::Join(c);
     }
     Request::Leave
