@@ -4,7 +4,7 @@
 //! machine glue: the IPC syscalls for the serve loop and for the calls to the kernel's frame service (`svc::netlink`).
 //!
 //! - **Memory.** Everything that scales lives in the heap block the manifest's `heap_max` earns (`manifest::service_heap_block`,
-//!   128 KiB): the socket buffers, smoltcp's socket slots, the stack's state, and this process's stack, which moves to the
+//!   256 KiB): the socket buffers, smoltcp's socket slots, the stack's state, and this process's stack, which moves to the
 //!   bottom of the block (the 8 KiB data place is too small for smoltcp's): below the block nothing is granted, so a stack that
 //!   runs over faults instead of writing over the sockets (#978). Nothing is allocated after
 //!   start; a start that cannot get its block ends the process, and the supervisor's backoff takes it from there.
@@ -43,13 +43,13 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 const CLASS: Class = Class::STANDARD;
 /// Must equal build.rs's HEAP_MAX, the manifest's grant.
 const HEAP_MAX: usize = CLASS.heap_grant(lichen_net::SERVICE_OVERHEAD);
-const _: () = assert!(HEAP_MAX == 45_056 + 65_536, "build.rs and the class disagree");
+const _: () = assert!(HEAP_MAX == 176_128 + 65_536, "build.rs and the class disagree");
 /// The block the kernel gives for that grant: a power of two (`manifest::service_heap_block`).
 const BLOCK: usize = HEAP_MAX.next_power_of_two();
 /// This process's stack, at the bottom of the block.
 const STACK: usize = 32 * 1024;
 /// What each client may hold: sockets, buffer bytes (a TCP socket of the class costs 2 x its buffer), lookups.
-const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * 2 * CLASS.tcp_buf as u32, dns: 2 };
+const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * (CLASS.tcp_rx + CLASS.tcp_tx) as u32, dns: 2 };
 
 /// How long one call to the kernel's frame service may take (it answers at once from its queues).
 const LINK_TIMEOUT_US: usize = 200_000;

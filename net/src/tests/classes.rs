@@ -4,12 +4,12 @@ use super::*;
 fn class_arithmetic_is_what_the_service_asks_its_manifest_for() {
     // 2 directions x (tcp x buf + udp x buf)
     assert_eq!(Class::SMALL.arena_bytes(), 2 * (4 * 2048 + 2 * 1536));
-    assert_eq!(Class::STANDARD.arena_bytes(), 2 * (8 * 2048 + 4 * 1536));
+    assert_eq!(Class::STANDARD.arena_bytes(), 8 * (12_288 + 8192) + 2 * 4 * 1536);
     assert_eq!(Class::LARGE.arena_bytes(), 2 * (16 * 8192 + 8 * 1536));
     assert_eq!(Class::STANDARD.socket_slots(), 8 + 4 + 2);
     assert!([Class::SMALL, Class::STANDARD, Class::LARGE].iter().all(Class::valid));
     // the manifest grant a service of each class asks for, and the heap block (power of two, 64 KiB minimum) it gets
-    for (c, block) in [(Class::SMALL, 128 << 10), (Class::STANDARD, 128 << 10), (Class::LARGE, 512 << 10)] {
+    for (c, block) in [(Class::SMALL, 128 << 10), (Class::STANDARD, 256 << 10), (Class::LARGE, 512 << 10)] {
         let grant = c.heap_grant(SERVICE_OVERHEAD) as u32;
         assert_eq!(lichen_abi_service_block(grant), block, "{c:?} grant {grant}");
     }

@@ -37,27 +37,35 @@ pub const MAX_SLOTS: usize = MAX_TCP + MAX_UDP + EXTRA_SOCKETS;
 pub struct Class {
     pub tcp: usize,
     pub udp: usize,
-    /// Bytes per TCP buffer (receive and transmit each).
-    pub tcp_buf: usize,
+    /// Bytes per TCP receive buffer (the window a peer sees) and per transmit buffer.
+    pub tcp_rx: usize,
+    pub tcp_tx: usize,
     /// Bytes per UDP buffer (receive and transmit each).
     pub udp_buf: usize,
 }
 
 impl Class {
     /// 4 TCP and 2 UDP sockets: a handful of apps, 22.5 KiB of buffers.
-    pub const SMALL: Class = Class { tcp: 4, udp: 2, tcp_buf: 2048, udp_buf: 1536 };
-    /// 8 TCP and 4 UDP sockets, 44 KiB: what the host tests and the first bench use.
-    pub const STANDARD: Class = Class { tcp: 8, udp: 4, tcp_buf: 2048, udp_buf: 1536 };
+    pub const SMALL: Class = Class { tcp: 4, udp: 2, tcp_rx: 2048, tcp_tx: 2048, udp_buf: 1536 };
+    /// 8 TCP and 4 UDP sockets, 172 KiB: what net-svc and the host tests use. A connection moves at most one buffer per round
+    /// trip, and the way over the C6 makes that several ms (#986). 12 KiB in and 8 KiB out is what still fits a 256 KiB heap
+    /// block with the service's own state; more to receive than to send, since apps mostly fetch.
+    pub const STANDARD: Class = Class { tcp: 8, udp: 4, tcp_rx: 12_288, tcp_tx: 8192, udp_buf: 1536 };
     /// 16 TCP and 8 UDP sockets with 8 KiB TCP buffers (TLS-record sized), 280 KiB.
-    pub const LARGE: Class = Class { tcp: 16, udp: 8, tcp_buf: 8192, udp_buf: 1536 };
+    pub const LARGE: Class = Class { tcp: 16, udp: 8, tcp_rx: 8192, tcp_tx: 8192, udp_buf: 1536 };
 
     pub const fn valid(&self) -> bool {
-        self.tcp >= 1 && self.tcp <= MAX_TCP && self.udp <= MAX_UDP && self.tcp_buf >= 512 && self.udp_buf >= 256
+        self.tcp >= 1
+            && self.tcp <= MAX_TCP
+            && self.udp <= MAX_UDP
+            && self.tcp_rx >= 512
+            && self.tcp_tx >= 512
+            && self.udp_buf >= 256
     }
 
     /// Buffer bytes a stack of this class takes from the arena.
     pub const fn arena_bytes(&self) -> usize {
-        2 * (self.tcp * self.tcp_buf + self.udp * self.udp_buf)
+        self.tcp * (self.tcp_rx + self.tcp_tx) + 2 * self.udp * self.udp_buf
     }
 
     /// Slots smoltcp's socket set needs.
@@ -136,8 +144,8 @@ impl<'a> Buffers<'a> {
         let mut rest = arena;
         let rest = &mut rest;
         let mut take = |n: usize, on: bool| if on { carve(rest, n) } else { Default::default() };
-        let tcp_rx = core::array::from_fn(|i| take(class.tcp_buf, i < class.tcp));
-        let tcp_tx = core::array::from_fn(|i| take(class.tcp_buf, i < class.tcp));
+        let tcp_rx = core::array::from_fn(|i| take(class.tcp_rx, i < class.tcp));
+        let tcp_tx = core::array::from_fn(|i| take(class.tcp_tx, i < class.tcp));
         let udp_rx = core::array::from_fn(|i| take(class.udp_buf, i < class.udp));
         let udp_tx = core::array::from_fn(|i| take(class.udp_buf, i < class.udp));
         Ok(Buffers { tcp_rx, tcp_tx, udp_rx, udp_tx })

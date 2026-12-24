@@ -16,9 +16,10 @@ use crate::*;
 
 const APP: OwnerId = OwnerId(0);
 const OTHER: OwnerId = OwnerId(1);
-const TCP_BUF: usize = Class::STANDARD.tcp_buf;
+/// Both buffers of one TCP socket.
+const TCP_COST: usize = Class::STANDARD.tcp_rx + Class::STANDARD.tcp_tx;
 const UDP_BUF: usize = Class::STANDARD.udp_buf;
-const QUOTA: Quota = Quota { sockets: 4, bytes: 64 * 1024, dns: 2 };
+const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * TCP_COST as u32, dns: 2 };
 
 struct Lab {
     wire: W,

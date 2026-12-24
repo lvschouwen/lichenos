@@ -57,7 +57,7 @@ pub(super) fn offline() -> (Lab, Server) {
     // the lab registers two owners of its own; the server manages its own slots from empty
     l.net.release_owner(APP);
     l.net.release_owner(OTHER);
-    (l, Server::new(Quota { sockets: 4, bytes: 64 * 1024, dns: 2 }))
+    (l, Server::new(Quota { sockets: 4, bytes: 4 * TCP_COST as u32, dns: 2 }))
 }
 
 macro_rules! rpc {

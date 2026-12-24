@@ -270,12 +270,12 @@ fn news_is_signalled_once_and_only_while_the_connection_lives() {
 fn the_kernels_queues_hold_the_windows_of_several_connections() {
     let mut s: Box<NetLinkSvc<Zst, RX_FRAMES, TX_FRAMES>> = Box::new(NetLinkSvc::new(Zst));
     s.set_link(true);
-    let window = 8192usize.div_ceil(1460);
-    for i in 0..4 * window {
+    let (window, sends) = (12_288usize.div_ceil(1460), 8192usize.div_ceil(1460));
+    for i in 0..3 * window {
         assert!(s.deliver(&frame(1514, i as u8)), "frame {i} was dropped");
     }
     let mut b = [0u8; MSG_MAX];
-    for i in 0..2 * window {
+    for i in 0..2 * sends {
         for (k, part) in frame(1514, i as u8).chunks(CHUNK).enumerate() {
             let r = Request::TxPart { total: 1514, offset: (k * CHUNK) as u16, data: part };
             let n = encode(&r, 1, &mut b).unwrap();

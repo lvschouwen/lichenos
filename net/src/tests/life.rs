@@ -11,7 +11,7 @@ fn quotas_and_capabilities_are_enforced() {
     l.online();
     let tight = OwnerId(2);
     l.net
-        .register_owner(tight, Caps::CONNECT.with(Caps::UDP), Quota { sockets: 2, bytes: 4 * TCP_BUF as u32, dns: 1 })
+        .register_owner(tight, Caps::CONNECT.with(Caps::UDP), Quota { sockets: 2, bytes: 2 * TCP_COST as u32, dns: 1 })
         .unwrap();
     let a = l.net.tcp_open(tight, Family::Any).unwrap();
     assert!(l.net.tcp_open(tight, Family::Any).is_ok());
@@ -19,7 +19,7 @@ fn quotas_and_capabilities_are_enforced() {
     assert_eq!(l.net.udp_open(tight, Family::Any), Err(Error::Quota));
     l.net.tcp_release(tight, a).unwrap();
     assert!(l.net.udp_open(tight, Family::Any).is_ok());
-    assert_eq!(l.net.owner_usage(tight), Some((2, 2 * (TCP_BUF + UDP_BUF) as u32, 0)));
+    assert_eq!(l.net.owner_usage(tight), Some((2, (TCP_COST + 2 * UDP_BUF) as u32, 0)));
     // lookups: one at a time
     let d = l.net.dns_query(tight, "dual.test", Family::Any).unwrap();
     assert_eq!(l.net.dns_query(tight, "v4.test", Family::Any), Err(Error::Quota));
@@ -38,7 +38,7 @@ fn byte_quota_refuses_before_the_socket_count() {
     let mut l = dual();
     l.online();
     let o = OwnerId(2);
-    l.net.register_owner(o, Caps::ALL, Quota { sockets: 8, bytes: 3 * TCP_BUF as u32, dns: 1 }).unwrap();
+    l.net.register_owner(o, Caps::ALL, Quota { sockets: 8, bytes: (TCP_COST + TCP_COST / 2) as u32, dns: 1 }).unwrap();
     assert!(l.net.tcp_open(o, Family::Any).is_ok());
     assert_eq!(l.net.tcp_open(o, Family::Any), Err(Error::Quota));
 }

@@ -3,9 +3,9 @@
 use lichen_abi::manifest::Manifest;
 use lichen_abi::svc::id;
 
-/// The heap grant: `Class::STANDARD.heap_grant(SERVICE_OVERHEAD)` = 45,056 B of socket buffers + 64 KiB for the typed state and
-/// the stack (main.rs asserts the two agree). The kernel rounds it up to a 128 KiB heap block (`manifest::service_heap_block`).
-const HEAP_MAX: u32 = 45_056 + 65_536;
+/// The heap grant: `Class::STANDARD.heap_grant(SERVICE_OVERHEAD)` = 176,128 B of socket buffers + 64 KiB for the typed state and
+/// the stack (main.rs asserts the two agree). The kernel rounds it up to a 256 KiB heap block (`manifest::service_heap_block`).
+const HEAP_MAX: u32 = 176_128 + 65_536;
 
 fn main() {
     let m = Manifest {

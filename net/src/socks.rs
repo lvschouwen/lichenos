@@ -147,7 +147,7 @@ impl<'a, L: Link> NetStack<'a, L> {
     }
 
     fn tcp_cost(&self) -> u32 {
-        (2 * self.class.tcp_buf) as u32
+        (self.class.tcp_rx + self.class.tcp_tx) as u32
     }
 
     fn udp_cost(&self) -> u32 {

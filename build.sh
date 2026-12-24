@@ -229,7 +229,7 @@ shared() { # names out of SHARED_SYS: what is in $OUT/sys-<name>.elf
       gfx-svc) slink gfx-svc 1 ;; # #790: the display service (64 KiB text, 32 KiB data)
       fs-svc) slink fs-svc 0 ;; # #630: the filesystem service, the one that needs a 256 KiB text place (S0)
       rng-svc) slink rng-svc 2 ;; # #773: random bytes for apps; the kernel's entropy source is read only by this process (32 KiB text, 8 KiB data)
-      net-svc) slink net-svc 5 ;; # #770: sockets and DNS for apps over the C6's Ethernet channel (128 KiB text, 8 KiB data, a 128 KiB heap block)
+      net-svc) slink net-svc 5 ;; # #770: sockets and DNS for apps over the C6's Ethernet channel (128 KiB text, 8 KiB data, a 256 KiB heap block)
       audio-svc) slink audio-svc 3 ;; # #874: sound for the app in front (16 KiB text, 8 KiB data, a 64 KiB heap block)
       echo-svc) slink echo-svc 3 ;; # 16 KiB text, 8 KiB data (#789: the small classes get linked in the gate)
       rogue-svc) slink rogue-svc 4 ;;

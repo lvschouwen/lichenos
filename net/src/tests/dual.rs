@@ -77,7 +77,7 @@ fn cancel_while_resolving_returns_the_lookup_and_the_socket() {
     l.online();
     let s = l.net.tcp_open(APP, Family::Any).unwrap();
     l.net.tcp_connect_host(APP, s, "dual.test", 7).unwrap();
-    assert_eq!(l.net.owner_usage(APP), Some((1, 2 * TCP_BUF as u32, 1)));
+    assert_eq!(l.net.owner_usage(APP), Some((1, TCP_COST as u32, 1)));
     l.net.tcp_cancel(APP, s).unwrap();
     assert_eq!(l.net.owner_usage(APP).map(|u| u.2), Some(0));
     assert_eq!(l.net.tcp_status(APP, s).unwrap().phase, TcpPhase::Idle);
