@@ -665,8 +665,9 @@ fn every_role_reads_what_it_needs_and_only_files_changes_anything() {
     use lichen_abi::manifest::cap;
     const REC: &str = "/sd/apps/x/app.rec";
     let mut s = rooted(
-        &["/sd/apps", "/sd/apps/x", "/sd/apps/y", "/sd/data", "/sd/data/x"],
+        &["/sd/apps", "/sd/apps/x", "/sd/apps/y", "/sd/data", "/sd/data/x", "/sd/packages"],
         &[
+            ("/sd/packages/x.pkg", b"pkg"),
             (REC, b"installed"),
             ("/sd/apps/x/app.elf", b"elf-x"),
             ("/sd/data/x/secret", b"private"),
@@ -695,6 +696,23 @@ fn every_role_reads_what_it_needs_and_only_files_changes_anything() {
         assert_eq!((read(&mut s, "/sd/data/x/secret"), read(&mut s, "/sd/a.txt")), (card, card), "{caps:#x} reads");
         let listed = call(&mut s, &who, Request::Open { path: "/sd/apps", flags: open::DIR });
         assert_eq!(matches!(listed, Ok(Out::Opened(_))), apps, "{caps:#x} lists /apps");
+        // the packages an owner put there (#985): Apps reads them, and only Files, whose place it is, changes them
+        let packages = card || caps & cap::UPDATE != 0;
+        assert_eq!(read(&mut s, "/sd/packages/x.pkg"), packages, "{caps:#x} reads the packages");
+        if !files {
+            for req in [
+                Request::Open { path: "/sd/packages/x.pkg", flags: w },
+                Request::Rename { from: "/sd/packages/x.pkg", to: "/sd/packages/y.pkg" },
+                Request::Remove { path: "/sd/packages/x.pkg" },
+                Request::MkDir { path: "/sd/packages/z" },
+            ] {
+                assert_eq!(call(&mut s, &who, req), Err(err::EACCES), "{caps:#x}: {req:?}");
+            }
+            for path in ["/sd/packagesx", "/sd/packages/../a.txt"] {
+                let r = call(&mut s, &who, Request::Stat { path });
+                assert!(matches!(r, Err(err::EACCES | err::EINVAL)), "{caps:#x} {path}: {r:?}");
+            }
+        }
         for req in [
             Request::Open { path: REC, flags: w },
             Request::Open { path: REC, flags: open::READ | open::WRITE },
@@ -1004,3 +1022,6 @@ fn the_launch_capability_gives_an_sd_app_nothing_of_apps() {
 /// The fs service has a slot for every connection the apps may have together, and as many again for the system's own
 /// processes, which have two at most.
 const _: () = assert!(CONN_MAX >= 2 * lichen_kcore::objects::CONN_QUOTA.apps, "fs slots for apps and the system");
+
+#[path = "packages_tests.rs"]
+mod packages;

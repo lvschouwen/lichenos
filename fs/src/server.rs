@@ -152,6 +152,10 @@ impl VolumeState {
 /// What a connection may do on the card: a prefix of the volume (`/` = all of it) and rights, or None.
 pub trait Policy {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)>;
+    /// A second place that `p`, which holds a scope, may read and never change.
+    fn reads_too(&self, _p: &Peer) -> Option<&'static str> {
+        None
+    }
     /// Whether `p`, which holds a scope with write rights, may make this change inside it. A policy that does not
     /// narrow by name allows everything the scope does.
     fn allows(&self, _p: &Peer, _change: Change<'_>) -> bool {
@@ -184,7 +188,7 @@ impl Policy for SystemOnly {
 /// What a system process may do over the wire (#838): the role its manifest was granted (the kernel attests both the
 /// origin and the caps), never more than it needs.
 /// - An `UPDATE` holder that has the fs service (the Apps core app, the installed-apps page) and the launcher (`SHELL` or
-///   `SPAWN`: Home): read `/apps`.
+///   `SPAWN`: Home): read `/apps`. The first also reads the owner's packages, `/packages` (#985).
 /// - A `FILES` holder (the Files core app): reads the whole card and changes only what is outside the system's own
 ///   trees (`user_allows`): never `/sys`, `/apps` or `/data`. It may also run the structural check (#960): that one
 ///   changes no file, and the owner asks for it there.
@@ -205,6 +209,11 @@ impl Policy for CoreRoles {
             c if c & cap::CARD_FORMAT != 0 => Some(("/", Rights::READ)),
             _ => None,
         }
+    }
+
+    fn reads_too(&self, p: &Peer) -> Option<&'static str> {
+        // a holder of `FILES` reads the whole card already
+        (p.system && p.caps & (cap::UPDATE | cap::FILES) == cap::UPDATE).then_some(app::PACKAGES)
     }
 
     /// Only the role made for it: not even the Files app's whole-card view, whose changes are narrowed by name.
@@ -269,7 +278,8 @@ struct Conn {
     /// The mount this capability was granted on (`Server::mounts`).
     mount: u32,
     cap: Option<Capability>,
-    /// An installed app's read-only capability on its own assets (#877); granted with `cap`, ended with it.
+    /// A second, read-only capability; granted with `cap`, ended with it: an installed app's on its own assets (#877), a
+    /// role's on the place it reads too (`Policy::reads_too`).
     assets: Option<Capability>,
     /// The installed app, for a connection the policy has no scope for.
     app: App,
@@ -516,10 +526,20 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             Some(_) => App::NONE,
             None => App::of(|out| self.medium.app_of(c.pid, out))?,
         };
+        let too = self.policy.reads_too(c);
         let i = self.slot_of(c)?;
         let v = self.volume()?;
         let (cap, assets) = match policy {
-            Some((prefix, rights)) => (v.grant(prefix, rights).map_err(errno)?, None),
+            Some((prefix, rights)) => {
+                let own = v.grant(prefix, rights).map_err(errno)?;
+                match too.map(|t| v.grant(t, Rights::READ)).transpose() {
+                    Ok(t) => (own, t),
+                    Err(e) => {
+                        let _ = v.revoke(own); // no half-granted connection
+                        return Err(errno(e));
+                    }
+                }
+            }
             None => {
                 let data = app.grant(v).map_err(Fail::errno)?;
                 match app.grant_assets(v) {
@@ -633,7 +653,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         let [first, second] = &mut s.paths;
         Ok(match req {
             Request::Open { path, flags } if flags & open::DIR != 0 => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 let cap = pick(ro, cap, assets)?;
                 if flags & !(open::DIR | open::READ) != 0 {
                     return Err(Fail::Errno(err::EINVAL));
@@ -645,7 +665,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Opened { file: id }
             }
             Request::Open { path, flags } => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 let h = v.open(pick(ro, cap, assets)?, p, open_mode(flags)?)?;
                 Reply::Opened { file: h.to_raw() }
             }
@@ -680,7 +700,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Sought { pos: either!(cap, assets, |c| v.seek(c, h, to))? }
             }
             Request::Stat { path } => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 let st = v.stat(pick(ro, cap, assets)?, p)?;
                 let kind = if st.kind == crate::FileKind::Dir { FileKind::Dir } else { FileKind::File };
                 Reply::Stat(Stat { kind, size: st.size, mtime: 0 })
@@ -690,8 +710,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 let Some(slot) = self.dirs[d].as_mut() else { return Err(Fail::Errno(err::EBADF)) };
                 let Some(cursor) = slot.cursor else { return Ok(Reply::Entry(None)) };
                 let path = core::str::from_utf8(&slot.path[..slot.len as usize]).map_err(|_| Fail::Errno(err::EIO))?;
-                // a listing of the assets directory was opened with the assets capability
-                let ro = app.is_some() && path.starts_with("/apps/");
+                // a listing of the assets or the packages was opened with the second capability
+                let ro =
+                    if app.is_some() { path.starts_with("/apps/") } else { assets.is_some() && app::in_packages(path) };
                 let got = v.readdir_from(pick(ro, cap, assets)?, path, cursor, &mut slot.place, &mut s.entry)?;
                 slot.cursor = got.next;
                 if got.count == 0 {
@@ -704,12 +725,13 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Entry(Some(DirEntry { name, kind, size: e.size, truncated }))
             }
             Request::MkDir { path } => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 v.mkdir(pick(ro, cap, assets)?, p)?;
                 Reply::Made
             }
             Request::Rename { from, to } => {
-                let ((ro_a, a), (ro_b, b)) = (app.route(from, first)?, app.route(to, second)?);
+                let ((ro_a, a), (ro_b, b)) =
+                    (app.route(assets.is_some(), from, first)?, app.route(assets.is_some(), to, second)?);
                 if ro_a != ro_b {
                     return Err(Fail::Errno(err::EACCES)); // never across the two scopes
                 }
@@ -717,7 +739,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 Reply::Renamed
             }
             Request::Remove { path } => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 v.remove(pick(ro, cap, assets)?, p)?;
                 Reply::Removed
             }
@@ -729,7 +751,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             // scans (a FAT count is found by an idle step, a LittleFS one by its pre-walk), so while it is unknown the
             // answer is EAGAIN. Blocks are 512-byte sectors of that volume.
             Request::StatFs { path } => {
-                let (ro, p) = app.route(path, first)?;
+                let (ro, p) = app.route(assets.is_some(), path, first)?;
                 let Some((free, total)) = v.known_space(pick(ro, cap, assets)?, p)? else {
                     return Err(Fail::Errno(err::EAGAIN));
                 };
@@ -749,8 +771,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     }
 }
 
-/// The capability for a routed path: the read-only assets one (`ro`), or the app's own. A peer without assets (a policy
-/// peer, whose paths never route to `true`) has none to give.
+/// The capability for a routed path: the second, read-only one (`ro`), or the first. A peer without a second has none to
+/// give; its paths never route to `true`.
 fn pick<'c>(ro: bool, cap: &'c Capability, assets: Option<&'c Capability>) -> Result<&'c Capability, Fail> {
     if ro {
         assets.ok_or(Fail::Errno(err::EACCES))

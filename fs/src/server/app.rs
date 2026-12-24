@@ -17,6 +17,14 @@ const DATA: &str = "/data";
 const ASSETS: &str = "assets";
 const APPS: &str = "/apps";
 
+/// Where the owner puts packages with a computer (#985), on the bulk volume.
+pub(super) const PACKAGES: &str = "/packages";
+
+/// Whether the volume path `p` is `/packages` or below it.
+pub(super) fn in_packages(p: &str) -> bool {
+    p.strip_prefix(PACKAGES).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The installed app behind a connection; empty for a connection the policy admitted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct App {
@@ -69,11 +77,17 @@ impl App {
     }
 
     /// Like `resolve`, and says which of the app's two capabilities the path belongs to: `true` for `/sd/assets` (the
-    /// read-only one). The id in the path is always this connection's own, from the kernel's attestation.
-    pub(super) fn route<'a>(&self, path: &'a str, out: &'a mut [u8; MAX_PATH]) -> Result<(bool, &'a str), Fail> {
+    /// read-only one). The id in the path is always this connection's own, from the kernel's attestation. For a policy
+    /// peer that has a `second` capability it is the one on `PACKAGES`.
+    pub(super) fn route<'a>(
+        &self,
+        second: bool,
+        path: &'a str,
+        out: &'a mut [u8; MAX_PATH],
+    ) -> Result<(bool, &'a str), Fail> {
         let p = volume_path(path)?;
         if !self.is_some() {
-            return Ok((false, p));
+            return Ok((second && in_packages(p), p));
         }
         let under = |name: &str| match p.strip_prefix(name) {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(rest),
