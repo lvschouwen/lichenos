@@ -326,6 +326,10 @@ impl Fuzz {
             6 => {
                 self.b.r.stuck = self.g.one_in(4);
                 self.b.r.takes_ms = self.g.pick(&[0, 0, 3000, NEVER]);
+                // a host that goes on talking while nobody answers a join: only then does an attempt reach its limit
+                if self.b.r.takes_ms == NEVER && self.g.one_in(2) {
+                    self.b.run_by(JOIN_LIMIT_MS, 250, true);
+                }
             }
             7 => self.b.s.now += self.g.pick(&[900, LOSS_MS - 1, LOSS_MS, LOSS_MS + 1, 20_000, 300_000]),
             _ if self.by_hand != self.g.one_in(40) => {

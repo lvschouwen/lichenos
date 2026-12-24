@@ -321,7 +321,7 @@ clears status and notifies it.
   is lost and both radios stop. A HELLO that was seen before is refused and is no sign of life.
 - **How soon the station stops.** A LEAVE also ends a join or a scan that runs: the radio thread looks every 10 ms, gives the
   driver 1 s at most to confirm the disconnect, and stops Wi-Fi either way. Only a start of the driver is not interrupted.
-  Without a LEAVE a join is given up after 10 s (then the usual backoff) and a scan after 10 s (answered `Fault`), so an event
+  Without a LEAVE a join is given up after 15 s (then the usual backoff) and a scan after 10 s (answered `Fault`), so an event
   the driver never sends does not keep the radio on. On the bench the slowest of 51 joins took 3.1 s
   (`lichen_c6_sdio::attempt`).
 - **How long a scan listens.** 120 ms on every channel (`SCAN_CHANNEL_MS`), the driver's own value, so about 1.6 s for the

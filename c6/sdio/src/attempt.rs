@@ -2,8 +2,11 @@
 //! radio must not stay on for one that nobody waits for any more, nor for an event that never comes. The thread asks
 //! [`stop`] at every look at the running attempt (every 10 ms); on `Some` it drops the attempt and the controller with it.
 
-/// The longest a join may take. On the bench the slowest of 51 took 3.1 s; a failed one is tried again after its backoff.
-pub const JOIN_LIMIT_MS: u32 = 10_000;
+/// The longest a join may take, for all access points with the network's name together: the driver looks at every channel first
+/// (about 1.5 s), then tries them one after the other. On the bench the slowest of 51 joins took 3.1 s. An attempt that this limit
+/// ends has no reason: the power ladder does not climb on it and a wrong passphrase is not recognised, so it leaves room for a few
+/// access points that refuse or stay silent (#770). A failed attempt is tried again after its backoff.
+pub const JOIN_LIMIT_MS: u32 = 15_000;
 /// The longest a scan may take.
 pub const SCAN_LIMIT_MS: u32 = 10_000;
 /// How long a scan listens on each channel (#871): what the driver takes when nobody gives a time. The library's default is

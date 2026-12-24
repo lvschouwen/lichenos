@@ -371,8 +371,8 @@ fn apply_tx_power(level: i8) -> i8 {
 
 /// Of several access points with the network's name the strongest is joined, and the next one when that does not answer
 /// (#770). esp-radio asks the driver for the first one it hears, and its setting is unstable API: in a house with several that
-/// was now and then the farthest, which our quiet start level does not reach. The look at every channel takes about 1.5 s, a
-/// failed attempt up to 10 s. False: the driver refused, and joins as before.
+/// was now and then the farthest, which our quiet start level does not reach. Each gets one try, not the library's two: they share
+/// [`JOIN_LIMIT_MS`], and the next attempt comes anyway. False: the driver refused, and joins as before.
 fn strongest_first() -> bool {
     use esp_wifi_sys_esp32c6::include::{
         esp_wifi_get_config, esp_wifi_set_config, wifi_config_t, wifi_interface_t_WIFI_IF_STA,
@@ -385,10 +385,11 @@ fn strongest_first() -> bool {
     let ok = unsafe {
         esp_wifi_get_config(wifi_interface_t_WIFI_IF_STA, &mut cfg) == 0 && {
             cfg.sta.scan_method = wifi_scan_method_t_WIFI_ALL_CHANNEL_SCAN;
+            cfg.sta.failure_retry_cnt = 0;
             esp_wifi_set_config(wifi_interface_t_WIFI_IF_STA, &mut cfg) == 0
         }
     };
-    // SAFETY: as above; volatile, so that the passphrase in this copy does not stay behind on the stack.
+    // SAFETY: as above; volatile, so that the passphrase in this copy does not stay behind. The library's own copies do.
     unsafe { core::ptr::write_volatile(&mut cfg, core::mem::zeroed()) };
     ok
 }
