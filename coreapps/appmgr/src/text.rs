@@ -1,6 +1,6 @@
 //! The words of the installed apps page (ui-standard 4: values are human, 5: a failure says why and what to do).
 use crate::browse::DETAIL_LINES;
-use crate::platform::App;
+use crate::platform::{App, ByHand};
 use crate::view::MARGIN;
 use core::fmt::Write;
 use lichen_home::home::Line;
@@ -113,7 +113,10 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
     let _ = o[0].write_str(state(a.health));
     // how many lines the rights took beyond the first: what follows them moves down
     let mut more = 0;
-    if a.publisher.is_some() || a.by_hand {
+    if a.by_hand == ByHand::Unreadable {
+        // silence would read as "it gets nothing"
+        let _ = o[1].write_str("What it asks for could not be read.");
+    } else if a.publisher.is_some() || a.by_hand == ByHand::Read {
         if let Some(p) = a.publisher {
             let _ = write!(o[1], "Version {}", a.version.as_str());
             let _ = write!(o[2], "Publisher {}", publisher_id(&p).as_str());

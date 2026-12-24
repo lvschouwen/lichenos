@@ -2,18 +2,21 @@
 use crate::elfask;
 use alloc::vec::Vec;
 use lichen_home::home::Line;
-use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE};
-use lichen_sdk::abi::manifest::told_services;
+use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE, TITLE_MAX};
+use lichen_sdk::abi::manifest::{told_services, VERSION_MAX};
 use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::Fs;
 use lichen_sdk::pkginstall::{PkgStatus, PUBLISHERS_MAX};
 use lichen_sdk::secret::Secret;
-use lichen_sdk::system::System;
+use lichen_sdk::system::{clip, System};
 use lichen_sdk::{Error, Os};
 
-/// How many apps the page shows: all that Home can list and many more, held in the app's 128 KiB heap (#975).
+/// How many apps the page shows: all that Home can list and many more (#975).
 pub const MAX_APPS: usize = 4 * lichen_home::apps::MAX_APPS;
+// A core app's heap is what its 64 KiB data place leaves beside the stack, whatever its manifest asks for: the list is
+// one small block, made once and read into again.
+const _: () = assert!(core::mem::size_of::<App>() * (MAX_APPS + 1) <= 16 * 1024);
 /// The volume's `/apps` as the fs service names it (#891): it maps only paths under `/sd`.
 const APPS_DIR: &str = "/sd/apps";
 const PATH_CAP: usize = 9 + NAME_MAX + 1 + 8;
@@ -37,15 +40,45 @@ fn card_ready<O: Os>(fs: Option<&mut Fs<O>>) -> Result<(), Error> {
     }
 }
 
+/// Text of at most `N` bytes, cut at a character boundary: an `App` is kept small.
+#[derive(Clone, Copy)]
+pub struct Short<const N: usize> {
+    buf: [u8; N],
+    len: u8,
+}
+
+impl<const N: usize> Short<N> {
+    pub fn new(s: &str) -> Self {
+        let s = clip(s, N);
+        let mut buf = [0; N];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Short { buf, len: s.len() as u8 }
+    }
+    pub fn as_str(&self) -> &str {
+        // copied whole from a `&str`, cut at a character boundary
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+/// What is known of the rights of an app copied by hand, which has no record to say them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ByHand {
+    /// Not asked yet, or an app with a record.
+    Unread,
+    /// Its ELF said what it asks for: `caps`, `services`, `heap` and `shm` are that.
+    Read,
+    Unreadable,
+}
+
 /// One installed app as the page shows it.
 #[derive(Clone, Copy)]
 pub struct App {
-    pub id: Line,
+    pub id: Short<NAME_MAX>,
     /// The record's title, else the id.
-    pub title: Line,
+    pub title: Short<TITLE_MAX>,
     pub health: Health,
     /// Empty for an app with no readable record.
-    pub version: Line,
+    pub version: Short<VERSION_MAX>,
     pub publisher: Option<[u8; ID_LEN]>,
     /// The capability bits granted at install (`abi::manifest::cap`).
     pub caps: u32,
@@ -54,11 +87,10 @@ pub struct App {
     /// The memory granted in bytes: the heap block if it has one.
     pub heap: u32,
     pub shm: u32,
-    /// An app without a record whose ELF said what it asks for: the four above are that.
-    pub by_hand: bool,
+    pub by_hand: ByHand,
 }
 
-fn line(s: &str) -> Line {
+pub(crate) fn line(s: &str) -> Line {
     let mut l = Line::new();
     let _ = core::fmt::Write::write_str(&mut l, s);
     l
@@ -70,16 +102,16 @@ impl App {
     /// damaged record.
     pub fn from_record(id: &str, rec: Option<&[u8]>, elf: bool) -> Option<App> {
         let mut a = App {
-            id: line(id),
-            title: line(id),
+            id: Short::new(id),
+            title: Short::new(id),
             health: Health::Unregistered,
-            version: Line::new(),
+            version: Short::new(""),
             publisher: None,
             caps: 0,
             services: 0,
             heap: 0,
             shm: 0,
-            by_hand: false,
+            by_hand: ByHand::Unread,
         };
         let Some(bytes) = rec else { return elf.then_some(a) };
         let Ok(r) = AppRecord::decode(bytes) else {
@@ -93,9 +125,9 @@ impl App {
             Phase::Removed => return None,
         };
         if !r.title.is_empty() {
-            a.title = line(r.title);
+            a.title = Short::new(r.title);
         }
-        a.version = line(r.version);
+        a.version = Short::new(r.version);
         a.publisher = Some(r.publisher);
         (a.caps, a.shm) = (r.grants.caps, r.grants.limits.shm_max);
         a.services = told_services(r.grants.services, a.caps);
@@ -105,8 +137,11 @@ impl App {
 }
 
 pub trait Platform {
-    /// The installed apps (at most `MAX_APPS`, and one more when there are more); a card with no `/sd/apps` yet has none.
-    fn list(&mut self) -> Result<Vec<App>, Error>;
+    /// The installed apps into the empty `out`: at most `MAX_APPS`, and one more when there are more, so a list of that
+    /// capacity never grows. A card with no `/sd/apps` yet has none.
+    fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error>;
+    /// Fill in what an app copied by hand asks for (`App::by_hand`), when its details are opened.
+    fn ask(&mut self, a: &mut App);
     fn remove(&mut self, id: &str) -> Result<(), Error>;
 }
 
@@ -138,27 +173,13 @@ impl<O: Os> SdkPlatform<O> {
     }
 }
 
-impl<O: Os> SdkPlatform<O> {
-    /// What the app copied by hand at `path` gets; `a` stays as it is when its file does not say.
-    fn by_hand(&mut self, path: &str, a: &mut App) {
-        let Some(fs) = self.fs.as_mut() else { return };
-        let Ok(f) = fs.open(path, open::READ) else { return };
-        if let Some(m) = elfask::asked(fs, f) {
-            (a.caps, a.heap, a.shm) = (m.caps, m.heap, m.shm);
-            (a.services, a.by_hand) = (told_services(m.services, m.caps), true);
-        }
-        let _ = fs.close(f);
-    }
-}
-
 impl<O: Os> Platform for SdkPlatform<O> {
-    fn list(&mut self) -> Result<Vec<App>, Error> {
+    fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error> {
         card_ready(self.fs.as_mut())?;
-        let mut out = Vec::new();
         let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
         let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
             Ok(d) => d,
-            Err(Error::NOENT) => return Ok(out),
+            Err(Error::NOENT) => return Ok(()),
             Err(e) => return Err(e),
         };
         // one past the end says that there are more
@@ -177,14 +198,22 @@ impl<O: Os> Platform for SdkPlatform<O> {
                 Err(Error::NOENT) => false,
                 Err(err) => return Err(err),
             };
-            let mut app = App::from_record(e.name(), n.map(|n| &buf[..n]), elf);
-            if let Some(a) = app.as_mut().filter(|a| a.health == Health::Unregistered) {
-                self.by_hand(path, a);
-            }
-            out.extend(app);
+            out.extend(App::from_record(e.name(), n.map(|n| &buf[..n]), elf));
         }
         let _ = self.fs.as_mut().ok_or(Error::NODEV)?.close(dir);
-        Ok(out)
+        Ok(())
+    }
+
+    fn ask(&mut self, a: &mut App) {
+        a.by_hand = ByHand::Unreadable;
+        let mut p = [0u8; PATH_CAP];
+        let (Ok(path), Some(fs)) = (app_path(a.id.as_str(), ELF_FILE, &mut p), self.fs.as_mut()) else { return };
+        let Ok(f) = fs.open(path, open::READ) else { return };
+        if let Some(m) = elfask::asked(fs, f) {
+            (a.caps, a.heap, a.shm) = (m.caps, m.heap, m.shm);
+            (a.services, a.by_hand) = (told_services(m.services, m.caps), ByHand::Read);
+        }
+        let _ = fs.close(f);
     }
 
     /// What the app kept in the secret service goes first (#772: a remove that then fails can be run again, one that

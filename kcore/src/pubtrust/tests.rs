@@ -116,6 +116,19 @@ fn only_a_fresh_focused_matrix_press_confirms() {
     assert!(g.question().is_some());
 }
 
+/// #968: the question about a trusted publisher's app is answered at the badge like the trust question.
+#[test]
+fn injected_input_neither_allows_nor_refuses_an_app() {
+    let p = pkg(&pair(3), "1.0.0");
+    let s = apppkg::signed(&p, 2).unwrap();
+    let mut g = TrustGate::new();
+    assert_eq!(g.ask_trusted(&s, 0), Judge::Asked);
+    assert_eq!(g.input(1, Origin::Other, Key::Enter, true, true), None);
+    assert_eq!(g.input(2, Origin::Other, Key::Enter, false, true), None);
+    assert_eq!(g.input(3, Origin::Other, Key::Other, true, true), None);
+    assert!(g.question().is_some());
+}
+
 #[test]
 fn silence_cancels_and_a_late_press_does_not_confirm() {
     let p = pkg(&pair(3), "1.0.0");

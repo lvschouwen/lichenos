@@ -1,8 +1,7 @@
 //! The installed apps page over a scripted platform: the list and its states, an empty card, the details with what an app
 //! may use, Remove asked twice, Back, and failures shown with their reason.
-use lichen_appmgr::platform::{App, Platform};
+use lichen_appmgr::platform::{App, ByHand, Platform, Short, MAX_APPS};
 use lichen_appmgr::{text, AppsScreen, SdkPlatform};
-use lichen_home::home::Line;
 use lichen_home::present::render_with;
 use lichen_sdk::abi::apprec::Health;
 use lichen_sdk::abi::manifest::{cap, told_services};
@@ -10,30 +9,28 @@ use lichen_sdk::abi::svc::id;
 use lichen_sdk::Error;
 use lichen_ui::{Key, Surface, TextSize};
 use std::cell::RefCell;
-use std::fmt::Write;
 use std::rc::Rc;
 
 const N: u16 = 720;
 
-fn line(s: &str) -> Line {
-    let mut l = Line::new();
-    l.write_str(s).unwrap();
-    l
-}
-
 fn app(id: &str, health: Health) -> App {
     App {
-        id: line(id),
-        title: line(&id.to_uppercase()),
+        id: Short::new(id),
+        title: Short::new(&id.to_uppercase()),
         health,
-        version: line("1.2"),
+        version: Short::new("1.2"),
         publisher: matches!(health, Health::Ready).then_some([0xab, 0, 1, 2, 3, 4, 5, 0xff]),
         caps: cap::NET | cap::LORA,
         services: 0,
         heap: 1 << 20,
         shm: 256 << 10,
-        by_hand: false,
+        by_hand: ByHand::Unread,
     }
+}
+
+fn listed_by(p: &mut impl Platform) -> Result<Vec<App>, Error> {
+    let mut out = Vec::new();
+    p.list(&mut out).map(|()| out)
 }
 
 #[derive(Default)]
@@ -42,15 +39,21 @@ struct Log {
     removed: Vec<String>,
     fail: Option<Error>,
     list_fail: Option<Error>,
+    asked: Vec<String>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<Log>>);
 
 impl Platform for Fake {
-    fn list(&mut self) -> Result<Vec<App>, Error> {
+    fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error> {
         let l = self.0.borrow();
-        l.list_fail.map_or(Ok(l.apps.clone()), Err)
+        l.list_fail.map_or(Ok(()), Err)?;
+        out.extend(l.apps.iter().take(MAX_APPS + 1));
+        Ok(())
+    }
+    fn ask(&mut self, a: &mut App) {
+        self.0.borrow_mut().asked.push(a.id.as_str().into());
     }
     fn remove(&mut self, id: &str) -> Result<(), Error> {
         let mut l = self.0.borrow_mut();
@@ -189,6 +192,36 @@ fn a_list_past_its_end_is_said_to_be_cut() {
     assert!(whole != said, "the two pages list the same rows: only the note differs");
 }
 
+/// #968: only opening its details reads what an app copied by hand asks for.
+#[test]
+fn a_hand_copied_app_is_asked_about_when_its_details_open() {
+    let f = fake(vec![app("tetris", Health::Ready), app("hand", Health::Unregistered)]);
+    let mut s = AppsScreen::new(f.clone());
+    let mut px = buf();
+    press(&mut s, &mut px, None);
+    press(&mut s, &mut px, Some(Key::Enter));
+    press(&mut s, &mut px, Some(Key::Back));
+    assert!(f.0.borrow().asked.is_empty());
+    press(&mut s, &mut px, Some(Key::Down));
+    press(&mut s, &mut px, Some(Key::Enter));
+    assert_eq!(f.0.borrow().asked, ["hand"]);
+}
+
+/// #975: the list is one block, read into again; a second one beside it would not fit the app's heap.
+#[test]
+fn a_full_list_is_read_again_into_the_same_block() {
+    let f = fake((0..MAX_APPS + 1).map(|i| app(&format!("a{i:03}"), Health::Ready)).collect());
+    let mut s = AppsScreen::new(f.clone());
+    let mut px = buf();
+    press(&mut s, &mut px, None);
+    let block = s.apps().as_ptr();
+    for _ in 0..3 {
+        press(&mut s, &mut px, Some(Key::Enter));
+    }
+    assert_eq!(f.0.borrow().removed, ["a000"]);
+    assert_eq!((s.apps().len(), s.apps().as_ptr()), (MAX_APPS, block));
+}
+
 /// The real platform: a card without `/apps` has no apps, and no fs service is said as such.
 #[test]
 fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
@@ -197,10 +230,10 @@ fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
     use lichen_sdk::mock::MockOs;
     let os = MockOs::new();
     os.serve(id::FS, |_, bytes| card_server(bytes, true, true));
-    assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), Ok(0));
+    assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), Ok(0));
     let none = MockOs::new();
     let mut p = SdkPlatform::connect(&none);
-    assert_eq!(p.list().map(|a| a.len()), Err(Error::NOSYS));
+    assert_eq!(listed_by(&mut p).map(|a| a.len()), Err(Error::NOSYS));
     assert_eq!(p.remove("x"), Err(Error::NODEV));
 }
 
@@ -234,7 +267,7 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
     {
         let os = MockOs::new();
         os.serve(id::FS, move |_, b| card_server(b, present, mounted));
-        assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), want);
+        assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), want);
         assert_eq!(SdkSystem::connect(&os).packages().map(|a| a.len()), want);
     }
     assert!(text::failure(Error::NODEV).contains("insert"));
@@ -244,7 +277,8 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
 
 mod card {
     //! A scripted fs service: files by path, for the real platform.
-    use lichen_appmgr::platform::{Platform, MAX_APPS};
+    use super::listed_by;
+    use lichen_appmgr::platform::{ByHand, Platform, MAX_APPS};
     use lichen_appmgr::text;
     use lichen_appmgr::SdkPlatform;
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
@@ -379,7 +413,7 @@ mod card {
         serve(&os, files.clone());
         let mut p = SdkPlatform::connect(&os);
         let got: Vec<(String, Health)> =
-            p.list().unwrap().iter().map(|a| (a.id.as_str().to_string(), a.health)).collect();
+            listed_by(&mut p).unwrap().iter().map(|a| (a.id.as_str().to_string(), a.health)).collect();
         let want = [
             ("a-ok", Health::Ready),
             ("b-cut", Health::Torn),
@@ -388,7 +422,7 @@ mod card {
             ("f-lost", Health::Dangling),
         ];
         assert_eq!(got, want.map(|(i, h)| (i.to_string(), h)));
-        assert_eq!(p.list().unwrap()[0].title.as_str(), "Tetris");
+        assert_eq!(listed_by(&mut p).unwrap()[0].title.as_str(), "Tetris");
 
         p.remove("a-ok").unwrap();
         assert!(!files.borrow().contains_key("/sd/apps/a-ok/app.elf"));
@@ -398,7 +432,7 @@ mod card {
         assert_eq!(p.remove("d-bad"), Err(Error::INVAL), "a damaged record is for the console");
         p.remove("e-hand").unwrap();
         assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
-        assert_eq!(p.list().unwrap().len(), 3);
+        assert_eq!(listed_by(&mut p).unwrap().len(), 3);
     }
 
     /// #968: an app copied by hand says what its ELF asks for, as much of it as a card app gets.
@@ -411,21 +445,33 @@ mod card {
             elf[at + off..at + off + 4].copy_from_slice(&u32::to_le_bytes(v));
         }
         let files: Files = Rc::default();
-        files.borrow_mut().insert("/sd/apps/hand/app.elf".into(), elf);
+        files.borrow_mut().insert("/sd/apps/hand/app.elf".into(), elf.clone());
         files.borrow_mut().insert("/sd/apps/junk/app.elf".into(), vec![0x7f; 200]);
+        // more sections than are read through: the file says nothing that can be shown
+        elf[48..50].copy_from_slice(&97u16.to_le_bytes());
+        files.borrow_mut().insert("/sd/apps/many/app.elf".into(), elf);
         let os = MockOs::new();
         serve(&os, files);
-        let apps = SdkPlatform::connect(&os).list().unwrap();
-        let (hand, junk) = (&apps[0], &apps[1]);
-        assert_eq!((hand.by_hand, hand.caps, hand.services), (true, cap::NET, 1 << id::LORA));
+        let mut p = SdkPlatform::connect(&os);
+        let mut apps = listed_by(&mut p).unwrap();
+        assert!(apps.iter().all(|a| a.by_hand == ByHand::Unread), "the list reads no ELF");
+        apps.iter_mut().for_each(|a| p.ask(a));
+        let (hand, junk, many) = (&apps[0], &apps[1], &apps[2]);
+        assert_eq!((hand.by_hand, hand.caps, hand.services), (ByHand::Read, cap::NET, 1 << id::LORA));
         assert_eq!((hand.heap, hand.shm), (4 << 20, 1 << 20));
         let d = text::details(hand);
         assert_eq!(d[1].as_str(), "You are not asked about it: it gets all of this.");
         assert_eq!(d[3].as_str(), "May use: network, hear LoRa");
         assert_eq!(d[4].as_str(), "Memory: 4 MB, graphics 1 MB");
         assert!(Surface::text_width(d[1].as_str(), TextSize::Body) <= 720 - 2 * 36);
-        // a file that says nothing is told nothing about
-        assert!(!junk.by_hand && text::details(junk)[3].as_str().is_empty());
+        // a file that says nothing is not passed off as an app that asks for nothing
+        for a in [junk, many] {
+            let d = text::details(a);
+            assert_eq!(
+                (a.by_hand, d[1].as_str(), d[3].as_str()),
+                (ByHand::Unreadable, "What it asks for could not be read.", "")
+            );
+        }
     }
 
     /// #975: far more than Home lists, and one past the page's end so it can tell.
@@ -438,7 +484,7 @@ mod card {
             }
             let os = MockOs::new();
             serve(&os, files);
-            assert_eq!(SdkPlatform::connect(&os).list().map(|a| a.len()), Ok(listed));
+            assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), Ok(listed));
         }
     }
 }

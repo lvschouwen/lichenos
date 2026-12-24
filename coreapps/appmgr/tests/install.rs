@@ -109,9 +109,10 @@ impl Trust for Fake {
 }
 
 impl Platform for Fake {
-    fn list(&mut self) -> Result<Vec<App>, Error> {
-        Ok(Vec::new())
+    fn list(&mut self, _: &mut Vec<App>) -> Result<(), Error> {
+        Ok(())
     }
+    fn ask(&mut self, _: &mut App) {}
     fn remove(&mut self, _: &str) -> Result<(), Error> {
         Ok(())
     }

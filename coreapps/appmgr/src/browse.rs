@@ -38,6 +38,8 @@ pub trait Items {
     fn count(&self) -> usize;
     fn row(&self, i: usize) -> (Line, Line);
     fn detail(&self, i: usize) -> Option<Detail>;
+    /// The details of item `i` are about to open: what only they show is read now.
+    fn opened(&mut self, _i: usize) {}
     /// The act on item `i`: what it says when it worked, or why it did not.
     fn act(&mut self, i: usize) -> Result<Line, &'static str>;
 }
@@ -146,6 +148,7 @@ impl Browse {
             self.ui.invalidate();
             return self.draw_list(items, s, None);
         }
+        items.opened(i);
         self.show(View::Detail { index: i, confirm: false });
         self.draw_detail(items, s, None, i, false)
     }

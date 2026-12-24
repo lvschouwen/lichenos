@@ -2,7 +2,7 @@
 //! why, R6 Back clears the question before it leaves, R11 an empty list explains): the list of apps, one app's details,
 //! Remove. The page's logic is `browse`, shared with the Publishers page.
 use crate::browse::{Browse, Detail, Items, Meta, View, DETAIL_LINES};
-use crate::platform::{App, Platform, MAX_APPS};
+use crate::platform::{line, App, Platform, MAX_APPS};
 
 // the number is written out on the page
 const _: () = assert!(MAX_APPS == 128);
@@ -10,6 +10,7 @@ use crate::text;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use lichen_home::home::Line;
+use lichen_sdk::abi::apprec::Health;
 use lichen_ui::{Key, Rect, Surface};
 
 pub const HINT: &str = "Enter: details. Back: close.";
@@ -44,20 +45,25 @@ impl<P: Platform> Items for Apps<P> {
         }
     }
     fn reload(&mut self) -> Result<(), &'static str> {
-        self.apps = self.platform.list().map_err(text::failure).inspect_err(|_| self.apps.clear())?;
-        Ok(())
+        self.apps.clear();
+        self.platform.list(&mut self.apps).map_err(text::failure).inspect_err(|_| self.apps.clear())
+    }
+    fn opened(&mut self, i: usize) {
+        if let Some(a) = self.apps.get_mut(i).filter(|a| a.health == Health::Unregistered) {
+            self.platform.ask(a);
+        }
     }
     fn count(&self) -> usize {
         self.apps.len().min(MAX_APPS)
     }
     fn row(&self, i: usize) -> (Line, Line) {
-        (self.apps[i].title, text::summary(&self.apps[i]))
+        (line(self.apps[i].title.as_str()), text::summary(&self.apps[i]))
     }
     fn detail(&self, i: usize) -> Option<Detail> {
         let app = self.apps.get(i)?;
         let lines = text::details(app);
         let n = DETAIL_LINES - usize::from(lines[DETAIL_LINES - 1].as_str().is_empty());
-        Some(Detail { subject: app.title, lines, n })
+        Some(Detail { subject: line(app.title.as_str()), lines, n })
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
         let app = *self.apps.get(i).ok_or("That did not work. Try again.")?;
@@ -75,7 +81,8 @@ pub struct AppsScreen<P: Platform> {
 
 impl<P: Platform> AppsScreen<P> {
     pub fn new(platform: P) -> Self {
-        let mut s = AppsScreen { page: Browse::new(), items: Apps { platform, apps: Vec::new() } };
+        let mut s =
+            AppsScreen { page: Browse::new(), items: Apps { platform, apps: Vec::with_capacity(MAX_APPS + 1) } };
         s.page.reload(&mut s.items);
         s
     }
