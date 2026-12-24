@@ -3,7 +3,7 @@
 //!
 //! The device handed to [`LfsBackend::mount`] is the partition itself (provisioning decides where it lies, #836): no
 //! partition table is read here. Geometry is fixed at compile time as the owner decided (#832): 512-byte read/program
-//! units (one sector), 4096-byte blocks, 4096-byte caches, an 8192-byte lookahead (65,536 blocks per allocator refill),
+//! units (one sector), 4096-byte blocks, 4096-byte caches, an 8192-byte lookahead (65,536 blocks per search for free ones),
 //! `block_cycles` 0 (the card levels its own wear). Erase is a no-op: an SD card has no erase, and the engine checks
 //! its forward CRC before trusting blocks as erased.
 //!
@@ -17,8 +17,10 @@ use crate::path::components;
 use crate::room::{Room, DRIFT, NAMES};
 use crate::service::{DirEntry, FileKind, OpenMode, Place, ReadDir, SeekFrom, Stat};
 use core::mem::MaybeUninit;
-use littlefs::{DiskVersion, Error, FileId, Filesystem, Info, OpenFlags, Storage, Volume};
+use littlefs::{DiskVersion, Error, FileId, Filesystem, FreeMap, Info, OpenFlags, Storage, Volume};
 
+/// Reads that a step of the search for free blocks begins with; it finishes what it is at, so 32 at most (40 ms).
+const SEARCH_READS: u32 = 16;
 /// Bytes per block and sectors per block.
 const BLOCK: u32 = 4096;
 const SECTORS_PER_BLOCK: u64 = (BLOCK as u64) / (SECTOR as u64);
@@ -29,14 +31,14 @@ pub struct Store<D: BlockDevice> {
     /// The partition while a volume is mounted; none between mounts (the engine state outlives them, in the token).
     dev: Option<D>,
     refused_write: bool,
-    /// The allocator scan ran since the mount.
-    warm: bool,
+    /// The search for free blocks met an error: no further step of it before the next change.
+    search_failed: bool,
     room: Room,
 }
 
 impl<D: BlockDevice> Store<D> {
     fn attached(dev: D) -> Self {
-        Self { dev: Some(dev), refused_write: false, warm: false, room: Room::default() }
+        Self { dev: Some(dev), refused_write: false, search_failed: false, room: Room::default() }
     }
 
     fn dev(&mut self) -> Result<&mut D, Error> {
@@ -240,7 +242,9 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> LfsBackend<'m, D, FILES> 
         &mut self,
         f: impl FnOnce(&mut Volume<'static, Store<D>, FILES>) -> Result<T, Error>,
     ) -> Result<T, FsError> {
-        self.vol.storage_mut().room.written();
+        let store = self.vol.storage_mut();
+        store.room.written();
+        store.search_failed = false;
         let r = f(self.vol);
         if matches!(r, Err(Error::Io | Error::Corrupt)) {
             self.vol.storage_mut().room.change_failed();
@@ -365,20 +369,39 @@ impl<'m, D: BlockDevice + 'static, const FILES: usize> Backend<'m, FILES> for Lf
         Ok(free.map(|free| (u64::from(free) * u64::from(BLOCK), u64::from(total) * u64::from(BLOCK))))
     }
 
-    /// A step of the count when one is due, then once after the mount the allocator's scan, which is one whole walk.
+    /// A step of the count when one is due, then of the search for free blocks, which reads a sector of every block in use.
     fn idle_step(&mut self) -> Result<bool, FsError> {
         let store = self.vol.storage();
         if store.room.due(store.block_count(), self.vol.blocks_taken()) {
             self.count_step()?;
             return Ok(true);
         }
-        if !store.warm {
-            // marked first: a scan that fails is not retried in a loop, the first write retries it
-            self.vol.storage_mut().warm = true;
-            self.run(|v| v.prewarm())?;
-            return Ok(true);
+        if store.search_failed || self.vol.free_map() == FreeMap::Known {
+            return Ok(false);
         }
-        Ok(false)
+        self.search_step()?;
+        Ok(true)
+    }
+
+    fn must_wait(&self, _path: &str, takes: bool) -> bool {
+        // where a step failed the change fails as well, and knows better what to say
+        !self.vol.storage().search_failed
+            && match self.vol.free_map() {
+                FreeMap::Known => false,
+                FreeMap::Stale => takes,
+                FreeMap::Missing => true,
+            }
+    }
+
+    fn must_wait_file(&self, file: &LfsFile, writes: bool) -> bool {
+        (writes || self.vol.unwritten(file.0)) && self.must_wait("", true)
+    }
+
+    fn search_step(&mut self) -> Result<(), FsError> {
+        let r = self.run(|v| v.search_step(SEARCH_READS));
+        // not in a loop: the next change tries again, all in one go
+        self.vol.storage_mut().search_failed = r.is_err();
+        r.map(drop)
     }
 
     fn stat(&mut self, path: &str) -> Result<Stat, FsError> {

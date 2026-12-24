@@ -8,14 +8,14 @@ use crate::{LfsBackend, LfsToken, OpenMode};
 use std::format;
 use std::vec;
 
-type B<'m> = LfsBackend<'m, Sparse, 4>;
+pub(super) type B<'m> = LfsBackend<'m, Sparse, 4>;
 const BLOCK: u64 = 4096;
 /// What one idle step may read: 40 ms.
-const STEP: u64 = 32;
+pub(super) const STEP: u64 = 32;
 /// Blocks that change hands before the count is taken again.
 const DRIFT: u64 = crate::room::DRIFT as u64;
 
-fn put(b: &mut B<'_>, path: &str, len: usize) {
+pub(super) fn put(b: &mut B<'_>, path: &str, len: usize) {
     let h = b.open(path, OpenMode::Create).unwrap();
     for part in vec![0u8; len].chunks(16 * 1024) {
         assert_eq!(b.write(&h, part), Ok(part.len()));
@@ -24,7 +24,7 @@ fn put(b: &mut B<'_>, path: &str, len: usize) {
 }
 
 /// A new volume with `mb` in use: one half in files of 1 MiB, the other in files of 20 KB, 64 in a folder.
-fn filled(mb: usize) -> Sparse {
+pub(super) fn filled(mb: usize) -> Sparse {
     let dev = Sparse::default();
     crate::format_lfs(dev.clone()).unwrap();
     let mut token = LfsToken::new();
@@ -53,7 +53,7 @@ fn quiet(dev: &Sparse, b: &mut B<'_>) -> (u64, u64) {
     }
 }
 
-/// The first count and the allocator's scan, which is not in steps (#840).
+/// The first count and the search for free blocks (`lfs_search`).
 fn settle(b: &mut B<'_>) {
     while b.idle_step().unwrap() {}
 }

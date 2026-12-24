@@ -85,7 +85,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             let _ = unclosed.ok_or(err::ENOTSUP)?;
             // The volume goes away under an open file. A system app is asked to finish first; an installed one cannot
             // hold the check up: its files are written out and closed (`run_inspection`), and its ids are void.
-            if self.system_holds() {
+            if self.system_holds() || self.waiting.is_some() {
                 return Err(err::EBUSY);
             }
             self.ordered = Some(c.badge);

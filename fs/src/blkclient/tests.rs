@@ -463,7 +463,10 @@ impl Jobs {
             let (q, staging) = svc.host().2.as_mut().unwrap();
             file(q, staging);
         }
-        assert_eq!(self.srv.serve_job(self.client, &JOB_LAY), Ok(true));
+        // a job that changes the volume may wait for its free blocks (#982)
+        while !self.srv.serve_job(self.client, &JOB_LAY).unwrap() {
+            assert!(self.srv.busy_job(), "the job is done or waits");
+        }
         self.card.borrow_mut().reports.pop().unwrap()
     }
 
@@ -857,3 +860,4 @@ mod exchanged;
 mod inspect;
 mod listing;
 mod runs;
+mod waiting;

@@ -260,8 +260,9 @@ fn say(args: core::fmt::Arguments<'_>) {
     abi::write(l.as_str());
 }
 
-// about 32 KiB at worst, the card check (tools/image_stack.py); the 16 KiB that `RUN` takes were this stack's (#830)
-lichen_abi::stack!(48 * 1024);
+// about 26 KiB at worst, the card check (tools/image_stack.py); the 16 KiB that `RUN` takes were this stack's (#830), and so
+// were the 8 KiB of the map of free blocks (#982)
+lichen_abi::stack!(40 * 1024);
 
 // Everything the loop below calls keeps a frame of its own (`inline(never)`): inlined, the buffers of a job or a card
 // check would lie under every request too.

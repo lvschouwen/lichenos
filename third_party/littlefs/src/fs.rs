@@ -1,7 +1,7 @@
 //! Filesystem state shared by all modules, plus the block allocator.
 
 use crate::bd::{self, Cache};
-use crate::blocks::{BlockTarget, BlockView};
+use crate::blocks::BlockView;
 use crate::dir::{MDir, ReadDir, Survivors};
 use crate::tag::{GState, NULL, Tag, pair_same};
 use crate::{Buffer, Error, Result, Storage};
@@ -167,6 +167,8 @@ pub(crate) struct Fs<'s, S: Storage, const N: usize> {
     pub counting: crate::count::Counting,
     /// LOCAL: raised before any directory changes and by every remount, wrapping (`api::DirPlace`).
     pub changes: u32,
+    /// LOCAL, `search.rs`.
+    pub search: crate::search::Search<S::Lookahead>,
     pub slots: [Slot; N],
     pub rcache: Cache<S::Cache>,
 }
@@ -175,7 +177,7 @@ pub(crate) struct Fs<'s, S: Storage, const N: usize> {
 /// here until the in-place initialiser writes it too (a field left unwritten would be read uninitialised).
 #[allow(dead_code)]
 fn init_owned_at_names_every_field<S: Storage, const N: usize>(f: Fs<'_, S, N>) {
-    let Fs { dev: _, root: _, file_max: _, name_max: _, flags: _, attr_max: _, gstate: _, gdisk: _, gdelta: _, la: _, counting: _, changes: _, slots: _, rcache: _ } = f;
+    let Fs { dev: _, root: _, file_max: _, name_max: _, flags: _, attr_max: _, gstate: _, gdisk: _, gdelta: _, la: _, counting: _, changes: _, search: _, slots: _, rcache: _ } = f;
 }
 
 /// Volume state discovered before any handles open or writes begin.
@@ -433,7 +435,7 @@ fn failed_cache_bitmap_walk_discards_the_partial_window() {
 
 /// Advance at most one turn from a valid position, even near u32::MAX.
 #[inline]
-fn advance(start: u32, steps: u32, count: u32) -> u32 {
+pub(crate) fn advance(start: u32, steps: u32, count: u32) -> u32 {
     let remaining = count - start;
     if steps >= remaining { steps - remaining } else { start + steps }
 }
@@ -458,13 +460,6 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     };
     pub const LOOKAHEAD_BITS: u32 = 8 * S::Lookahead::SIZE as u32;
 
-    // A one-byte cursor leaves three bytes for the start of the bitmap.
-    // Only scratch scans use this encoding, and the suffix cannot hold a
-    // 32-byte parent descriptor at this geometry.
-    const CACHE_BITMAP_BITS: u32 = (Self::CACHE - bd::read_capacity::<S>()).saturating_mul(8);
-    const PACKED_BITMAP: bool = Self::CACHE_BITMAP_BITS != 0 &&
-        Self::CACHE_BITMAP_BITS <= u8::MAX as u32 - 24 && Self::LOOKAHEAD_BITS > Self::CACHE_BITMAP_BITS;
-
     /// A constant (all-zero) initialiser lets the struct be cleared in place
     /// instead of building the array on the stack and copying it.
     const FREE_SLOTS: [Slot; N] = [Slot::FREE; N];
@@ -478,6 +473,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             la: Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 },
             counting: crate::count::Counting::NONE,
             changes: 0,
+            search: crate::search::Search::new(),
             root: [NULL; 2],
             gstate: GState::ZERO,
             gdisk: GState::ZERO,
@@ -500,6 +496,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             la: Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 },
             counting: crate::count::Counting::NONE,
             changes: 0,
+            search: crate::search::Search::new(),
             root: [NULL; 2],
             gstate: GState::ZERO,
             gdisk: GState::ZERO,
@@ -534,6 +531,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             addr_of_mut!((*p).la).write(Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 });
             addr_of_mut!((*p).counting).write(crate::count::Counting::NONE);
             addr_of_mut!((*p).changes).write(0);
+            crate::search::Search::init_at(addr_of_mut!((*p).search));
             addr_of_mut!((*p).slots).write(Self::FREE_SLOTS);
             Cache::<S::Cache>::init_at(addr_of_mut!((*p).rcache));
         }
@@ -549,6 +547,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
         self.la = Lookahead { start: 0, size: 0, next: 0, ckpoint: 0 };
         self.counting = crate::count::Counting::NONE;
         self.changed();
+        self.search.forget();
         self.root = [NULL; 2];
         self.gstate = GState::ZERO;
         self.gdisk = GState::ZERO;
@@ -581,7 +580,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     pub fn from_layout(dev: &'s mut S, layout: MountedLayout) -> Self {
         let block_count = layout.block_count;
         Self {
-            dev: bd::Media { inner: bd::Held::Borrowed(dev), reports: 0, block_count },
+            dev: bd::Media { inner: bd::Held::Borrowed(dev), reports: 0, reads: 0, block_count },
             root: layout.root,
             file_max: layout.file_max,
             name_max: layout.name_max,
@@ -598,6 +597,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             },
             counting: crate::count::Counting::NONE,
             changes: 0,
+            search: crate::search::Search::new(),
             slots: Self::FREE_SLOTS,
             rcache: Cache::new(),
         }
@@ -686,13 +686,14 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     }
 
     pub fn alloc_drop(&mut self) {
+        self.search.forget();
         self.la.size = 0;
         self.la.next = 0;
         self.release_bitmap();
         self.alloc_ckpoint();
     }
 
-    fn release_bitmap(&mut self) {
+    pub fn release_bitmap(&mut self) {
         self.flags &= !BITMAP;
     }
 
@@ -723,17 +724,18 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     }
 
     pub fn alloc_scan(&mut self) -> Result<()> {
+        self.search.forget();
         self.refill_allocation(None)
     }
 
     fn refill_allocation(&mut self, survivor: Option<&Survivors<'_>>) -> Result<()> {
         self.normalize_alloc_start();
-        self.la.next = 0;
-        self.la.size = Self::LOOKAHEAD_BITS.min(self.la.ckpoint);
+        (self.la.next, self.la.size) = (0, 0);
 
         if const { (Self::CACHE - bd::read_capacity::<S>()) as usize >= S::Lookahead::SIZE } {
             // The metadata walk fills only the read-cache prefix. Use the
             // suffix for the new bitmap and publish it after a complete walk.
+            self.la.size = Self::LOOKAHEAD_BITS.min(self.la.ckpoint);
             self.flags &= !(PARENT_BITS | BITMAP);
             let suffix = bd::tail_mut(self.rcache.buf.as_mut(), bd::read_capacity::<S>() as usize);
             let Some(bits) = suffix.get_mut(..S::Lookahead::SIZE) else {
@@ -751,80 +753,8 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             }
             return Ok(());
         }
-        self.scan_scratch_bitmap(survivor)
-    }
-
-    #[inline(never)]
-    fn scan_scratch_bitmap(&mut self, survivor: Option<&Survivors<'_>>) -> Result<()> {
-        let mut bitmap = S::Lookahead::filled(0);
-        let scan = {
-            let mut mark = marker(&mut bitmap, self.la.start, self.la.size, self.dev.block_count);
-            self.inventory(&mut BlockTarget::Visitor(&mut mark), true, survivor)
-        };
-        if let Err(e) = scan {
-            self.alloc_drop();
-            return Err(e);
-        }
-        let read_capacity = bd::read_capacity::<S>() as usize;
-        let suffix = Self::CACHE as usize - read_capacity;
-        // Keep a long free run in scalars, leaving the cache suffix available
-        // for a parent descriptor. Preserve short interleaved holes exactly.
-        let mut first = 0;
-        let mut end = 0;
-        while end < self.la.size {
-            let byte = bitmap.as_ref()[bounded_index((end / 8) as usize, S::Lookahead::SIZE)];
-            if byte & (1 << (end % 8)) != 0 {
-                if first < end { break; }
-                first += 1;
-            }
-            end += 1;
-        }
-        if end < self.la.size && end - first < 32 {
-            // Retain the part containing the first hole. The scalar
-            // encoding repeats whole words; the cache can start at any byte.
-            let alignment = if suffix == 0 { 32 } else { 8 };
-            let prefix = bd::align_down(first, alignment);
-            self.la.start = advance(self.la.start, prefix, self.dev.block_count);
-            self.la.ckpoint -= prefix;
-            self.la.size -= prefix;
-            first -= prefix;
-            let bytes = bd::tail(bitmap.as_ref(), (prefix / 8) as usize);
-            if suffix == 0 {
-                // With a one-read-unit cache there is no suffix. Keep one
-                // occupancy word, repeated only over identical scan words.
-                let mut words = bytes.chunks_exact(4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                let mask = words.next().unwrap_or_else(|| {
-                    // A short window can end before the first complete word.
-                    // Zero-fill past its end, where no blocks can be allocated.
-                    let mut word = [0; 4];
-                    if S::Lookahead::SIZE % 4 != 0 {
-                        bd::copy(&mut word, bytes);
-                    }
-                    u32::from_le_bytes(word)
-                });
-                let count = 1 + words.take_while(|&w| w == mask).count();
-                self.la.size = self.la.size.min(32 * count as u32);
-                self.la.next = mask;
-            } else {
-                let dst = bd::tail_mut(self.rcache.buf.as_mut(), read_capacity);
-                let retained = if Self::PACKED_BITMAP {
-                    let mut word = [0; 4];
-                    let count = bd::copy(&mut word[1..], bytes);
-                    self.la.next = u32::from_le_bytes(word);
-                    count + bd::copy(dst, bd::tail(bytes, count))
-                } else {
-                    bd::copy(dst, bytes)
-                };
-                self.la.size = self.la.size.min(retained as u32 * 8);
-                self.flags = (self.flags & !PARENT_BITS) | BITMAP;
-            }
-        } else {
-            self.la.size = end;
-            self.release_bitmap();
-        }
-        self.consume(first);
-        Ok(())
+        // LOCAL: one map for the search in steps and the one in one go, and it stays (`search.rs`).
+        self.refill_from_search(survivor)
     }
 
     /// Advance the window and report whether its new first block is occupied.
@@ -837,14 +767,9 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             self.la.next & 1 != 0
         } else {
             self.la.next += n;
-            let i = if Self::PACKED_BITMAP { u32::from(self.la.next as u8) } else { self.la.next };
-            if Self::PACKED_BITMAP && i < 24 {
-                self.la.next.wrapping_shr(i + 8) & 1 != 0
-            } else {
-                let i = if Self::PACKED_BITMAP { i - 24 } else { i };
-                let byte = bd::read_capacity::<S>() as usize + (i / 8) as usize;
-                self.rcache.buf.as_ref()[bounded_index(byte, S::Cache::SIZE)] & (1 << (i % 8)) != 0
-            }
+            let i = self.la.next;
+            let byte = bd::read_capacity::<S>() as usize + (i / 8) as usize;
+            self.rcache.buf.as_ref()[bounded_index(byte, S::Cache::SIZE)] & (1 << (i % 8)) != 0
         };
         self.la.size != 0 && occupied
     }

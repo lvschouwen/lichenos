@@ -341,6 +341,9 @@ pub struct Server<
     conns: [Conn; CONN_MAX],
     dirs: [Option<DirSlot>; DIRS],
     dir_gen: u8,
+    /// A job of the kernel that waits until the volume can be changed (`job`).
+    waiting: Option<job::Waiting>,
+    turn: Turn,
 }
 
 impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev = M::Dev, Token = M::Token>>
@@ -362,6 +365,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             conns: [CONN0; CONN_MAX],
             dirs: [None; DIRS],
             dir_gen: 0,
+            waiting: None,
+            turn: Turn::NOBODY,
         }
     }
 
@@ -396,6 +401,8 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 dirs.add(i).write(None);
             }
             addr_of_mut!((*p).dir_gen).write(0);
+            addr_of_mut!((*p).waiting).write(None);
+            addr_of_mut!((*p).turn).write(Turn::NOBODY);
         }
     }
 
@@ -584,8 +591,20 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         let i = self.cap(c)?;
         let faults = self.medium.faults();
         let r = self.op(i, req, scratch);
-        self.note(r.as_ref().err().copied(), faults);
+        if matches!(r, Err(Fail::Wait)) {
+            self.search_step(c.badge);
+        } else {
+            self.note(r.as_ref().err().copied(), faults);
+        }
         r.map_err(Fail::errno)
+    }
+
+    /// A change of `badge` waits: a step of the search, if it is its turn. A step that fails ends the waiting, and the change
+    /// meets the same fault.
+    fn search_step(&mut self, badge: u32) {
+        if self.turn.is_of(badge) {
+            let _ = self.vol.as_mut().map(|v| v.search_step());
+        }
     }
 
     /// A policy peer's changes by name (`Policy::allows`), before anything touches the volume. An app has no policy
@@ -666,7 +685,9 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }
             Request::Open { path, flags } => {
                 let (ro, p) = app.route(assets.is_some(), path, first)?;
-                let h = v.open(pick(ro, cap, assets)?, p, open_mode(flags)?)?;
+                let mode = open_mode(flags)?;
+                ready(mode != OpenMode::Read && v.must_wait(p, true))?;
+                let h = v.open(pick(ro, cap, assets)?, p, mode)?;
                 Reply::Opened { file: h.to_raw() }
             }
             Request::Close { file } if file & DIR_BIT != 0 => {
@@ -676,17 +697,20 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }
             Request::Close { file } => {
                 let h = handle(file)?;
+                ready(v.must_wait_file(h, false))?;
                 either!(cap, assets, |c| v.close(c, h))?;
                 Reply::Closed
             }
             Request::Read { file, len } => {
                 let buf = &mut s.data[..len as usize];
                 let h = handle(file)?;
+                ready(v.must_wait_file(h, false))?;
                 let n = either!(cap, assets, |c| v.read(c, h, buf))?;
                 Reply::Data { data: &s.data[..n] }
             }
             Request::Write { file, data } => {
                 let h = handle(file)?;
+                ready(v.must_wait_file(h, true))?;
                 let n = either!(cap, assets, |c| v.write(c, h, data))?;
                 Reply::Written { len: n as u16 }
             }
@@ -697,6 +721,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                     Whence::End => SeekFrom::End(offset),
                 };
                 let h = handle(file)?;
+                ready(v.must_wait_file(h, false))?;
                 Reply::Sought { pos: either!(cap, assets, |c| v.seek(c, h, to))? }
             }
             Request::Stat { path } => {
@@ -726,7 +751,10 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
             }
             Request::MkDir { path } => {
                 let (ro, p) = app.route(assets.is_some(), path, first)?;
-                v.mkdir(pick(ro, cap, assets)?, p)?;
+                let cap = pick(ro, cap, assets)?;
+                // one that is there already needs nothing: programs ask for their folders at every start
+                ready(v.must_wait(p, true) && v.stat(cap, p).is_err())?;
+                v.mkdir(cap, p)?;
                 Reply::Made
             }
             Request::Rename { from, to } => {
@@ -735,15 +763,19 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
                 if ro_a != ro_b {
                     return Err(Fail::Errno(err::EACCES)); // never across the two scopes
                 }
+                ready(v.must_wait(a, true))?;
                 v.rename(pick(ro_a, cap, assets)?, a, b)?;
                 Reply::Renamed
             }
             Request::Remove { path } => {
                 let (ro, p) = app.route(assets.is_some(), path, first)?;
-                v.remove(pick(ro, cap, assets)?, p)?;
+                let cap = pick(ro, cap, assets)?;
+                ready(v.must_wait(p, false) && v.stat(cap, p).is_ok())?;
+                v.remove(cap, p)?;
                 Reply::Removed
             }
             Request::Sync => {
+                ready(v.must_wait_all(cap))?;
                 v.sync_as(cap)?;
                 Reply::Synced
             }
@@ -805,18 +837,48 @@ const SECTOR_BYTES: u64 = 512;
 enum Fail {
     Fs(FsError),
     Errno(isize),
+    /// Nothing was done yet: the volume still looks for free blocks (`Turn`), and the caller asks again.
+    Wait,
 }
 impl Fail {
     fn errno(self) -> isize {
         match self {
             Fail::Fs(e) => errno(e),
             Fail::Errno(n) => n,
+            Fail::Wait => err::EINPROGRESS,
         }
     }
 }
 impl From<FsError> for Fail {
     fn from(e: FsError) -> Self {
         Fail::Fs(e)
+    }
+}
+
+/// Goes on with a change, or not yet.
+fn ready(must_wait: bool) -> Result<(), Fail> {
+    if must_wait {
+        Err(Fail::Wait)
+    } else {
+        Ok(())
+    }
+}
+
+/// Who does the next step of the search that changes wait for. Always the same one, as long as it asks: each asks again as
+/// soon as it is answered, and a read that is behind all of them in the queue must wait for one step and not for one each.
+struct Turn {
+    whose: u32,
+    /// Requests of others since it asked last. As many as there can be connections: it is gone.
+    others: u8,
+}
+impl Turn {
+    const NOBODY: Self = Turn { whose: 0, others: CONN_MAX as u8 };
+
+    fn is_of(&mut self, badge: u32) -> bool {
+        let gone = usize::from(self.others) >= CONN_MAX;
+        let mine = gone || self.whose == badge;
+        (self.whose, self.others) = if mine { (badge, 0) } else { (self.whose, self.others + 1) };
+        mine
     }
 }
 

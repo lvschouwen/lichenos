@@ -77,6 +77,7 @@ fn server() -> Srv {
     crate::format_hybrid(d.clone(), 8 * 1024).unwrap();
     let mut s: Srv<SystemOnly> = Server::new(Card(d.clone()), SystemOnly);
     let all = system(1, 0);
+    quiet(&mut s);
     for path in ["/sd/apps/one", "/sd/apps/one/assets"] {
         ask(&mut s, &all, Request::MkDir { path }).unwrap();
     }
@@ -87,7 +88,15 @@ fn server() -> Srv {
     }
     assert!(s.sync_all());
     drop(s);
-    Server::new(Card(d), CoreRoles)
+    let mut s = Server::new(Card(d), CoreRoles);
+    quiet(&mut s);
+    s
+}
+
+/// Mounts, and does all the work of the quiet moments: no request has to wait for it.
+fn quiet<P: Policy>(s: &mut Srv<P>) {
+    let _ = ask(s, &system(1, 0), Request::Stat { path: "/" }); // the first request mounts
+    while s.idle() {}
 }
 
 struct GoOn;

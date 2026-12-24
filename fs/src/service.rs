@@ -235,6 +235,32 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.idle_step()
     }
 
+    /// A change at `path` has to wait: see [`Backend::must_wait`].
+    pub fn must_wait(&self, path: &str, takes: bool) -> bool {
+        self.vol.must_wait(path, takes)
+    }
+
+    /// The same for a request on `h`, which `writes` or may finish what was written before.
+    pub fn must_wait_file(&self, h: FileHandle, writes: bool) -> bool {
+        match self.slots.get(usize::from(h.index)) {
+            Some(Slot { file: Some(file), generation, .. }) if *generation == h.generation => {
+                self.vol.must_wait_file(file, writes)
+            }
+            _ => false, // the request itself says what is wrong with it
+        }
+    }
+
+    /// The same for a sync of everything that `cap` has open.
+    pub fn must_wait_all(&self, cap: &Capability) -> bool {
+        let own = self.slots.iter().filter(|s| s.owner == cap.id);
+        own.filter_map(|s| s.file.as_ref()).any(|file| self.vol.must_wait_file(file, false))
+    }
+
+    /// One step of what they wait for.
+    pub fn search_step(&mut self) -> Result<(), FsError> {
+        self.vol.search_step()
+    }
+
     /// Flushes file sizes and volume state; call before the card can be removed or power cut. Files with a long copy
     /// ahead (`COPY_MAX`) come last, when all others are durable: a power-off does not wait for ever (#981). An error
     /// of one file does not hold back the others; the first one is the answer.

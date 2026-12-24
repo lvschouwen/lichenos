@@ -293,6 +293,21 @@ impl<'m, D: BlockDevice + Clone + 'static, const FILES: usize> Backend<'m, FILES
         }
     }
 
+    fn must_wait(&self, path: &str, takes: bool) -> bool {
+        route(path) == Route::Sys && self.sys.as_ref().is_some_and(|s| s.must_wait(path, takes))
+    }
+
+    fn must_wait_file(&self, file: &Self::File, writes: bool) -> bool {
+        match file {
+            HybridFile::Sys(f) => self.sys.as_ref().is_some_and(|s| s.must_wait_file(f, writes)),
+            HybridFile::Bulk(_) => false,
+        }
+    }
+
+    fn search_step(&mut self) -> Result<(), FsError> {
+        self.sys.as_mut().map_or(Ok(()), |s| s.search_step())
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
         match route(path) {
             Route::Root => Err(FsError::Exists),

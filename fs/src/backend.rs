@@ -78,10 +78,24 @@ pub trait Backend<'m, const FILES: usize>: Sized {
     }
     /// Writes everything and gives the device back.
     fn unmount(self) -> Result<Self::Dev, FsError>;
-    /// Background work for a moment with no request waiting: one step, reads only (a LittleFS volume scans its blocks
-    /// once after a mount so the first write does not). `Ok(true)` when it did something. Never writes.
+    /// Background work for a moment with no request waiting: one step, reads only (a LittleFS volume counts its blocks and
+    /// looks for free ones). `Ok(true)` when it did something. Never writes.
     fn idle_step(&mut self) -> Result<bool, FsError> {
         Ok(false)
+    }
+    /// A change of what is at `path` would first have to look at the whole volume for free blocks: one read for every other
+    /// block in use (#982). Whoever can ask again does `search_step`s until this is false, with others served in between; a
+    /// change that does not wait does all of it. One that takes no new blocks, a removal, says so with `takes`.
+    fn must_wait(&self, _path: &str, _takes: bool) -> bool {
+        false
+    }
+    /// `must_wait` for a request on an open file: one that `writes`, or one that may finish what was written before.
+    fn must_wait_file(&self, _file: &Self::File, _writes: bool) -> bool {
+        false
+    }
+    /// One step of that search: about as long as an `idle_step`, reads only.
+    fn search_step(&mut self) -> Result<(), FsError> {
+        Ok(())
     }
     /// Makes everything written so far durable.
     fn sync(&mut self) -> Result<(), FsError>;

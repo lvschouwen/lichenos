@@ -68,7 +68,7 @@ fn volume_init_names_every_field<'s, S: Storage + 's, const N: usize>(v: Volume<
 
 /// A mounted volume that owns its storage; at most `N` files (and one directory listing) open at once.
 pub struct Volume<'s, S: Storage + 's, const N: usize> {
-    fs: Fs<'s, S, N>,
+    pub(crate) fs: Fs<'s, S, N>,
     files: [Option<Open<'s, S, N>>; N],
 }
 
@@ -187,10 +187,23 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         self.files.get(usize::from(id.0)).and_then(Option::as_ref).map_or(0, |o| o.emptied)
     }
 
-    /// Runs the allocator's whole-tree scan now (reads only), so the first write after a mount does not pay for it.
-    /// Not resumable: one call is one full walk (about one device read per used block).
-    pub fn prewarm(&mut self) -> Result<()> {
-        self.fs.alloc_scan()
+    /// What is known of the free blocks. A change that finds none known searches the whole volume in one go: while this is
+    /// `Missing`, `search_step` first.
+    pub fn free_map(&self) -> crate::FreeMap {
+        self.fs.free_map()
+    }
+
+    /// Goes on with the search for free blocks, for `reads` reads of the storage and up to about 16 more. True: it is
+    /// through. Reads only. A change of anything on the volume between two steps makes it begin again.
+    pub fn search_step(&mut self, reads: u32) -> Result<bool> {
+        self.fs.search_step(reads)
+    }
+
+    /// Whether the next sync, seek, read or close of `id` writes something.
+    pub fn unwritten(&self, id: FileId) -> bool {
+        let file = self.files.get(usize::from(id.0)).and_then(Option::as_ref);
+        file.and_then(|o| self.fs.slots.get(o.st.slot))
+            .is_some_and(|s| s.flags & (crate::file::F_DIRTY | crate::file::F_WRITING) != 0)
     }
 
     /// The entry at `path` into `info`.

@@ -26,7 +26,6 @@
    field in a caller's static (no by-value copy on a 4 KiB-class stack), `Volume::new/remount/storage_mut`, `Fs::reset`.
    Each in-place initialiser has a compile-time guard that names every field of its type, so a new upstream field
    fails the build until it is initialised too (`init_owned_at_names_every_field` and its two siblings).
-   `Volume::prewarm` runs the allocator scan (`alloc_scan`, reads only).
    These are the only `unsafe` in the crate, each with a SAFETY comment: `forbid(unsafe_code)` became `deny` (lib.rs and
    `[lints.rust]`) so those items can `#[allow]` it.
 7. `Cargo.toml`: the `[profile.*]` sections (ignored outside a workspace root, a warning per build) are dropped.
@@ -50,6 +49,13 @@
 12. A listing goes on where it stopped (#983): `Volume::read_dir` keeps the directory cursor in a `DirPlace` of the caller.
    It holds while `Fs::changes` stands, which every remount, every commit to a directory pair (`write_changes`, before
    anything else) and the re-read after a failed change (`force_consistency`) raise; otherwise the walk starts at the directory's first pair, as it always did.
+13. The search for free blocks in steps (#982): `src/search.rs` (new) is the allocator's walk with its place and its map kept
+   in `Fs::search` (one more `Lookahead` buffer in memory, none on the stack), `Volume::search_step` and `Volume::free_map`
+   drive it, `Volume::unwritten` says whether an open file still has something to write. In `src/fs.rs`
+   `refill_allocation` takes the next free run or word out of that map where upstream's `scan_scratch_bitmap` built one on
+   the stack for each refill and kept the first part of it; that function and its packed encoding are gone. A geometry
+   whose cache holds the whole map takes upstream's way as before. What is in use is found as `BlockView::inventory` and
+   `visit_open_files` find it: a change there belongs in `search.rs` too. `bd::Media::reads` counts the reads of a step.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).

@@ -28,22 +28,27 @@ pub(super) fn restarted(j: &Jobs) -> Jobs {
     larger(j.card.borrow().disk.clone())
 }
 
+/// The answer to `req` in `buf`, asked again while a part of it is done, as the SDK does.
+fn answer<'b>(j: &mut Jobs, req: FsRequest, buf: &'b mut [u8; MSG_MAX]) -> Result<FsReply<'b>, isize> {
+    let len = loop {
+        let n = enc(&req, 3, buf).unwrap();
+        let len = j.srv.serve(&A, buf, n);
+        if !matches!(dec::<FsReply>(&buf[..len]).unwrap().1, Err(e) if e as isize == err::EINPROGRESS) {
+            break len;
+        }
+    };
+    dec::<FsReply>(&buf[..len]).unwrap().1.map_err(|e| e as isize)
+}
+
 pub(super) fn ask(j: &mut Jobs, req: FsRequest) -> Result<Option<Inspection>, isize> {
-    let mut buf = [0u8; MSG_MAX];
-    let n = enc(&req, 3, &mut buf).unwrap();
-    let len = j.srv.serve(&A, &mut buf, n);
-    match dec::<FsReply>(&buf[..len]).unwrap().1 {
-        Ok(FsReply::Inspected(i)) => Ok(Some(i)),
-        Ok(_) => Ok(None),
-        Err(e) => Err(e as isize),
+    match answer(j, req, &mut [0u8; MSG_MAX])? {
+        FsReply::Inspected(i) => Ok(Some(i)),
+        _ => Ok(None),
     }
 }
 
 pub(super) fn file_of(j: &mut Jobs, req: FsRequest) -> u32 {
-    let mut buf = [0u8; MSG_MAX];
-    let n = enc(&req, 3, &mut buf).unwrap();
-    let len = j.srv.serve(&A, &mut buf, n);
-    match dec::<FsReply>(&buf[..len]).unwrap().1 {
+    match answer(j, req, &mut [0u8; MSG_MAX]) {
         Ok(FsReply::Opened { file }) => file,
         other => panic!("{other:?}"),
     }

@@ -154,8 +154,8 @@ fn lfs_allocation_cost() {
     }
 }
 
-/// Reads per operation over a few thousand small creates and removes on a filled volume: does the allocator scan once
-/// (prewarm bounds it) or does it recur?
+/// Reads per operation over a few thousand small creates and removes on a filled volume: does the allocator search once
+/// or does it recur?
 #[test]
 #[ignore = "measurement: --ignored --nocapture"]
 fn lfs_allocation_recurrence() {
@@ -193,8 +193,8 @@ fn lfs_allocation_recurrence() {
     }
 }
 
-/// The idle step moves the allocator's whole-tree scan out of the first write: after a mount and one idle step the first
-/// small create is cheap, without it that create pays the scan; the step itself reads only.
+/// The idle step moves the allocator's whole-tree scan out of the first write: after a mount and the idle steps the first
+/// small create is cheap, without them that create pays the scan; the steps themselves read only.
 #[test]
 fn an_idle_step_after_the_mount_takes_the_scan_off_the_first_write() {
     let dev = Sparse::default();
@@ -214,7 +214,7 @@ fn an_idle_step_after_the_mount_takes_the_scan_off_the_first_write() {
         if idle {
             let r0 = dev.reads.get();
             while fs.idle_step().unwrap() {}
-            assert!(dev.reads.get() - r0 > 1000, "one of the steps walks the tree");
+            assert!(dev.reads.get() - r0 > 1000, "the steps walk the tree");
             assert_eq!(dev.writes.get(), w0, "an idle step never writes");
         }
         let r0 = dev.reads.get();

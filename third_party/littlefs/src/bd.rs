@@ -396,9 +396,11 @@ pub(crate) fn read<S: Storage>(
         {
             // An embedded read can put complete units straight in the destination.
             let aligned = align_down(limit, S::READ_SIZE) as usize;
+            dev.reads = dev.reads.wrapping_add(1);
             dev.inner.read(block, off, head_mut(next, aligned))?;
             aligned
         } else {
+            dev.reads = dev.reads.wrapping_add(1);
             load(&mut *dev.inner, rc, refill_request(limit, hint), block, off)?;
             continue;
         };
@@ -502,6 +504,7 @@ fn scan<S: Storage>(
     let mut hint = hint.max(minimum_hint);
     while offset != end {
         let Some(window) = hit(rc, block, offset) else {
+            dev.reads = dev.reads.wrapping_add(1);
             load(&mut *dev.inner, rc, refill_request(end - offset, hint), block, offset)?;
             continue;
         };
@@ -567,6 +570,8 @@ pub(crate) fn cmp<S: Storage>(
 pub(crate) struct Media<'s, S> {
     pub inner: Held<'s, S>,
     pub reports: u32,
+    /// LOCAL: reads of the storage so far, wrapping: how long a step of the search was.
+    pub reads: u32,
     pub block_count: u32,
 }
 
@@ -611,12 +616,12 @@ impl<'s, S> Held<'s, S> {
 impl<'s, S: Storage> Media<'s, S> {
     pub fn new(inner: &'s mut S) -> Self {
         let block_count = inner.block_count();
-        Self { inner: Held::Borrowed(inner), reports: 0, block_count }
+        Self { inner: Held::Borrowed(inner), reports: 0, reads: 0, block_count }
     }
 
     pub fn owned(inner: S) -> Self {
         let block_count = inner.block_count();
-        Self { inner: Held::Owned(inner), reports: 0, block_count }
+        Self { inner: Held::Owned(inner), reports: 0, reads: 0, block_count }
     }
 
     #[inline]

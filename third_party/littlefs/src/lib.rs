@@ -38,9 +38,11 @@ mod fs;
 #[cfg(feature = "migrate")]
 mod migrate;
 mod ops;
+mod search;
 pub mod ram;
 mod tag;
 
+pub use search::FreeMap;
 pub use api::{BlockCount, DirPlace, FileId, Volume, Dir, File, FileHandle, Filesystem, NoAttributes, OpenOptions, Path, ReadOnlyDir, ReadOnlyFile, ReadOnlyFilesystem};
 
 /// Errors, numbered like the C implementation's negative error codes.
