@@ -5,6 +5,8 @@ A word that `is_word` leaves out never reaches the console's own parser, so the 
 without code for it is a line without an answer. Both sides are conditions over the line and the image's features, so this
 reads them from kernel/src/sysdev.rs, evaluates them for every word and every mix of the features they name, and compares.
 What it cannot read it refuses: a condition that was misread would be a guard that sees nothing.
+It also checks that the `pkg app` words are still the module `prod::pkgapp` behind `dev-pkgapp` (#892): check.sh keeps that name
+out of every image, and no image shows that it is the right one.
 Run: python3 -I tools/tests/sysdev_words_test.py
 """
 import itertools
@@ -16,6 +18,9 @@ from collections.abc import Callable, Iterator
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "kernel" / "src" / "sysdev.rs"
 KCORE = ROOT / "kcore" / "src"
+PROD = ROOT / "kernel" / "src" / "prod" / "mod.rs"
+# the one attribute before `mod pkgapp;`, without another item in between
+PKGAPP = re.compile(r'#\[cfg\(all\(\s*feature = "dev-pkgapp",[^;{}]*\)\)\]\s*mod pkgapp;')
 
 Features = frozenset[str]
 # whether a condition holds for a line in an image with these features
@@ -289,7 +294,17 @@ def self_test(text: str) -> list[str]:
     return missed
 
 
+def app_words_guarded() -> bool:
+    """Whether check.sh still looks for the symbols of the module that holds the `pkg app` words."""
+    words = (PROD.parent / "pkgapp.rs").is_file() and "fn word(" in (PROD.parent / "pkgapp.rs").read_text()
+    return bool(PKGAPP.search(PROD.read_text())) and words and "prod::pkgapp::" in (ROOT / "check.sh").read_text()
+
+
 def main() -> int:
+    if not app_words_guarded():
+        print("sysdev_words_test: check.sh keeps prod::pkgapp:: out of the images, but the `pkg app` words are not that "
+              "module behind dev-pkgapp any more", file=sys.stderr)
+        return 1
     text = SRC.read_text()
     try:
         wrong, families = check(text)

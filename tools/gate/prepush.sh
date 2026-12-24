@@ -118,7 +118,8 @@ if [ -n "$base" ] && git rev-parse -q --verify "$base^{commit}" >/dev/null; then
 else
   subjects=$(git log --format=%s "$sha" --not --remotes)
 fi
-if printf '%s\n' "$subjects" | grep -qiE '^[[:space:]]*\[?wip([^[:alpha:]]|$)'; then
+# not through a pipe: under pipefail a grep -q that ends early would turn a match into "no match"
+if grep -qiE '^[[:space:]]*\[?wip([^[:alpha:]]|$)' <<<"$subjects"; then
   echo "gate: the range has wip checkpoint commits; squash or reword them before pushing:" >&2
   printf '%s\n' "$subjects" | grep -iE '^[[:space:]]*\[?wip([^[:alpha:]]|$)' >&2
   exit 1
