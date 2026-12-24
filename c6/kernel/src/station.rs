@@ -429,6 +429,12 @@ fn watch(st: &mut Station, w: &mut WifiController<'static>, ifc: &mut Option<esp
     }
 }
 
+/// A longer frame than esp-radio's own buffer would restart this chip (`.cargo/config.toml` sets the size).
+const _: () = {
+    let Ok(mtu) = usize::from_str_radix(env!("ESP_RADIO_CONFIG_WIFI_MTU"), 10) else { panic!("not a number") };
+    assert!(mtu >= lichen_link::net::MAX_ETH);
+};
+
 /// One pass over the station's data path: what the air delivered goes to the P4, what the P4 sent goes to the air. A bounded
 /// number of frames each way, so the watch keeps its other duties; true when anything moved.
 fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
@@ -448,14 +454,14 @@ fn net_pump(ifc: &mut esp_radio::wifi::Interface) -> bool {
     }
     let mut buf = [0u8; lichen_link::net::MAX_ETH];
     for _ in 0..PASS {
+        // the driver first: while it has no room, a frame waits in the queue, whose credits then hold the P4 back
+        let Some(tx) = ifc.transmit() else { break };
         let Some(n) = sdio::net_take(&mut buf) else { break };
-        if let Some(tx) = ifc.transmit() {
-            tx.consume_token(n, |b| {
-                if let (Some(d), Some(s)) = (b.get_mut(..n), buf.get(..n)) {
-                    d.copy_from_slice(s);
-                }
-            });
-        }
+        tx.consume_token(n, |b| {
+            if let (Some(d), Some(s)) = (b.get_mut(..n), buf.get(..n)) {
+                d.copy_from_slice(s);
+            }
+        });
         moved = true;
     }
     moved
