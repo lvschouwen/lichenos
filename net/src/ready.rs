@@ -39,17 +39,22 @@ const LOW: Facts = 0xf;
 /// Free bytes in a TCP send buffer that are worth a wake: one whole message of the socket ABI.
 const ROOM: usize = lichen_abi::svc::net::DATA_MAX;
 
-/// The owner knows `now` from here on; whether that is news. A fact that went away (the data was read) is none, but the
-/// next time it is.
-fn learn(known: &mut Facts, now: Facts) -> bool {
-    let news = (*known ^ now) & !LOW != 0 || now & !*known & LOW != 0;
-    *known = now;
+/// Whether `now` is news to who knows `known`, and learns it when `tell`. Without `tell` it only forgets what is no longer
+/// there (the data was read, the error taken), which makes the next one news.
+fn learn(known: &mut Facts, now: Facts, tell: bool) -> bool {
+    let news = tell && ((*known ^ now) & !LOW != 0 || now & !*known & LOW != 0);
+    *known = if tell { now } else { *known & (now | !LOW) };
     news
+}
+
+/// What the owner knows of a socket that its own request put in `phase`.
+pub(crate) const fn entered(phase: TcpPhase) -> Facts {
+    (phase as Facts) << 4
 }
 
 fn tcp_facts(phase: TcpPhase, s: &tcp::Socket<'_>) -> Facts {
     use tcp::State::{Established, FinWait1, FinWait2};
-    let mut f = (phase as Facts) << 4;
+    let mut f = entered(phase);
     if matches!(phase, TcpPhase::Established | TcpPhase::Closed) {
         if s.can_recv() {
             f |= READ;
@@ -62,19 +67,29 @@ fn tcp_facts(phase: TcpPhase, s: &tcp::Socket<'_>) -> Facts {
 }
 
 impl<L: Link> NetStack<'_, L> {
-    /// The owners with news since the last call. An owner learns through its own request too, so the service takes the news
-    /// before it runs one and drops what `changed` says right after: that is the request's own work, which the answer tells.
+    /// The owners with news since the last call.
     pub fn changed(&mut self) -> Owners {
+        self.look(true)
+    }
+
+    /// A request was answered. All that settles is what its answer took away: that makes the next one news, and cannot hide
+    /// any. What is new, on its own socket or another, stays news for `changed`, or an owner would wait for what is there
+    /// already; the phase a request puts its socket in it notes itself (`entered`).
+    pub(crate) fn settle(&mut self) {
+        self.look(false);
+    }
+
+    fn look(&mut self, tell: bool) -> Owners {
         let mut out = Owners::default();
         for i in 0..self.class.tcp {
             let slot = self.tcp[i];
             let Some(owner) = slot.owner else { continue };
             let s = self.tcp_sock_ref(i);
             let now = tcp_facts(slot.phase, s);
-            let room = slot.full && s.may_send() && s.send_capacity() - s.send_queue() >= ROOM;
+            let room = tell && slot.full && s.may_send() && s.send_capacity() - s.send_queue() >= ROOM;
             let slot = &mut self.tcp[i];
             slot.full &= !room;
-            if learn(&mut slot.known, now) || room {
+            if learn(&mut slot.known, now, tell) || room {
                 out.add(owner);
             }
         }
@@ -85,15 +100,15 @@ impl<L: Link> NetStack<'_, L> {
             let read = if s.can_recv() { READ } else { 0 };
             let error = if slot.lost || slot.err.is_some() { ERROR } else { 0 };
             // a datagram is taken whole or not at all, so room is a queue that went out
-            let room = slot.full && s.send_queue() == 0;
+            let room = tell && slot.full && s.send_queue() == 0;
             let slot = &mut self.udp[i];
             slot.full &= !room;
-            if learn(&mut slot.known, read | error) || room {
+            if learn(&mut slot.known, read | error, tell) || room {
                 out.add(owner);
             }
         }
         for j in &mut self.dnsq {
-            if let (Some(owner), true, false) = (j.owner, j.fin.is_some(), j.known) {
+            if let (Some(owner), true, false) = (j.owner, tell && j.fin.is_some(), j.known) {
                 j.known = true;
                 out.add(owner);
             }

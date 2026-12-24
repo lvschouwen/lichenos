@@ -12,7 +12,7 @@
 //! - **Clients** are told apart by the kernel-attested pid and capabilities, never by anything in a message; a client that
 //!   goes away (PEER_CLOSED) loses every socket.
 //! - **Signals** (#766): when a socket, a lookup or the network changed, the service raises the bit the client bound to its
-//!   connection (EP_SIGNAL), once until its next request; the client then asks. Which changes count is `lichen_net`'s `ready`.
+//!   connection (EP_SIGNAL); the client then asks. Which changes count is `lichen_net`'s `ready`.
 //! - It stays up with no link, no frame service and no random service: requests are answered ENETDOWN until the stack exists,
 //!   so the health window (#783) sees a running service whatever the radio does.
 #![no_std]

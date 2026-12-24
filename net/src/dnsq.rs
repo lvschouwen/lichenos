@@ -7,6 +7,7 @@ use smoltcp::socket::dns::{self, GetQueryResultError, QueryHandle, StartQueryErr
 use smoltcp::wire::DnsQueryType;
 
 use crate::dev::Link;
+use crate::ready::entered;
 use crate::socks::HostJob;
 use crate::stack::{NetStack, Phase, SERVICE_OWNER};
 use crate::storage::{APP_LOOKUPS, APP_QUERIES, DNS_SLOTS};
@@ -227,6 +228,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         let total = self.now_ms.saturating_add(self.cfg.connect_timeout_ms);
         let t = &mut self.tcp[i];
         t.phase = TcpPhase::Connecting;
+        t.known = entered(TcpPhase::Connecting);
         t.job = Some(HostJob { dns, resolved: false, addrs: AddrList::new(), next: 0, port, total_deadline: total });
         Ok(())
     }

@@ -7,7 +7,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::dev::Link;
 use crate::icmperr::{Inner, Msg};
-use crate::ready::Facts;
+use crate::ready::{entered, Facts};
 use crate::stack::{NetStack, Phase, SERVICE_OWNER};
 use crate::storage::UDP_PER_APP;
 use crate::types::*;
@@ -268,6 +268,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
         self.connect_to(i, addr, port)?;
         self.tcp[i].phase = TcpPhase::Connecting;
+        self.tcp[i].known = entered(TcpPhase::Connecting);
         self.tcp[i].deadline = self.now_ms.saturating_add(self.cfg.connect_timeout_ms);
         Ok(())
     }
@@ -302,6 +303,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
         self.tcp_sock(i).listen(port).map_err(|_| Error::State)?;
         self.tcp[i].phase = TcpPhase::Listening;
+        self.tcp[i].known = entered(TcpPhase::Listening);
         self.tcp[i].lport = port;
         self.tcp[i].deadline = 0;
         Ok(())
@@ -366,8 +368,15 @@ impl<'a, L: Link> NetStack<'a, L> {
             self.free_job_dns(slot.owner, &j);
         }
         self.tcp_sock(i).abort();
-        self.tcp[i] =
-            TcpSlot { phase: TcpPhase::Idle, ..TcpSlot { job: None, err: None, closing: false, full: false, ..slot } };
+        self.tcp[i] = TcpSlot {
+            phase: TcpPhase::Idle,
+            known: entered(TcpPhase::Idle),
+            job: None,
+            err: None,
+            closing: false,
+            full: false,
+            ..slot
+        };
         Ok(())
     }
 

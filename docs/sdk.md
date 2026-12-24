@@ -121,9 +121,9 @@ loop {
 }
 ```
 
-- **Ask everything, and read to the end.** The bit does not say which socket it was, and it is raised once until the app's next network
-  call. What was left unread is not told again: read until `AGAIN`, or `Ok(0)` at the end of the stream. An app holds four sockets and two
-  lookups at most, so that is six calls.
+- **The rule: after a wake ask every open socket (and lookup) until `AGAIN`, then wait.** The bit does not say which socket it was, and
+  what was left unread is not told again; `Ok(0)` is the end of a stream. An app holds four sockets and two lookups at most. News that
+  comes while the app asks raises the bit again, so a wake can find nothing: then it just waits again.
 - **Sending:** send until `AGAIN`. The bit comes when there is room for a whole message again; a send that fitted is not reported.
 - **One thing at a time:** `net.wait_on(&hub, timeout, |n| n.recv(s, &mut buf).map(Some))` waits for one socket (`AGAIN` is "nothing
   yet"), `net.lookup_on(&hub, host, family, timeout)` for a name. Keys and timers do not end such a wait; their bits are kept for the

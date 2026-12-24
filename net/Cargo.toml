@@ -30,3 +30,4 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 lichen-kcore = { path = "../kcore" }
 smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc"] }
 heapless = { version = "0.9", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std"] }

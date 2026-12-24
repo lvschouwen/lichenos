@@ -65,8 +65,6 @@ struct Conn {
     pid: u32,
     /// Something changed for its client that it has not been told.
     owed: bool,
-    /// It was signalled and has not called since: it will ask about everything, so what changes until then is no further signal.
-    told: bool,
 }
 
 /// Client table: the kernel pid of each connected client and the owner slot it holds, and the connections to signal.
@@ -116,12 +114,13 @@ impl Server {
         self.conns.iter_mut().filter(|c| c.is_some_and(|c| c.badge == badge)).for_each(|c| *c = None);
     }
 
-    /// A request came over the connection: whatever changes from here on is worth a signal again.
+    /// A request came over the connection: from here on its client is signalled.
     fn heard(&mut self, badge: u32, pid: u32) {
-        if let Some(c) = self.conns.iter_mut().flatten().find(|c| c.badge == badge) {
-            c.told = false;
-        } else if let Some(free) = self.conns.iter_mut().find(|c| c.is_none()) {
-            *free = Some(Conn { badge, pid, owed: false, told: false });
+        if self.conns.iter().flatten().any(|c| c.badge == badge) {
+            return;
+        }
+        if let Some(free) = self.conns.iter_mut().find(|c| c.is_none()) {
+            *free = Some(Conn { badge, pid, owed: false });
         }
     }
 
@@ -136,16 +135,17 @@ impl Server {
         if !all && owners.is_empty() {
             return;
         }
-        for c in self.conns.iter_mut().flatten().filter(|c| !c.told) {
+        for c in self.conns.iter_mut().flatten() {
             let owner = self.pids.iter().position(|p| *p == Some(c.pid));
             c.owed |= all || owner.is_some_and(|i| owners.has(OwnerId(i as u8)));
         }
     }
 
-    /// Signals the clients something changed for, each at most once until its next request. Call it after `poll`. `send`
-    /// raises the notify bit of the connection with that badge (EP_SIGNAL) and returns the kernel's answer: after EAGAIN it
-    /// comes again at the next call, after ENOENT the connection is forgotten. The signal only says "ask": it carries
-    /// nothing, and a client that has no bit loses nothing.
+    /// Signals the clients something changed for. Call it after `poll`. `send` raises the notify bit of the connection with
+    /// that badge (EP_SIGNAL) and returns the kernel's answer: after EAGAIN it comes again at the next call, after ENOENT the
+    /// connection is forgotten. The signal only says "ask": it carries nothing, and a client that has no bit loses nothing.
+    /// That a client gets one at most until its next call is the kernel's: it sees every call, also one that is refused or
+    /// never gets here, and it keeps what comes in between until after that call.
     pub fn signal<L: Link>(&mut self, net: &mut NetStack<'_, L>, mut send: impl FnMut(u32) -> isize) {
         self.note(net);
         for slot in &mut self.conns {
@@ -153,7 +153,7 @@ impl Server {
             match send(c.badge) {
                 err::EAGAIN => {}
                 err::ENOENT => *slot = None,
-                _ => (c.owed, c.told) = (false, true),
+                _ => c.owed = false,
             }
         }
     }
@@ -172,10 +172,7 @@ impl Server {
     ) -> Option<usize> {
         self.note(net);
         self.heard(badge, pid);
-        let n = self.answer(net, pid, out_caps, req, out);
-        // the request's own work: its answer tells
-        let _ = net.changed();
-        n
+        self.answer(net, pid, out_caps, req, out)
     }
 
     fn answer<L: Link>(
@@ -229,7 +226,9 @@ impl Server {
             _ => {}
         }
         let o = self.owner(net, pid, out_caps).map_err(errno)?;
-        self.socket_op(net, o, req, data).map_err(errno)
+        let r = self.socket_op(net, o, req, data);
+        net.settle();
+        r.map_err(errno)
     }
 
     fn socket_op<'r, L: Link>(
