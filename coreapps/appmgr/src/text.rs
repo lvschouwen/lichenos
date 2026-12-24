@@ -1,6 +1,6 @@
 //! The words of the installed apps page (ui-standard 4: values are human, 5: a failure says why and what to do).
 use crate::browse::DETAIL_LINES;
-use crate::platform::{App, ByHand};
+use crate::platform::{App, ByHand, UNPREPARED};
 use crate::view::MARGIN;
 use core::fmt::Write;
 use lichen_home::home::Line;
@@ -135,9 +135,14 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
     o
 }
 
+/// The list of a card that has no place for apps (#985): why it is empty, and what to do about it.
+pub const NOT_PREPARED: [&str; 2] =
+    ["This SD card is not prepared for apps.", "Settings, Storage prepares it. That erases the card."];
+
 /// Why a list or a remove did not work.
 pub fn failure(e: Error) -> &'static str {
     match e {
+        UNPREPARED => NOT_PREPARED[0],
         Error::NODEV => "No SD card: insert one.",
         Error::IO => "The SD card cannot be read: blank, damaged or from another device.",
         Error::NOSYS => "Storage is not answering: restart the badge.",
@@ -166,13 +171,14 @@ const CHANGED: &str = "The card changed while you were asked. Install it again."
 
 /// Why an install ended, in words (R5): what happened and what to do. A table, not a match: one scan, no string
 /// compare per arm.
-const FAILURES: [(&str, &str); 16] = [
+const FAILURES: [(&str, &str); 17] = [
     ("publisher_revoked", "Not installed: the publisher is no longer trusted."),
     ("package_changed", CHANGED),
     ("record_changed", CHANGED),
     ("not_confirmed", "Not installed: the publisher was not trusted."),
     ("asker_ended", "Not installed: the page was closed."),
     ("pkg_format", "The package is damaged. Copy it to the card again."),
+    ("pkg_name", "The file is not named after the app in it. Give it that name."),
     ("pkg_sig_bad", "The signature is not valid. The package was refused."),
     ("pkg_too_new", "This package needs a newer Lichen OS."),
     ("pkg_unknown_cap", "This package asks for something this Lichen OS does not have. Update the OS first."),
@@ -198,7 +204,7 @@ pub fn install_failure(reason: &str, asked: Option<Question>) -> &'static str {
     }
     // the other ways a package is damaged, and a read that failed, share two sentences
     let reason = match reason {
-        "pkg_elf" | "pkg_elf_manifest" | "pkg_name" | "pkg_hash" => "pkg_format",
+        "pkg_elf" | "pkg_elf_manifest" | "pkg_hash" => "pkg_format",
         "pkg_read" | "pkg_rec_read" => return "The package could not be read from the card.",
         r => r,
     };

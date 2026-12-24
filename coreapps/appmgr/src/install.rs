@@ -2,12 +2,12 @@
 //! question has no widget and no key handling here: the kernel answers it from its own key scan (an Enter press at the
 //! badge trusts, any other key or 30 s of silence declines), so this page can only show it (option A, fail closed).
 use crate::browse::{say, Browse, Detail, Items, Meta};
-use crate::platform::{line, AppId, Installer, MAX_PACKAGES};
+use crate::packages::{Package, Packages as Found};
+use crate::platform::{line, Installer, UNPREPARED};
 use crate::rights;
 use crate::screen::Frame;
 use crate::text;
 use crate::view::{self, DetailSpec};
-use alloc::vec::Vec;
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::pkginstall::{Phase, PkgStatus, Question};
@@ -15,9 +15,11 @@ use lichen_sdk::Error;
 use lichen_ui::{Key, Rect, State, Surface};
 
 pub const HINT: &str = "Enter: install. Back: close.";
-/// The words under a list that is longer than the page.
-const _: () = assert!(MAX_PACKAGES == 128);
-const MORE: &str = "Only the first 128 packages are shown.";
+/// The words under a list that is longer than the page, or a folder with more in it than was looked at.
+const MORE: &str = "There are too many files: not every package is shown.";
+const EMPTY: [&str; 2] = ["No package is on the card.", "Put <name>.pkg in a folder named packages on the card."];
+/// A file that a browser or a person named otherwise ("calc (1).pkg").
+const BAD_NAME: &str = "The file needs its app's own name, like calc.pkg. Rename it.";
 
 /// What the page shows over the list while an install runs.
 #[derive(Clone, Copy)]
@@ -51,7 +53,9 @@ impl Running {
 /// The packages on the card, as list rows that act at once (Enter starts that install).
 struct Packages<I: Installer> {
     inst: I,
-    pkgs: Vec<AppId>,
+    found: Found,
+    /// The card has no place for apps (`UNPREPARED`).
+    plain: bool,
     /// The act's outcome for the page: the id that started, or that another install already runs.
     started: Option<(Line, bool)>,
     busy: bool,
@@ -63,8 +67,8 @@ impl<I: Installer> Items for Packages<I> {
             kind: "Apps",
             subject: "Install from the card",
             detail_kind: "",
-            empty: ["No package is on the card.", "Copy app.pkg to /apps/<name>/ on it."],
-            aux: if self.pkgs.len() > MAX_PACKAGES { MORE } else { "" },
+            empty: if self.plain { text::NOT_PREPARED } else { EMPTY },
+            aux: if self.found.more { MORE } else { "" },
             hint: HINT,
             detail_hint: "",
             act: "",
@@ -73,23 +77,31 @@ impl<I: Installer> Items for Packages<I> {
         }
     }
     fn reload(&mut self) -> Result<(), &'static str> {
-        self.pkgs = Vec::new(); // its block goes back before the new list is made
-        self.pkgs = self.inst.packages().map_err(text::failure)?;
-        Ok(())
+        self.found = Found::default(); // its block goes back before the new list is made
+        let read = self.inst.packages();
+        self.plain = matches!(read, Err(UNPREPARED));
+        match read {
+            // the page itself says it, for as long as that card is in
+            Err(UNPREPARED) => Ok(()),
+            r => r.map(|p| self.found = p).map_err(text::failure),
+        }
     }
     fn count(&self) -> usize {
-        self.pkgs.len().min(MAX_PACKAGES)
+        self.found.list.len()
     }
     fn row(&self, i: usize) -> (Line, Line) {
-        let mut v = Line::new();
-        let _ = v.write_str("app.pkg");
-        (line(self.pkgs[i].as_str()), v)
+        let p = &self.found.list[i];
+        (line(p.name.as_str()), line(if p.named { "package" } else { "wrong name" }))
     }
     fn detail(&self, _: usize) -> Option<Detail> {
         None
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
-        let id = line(self.pkgs.get(i).ok_or("That did not work. Try again.")?.as_str());
+        let p = self.found.list.get(i).ok_or("That did not work. Try again.")?;
+        if !p.named {
+            return Err(BAD_NAME);
+        }
+        let id = line(p.name.as_str());
         let update = self.inst.installed(id.as_str());
         match self.inst.install(id.as_str()) {
             Ok(()) => {
@@ -115,7 +127,7 @@ pub struct InstallScreen<I: Installer> {
 
 impl<I: Installer> InstallScreen<I> {
     pub fn new(inst: I) -> Self {
-        let items = Packages { inst, pkgs: Vec::new(), started: None, busy: false };
+        let items = Packages { inst, found: Found::default(), plain: false, started: None, busy: false };
         let mut s = InstallScreen { page: Browse::new(), items, run_ui: State::new(), run: None, painted: false };
         s.page.reload(&mut s.items);
         s.adopt();
@@ -140,8 +152,13 @@ impl<I: Installer> InstallScreen<I> {
         self.painted = false;
     }
 
-    pub fn packages(&self) -> &[AppId] {
-        &self.items.pkgs
+    pub fn packages(&self) -> &[Package] {
+        &self.items.found.list
+    }
+
+    /// What the page says while its list is empty.
+    pub fn empty(&self) -> [&'static str; 2] {
+        self.items.meta().empty
     }
 
     pub fn notice(&self) -> &str {

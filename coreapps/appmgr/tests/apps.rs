@@ -266,13 +266,17 @@ fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
 /// A fs service that answers CARD as given and every other request ENOENT (an empty volume).
 fn card_server(bytes: &[u8], present: bool, mounted: bool) -> lichen_sdk::mock::Answer {
     use lichen_sdk::abi::msg;
-    use lichen_sdk::abi::svc::fs::{Card, Reply, Request};
+    use lichen_sdk::abi::svc::fs::{Card, FileKind, Reply, Request, Stat};
     let (h, req) = msg::decode::<Request>(bytes).unwrap();
     let mut out = [0u8; msg::MSG_MAX];
     let h = msg::Header { kind: msg::Kind::Request, ..h };
     let n = match req.unwrap() {
         Request::Card => {
             msg::encode(&Reply::Card(Card { present, mounted, read_only: false, capacity: 0 }), h.txn, &mut out)
+        }
+        // what preparing a card makes
+        Request::Stat { path: "/sd/apps" } => {
+            msg::encode(&Reply::Stat(Stat { kind: FileKind::Dir, size: 0, mtime: 0 }), h.txn, &mut out)
         }
         _ => msg::encode_error(&h, lichen_sdk::abi::err::ENOENT, &mut out),
     }
@@ -294,7 +298,7 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
         let os = MockOs::new();
         os.serve(id::FS, move |_, b| card_server(b, present, mounted));
         assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), want);
-        assert_eq!(SdkSystem::connect(&os).packages().map(|a| a.len()), want);
+        assert_eq!(SdkSystem::connect(&os).packages().map(|a| a.list.len()), want);
     }
     assert!(text::failure(Error::NODEV).contains("insert"));
     assert!(text::failure(Error::IO).contains("cannot be read"));
@@ -304,7 +308,8 @@ fn no_card_and_an_unreadable_card_are_told_apart_from_an_empty_one() {
 mod card {
     //! A scripted fs service: files by path, for the real platform.
     use super::listed_by;
-    use lichen_appmgr::platform::{ByHand, Installer, Platform, SdkSystem, MAX_APPS};
+    use lichen_appmgr::packages::{Packages, MAX_ENTRIES, MAX_PACKAGES};
+    use lichen_appmgr::platform::{ByHand, Installer, Platform, SdkSystem, MAX_APPS, UNPREPARED};
     use lichen_appmgr::text;
     use lichen_appmgr::SdkPlatform;
     use lichen_sdk::abi::apprec::{AppRecord, Grants, Health, Phase, MAX_LEN};
@@ -322,6 +327,8 @@ mod card {
     type Files = Rc<RefCell<BTreeMap<String, Vec<u8>>>>;
 
     thread_local!(static CLOSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    /// A key of `Files` for a card without a system volume.
+    const PLAIN: &str = "plain";
 
     fn reply<'a, P: Payload<'a>>(h: &msg::Header, p: &P) -> Answer {
         let mut out = [0u8; msg::MSG_MAX];
@@ -347,7 +354,12 @@ mod card {
                     if flags & !(open::READ | open::DIR) != 0 {
                         return error(&h, lichen_sdk::abi::err::EACCES);
                     }
-                    if flags & open::DIR == 0 && !fs.contains_key(path) {
+                    let there = if flags & open::DIR == 0 {
+                        fs.contains_key(path)
+                    } else {
+                        fs.keys().any(|k| k.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+                    };
+                    if !there {
                         return error(&h, lichen_sdk::abi::err::ENOENT);
                     }
                     handles.push((path.into(), 0));
@@ -363,11 +375,16 @@ mod card {
                     reply(&h, &Reply::Data { data: chunk })
                 }
                 Request::ReadDir { dir } => {
-                    let mut ids: Vec<&str> =
-                        fs.keys().filter_map(|k| k.strip_prefix("/sd/apps/")?.split('/').next()).collect();
+                    let (path, at) = &mut handles[dir as usize - 1];
+                    let mut ids: Vec<(&str, FileKind)> = fs
+                        .keys()
+                        .filter_map(|k| {
+                            let rest = k.strip_prefix(path.as_str())?.strip_prefix('/')?;
+                            Some(rest.split_once('/').map_or((rest, FileKind::File), |(d, _)| (d, FileKind::Dir)))
+                        })
+                        .collect();
                     ids.dedup();
-                    let (_, at) = &mut handles[dir as usize - 1];
-                    let e = ids.get(*at).map(|n| DirEntry { name: n, kind: FileKind::Dir, size: 0, truncated: false });
+                    let e = ids.get(*at).map(|&(name, kind)| DirEntry { name, kind, size: 0, truncated: false });
                     *at += 1;
                     reply(&h, &Reply::Entry(e))
                 }
@@ -381,6 +398,9 @@ mod card {
                 }
                 Request::Card => {
                     reply(&h, &Reply::Card(Card { present: true, mounted: true, read_only: false, capacity: 1 }))
+                }
+                Request::Stat { path: "/sd/apps" } if !fs.contains_key(PLAIN) => {
+                    reply(&h, &Reply::Stat(Stat { kind: FileKind::Dir, size: 0, mtime: 0 }))
                 }
                 Request::Stat { path } if path.contains("/broken/") => error(&h, lichen_sdk::abi::err::EIO),
                 Request::Stat { path } => match fs.get(path) {
@@ -544,7 +564,86 @@ mod card {
             let os = MockOs::new();
             serve(&os, files);
             assert_eq!(listed_by(&mut SdkPlatform::connect(&os)).map(|a| a.len()), Ok(listed));
-            assert_eq!(SdkSystem::connect(&os).packages().map(|p| p.len()), Ok(listed));
+            let found = SdkSystem::connect(&os).packages().unwrap();
+            assert_eq!((found.list.len(), found.more), (on_card.min(MAX_PACKAGES), on_card > MAX_PACKAGES));
         }
+    }
+
+    fn card(paths: &[&str]) -> Files {
+        Rc::new(RefCell::new(paths.iter().map(|p| (p.to_string(), vec![0; 10])).collect()))
+    }
+
+    fn found(files: &Files) -> Packages {
+        let os = MockOs::new();
+        serve(&os, files.clone());
+        SdkSystem::connect(&os).packages().unwrap()
+    }
+
+    fn names(p: &Packages) -> Vec<(&str, bool)> {
+        p.list.iter().map(|p| (p.name.as_str(), p.named)).collect()
+    }
+
+    /// #985: the folder a computer writes comes first, then what the console left; an app in both is there once.
+    #[test]
+    fn packages_are_found_in_both_places_and_each_app_once() {
+        let files = card(&[
+            "/sd/packages/calc.pkg",
+            "/sd/packages/NOTES.PKG",
+            "/sd/apps/calc/app.pkg",
+            "/sd/apps/doom/app.pkg",
+            "/sd/apps/bare/app.elf",
+        ]);
+        assert_eq!(names(&found(&files)), [("notes", true), ("calc", true), ("doom", true)]);
+        assert_eq!(names(&found(&card(&["/sd/packages/calc.pkg"]))), [("calc", true)]);
+        assert_eq!(names(&found(&card(&["/sd/apps/doom/app.pkg"]))), [("doom", true)]);
+        assert!(found(&card(&[])).list.is_empty());
+    }
+
+    /// What else a computer leaves in the folder is passed over; a package under a name no app can have is not.
+    #[test]
+    fn only_packages_are_listed_and_a_name_no_app_can_have_is_shown() {
+        let long = format!("{}.pkg", "x".repeat(60));
+        let files = card(&[
+            "/sd/packages/._calc.pkg",
+            "/sd/packages/.pkg",
+            "/sd/packages/calc (1).pkg",
+            "/sd/packages/old.pkg/calc.pkg",
+            "/sd/packages/pkg",
+            "/sd/packages/readme.txt",
+            "/sd/packages/r\u{e9}sum\u{e9}.pkg",
+            &format!("/sd/packages/{long}"),
+        ]);
+        let cut = format!("{}...", "x".repeat(41));
+        assert_eq!(names(&found(&files)), [("calc (1).pkg", false), ("r\u{e9}sum\u{e9}.pkg", false), (&*cut, false)]);
+    }
+
+    /// A full folder: every package up to the page's number, and an end to the reading.
+    #[test]
+    fn a_full_folder_is_read_to_a_bound() {
+        let folder = |other: usize, pkgs: usize| {
+            let other = (0..other).map(|i| format!("/sd/packages/a{i:04}.txt"));
+            let paths: Vec<String> = other.chain((0..pkgs).map(|i| format!("/sd/packages/p{i:03}.pkg"))).collect();
+            let p = found(&card(&paths.iter().map(String::as_str).collect::<Vec<_>>()));
+            (p.list.len(), p.more)
+        };
+        assert_eq!(folder(0, MAX_PACKAGES), (MAX_PACKAGES, false));
+        assert_eq!(folder(0, MAX_PACKAGES + 1), (MAX_PACKAGES, true));
+        assert_eq!(folder(1000, 3), (3, false));
+        assert_eq!(folder(MAX_ENTRIES + 5, 3), (0, true));
+    }
+
+    /// #985: a card with files only is not an empty one: neither page looks for apps on it.
+    #[test]
+    fn a_card_without_a_system_volume_is_told_apart_from_an_empty_one() {
+        let files = card(&[PLAIN, "/sd/packages/calc.pkg"]);
+        let os = MockOs::new();
+        serve(&os, files);
+        assert_eq!(SdkSystem::connect(&os).packages().map(|p| p.list.len()), Err(UNPREPARED));
+        let mut p = SdkPlatform::connect(&os);
+        assert_eq!(listed_by(&mut p).map(|a| a.len()), Err(UNPREPARED));
+        assert_eq!(p.remove("calc"), Err(UNPREPARED));
+        assert_eq!(text::failure(UNPREPARED), text::NOT_PREPARED[0]);
+        let s = lichen_appmgr::AppsScreen::new(p);
+        assert_eq!((s.empty(), s.notice()), (text::NOT_PREPARED, ""));
     }
 }

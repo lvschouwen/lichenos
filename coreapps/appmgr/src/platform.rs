@@ -1,5 +1,6 @@
 //! What the page reads and does, as one seam: the installed apps (from their records) and remove.
 use crate::elfask;
+use crate::packages::{self, Packages};
 use alloc::vec::Vec;
 use lichen_home::home::Line;
 use lichen_sdk::abi::apprec::{self, AppRecord, Health, Phase, ELF_FILE, ID_LEN, MAX_LEN, REC_FILE, TITLE_MAX};
@@ -17,23 +18,29 @@ pub const MAX_APPS: usize = 4 * lichen_home::apps::MAX_APPS;
 // one small block, made once and read into again.
 const _: () = assert!(core::mem::size_of::<App>() * (MAX_APPS + 1) <= 16 * 1024);
 /// The volume's `/apps` as the fs service names it (#891): it maps only paths under `/sd`.
-const APPS_DIR: &str = "/sd/apps";
-const PATH_CAP: usize = 9 + NAME_MAX + 1 + 8;
+pub(crate) const APPS_DIR: &str = "/sd/apps";
+pub(crate) const PATH_CAP: usize = 9 + NAME_MAX + 1 + 8;
 
 /// `/sd/apps/<id>/<file>` into `buf`. EINVAL for an id that is no one path component.
-fn app_path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str, Error> {
+pub(crate) fn app_path<'a>(id: &str, file: &str, buf: &'a mut [u8; PATH_CAP]) -> Result<&'a str, Error> {
     const MOUNT: &[u8] = b"/sd";
     buf[..MOUNT.len()].copy_from_slice(MOUNT);
     let n = apprec::path(id, file, &mut buf[MOUNT.len()..]).ok_or(Error::INVAL)?;
     core::str::from_utf8(&buf[..MOUNT.len() + n]).map_err(|_| Error::INVAL)
 }
 
-/// The card is there and mounted, else why not (R5, R11): NODEV no card, IO a card that cannot be read, NOSYS no answer.
-/// Asked first, because the volume's own errors do not tell an empty card from an absent one.
+/// The card has no system volume (#985): files work, apps have no place on it. Settings, Storage prepares it.
+pub const UNPREPARED: Error = Error(lichen_sdk::abi::err::ENOTSUP);
+
+/// The card is there, mounted and prepared for apps, else why not (R5, R11): NODEV no card, IO a card that cannot be read,
+/// `UNPREPARED`, NOSYS no answer. Asked first, because the volume's own errors do not tell an empty card from an absent one.
 fn card_ready<O: Os>(fs: Option<&mut Fs<O>>) -> Result<(), Error> {
-    match fs.ok_or(Error::NOSYS)?.card() {
+    let fs = fs.ok_or(Error::NOSYS)?;
+    match fs.card() {
         Ok(c) if !c.present => Err(Error::NODEV),
         Ok(c) if !c.mounted => Err(Error::IO),
+        // preparing a card makes `/apps`, and nothing removes it
+        Ok(_) if fs.stat(APPS_DIR).is_err_and(|e| e == Error::NOENT) => Err(UNPREPARED),
         Ok(_) => Ok(()),
         Err(_) => Err(Error::NOSYS),
     }
@@ -52,6 +59,16 @@ impl<const N: usize> Short<N> {
         let mut buf = [0; N];
         buf[..s.len()].copy_from_slice(s.as_bytes());
         Short { buf, len: s.len() as u8 }
+    }
+    /// As `new`, and one that does not fit ends in "...".
+    pub fn cut(s: &str) -> Self {
+        let mut t = Self::new(s);
+        if s.len() > N {
+            let at = clip(s, N - 3).len();
+            t.buf[at..at + 3].copy_from_slice(b"...");
+            t.len = (at + 3) as u8;
+        }
+        t
     }
     pub fn as_str(&self) -> &str {
         // copied whole from a `&str`, cut at a character boundary
@@ -137,7 +154,7 @@ impl App {
 
 pub trait Platform {
     /// The installed apps into the empty `out`: at most `MAX_APPS`, and one more when there are more, so a list of that
-    /// capacity never grows. A card with no `/sd/apps` yet has none.
+    /// capacity never grows.
     fn list(&mut self, out: &mut Vec<App>) -> Result<(), Error>;
     /// Fill in what an app copied by hand asks for (`App::by_hand`), when its details are opened.
     fn ask(&mut self, a: &mut App);
@@ -230,18 +247,14 @@ impl<O: Os> Platform for SdkPlatform<O> {
     }
 }
 
-/// How many packages the install page shows: as many as the page of installed apps.
-pub const MAX_PACKAGES: usize = MAX_APPS;
-/// An app's id, which is the name of its folder on the card.
-pub type AppId = Short<NAME_MAX>;
 /// A publisher id as the pages show it.
 pub type PublisherId = [u8; lichen_sdk::abi::svc::pkginstall::ID_LEN];
 
 /// What the install page reads and asks of the kernel: the packages on the card and the install job. Nothing here
 /// answers the trust question: that is the kernel's own key scan, so there is no method for it (#864).
 pub trait Installer {
-    /// The app ids whose `/apps/<id>/app.pkg` is on the card: at most `MAX_PACKAGES`, and one more when there are more.
-    fn packages(&mut self) -> Result<Vec<AppId>, Error>;
+    /// The packages on the card, at most `MAX_PACKAGES`.
+    fn packages(&mut self) -> Result<Packages, Error>;
     /// Start installing `id`'s package; Ok only means it started.
     fn install(&mut self, id: &str) -> Result<(), Error>;
     fn status(&mut self) -> Result<PkgStatus, Error>;
@@ -284,7 +297,7 @@ impl<O: Os> Make for SdkMake<O> {
     }
 }
 
-/// The system service's install and publisher calls, with the card's `/apps` for the package list.
+/// The system service's install and publisher calls, with the card for the package list.
 pub struct SdkSystem<O: Os> {
     sys: Option<System<O>>,
     fs: Option<Fs<O>>,
@@ -299,34 +312,10 @@ impl<O: Os> SdkSystem<O> {
     }
 }
 
-fn read_packages<O: Os>(fs: &mut Fs<O>, dir: FileId, out: &mut Vec<AppId>) -> Result<(), Error> {
-    while out.len() <= MAX_PACKAGES {
-        let Some(e) = fs.read_dir(dir)? else { break };
-        if e.kind != FileKind::Dir || e.truncated {
-            continue;
-        }
-        let mut p = [0u8; PATH_CAP];
-        let Ok(path) = app_path(e.name(), "app.pkg", &mut p) else { continue };
-        if fs.stat(path).is_ok() {
-            out.push(Short::new(e.name()));
-        }
-    }
-    Ok(())
-}
-
 impl<O: Os> Installer for SdkSystem<O> {
-    fn packages(&mut self) -> Result<Vec<AppId>, Error> {
+    fn packages(&mut self) -> Result<Packages, Error> {
         card_ready(self.fs.as_mut())?;
-        let mut out = Vec::with_capacity(MAX_PACKAGES + 1); // about 4 KB, in one block
-        let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-        let dir = match fs.open(APPS_DIR, open::READ | open::DIR) {
-            Ok(d) => d,
-            Err(Error::NOENT) => return Ok(out),
-            Err(e) => return Err(e),
-        };
-        let read = read_packages(fs, dir, &mut out);
-        let _ = fs.close(dir);
-        read.map(|()| out)
+        packages::read(self.fs.as_mut().ok_or(Error::NODEV)?)
     }
     fn install(&mut self, id: &str) -> Result<(), Error> {
         self.sys()?.pkg_install(id)

@@ -2,7 +2,7 @@
 //! why, R6 Back clears the question before it leaves, R11 an empty list explains): the list of apps, one app's details,
 //! Remove. The page's logic is `browse`, shared with the Publishers page.
 use crate::browse::{Browse, Detail, Items, Meta, View, DETAIL_LINES};
-use crate::platform::{line, App, Platform, MAX_APPS};
+use crate::platform::{line, App, Platform, MAX_APPS, UNPREPARED};
 
 // the number is written out on the page
 const _: () = assert!(MAX_APPS == 128);
@@ -27,6 +27,8 @@ pub struct Frame {
 struct Apps<P: Platform> {
     platform: P,
     apps: Vec<App>,
+    /// The card has no place for apps (`UNPREPARED`).
+    plain: bool,
 }
 
 impl<P: Platform> Items for Apps<P> {
@@ -35,7 +37,11 @@ impl<P: Platform> Items for Apps<P> {
             kind: "Lichen OS",
             subject: "Installed apps",
             detail_kind: "Apps",
-            empty: ["No apps are installed.", "Install one with its signed package."],
+            empty: if self.plain {
+                text::NOT_PREPARED
+            } else {
+                ["No apps are installed.", "Install one with its signed package."]
+            },
             aux: if self.apps.len() > MAX_APPS { "Only the first 128 apps are shown." } else { "" },
             hint: HINT,
             detail_hint: DETAIL_HINT,
@@ -46,7 +52,13 @@ impl<P: Platform> Items for Apps<P> {
     }
     fn reload(&mut self) -> Result<(), &'static str> {
         self.apps.clear();
-        self.platform.list(&mut self.apps).map_err(text::failure).inspect_err(|_| self.apps.clear())
+        let read = self.platform.list(&mut self.apps).inspect_err(|_| self.apps.clear());
+        self.plain = matches!(read, Err(UNPREPARED));
+        match read {
+            // the page itself says it, for as long as that card is in
+            Err(UNPREPARED) => Ok(()),
+            r => r.map_err(text::failure),
+        }
     }
     fn opened(&mut self, i: usize) {
         if let Some(a) = self.apps.get_mut(i).filter(|a| a.health == Health::Unregistered) {
@@ -81,8 +93,10 @@ pub struct AppsScreen<P: Platform> {
 
 impl<P: Platform> AppsScreen<P> {
     pub fn new(platform: P) -> Self {
-        let mut s =
-            AppsScreen { page: Browse::new(), items: Apps { platform, apps: Vec::with_capacity(MAX_APPS + 1) } };
+        let mut s = AppsScreen {
+            page: Browse::new(),
+            items: Apps { platform, apps: Vec::with_capacity(MAX_APPS + 1), plain: false },
+        };
         s.page.reload(&mut s.items);
         s
     }
@@ -98,6 +112,11 @@ impl<P: Platform> AppsScreen<P> {
 
     pub fn notice(&self) -> &str {
         self.page.notice.as_str()
+    }
+
+    /// What the page says while its list is empty.
+    pub fn empty(&self) -> [&'static str; 2] {
+        self.items.meta().empty
     }
 
     /// The app whose details are open.

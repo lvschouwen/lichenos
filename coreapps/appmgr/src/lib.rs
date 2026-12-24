@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod browse;
 mod elfask;
 pub mod install;
+pub mod packages;
 pub mod platform;
 pub mod publishers;
 pub mod rights;

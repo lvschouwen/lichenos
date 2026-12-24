@@ -1,7 +1,8 @@
 //! The install page, the publishers page and the top page over scripted platforms: the packages listed, an install
 //! followed to its end, the trust question shown and never answered by the page, refusals in words, Revoke asked twice
 //! and its effect said, and that the pages offer no way to add a publisher.
-use lichen_appmgr::platform::{AppId, Installer, Make, Platform, PublisherId, Trust, MAX_PACKAGES};
+use lichen_appmgr::packages::{Package, Packages, MAX_PACKAGES};
+use lichen_appmgr::platform::{Installer, Make, Platform, PublisherId, Trust, UNPREPARED};
 use lichen_appmgr::{rights, text, App, Frame, InstallScreen, PublishersScreen, Root};
 use lichen_home::present::render_with;
 use lichen_sdk::abi::manifest::{cap, told_services};
@@ -35,6 +36,10 @@ fn status(phase: Phase, reason: &str) -> PkgStatus {
 #[derive(Default)]
 struct World {
     packages: Vec<&'static str>,
+    /// Files in the folder whose names are no app's.
+    misnamed: Vec<&'static str>,
+    /// Why the packages cannot be read.
+    unread: Option<Error>,
     /// Ids whose ELF is on the card already.
     installed: Vec<&'static str>,
     start: Option<Error>,
@@ -55,8 +60,11 @@ struct World {
 struct Fake(Rc<RefCell<World>>);
 
 impl Installer for Fake {
-    fn packages(&mut self) -> Result<Vec<AppId>, Error> {
-        Ok(self.0.borrow().packages.iter().map(|p| AppId::new(p)).collect())
+    fn packages(&mut self) -> Result<Packages, Error> {
+        let (w, mut out) = (self.0.borrow(), Packages::default());
+        w.packages.iter().for_each(|p| out.add(Package::app(p)));
+        w.misnamed.iter().for_each(|p| out.add(Package::of_file(p).unwrap()));
+        w.unread.map_or(Ok(out), Err)
     }
     fn install(&mut self, id: &str) -> Result<(), Error> {
         let mut w = self.0.borrow_mut();
@@ -162,6 +170,75 @@ fn packages_on_the_card_are_listed_and_an_empty_card_says_so() {
     let mut s = InstallScreen::new(world(|_| {}));
     inst(&mut s, &mut px, None);
     assert!(s.packages().is_empty());
+    assert_eq!(s.empty(), ["No package is on the card.", "Put <name>.pkg in a folder named packages on the card."]);
+}
+
+/// #985: what a browser makes of a second download is on the list with what is wrong, and starts nothing.
+#[test]
+fn a_file_that_is_not_named_as_an_app_says_so() {
+    let w = world(|w| (w.packages, w.misnamed) = (vec!["ssh"], vec!["calc (1).pkg"]));
+    let mut px = buf();
+    let mut s = InstallScreen::new(w.clone());
+    inst(&mut s, &mut px, None);
+    assert_eq!(s.packages()[1].name.as_str(), "calc (1).pkg");
+    inst(&mut s, &mut px, Some(Key::Down));
+    inst(&mut s, &mut px, Some(Key::Enter));
+    assert!(w.0.borrow().started.is_empty() && !s.busy());
+    assert_eq!(s.notice(), "The file needs its app's own name, like calc.pkg. Rename it.");
+}
+
+/// #985: a card from the shop has no place for apps: the page says that and where to go, not that a package is missing,
+/// and goes on saying it after a key.
+#[test]
+fn a_card_that_is_not_prepared_says_where_to_prepare_it() {
+    let mut px = buf();
+    let mut s = InstallScreen::new(world(|w| w.unread = Some(UNPREPARED)));
+    for key in [None, Some(Key::Down)] {
+        inst(&mut s, &mut px, key);
+        assert_eq!((s.empty(), s.notice()), (text::NOT_PREPARED, ""));
+    }
+    // any other failure is told as before
+    let s = InstallScreen::new(world(|w| w.unread = Some(Error::NODEV)));
+    assert_eq!(s.notice(), "No SD card: insert one.");
+}
+
+/// The page as pictures in the test's own directory.
+#[test]
+fn the_install_page_draws() {
+    let list = world(|w| {
+        w.packages = vec!["calc", "tetris"];
+        w.misnamed = vec!["calc (1).pkg", "a-very-long-name-that-a-computer-gave-this-package.pkg"];
+    });
+    for (name, w) in [("list", list), ("empty", world(|_| {})), ("plain", world(|w| w.unread = Some(UNPREPARED)))] {
+        let mut px = buf();
+        let mut s = InstallScreen::new(w);
+        inst(&mut s, &mut px, None);
+        let n = usize::from(N);
+        let mut out = b"P6\n720 720\n255\n".to_vec();
+        for i in 0..n * n {
+            // the framebuffer is the panel's, turned a quarter
+            let v = px[(n - 1 - i % n) * n + i / n];
+            out.extend([(v >> 11) << 3, (v >> 5 & 63) << 2, (v & 31) << 3].map(|c| c as u8));
+        }
+        let to = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("install-{name}.ppm"));
+        std::fs::write(to, out).unwrap();
+    }
+}
+
+/// Every sentence of the page fits its line.
+#[test]
+fn the_words_about_packages_fit_the_screen() {
+    let said = [
+        "Put <name>.pkg in a folder named packages on the card.",
+        "The file needs its app's own name, like calc.pkg. Rename it.",
+        "There are too many files: not every package is shown.",
+        text::install_failure("pkg_name", None),
+        text::NOT_PREPARED[0],
+        text::NOT_PREPARED[1],
+    ];
+    for l in said {
+        assert!(Surface::text_width(l, TextSize::Body) <= 720 - 2 * 36, "{l}");
+    }
 }
 
 #[test]
@@ -276,6 +353,7 @@ fn a_refusal_is_in_words() {
         ("pkg_unknown_cap", "This package asks for something this Lichen OS does not have. Update the OS first."),
         ("pkg_elf_manifest", "The package is damaged. Copy it to the card again."),
         ("pkg_elf", "The package is damaged. Copy it to the card again."),
+        ("pkg_name", "The file is not named after the app in it. Give it that name."),
     ] {
         assert_eq!(text::install_failure(reason, None), word);
     }
