@@ -552,6 +552,10 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
         place: 0,
         #[cfg(feature = "blk")]
         grant: core::mem::MaybeUninit::uninit(),
+        #[cfg(feature = "blk")]
+        moves: core::ptr::null(),
+        #[cfg(feature = "blk")]
+        moves_len: 0,
     };
     let code = load_cold(&mut c).map_err(|_| fail(LoadFail::ColdNotReady, format_args!("cold code not installed")))?;
     if let Err(kind) = lichen_kcore::svcsup::cold_result(code) {
@@ -575,19 +579,21 @@ fn load(s: &Start, e: &SysImage<'static>) -> Result<usize, Fail> {
     Ok(app_len)
 }
 
-/// A card image ready to start: its place, grant and flat bytes (in the staging block, until the next load).
+/// A checked card image: the place it is linked for, its grant and flat bytes (in the staging block, until the next load).
 #[cfg(feature = "blk")]
-pub(super) struct Card {
+pub(super) struct Card<'a> {
     pub place: usize,
     pub grant: lichen_kcore::grant::Grant,
-    pub image: &'static [u8],
+    pub image: &'static mut [u8],
+    /// The checked table of words that move with it (`moves`, #756), in the file.
+    pub moves: Option<&'a [u8]>,
 }
 
 /// Checks and flattens the app image `file`, installed as `id`, with the same cold code as a table image. `Err`:
 /// `Ok(None)` no staging block yet (try again), else why it is refused (`svcsup::COLD_*`).
 #[cfg(feature = "blk")]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-pub(super) fn load_card(file: &[u8], id: &str) -> Result<Card, Option<i32>> {
+pub(super) fn load_card<'a>(file: &'a [u8], id: &str) -> Result<Card<'a>, Option<i32>> {
     let v = svc().ok_or(None)?;
     stage_block(v).map_err(|_| None)?;
     // the staging block is about to hold this image, not a service's verified one
@@ -607,12 +613,16 @@ pub(super) fn load_card(file: &[u8], id: &str) -> Result<Card, Option<i32>> {
         want_len: id.len(),
         place: 0,
         grant: core::mem::MaybeUninit::uninit(),
+        moves: core::ptr::null(),
+        moves_len: 0,
     };
     match load_cold(&mut c) {
         Ok(COLD_OK) => {
             // SAFETY: the cold code wrote the grant before it returned COLD_OK.
             let grant = unsafe { c.grant.assume_init() };
-            Ok(Card { place: c.place, grant, image: &out[..c.image_len] })
+            // SAFETY: not null, it is the part of `file` that the cold code found and checked.
+            let moves = (!c.moves.is_null()).then(|| unsafe { core::slice::from_raw_parts(c.moves, c.moves_len) });
+            Ok(Card { place: c.place, grant, image: &mut out[..c.image_len], moves })
         }
         Ok(code) => Err(Some(code)),
         Err(_) => Err(None),
@@ -645,6 +655,11 @@ pub struct ColdLoad {
     place: usize,
     #[cfg(feature = "blk")]
     grant: core::mem::MaybeUninit<lichen_kcore::grant::Grant>,
+    /// The table of `Card::moves`, null without one.
+    #[cfg(feature = "blk")]
+    moves: *const u8,
+    #[cfg(feature = "blk")]
+    moves_len: usize,
 }
 
 use lichen_kcore::svcsup::{COLD_ELF, COLD_HASH, COLD_MANIFEST, COLD_OK, COLD_PLACE};
@@ -680,6 +695,9 @@ fn cold_card(c: &mut ColdLoad) -> i32 {
         Err(elf::CardError::Name) => return COLD_MANIFEST,
     };
     (c.place, c.image_len) = (place, app.image_len);
+    if let Some(t) = app.moves {
+        (c.moves, c.moves_len) = (t.as_ptr(), t.len());
+    }
     c.grant.write(app.grant);
     COLD_OK
 }

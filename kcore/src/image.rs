@@ -158,7 +158,7 @@ pub enum PlaceError {
 
 /// Where in PSRAM an image linked for `s` (its cached-alias U addresses, apps/app.ld.in) must live, checked against
 /// the arenas and the kernel's own ranges (physical `(offset, bytes)`) before anything is allocated or copied. The
-/// image is linked there and not relocatable, so the only valid place is its link address. `KERNEL_PSRAM` is always
+/// image is linked for it or was moved there (`moves`, #756), so the only valid place is the one its header names. `KERNEL_PSRAM` is always
 /// refused; `kernel` adds ranges on top (an empty slice never switches the check off).
 pub fn psram_place(
     s: &Slot,

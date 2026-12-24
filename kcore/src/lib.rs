@@ -58,6 +58,7 @@ pub mod life_state;
 pub mod logsafe;
 pub mod lorasvc;
 pub mod mailbox;
+pub mod moves;
 pub mod netlinksvc;
 pub mod nor;
 pub mod notices;

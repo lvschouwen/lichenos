@@ -7,8 +7,8 @@
 //!
 //! **Apps from the card (#634)** use the same record: `CARDS` more slots, for apps installed as `/apps/<id>`,
 //! launched by the same calls. Such an image comes from the card instead of the table (`next_load`, one load at a
-//! time), and its process index is the place its ELF was linked for (`loaded`), one of the SD places. Two can live at
-//! once (#880: one parked behind the other); never one id twice, and never a group of places (#749) that overlaps the
+//! time), and its process index is the place the kernel chose for it (`loaded`, #756), one of the SD places. Two can
+//! live at once (#880: one parked behind the other); never one id twice, and never a group of places (#749) that overlaps the
 //! other's. A name the table or a built-in app has is never looked for on the card.
 //!
 //! - **Who may launch:** SPAWN, which every proc op needs (`manifest::permits`), and SHELL, which only a system app

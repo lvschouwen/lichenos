@@ -2,7 +2,8 @@
 //! the kernel already loads (`image::validate`, the reaper's place, load and view). Pure logic.
 //!
 //! - **What is accepted:** ELF32, little endian, RISC-V, `ET_EXEC`, linked at fixed addresses (`sdk/lichen-sdk/link/
-//!   app.ld.in`: no PIE, no dynamic section, no relocations, so there is nothing to relocate and none is supported).
+//!   app.ld.in`: no PIE, no dynamic section). An app can say which of its words move with it (`moves`, #756); the table
+//!   is checked here with everything else, and used only after that.
 //!   Program headers are `PT_LOAD`, `PT_GNU_STACK` and `PT_NULL` only; anything else (dynamic, interp, TLS, unknown)
 //!   refuses the file.
 //! - **Placement by load address:** a segment's file bytes go to its `p_paddr`, which lies in the text window: the
@@ -18,6 +19,7 @@ use crate::palloc::{Kind, CACHED_BASE, EXEC_LINK, LINK_STRIDE};
 use crate::procman::{sd_place, PROC_SLOTS};
 use lichen_abi::manifest::{Manifest, Origin};
 use lichen_abi::wire::WireError;
+use lichen_abi::{image_header_len, PLACE_LEN_ABI};
 
 /// `PT_LOAD` segments at most: the SDK's script makes 3 to 5 (header, text, rodata, data, bss).
 pub const MAX_LOADS: usize = 8;
@@ -71,7 +73,8 @@ pub enum ElfError {
     Base,
     /// The section table or its names are malformed.
     Section,
-    /// No `.lichen.manifest` section, or it is allocated (it must stay out of the loaded image).
+    /// No `.lichen.manifest` section, or it is allocated (it must stay out of the loaded image; so must the table of
+    /// `moves`).
     Manifest,
     /// The destination is shorter than the image.
     Dest,
@@ -99,7 +102,15 @@ pub struct Elf<'a> {
     text: usize,
     /// Bytes from `text` to the end of the last load byte: the flat image's length.
     image_len: usize,
+    own: Own<'a>,
+}
+
+/// The sections of an app that are not loaded and that the kernel reads.
+#[derive(Clone, Copy, Debug)]
+struct Own<'a> {
     manifest: &'a [u8],
+    /// The table of words that move with the image (`moves`), if the app has one.
+    moves: Option<&'a [u8]>,
 }
 
 fn u16_at(b: &[u8], at: u64) -> Option<u16> {
@@ -272,50 +283,53 @@ pub fn parse<'a>(f: &'a [u8], s: &Slot) -> Result<Elf<'a>, ElfError> {
     if base != tw {
         return Err(ElfError::Base);
     }
-    let manifest = manifest_section(f)?;
-    Ok(Elf { file: f, segs, n, entry: entry as usize, text: base as usize, image_len: (end - base) as usize, manifest })
+    let own = own_sections(f)?;
+    Ok(Elf { file: f, segs, n, entry: entry as usize, text: base as usize, image_len: (end - base) as usize, own })
 }
 
-/// The bytes of the non-alloc section `.lichen.manifest`.
-// inline(always): its one caller `parse` is inlined into `load`, which the prod kernel runs as a cold entry (KCOLD, #793). Out of
-// line it would stay in the loaded image; measured, this saves about 0.8 KiB of LOAD. What goes cold is the glue (about 3.2 KiB of
-// ELF, manifest and image checks); `sha256_parts`, `image::validate_with` and the wire `Reader` helpers stay resident.
-#[inline(always)]
-fn manifest_section(f: &[u8]) -> Result<&[u8], ElfError> {
+/// The bytes of the non-alloc sections `.lichen.manifest` and, if there is one, `moves::SECTION`; the first of each name.
+// Cold code by its name (kernel/build.rs, KCOLD #793), like `load`, and out of line: the install reads a manifest with it too.
+#[inline(never)]
+fn own_sections(f: &[u8]) -> Result<Own<'_>, ElfError> {
     let shoff = r32(f, 32)? as u64;
-    let (shentsize, shnum, shstrndx) = (r16(f, 46)? as u64, r16(f, 48)? as u64, r16(f, 50)? as u64);
-    if shnum == 0 || shentsize != SHDR || shstrndx >= shnum || shoff + shnum * SHDR > f.len() as u64 {
-        return Err(ElfError::Section);
-    }
-    let sh = |i: u64| -> Result<(u32, u32, u32, u64, u64), ElfError> {
-        let at = shoff + i * SHDR;
-        let (name, ty, flags) = (r32(f, at)?, r32(f, at + 4)?, r32(f, at + 8)?);
-        Ok((name, ty, flags, r32(f, at + 16)? as u64, r32(f, at + 20)? as u64))
-    };
+    let (shentsize, shnum, shstrndx) = (r16(f, 46)? as u64, r16(f, 48)? as u64, r16(f, 50)?);
     let bytes = |off: u64, size: u64| -> Result<&[u8], ElfError> {
         let end = usize::try_from(off + size).map_err(|_| ElfError::Section)?;
         f.get(off as usize..end).ok_or(ElfError::Section)
     };
-    let (_, _, _, stroff, strsize) = sh(shstrndx)?;
-    let strtab = bytes(stroff, strsize)?;
-    for i in 0..shnum {
-        let (name, ty, flags, off, size) = sh(i)?;
-        let tail = strtab.get(name as usize..).ok_or(ElfError::Section)?;
-        let nul = tail.iter().position(|&c| c == 0).ok_or(ElfError::Section)?;
-        if &tail[..nul] == MANIFEST_SECTION {
-            if flags & SHF_ALLOC != 0 || ty == SHT_NOBITS {
+    if shentsize != SHDR {
+        return Err(ElfError::Section);
+    }
+    let (table, _) = bytes(shoff, shnum * SHDR)?.as_chunks::<{ SHDR as usize }>();
+    // name, type, flags, address, offset, size, ... of a section header
+    let word = |h: &[u8; SHDR as usize], i: usize| h.as_chunks::<4>().0.get(i).map_or(0, |w| u32::from_le_bytes(*w));
+    let part = |h| bytes(word(h, 4) as u64, word(h, 5) as u64);
+    let strtab = part(table.get(shstrndx as usize).ok_or(ElfError::Section)?)?;
+    let (mut manifest, mut moves) = (None, None);
+    for h in table {
+        let name = strtab.get(word(h, 0) as usize..).ok_or(ElfError::Section)?;
+        let is = |n: &[u8]| name.strip_prefix(n).is_some_and(|rest| rest.first() == Some(&0));
+        let found = if is(MANIFEST_SECTION) {
+            &mut manifest
+        } else if is(crate::moves::SECTION) {
+            &mut moves
+        } else {
+            continue;
+        };
+        if found.is_none() {
+            if word(h, 2) & SHF_ALLOC != 0 || word(h, 1) == SHT_NOBITS {
                 return Err(ElfError::Manifest);
             }
-            return bytes(off, size);
+            *found = Some(part(h)?);
         }
     }
-    Err(ElfError::Manifest)
+    Ok(Own { manifest: manifest.ok_or(ElfError::Manifest)?, moves })
 }
 
 /// The manifest section of `f` alone, without admitting the image (`load_installed` does that): what the install reads
 /// the grants from before it writes anything.
 pub fn manifest_of(f: &[u8]) -> Result<&[u8], ElfError> {
-    manifest_section(f)
+    own_sections(f).map(|o| o.manifest)
 }
 
 impl<'a> Elf<'a> {
@@ -336,7 +350,7 @@ impl<'a> Elf<'a> {
     }
     /// The `.lichen.manifest` bytes.
     pub fn manifest(&self) -> &'a [u8] {
-        self.manifest
+        self.own.manifest
     }
 
     /// Write the flat image into `out[..image_len]` (gaps zeroed, nothing past it touched); returns `image_len`.
@@ -366,6 +380,8 @@ pub enum AppError {
     Manifest(WireError),
     /// The manifest's ABI is not the header's, or not one this kernel runs (`Manifest::check_abi`).
     Abi,
+    /// The table of words that move is malformed, or names a word that is not the app's to move (`moves::check`).
+    Moves,
 }
 
 /// An app ready to start: where its code begins, its heap start and image length, what it may do.
@@ -376,6 +392,8 @@ pub struct App<'a> {
     pub image_len: usize,
     pub manifest: Manifest<'a>,
     pub grant: crate::grant::Grant,
+    /// The checked table of words that move with the image (`moves::apply`); None: it runs only where it is linked.
+    pub moves: Option<&'a [u8]>,
 }
 
 /// Check `f` against slot `s`, write its flat image into `out` (the text block, or a buffer of `s.len`) and judge it
@@ -394,8 +412,13 @@ pub fn load<'a>(f: &'a [u8], s: &Slot, origin: Origin, out: &mut [u8]) -> Result
         return Err(AppError::Entry);
     }
     let m = Manifest::decode(e.manifest()).map_err(AppError::Manifest)?;
-    m.check_abi(header_abi(img).unwrap_or(0)).map_err(|_| AppError::Abi)?;
-    Ok(App { entry, heap, image_len: n, manifest: m, grant: crate::grant::Grant::of(&m, origin) })
+    let abi = header_abi(img).unwrap_or(0);
+    m.check_abi(abi).map_err(|_| AppError::Abi)?;
+    let moves = e.own.moves;
+    if moves.is_some_and(|t| !crate::moves::check(t, e.segments(), e.text, image_header_len(abi, PLACE_LEN_ABI))) {
+        return Err(AppError::Moves);
+    }
+    Ok(App { entry, heap, image_len: n, manifest: m, grant: crate::grant::Grant::of(&m, origin), moves })
 }
 
 /// Why an installed app's image is not started.

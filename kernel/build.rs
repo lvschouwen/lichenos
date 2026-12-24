@@ -167,6 +167,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*4prod4jobs*", ".text.*4prod6jobcmd*", ".text.*12lichen_kcore3elf4load*"]);
         g.extend([
             ".text.*12lichen_kcore3elf5loads*",
+            ".text.*12lichen_kcore3elf12own_sections*",
+            // #756: where an app from the card goes, and the words that move with it; reached from `prod::sdapps` and `elf::load`
+            ".text.*12lichen_kcore5moves*",
             ".text.*12lichen_kcore7ingress*",
             ".text.*12lichen_kcore5fscmd*",
         ]);

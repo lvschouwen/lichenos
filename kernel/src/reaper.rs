@@ -14,7 +14,8 @@
 //!   PMP reload (#664). It frees every block of the owner, the heap block with the place's two, whatever the end
 //!   (exit, fault, kill, a refused start). Only then is the place free again, so an owner id never carries two lives
 //!   (review-664 F4).
-//! - **Identity:** place = core 1 process index = palloc owner: one live instance per image (no relocation).
+//! - **Identity:** place = core 1 process index = palloc owner: one live instance per image (an app from the
+//!   card may have been moved to its place before it comes here, `moves`, #756).
 //! - **Groups (#749):** the image header's place len picks the group (`life::link_group`); the book holds the group's
 //!   other places for the process's whole life, its quota is its two blocks (`life::quota`).
 #![cfg_attr(feature = "check-a", allow(dead_code))]
@@ -304,6 +305,17 @@ pub fn place_free(i: usize) -> bool {
     book().phase(i) == Some(Phase::Free)
 }
 
+/// The place for the flat card image `img`, linked for place `own` (`moves::pick`, #756), and how many places it takes.
+/// None when its header asks for no group of places.
+#[cfg_attr(not(feature = "blk"), allow(dead_code))]
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn pick(own: usize, img: &[u8], can_move: bool) -> Option<(lichen_kcore::moves::Pick, usize)> {
+    let (_, k) = life::group_for(own, img).ok()?;
+    let book = book();
+    Some((lichen_kcore::moves::pick(own, k, can_move, |i| book.held(i)), 1 << k))
+}
+
 /// On the running core 1: start service process `i` from a verified, flat image (prepared here, installed there at its
 /// next trap, OP_START). The reply carries its endpoint and pid (`Event::Service`). One attempt, never a wait
 /// (invariant 12): `LifeError::Busy` (the place is not reaped yet) and `Alloc(Dirty)` are "not yet" for the caller.
@@ -340,8 +352,8 @@ pub fn start_coreapp(
 
 #[cfg_attr(not(feature = "blk"), allow(dead_code))]
 /// Start an installed card app as process `i` (its first place) under its own grant, in the group its image header names
-/// (#749, #639): the image is linked for place `i` (`elf::load_installed` admitted it), the book holds the group's other
-/// places for its life, and a place of the group that is not free is `Busy` (a later try).
+/// (#749, #639): the image is linked for place `i` or was moved there (`elf::load_installed` admitted it, #756), the
+/// book holds the group's other places for its life, and a place of the group that is not free is `Busy` (a later try).
 #[inline(never)]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn start_card(l: &mut Link, i: usize, name: &'static str, img: &[u8], grant: Grant) -> Result<(), StartError> {

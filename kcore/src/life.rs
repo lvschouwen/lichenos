@@ -3,7 +3,8 @@
 //!
 //! - **Places:** an app image is linked for one place of the link windows (`link_slot`): text at
 //!   `CACHED_BASE + EXEC_LINK.0 + i * LINK_STRIDE`, data at `CACHED_BASE + DATA_LINK.0 + i * LINK_STRIDE`, `LINK_REGION`
-//!   each. No relocation, so one live instance per image: place = process index = palloc owner.
+//!   each. The image runs there and nowhere else, unless it is an app from the card that can move (`moves`, #756). Place =
+//!   process index = palloc owner.
 //! - **Groups (#749, #741 O2-O4):** a large app takes 2^k places from an index divisible by 2^k (`link_group`), one
 //!   `LINK_REGION << k` block each for text and data at the first place, which owns them. Places 0-7 take single
 //!   places only. The block covers only half the group's span (the global guard), so the book holds the rest: no
@@ -218,6 +219,13 @@ impl<const N: usize> Book<N> {
 
     pub fn phase(&self, i: usize) -> Option<Phase> {
         self.phase.get(i).copied()
+    }
+
+    /// What place `i` is in: as `phase`, and a place of another app's group is in that app's phase. One past the table
+    /// is never free.
+    pub fn held(&self, i: usize) -> Phase {
+        let first = self.holder.get(i).copied().flatten().map_or(i, usize::from);
+        self.phase(first).unwrap_or(Phase::Running)
     }
 
     fn step(&mut self, i: usize, from: Phase, to: Phase) -> Result<(), LifeError> {

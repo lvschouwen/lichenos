@@ -69,6 +69,9 @@ enum Target {
     Peer,
     /// The first block of this hart's shared-memory pool (#626): where A's window lands.
     ShmWindow,
+    /// #756 (qemu-virt): one card app at two places at once; the second is stopped on the way and started again.
+    #[cfg_attr(feature = "esp32p4", allow(dead_code))]
+    Moved,
 }
 struct Case {
     id: usize,
@@ -114,6 +117,9 @@ static CASES: &[Case] = &[
     // #625 PEER_CLOSED: the peer sends and exits; the server's next receive is the notice naming it
     #[cfg(feature = "qemu-virt")]
     c(33, "IPC peer closed notice", Target::Peer, Expect::Exit0),
+    // #756: the same app from the card runs beside itself, and in the place where another copy ended
+    #[cfg(feature = "qemu-virt")]
+    c(36, "one card app at several places at once", Target::Moved, Expect::Exit0),
     // #626: a shared-memory window works, is refused what it must be, and faults the holder once revoked.
     c(
         35,
@@ -122,7 +128,7 @@ static CASES: &[Case] = &[
         Expect::Fault(LOAD_FAULT, At::Target),
     ),
     // ESP32-P4 only (#613): core-local extension state that _start leaves OFF, and the ICache after a reload. Not on
-    // qemu-virt, whose gate pins its 28 cases.
+    // qemu-virt, whose gate pins its 29 cases.
     #[cfg(feature = "esp32p4")]
     c(16, "FPU instruction (FS off)", Target::None, Expect::Fault(ILLEGAL, At::InText)),
     #[cfg(feature = "esp32p4")]
@@ -151,10 +157,23 @@ pub struct Harness {
     #[cfg_attr(feature = "esp32p4", allow(dead_code))]
     peer: bool,
     peer_failed: bool,
+    /// #756: the second copy was stopped and started again.
+    #[cfg_attr(feature = "esp32p4", allow(dead_code))]
+    again: bool,
 }
 impl Harness {
     pub const fn new() -> Self {
-        Self { next: 0, running: None, judging: None, target: 0, pass: 0, fail: 0, peer: false, peer_failed: false }
+        Self {
+            next: 0,
+            running: None,
+            judging: None,
+            target: 0,
+            pass: 0,
+            fail: 0,
+            peer: false,
+            peer_failed: false,
+            again: false,
+        }
     }
 }
 
@@ -285,6 +304,16 @@ fn start_next(k: &mut Kernel) {
             record(k, case, ok, format_args!("loader said {r:?}"));
             continue;
         }
+        #[cfg(feature = "qemu-virt")]
+        if matches!(case.target, Target::Moved) {
+            // the second copy one place further on
+            if load_moved(k, A, 0) && load_moved(k, C, 1) {
+                (k.harness.running, k.harness.peer) = (Some(k.harness.next - 1), true);
+                return;
+            }
+            record(k, case, false, format_args!("not loaded"));
+            continue;
+        }
         let bdata = k.procs[B].slot.data;
         let reload = matches!(case.expect, Expect::Reload);
         let mut small = [0u8; RELOAD_LEN];
@@ -300,7 +329,7 @@ fn start_next(k: &mut Kernel) {
             Target::StolenHandle => k.handles.first_of(B).unwrap_or(0),
             Target::OwnData => heap,
             Target::OwnText => entry,
-            Target::Peer => 0,
+            Target::Peer | Target::Moved => 0,
             Target::ShmWindow => crate::shm::pool_base(),
         };
         k.harness.target = a1;
@@ -335,6 +364,41 @@ fn load_peer(k: &mut Kernel, mode: usize) -> bool {
     true
 }
 
+/// #756: the app of kcore's `moves` fixture, a packed card app linked for place 8, as process `i`, `n` places into memory
+/// that QEMU has: checked, flattened and moved by the code that does it on the badge.
+#[cfg(feature = "qemu-virt")]
+fn load_moved(k: &mut Kernel, i: usize, n: usize) -> bool {
+    use lichen_kcore::{elf, life::link_slot, moves, palloc::LINK_STRIDE};
+    static APP: &[u8] = include_bytes!("../../kcore/src/elf/moves-place8.elf");
+    const RAM: usize = 0x8100_0000;
+    const FLAT: usize = 0x8180_0000;
+    let Some(first) = link_slot(0) else { return false };
+    // SAFETY: RAM of the 128 MB machine far above the kernel and the app slots; only this function uses it.
+    let flat = unsafe { core::slice::from_raw_parts_mut(FLAT as *mut u8, first.len) };
+    let Ok((place, app)) = elf::load_installed(APP, b"moves", flat) else { return false };
+    // the places go on past the last one of the badge: the distance from place 0 is what a place is
+    let to = (RAM - first.text) / LINK_STRIDE + n;
+    let text = first.text + to * LINK_STRIDE;
+    let slot = crate::sched::Slot::new(text, text + first.data - first.text, first.len);
+    app.moves.is_some_and(|t| moves::apply(t, &mut flat[..app.image_len], place, to))
+        && loader::load(k, i, "moved", &flat[..app.image_len], slot, [0; 4], Some(BUDGET)).is_ok()
+}
+
+/// #756: once the second copy is on its way, it ends and another starts in its place; the first runs on.
+#[cfg(feature = "qemu-virt")]
+fn restart_moved(k: &mut Kernel, ci: usize) {
+    if !matches!(CASES[ci].target, Target::Moved) || k.harness.again || k.procs[C].syscalls < 5 {
+        return;
+    }
+    if k.procs[C].state.alive() {
+        crate::sched::end_proc(k, C, End::Killed);
+    }
+    if !k.ipc.busy(C) && !k.calls.busy(C) {
+        k.harness.again = true;
+        k.harness.peer_failed = !k.procs[A].state.alive() || !load_moved(k, C, 1);
+    }
+}
+
 /// #625: a two-party case's peer must have ended Exit(0) by now; one still alive PEER_TICKS after A ended is ended
 /// (and fails the case). None while it still has time.
 #[cfg(feature = "qemu-virt")]
@@ -367,6 +431,8 @@ pub fn poll(k: &mut Kernel) {
         return;
     }
     if let Some(ci) = k.harness.running {
+        #[cfg(feature = "qemu-virt")]
+        restart_moved(k, ci);
         if k.procs[A].state == State::Ended {
             #[cfg(feature = "qemu-virt")]
             match peer_done(k) {
@@ -408,10 +474,12 @@ pub fn poll(k: &mut Kernel) {
     let peer_ok = !core::mem::take(&mut k.harness.peer_failed);
     // #626: once A ended, its object is gone and the pool is whole again (the references balance)
     let shm_ok = !matches!(case.target, Target::ShmWindow) || crate::shm::settled(k);
+    // #756: the second copy really was started twice
+    let again_ok = !matches!(case.target, Target::Moved) || k.harness.again;
     record(
         k,
         case,
-        as_expected && canary_ok && peer_ok && shm_ok,
+        as_expected && canary_ok && peer_ok && shm_ok && again_ok,
         format_args!("{end:x?}, B ran on, kernel canary {canary_ok}, peer {peer_ok}, shm settled {shm_ok}"),
     );
     start_next(k);

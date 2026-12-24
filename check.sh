@@ -873,7 +873,7 @@ guard_qemu_harness() {
   # every record opens with `[<s>.<us>] p4.0 ` (#779); the harness's own words follow it
   STAMP='^(\[ *[0-9]+\.[0-9]{6}\] p4\.[01] )?'
   grep -E "${STAMP}(TEST|SUMMARY)" $QLOG # the whole table, one line per case (#623)
-  if [ $QRC -ne 0 ] || ! grep -Eq "${STAMP}SUMMARY: 28 pass, 0 fail" $QLOG; then
+  if [ $QRC -ne 0 ] || ! grep -Eq "${STAMP}SUMMARY: 29 pass, 0 fail" $QLOG; then
     echo "QEMU harness failed (exit $QRC); full log in $QLOG" >&2
     exit 1
   fi
@@ -929,7 +929,7 @@ guard_steps() {
   printf '%s\t-\t%s\n' "update trust: no dev update key outside sys-dev images, one version record equal to IMAGE_VERSION (#866, #886)" guard_update_trust_no_dev_update_key_outside_s
   for t in $STACK_IMAGES qemu; do printf 'stack depth %s\t-\tstack_depth %s\n' "$t" "$t"; done
   printf '%s\t-\t%s\n' "the stack of every service and app fits (#970)" guard_the_stack_of_every_service_and_app
-  printf '%s\t-\t%s\n' "QEMU harness (28 cases: #623 added the scheduler-disable CSRs, #625 the object calls and two two-party IPC cases, #626 shared memory)" guard_qemu_harness
+  printf '%s\t-\t%s\n' "QEMU harness (29 cases: #756 added the card app that runs at several places at once, #623 added the scheduler-disable CSRs, #625 the object calls and two two-party IPC cases, #626 shared memory)" guard_qemu_harness
   printf '%s\t-\t%s\n' "size report" guard_size_report
   printf '%s\t-\t%s\n' "licences (MIT, Apache-2.0, Unicode-3.0, ISC or 0BSD)" guard_licences
   printf '%s\t-\t%s\n' "third-party notices are current (#687)" guard_third_party_notices_are_current
