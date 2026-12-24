@@ -181,12 +181,18 @@ impl Divs {
 /// IDF `sd_host_slot_get_clk_dividers`, generic path: the fastest clock not above `target_hz`. One stage while
 /// `src / target` fits the host divider (1..=16), else the smallest host divider whose card divider fits (1..=255).
 /// None for 0 or a clock below src / 16 / 510.
+/// Unlike IDF, 20 MHz is 160 / 4 / 2 and not 160 / 8: the host divider is both slots', and the C6's 40 MHz is 160 / 4. With one
+/// host divider a C6 command while the card programs a run (#830) leaves the card's clock alone; with two it would have run
+/// the card at 40 MHz meanwhile, and every change of slot would have cost three clock updates.
 pub const fn dividers(src: Source, target_hz: u32) -> Option<Divs> {
     if target_hz == 0 {
         return None;
     }
     let s = src.hz();
     let total = s.div_ceil(target_hz);
+    if total <= 16 && total.is_multiple_of(8) {
+        return Some(Divs { src, host: 4, card: total / 8 });
+    }
     if total <= 16 {
         return Some(Divs { src, host: if total == 0 { 1 } else { total }, card: 0 });
     }
@@ -522,6 +528,12 @@ pub struct Host<B: Bus> {
     card: [Option<u32>; 2],
     width: [Option<Width>; 2],
     dead: bool,
+    /// The SD card was sent blocks and has not said yet that they are written (`programmed`).
+    programming: bool,
+    /// Commands that were not taken in time while the card programmed, and resets after an error, since the boot. Both are 0
+    /// on a bus that works (#830).
+    waits: u32,
+    resets: u32,
 }
 
 /// The probing clock (SDMMC_FREQ_PROBING).
@@ -549,8 +561,12 @@ impl<B: Bus> Host<B> {
             card: [None; 2],
             width: [None; 2],
             dead: false,
+            programming: false,
+            waits: 0,
+            resets: 0,
         };
         h.reset()?;
+        h.resets = 0; // this one was no error's
         let b = &mut h.bus;
         b.write(INTMASK, 0);
         b.write(RINTSTS, u32::MAX);
@@ -587,6 +603,14 @@ impl<B: Bus> Host<B> {
     pub fn is_dead(&self) -> bool {
         self.dead
     }
+    /// The SD card is done with what it was sent (its own word, CMD13), or it was reset.
+    pub fn programmed(&mut self) {
+        self.programming = false;
+    }
+    /// The commands that had to wait for the card's programming, and the resets after an error, since the boot.
+    pub fn troubles(&self) -> (u32, u32) {
+        (self.waits, self.resets)
+    }
 
     /// Whether the card on `slot` raised its SDIO interrupt (RINTSTS bit 16 + slot), cleared when read. One register
     /// read and at most one write: the idle poll. Needs the slot's INT_N input tied high.
@@ -601,6 +625,7 @@ impl<B: Bus> Host<B> {
 
     /// Controller, FIFO and DMA reset, bounded; a reset that does not finish latches the host dead.
     fn reset(&mut self) -> Result<(), Error> {
+        self.resets = self.resets.saturating_add(1);
         let c = self.bus.read(CTRL);
         self.bus.write(CTRL, c | CTRL_ALL_RESETS);
         if !reg_wait(&mut self.bus, RESET_US, CTRL, CTRL_ALL_RESETS, false) {
@@ -612,15 +637,33 @@ impl<B: Bus> Host<B> {
 
     /// Write `word` to CMD once the controller took the previous one, and wait until it takes this one.
     fn start(&mut self, word: u32, arg: u32) -> Result<(), Error> {
-        let taken = |b: &mut B| if reg_wait(b, TAKE_US, CMD, CMD_START, false) { Ok(()) } else { Err(Error::Stuck) };
-        taken(&mut self.bus)?;
+        self.taken()?;
         self.bus.write(CMDARG, arg);
         self.bus.write(CMD, word);
-        taken(&mut self.bus)
+        self.taken()
+    }
+
+    /// Wait until the controller took what is in CMD. It should take a command while the card programs: IDF asks a busy card
+    /// for its status with the same wait bit, and the C6 has a data line of its own. No manual says so, hence the second wait
+    /// (#830): a command left standing meanwhile gets the time the card may take, before anybody resets the controller. It is
+    /// not written again: it still stands in CMD, and a write there now would be an error (HLE).
+    #[inline(never)]
+    fn taken(&mut self) -> Result<(), Error> {
+        if reg_wait(&mut self.bus, TAKE_US, CMD, CMD_START, false) {
+            return Ok(());
+        }
+        // once per run: a card that is still at it after this had its time
+        if core::mem::take(&mut self.programming) {
+            self.waits = self.waits.saturating_add(1);
+            if reg_wait(&mut self.bus, BUSY_US, CMD, CMD_START, false) {
+                return Ok(());
+            }
+        }
+        Err(Error::Stuck)
     }
 
     /// Reprogram `slot`'s clock (IDF `sd_host_slot_set_card_clk`): card clock off, dividers, card clock on (with
-    /// low-power gating while idle), each latched by a clock-update command; then the timeouts for the new clock.
+    /// low-power gating while idle), each latched by a clock-update command.
     fn apply_clock(&mut self, slot: Slot, d: Divs) -> Result<(), Error> {
         match self.apply_clock_steps(slot, d) {
             Ok(()) => Ok(()),
@@ -678,7 +721,6 @@ impl<B: Bus> Host<B> {
         self.start(clock_update_word(slot), 0)?;
         self.bus.write(CLKENA, ena | 1 << s | 1 << (16 + s));
         self.start(clock_update_word(slot), 0)?;
-        self.bus.write(TMOUT, tmout_word(d.hz()));
         self.card[s as usize] = Some(d.card);
         Ok(())
     }
@@ -696,6 +738,8 @@ impl<B: Bus> Host<B> {
             self.bus.write(CTYPE, w | if st.width == Width::Four { 1 << i } else { 0 });
             self.width[i] = Some(st.width);
         }
+        // one register for both slots, in clocks of the card that is used: two slots may share the host clock and differ here
+        self.bus.write(TMOUT, tmout_word(st.want.hz()));
         Ok(())
     }
 
@@ -769,6 +813,9 @@ impl<B: Bus> Host<B> {
         let word = cmd_word(c, slot, data.map(|d| d.write));
         if let Err(e) = self.start(word, c.arg) {
             return Err(if e == Error::Stuck { self.recover(slot) } else { e });
+        }
+        if slot == Slot::Card && data.is_some_and(|d| d.write) {
+            self.programming = true;
         }
         let crc = matches!(c.resp, Resp::Short | Resp::Long);
         let Some(st) = poll(&mut self.bus, CMD_US, |b| cmd_status(b.read(RINTSTS), crc)) else {

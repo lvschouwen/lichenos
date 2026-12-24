@@ -41,6 +41,11 @@ pub(super) fn report(job: Job, status: i32, text: &str) {
         return;
     }
     match status {
+        // the bus both the card and the C6 are on (#830): 0 and 0 while it works
+        0 if job == Job::Check => {
+            let (waits, resets) = crate::sdhost::host().map_or((0, 0), |h| h.troubles());
+            kreplyln!("fs check ok {text} bus_waits={waits} bus_resets={resets}");
+        }
         0 => kreplyln!("fs {} ok {text}", verb(job)),
         e => kreplyln!("fs {} err errno={e} {text}", verb(job)),
     }

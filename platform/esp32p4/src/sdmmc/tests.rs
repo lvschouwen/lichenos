@@ -46,7 +46,7 @@ fn command_words() {
 fn dividers_never_exceed_the_target() {
     let d = |s, hz| dividers(s, hz).map(|d| (d.host, d.card, d.hz()));
     assert_eq!(d(Source::Pll160, 400_000), Some((2, 100, 400_000)));
-    assert_eq!(d(Source::Pll160, 20_000_000), Some((8, 0, 20_000_000)));
+    assert_eq!(d(Source::Pll160, 20_000_000), Some((4, 1, 20_000_000))); // the C6's host divider
     assert_eq!(d(Source::Pll160, 40_000_000), Some((4, 0, 40_000_000)));
     assert_eq!(d(Source::Sdio200, 50_000_000), Some((4, 0, 50_000_000)));
     assert_eq!(d(Source::Pll160, 50_000_000), Some((4, 0, 40_000_000))); // 53.3 would be over
@@ -175,10 +175,10 @@ fn slots_share_the_host_divider() {
     h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None).unwrap();
     assert_eq!(h.bus.host_clocks.last(), Some(&(Source::Sdio200, 4)));
     assert_eq!(h.bus.reg(CTYPE), 1 << 1);
-    // Slot 0 at 20 MHz moves the host divider; slot 1's next transaction moves it back.
+    // Slot 0 at 20 MHz moves the host clock to the other source; slot 1's next transaction moves it back.
     h.set_clock(Slot::Card, 20_000_000).unwrap();
     h.transact(Slot::Card, &Cmd::new(13, 0, Resp::Short), None).unwrap();
-    assert_eq!(h.bus.host_clocks.last(), Some(&(Source::Pll160, 8)));
+    assert_eq!(h.bus.host_clocks.last(), Some(&(Source::Pll160, 4)));
     assert_eq!(h.bus.reg(CTYPE), 1 << 1, "slot 0 stays 1-bit, slot 1 keeps 4");
     h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None).unwrap();
     assert_eq!(h.bus.host_clocks.last(), Some(&(Source::Sdio200, 4)));
@@ -333,6 +333,69 @@ fn a_controller_that_never_takes_a_command_is_stuck() {
     h.bus.stuck_take = true;
     // The command cannot be taken and neither can the recovery's clock update: dead.
     assert_eq!(h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None), Err(Error::Dead));
+}
+
+/// Block 7 goes to the card, which then programs it.
+fn write_one(h: &mut Host<FakeBus<Quiet>>) {
+    let buf = kbuf(BUF, 512).unwrap();
+    let d = Data { buf: &buf, off: 0, len: 512, block: 512, write: true };
+    h.transact(Slot::Card, &Cmd::new(24, 7, Resp::Short), Some(&d)).unwrap();
+}
+
+/// #830: should the controller leave the C6's command standing while the card programs, the command waits for the card and is
+/// counted; the controller is not reset, and the command is written once.
+#[test]
+fn a_command_left_standing_while_the_card_programs_waits_for_it() {
+    let mut h = host(Quiet);
+    let c6 = |h: &mut Host<FakeBus<Quiet>>| h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None);
+    c6(&mut h).unwrap();
+    write_one(&mut h);
+    let resets = h.bus.resets;
+    h.bus.untaken_until = h.bus.now + 200_000;
+    assert_eq!(c6(&mut h), Ok([0; 4]));
+    assert_eq!((h.troubles(), h.bus.resets), ((1, 0), resets));
+    assert_eq!(h.bus.cmds.iter().map(|c| (c.0, c.1)).collect::<std::vec::Vec<_>>(), [(1, 52), (0, 24), (1, 52)]);
+}
+
+/// The long wait is the programming's alone: with nothing being written, and once a run had its time, a command that is not
+/// taken ends in the reset as ever.
+#[test]
+fn without_programming_a_command_left_standing_is_reset_at_once() {
+    let mut h = host(Quiet);
+    let c6 = |h: &mut Host<FakeBus<Quiet>>| h.transact(Slot::C6, &Cmd::new(52, 0, Resp::Short), None);
+    c6(&mut h).unwrap();
+    write_one(&mut h);
+    h.programmed();
+    h.bus.stuck_take = true;
+    let t = h.bus.now;
+    assert_eq!(c6(&mut h), Err(Error::Dead));
+    assert!(h.bus.now - t < BUSY_US && h.troubles().0 == 0);
+
+    let mut h = host(Quiet);
+    c6(&mut h).unwrap();
+    write_one(&mut h);
+    h.bus.stuck_take = true;
+    let t = h.bus.now;
+    assert_eq!(c6(&mut h), Err(Error::Dead));
+    assert!(h.bus.now - t < BUSY_US + 5 * TAKE_US && h.troubles().0 == 1);
+}
+
+/// #830: the card's clock stays what it is while the C6 is spoken to, and each slot has its own timeouts.
+#[test]
+fn the_slots_share_the_host_clock_and_not_the_timeouts() {
+    let mut h = host(Quiet);
+    h.set_clock(Slot::Card, 20_000_000).unwrap();
+    h.set_clock(Slot::C6, 40_000_000).unwrap();
+    let ask = |h: &mut Host<FakeBus<Quiet>>, slot| {
+        h.transact(slot, &Cmd::new(13, 0, Resp::Short), None).unwrap();
+        h.bus.reg(TMOUT)
+    };
+    ask(&mut h, Slot::Card);
+    ask(&mut h, Slot::C6);
+    let (clocks, updates) = (h.bus.host_clocks.len(), h.bus.clock_updates);
+    assert_eq!(ask(&mut h, Slot::Card), tmout_word(20_000_000));
+    assert_eq!(ask(&mut h, Slot::C6), tmout_word(40_000_000));
+    assert_eq!((h.bus.host_clocks.len(), h.bus.clock_updates), (clocks, updates));
 }
 
 #[test]

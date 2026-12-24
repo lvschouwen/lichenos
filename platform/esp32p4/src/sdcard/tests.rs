@@ -225,8 +225,9 @@ fn an_sdhc_card_comes_up_four_bits_wide_at_20_mhz_in_steps() {
     assert!(h.bus().cmds.contains(&(0, ACMD_SET_BUS_WIDTH, BUS_WIDTH_4)));
     assert!(h.bus().cmds.contains(&(0, SELECT_CARD, RCA << 16)));
     assert_eq!(*c.last().unwrap(), SEND_STATUS, "the new clock is proven by a status read");
-    // 20 MHz from PLL_F160M (no SDIO PLL), CTYPE bit 0 = four lines on slot 0
-    assert_eq!(h.bus().host_clocks.last(), Some(&(crate::clock::sdmmc::Source::Pll160, 8)));
+    // 20 MHz from PLL_F160M (no SDIO PLL): the C6's host divider and the card's own, 2; CTYPE bit 0 = four lines on slot 0
+    assert_eq!(h.bus().host_clocks.last(), Some(&(crate::clock::sdmmc::Source::Pll160, 4)));
+    assert_eq!(h.bus().reg(sdmmc::CLKDIV) & 0xFF, 1);
     assert_eq!(h.bus().reg(sdmmc::CTYPE) & 1, 1);
 }
 
@@ -411,11 +412,12 @@ fn the_c6_finds_its_own_clock_and_width_after_a_run() {
         h.set_width(Slot::C6, Width::Four);
         c6(&mut h);
         assert_eq!(write_run(&mut h, &card, 0, 8, &bounce).is_ok(), data_fault.is_none());
-        // the C6 works while the card programs, and the card is asked at its own clock again
+        // the C6 works while the card programs, and the card's clock stays its own 20 MHz all the while
+        let clocks = h.bus().host_clocks.len();
         for _ in 0..3 {
             c6(&mut h);
             assert_eq!(ready(&mut h, &card), Ok(data_fault.is_some()));
-            assert_eq!(h.bus().host_clocks.last(), Some(&(Source::Pll160, 8)));
+            assert_eq!((h.bus().host_clocks.len(), h.bus().reg(sdmmc::CLKDIV) & 0xFF), (clocks, 1));
         }
     }
 }

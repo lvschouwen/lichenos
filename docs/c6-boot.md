@@ -355,7 +355,11 @@ reconnect costs with the P4's own session code).
 (`blk`: prod and sys-dev-prod), as cold code. The bus is `kernel/src/c6/wire.rs`, shared with the `c6-link-bench` image.
 
 - **One SDMMC host, two slots** (`kernel/src/sdhost.rs`): slot 0 is the SD card, slot 1 the C6. Both run only from the
-  serve loop, one whole transaction at a time. The C6 slot is held to 40 MHz, from the same PLL as the card's.
+  serve loop, one whole transaction at a time. The C6 slot is held to 40 MHz, from the same PLL as the card's and with the
+  same host divider, so a change of slot leaves both clocks alone.
+- **The C6 is spoken to while the card programs a run** (#830). A command that the controller does not take in that time waits
+  for the card, at most 0.5 s, before the controller is reset. The dev console's `fs check` counts both since the boot,
+  `bus_waits=` and `bus_resets=`; both stay 0 on a bus that works.
 - **Nothing waits for the C6.** The card init is stepped (`sdio::Probe`); a C6 that does not answer is probed again after
   0.7 s, doubling to 11 s. Boot and the services do not depend on the link, and it never touches the C6's EN line. GOOD
   waits for the C6 only on a trial boot of a slot with a C6 manifest, for the manager's verdict (see the manager below).

@@ -58,6 +58,8 @@ pub struct FakeBus<C: Card> {
     pub clock_ok: bool,
     /// CMD's start bit never clears.
     pub stuck_take: bool,
+    /// Until then the controller leaves a command standing, and takes it by itself afterwards (0: takes all at once).
+    pub untaken_until: u64,
     /// CTRL's reset bits never clear.
     pub stuck_reset: bool,
     pub pll200: bool,
@@ -87,6 +89,7 @@ impl<C: Card> FakeBus<C> {
             now: 0,
             clock_ok: true,
             stuck_take: false,
+            untaken_until: 0,
             stuck_reset: false,
             pll200: true,
             pll200_dead: false,
@@ -120,7 +123,7 @@ impl<C: Card> FakeBus<C> {
     }
 
     fn command(&mut self, w: u32) {
-        if self.stuck_take || self.no_clock() {
+        if self.stuck_take || self.no_clock() || self.now < self.untaken_until {
             self.regs[CMD / 4] = w;
             return;
         }
@@ -219,6 +222,11 @@ impl<C: Card> Bus for FakeBus<C> {
             self.regs[RINTSTS / 4] |= rint;
             self.regs[IDSTS / 4] |= id;
             self.pending = None;
+        }
+        let standing = self.reg(CMD);
+        if off == CMD && standing & CMD_START != 0 && self.untaken_until != 0 && self.now >= self.untaken_until {
+            self.untaken_until = 0;
+            self.command(standing);
         }
         self.regs[off / 4]
     }

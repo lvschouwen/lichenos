@@ -12,7 +12,7 @@
 //! - Data moves only through a caller's `KernelBuf` (kernel internal RAM, never PSRAM: #121, #260).
 //! - A run that fails is stopped on the card too (`stop`), so that the next command finds the card in its transfer state.
 //!   How much of a failed write the card has is not known.
-//! - Default speed only: 20 MHz (PLL_F160M / 8) over four lines. High speed (CMD6 function 1, then 40 MHz; v2 #583) would
+//! - Default speed only: 20 MHz (PLL_F160M / 4 / 2) over four lines. High speed (CMD6 function 1, then 40 MHz; v2 #583) would
 //!   go into `finish`, behind the status read that proves this clock: not done yet, it needs bench rows of its own (#830).
 //!   VO4 is the card's VDD too, so there is no 1.8 V UHS-I switch either (v2 #60).
 use crate::dma::KernelBuf;
@@ -76,7 +76,7 @@ pub const OP_COND_PAUSE_US: u32 = 10_000;
 /// The card's VDD ramp before the first command (v2 SD_POWER_UP_MS), and the pause after CMD0.
 pub const POWER_UP_US: u32 = 10_000;
 pub const GO_IDLE_PAUSE_US: u32 = 1_000;
-/// The data clock: PLL_F160M / 8. Default speed (at most 25 MHz) needs no CMD6; v2 ran 20 MHz before #583.
+/// The data clock: PLL_F160M / 4 / 2 (`sdmmc::dividers`). Default speed (at most 25 MHz) needs no CMD6; v2 ran 20 MHz before #583.
 pub const DATA_HZ: u32 = 20_000_000;
 
 /// Why the card is not usable, or a block transfer failed.
@@ -178,6 +178,7 @@ impl Probe {
         h.set_clock(SLOT, sdmmc::PROBE_HZ)?;
         h.set_width(SLOT, Width::One);
         h.transact(SLOT, &Cmd::new(GO_IDLE, 0, Resp::None), None)?;
+        h.programmed();
         h.bus().delay_us(GO_IDLE_PAUSE_US);
         let v2 = match h.transact(SLOT, &Cmd::new(SEND_IF_COND, IF_COND_ARG, Resp::Short), None) {
             Ok(r) if r[0] & 0xFFF == IF_COND_ARG => true,
@@ -371,7 +372,11 @@ pub fn settle<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<(), Error> {
 fn look<B: Bus>(h: &mut Host<B>, card: &Card) -> Result<bool, Error> {
     let r = r1(h.transact(SLOT, &Cmd::new(SEND_STATUS, (card.rca as u32) << 16, Resp::Short), None)?[0])?;
     match (r >> 9) & 0xF {
-        R1_STATE_TRAN => Ok(r & R1_READY != 0),
+        R1_STATE_TRAN if r & R1_READY != 0 => {
+            h.programmed();
+            Ok(true)
+        }
+        R1_STATE_TRAN => Ok(false),
         R1_STATE_PRG => Ok(false),
         _ => Err(Error::Status(r)),
     }
