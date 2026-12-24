@@ -42,8 +42,8 @@ impl<O: Os> System<O> {
     }
 
     /// Remove the installed app `id`, with what it kept in the secret service; `Ok` when it is gone. Its data stays, and
-    /// so does the version floor. BUSY: it is running; AGAIN: the card is in use, or another install or removal is under
-    /// way. An app whose record is damaged goes completely, floor and record included. Waits for the end (the kernel answers INPROGRESS until then).
+    /// so does the version floor. BUSY: it is running; AGAIN: the card is in use, another install or removal is under
+    /// way, or an earlier removal that was cut cannot be finished yet. An app whose record is damaged goes completely, floor and record included. Waits for the end (the kernel answers INPROGRESS until then).
     pub fn app_remove(&mut self, id: &str) -> Result<()> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
         match self.call_pkg(&PkgRequest::Remove { id }, &mut b)? {

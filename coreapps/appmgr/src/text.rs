@@ -139,7 +139,7 @@ pub fn details(a: &App) -> [Line; DETAIL_LINES] {
 pub const NOT_PREPARED: [&str; 2] =
     ["This SD card is not prepared for apps.", "Settings, Storage prepares it. That erases the card."];
 
-/// Why a list or a remove did not work.
+/// Why a list did not work, and a remove where `remove_failure` has no words of its own.
 pub fn failure(e: Error) -> &'static str {
     match e {
         UNPREPARED => NOT_PREPARED[0],
@@ -152,6 +152,16 @@ pub fn failure(e: Error) -> &'static str {
         Error::AGAIN => "The badge is busy. Try again in a moment.",
         Error::PERM | Error::ACCES => "Not allowed to do this.",
         _ => "That did not work. Try again.",
+    }
+}
+
+/// Why a remove did not work. The kernel's IO is the card's or that of the badge's own memory, which holds the note of the
+/// removal and what the app kept; its AGAIN is also an earlier removal that cannot be finished (#892).
+pub fn remove_failure(e: Error) -> &'static str {
+    match e {
+        Error::IO => "The SD card or the badge's memory failed. Restart the badge.",
+        Error::AGAIN => "Busy or an earlier removal is unfinished. Try again or restart.",
+        e => failure(e),
     }
 }
 

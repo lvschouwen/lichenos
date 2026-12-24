@@ -116,9 +116,11 @@ pub fn retry_dirty<T, E>(
 }
 
 /// An SD app's name: 1..=`NAME_MAX` of `[a-z0-9._-]`, so the shadow check's exact match cannot be dodged by case,
-/// spaces or invisible characters and a console prints it as it is (rev-634 L2).
+/// spaces or invisible characters and a console prints it as it is (rev-634 L2). No dot at the end: FAT drops it, so the
+/// files would be another app's than the name (#892).
 pub fn sd_name_ok(name: &str) -> bool {
     (1..=NAME_MAX).contains(&name.len())
+        && !name.ends_with('.')
         && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
@@ -129,7 +131,7 @@ pub enum ProcError {
     Shadow,
     /// An app of this name holds that place already (one live instance per app).
     Running(usize),
-    /// An empty or over-long name, or an SD app's name outside `[a-z0-9._-]`.
+    /// An empty or over-long name, or an SD app's name that `sd_name_ok` refuses.
     Name,
     /// An SD app at a system place (`SYSTEM_PLACES`) or past the process table.
     SystemPlace,

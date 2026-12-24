@@ -871,6 +871,25 @@ fn no_system_op_confirms_or_adds_a_publisher() {
     assert_eq!(set(&mut s, effective_caps(cap::ALL, Origin::System), "kernel.pub.0", &[7; 32]), Err(err::EROFS));
 }
 
+/// A badge that does the last step of a removal: what the app kept goes, counted.
+struct Purged(u32);
+impl crate::rmjob::World for Purged {
+    fn mark(&mut self, _: &str) -> bool {
+        true
+    }
+    fn unmark(&mut self) {}
+    fn put(&mut self, _: &str, _: &[u8]) -> Result<(), isize> {
+        Ok(())
+    }
+    fn remove(&mut self, _: &str, _: lichen_abi::apprec::Part) -> Result<(), isize> {
+        Ok(())
+    }
+    fn purge(&mut self, _: &str) -> bool {
+        self.0 += 1;
+        true
+    }
+}
+
 /// #892: only the right to change apps starts a removal, and who has it changes nothing else with it.
 #[test]
 fn an_app_is_removed_for_a_caller_with_the_right_and_for_nobody_else() {
@@ -890,7 +909,12 @@ fn an_app_is_removed_for_a_caller_with_the_right_and_for_nobody_else() {
     let gone = s.host().removal.record(err::ENOENT as i32, None, &mut [0; lichen_abi::apprec::MAX_LEN]);
     assert_eq!(gone, Some(crate::rmjob::Do::Remove(lichen_abi::apprec::Part::Elf)));
     let path = "/apps/tetris/app.elf";
-    s.host().removal.stepped(lichen_abi::svc::blk::Job::Remove, path, 0);
+    let removal = &mut s.host().removal;
+    let last = removal.stepped(lichen_abi::svc::blk::Job::Remove, path, 0).unwrap();
+    // gone is told once what the app kept is gone too
+    let mut purged = Purged(0);
+    let end = removal.act(last, &[0; lichen_abi::apprec::MAX_LEN], &mut purged);
+    assert_eq!((end, purged.0), (Some(crate::rmjob::Do::Done { gone: true }), 1));
     call(&mut s, updater, ask, |r| assert_eq!(r, Reply::AppRemoved)).unwrap();
 }
 

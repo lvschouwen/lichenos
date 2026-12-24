@@ -131,7 +131,7 @@ fn a_card_without_the_folder_has_what_the_console_left() {
     assert_eq!(listed(&badge(true, &[])), Ok(vec![]));
 }
 
-/// 128 packages among 1,000 other files are all on the page.
+/// 126 packages among 1,002 other files are all on the page.
 #[test]
 fn a_full_folder_lists_every_package() {
     let names: Vec<String> = (0..1128)

@@ -73,7 +73,9 @@ They **can**:
 - Signed install exists only in `sys-dev` images (the console's `pkg` words), so new pins come from there; every slot image
   honours them.
 - A removed app's secrets go with it (the Apps page and the console use the same kernel job, #892). When the flash refuses
-  that, they stay until the next start tries again; only the same publisher's app, installed again before that, finds them.
+  that, they stay until the next start or the next removal tries again (`pkg remove err reason=secrets_kept` in the log
+  names the app), and no other app is removed before it worked; only the same publisher's app, installed again before
+  that, finds them.
 - `fs rm` on the dev console removes files and nothing else: the pin (one of 12 places) and the secrets of an app whose
   image or record went that way stay until the app is removed or installed again.
 - For crates that need random numbers (an SSH stack), `lichen_sdk::getrandom_custom_backend!` (docs/sdk.md).

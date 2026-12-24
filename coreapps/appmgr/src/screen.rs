@@ -79,7 +79,7 @@ impl<P: Platform> Items for Apps<P> {
     }
     fn act(&mut self, i: usize) -> Result<Line, &'static str> {
         let app = *self.apps.get(i).ok_or("That did not work. Try again.")?;
-        self.platform.remove(app.id.as_str()).map_err(text::failure)?;
+        self.platform.remove(app.id.as_str()).map_err(text::remove_failure)?;
         let mut l = Line::new();
         let _ = write!(l, "Removed {}.", app.title.as_str());
         Ok(l)

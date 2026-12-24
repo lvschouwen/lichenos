@@ -175,9 +175,17 @@ fn an_empty_card_and_a_refused_remove_say_why() {
     assert!(s.notice().contains("full"), "{}", s.notice());
     assert!(!s.asking());
     // #892: the kernel leaves an app that runs alone; a card in use is for later
-    for (e, says) in
-        [(Error::BUSY, "It is running: stop it first."), (Error::AGAIN, "The badge is busy. Try again in a moment.")]
-    {
+    for (e, says) in [
+        (Error::BUSY, "It is running: stop it first."),
+        // or an earlier removal does not get finished; and what fails is the card or the badge's own memory
+        (Error::AGAIN, "Busy or an earlier removal is unfinished. Try again or restart."),
+        (Error::IO, "The SD card or the badge's memory failed. Restart the badge."),
+    ] {
+        assert!(
+            Surface::text_width(says, TextSize::Body) <= 720 - 2 * 36,
+            "{says}: {}",
+            Surface::text_width(says, TextSize::Body)
+        );
         f.0.borrow_mut().fail = Some(e);
         press(&mut s, &mut px, Some(Key::Enter));
         press(&mut s, &mut px, Some(Key::Enter));

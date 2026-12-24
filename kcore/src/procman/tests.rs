@@ -134,12 +134,12 @@ fn sd_apps_may_fill_every_sd_place() {
     assert_eq!(p.free(), SERVICE_SLOTS, "only the services' indices are left");
 }
 
-/// rev-634 L2: an SD app's name is `[a-z0-9._-]`: case, spaces, invisible characters and escapes cannot dodge the
+/// rev-634 L2: an SD app's name is `[a-z0-9._-]` with no dot at the end: case, spaces, invisible characters and escapes cannot dodge the
 /// built-in check or reach a console raw. A system app's name is not restricted.
 #[test]
 fn sd_names_are_plain_lowercase() {
     let mut p = Procs::<N>::new();
-    for bad in ["Home", "home ", "home\u{200b}", "h\x1b[2Jx", "caf\u{e9}", "a/b", ""] {
+    for bad in ["Home", "home ", "home\u{200b}", "h\x1b[2Jx", "caf\u{e9}", "a/b", "", "home.", "doom.."] {
         assert_eq!(p.begin(8, bad, sd(), BUILTIN), Err(ProcError::Name), "{bad:?}");
     }
     for good in ["doom", "my-app_2.0", "0"] {

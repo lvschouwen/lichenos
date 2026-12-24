@@ -10,6 +10,9 @@
 //! completely, the secrets and the pin first, then the image, then the record. Until the record is gone the next start
 //! goes on with it.
 //!
+//! There is one note. While it names another app, whose removal was cut or whose secrets the flash would not forget, the
+//! next removal finishes that one first; when it cannot, it is refused and the note stays.
+//!
 //! One removal at a time, and it does not need the process that asked: that one asks again until it hears the end.
 use crate::appinstall::{self, Tombstone};
 use lichen_abi::apprec::{self, AppRecord, Part, Phase, MAX_LEN};
@@ -52,12 +55,17 @@ pub enum Do {
     /// The record does not decode: note the id, forget what the app kept, then remove its image.
     Broken,
     Remove(Part),
+    /// The earlier removal is finished: read the record of the app that was asked for.
+    Next,
     /// Over. `gone`: the app is removed, so what it kept goes too; else it was found as it was before.
     Done {
         gone: bool,
     },
     /// Over: the errno. `MARK` stays when it was written, so the next start looks at the app again.
     Failed(Errno),
+    /// Over: the earlier removal (`RemoveJob::id`) cannot be finished, for this errno. The one asked for was not begun,
+    /// and is answered with EAGAIN.
+    Unfinished(Errno),
 }
 
 /// What stands in the way of a removal at the moment it is asked for.
@@ -94,12 +102,15 @@ pub trait World {
 pub struct RemoveJob {
     todo: Todo,
     kind: Kind,
-    /// `MARK` names this app: written by this removal, or found at the start.
-    marked: bool,
     /// The process that asked, 0 for the kernel's own (the console, the next start).
     by: u32,
     id: [u8; APP_MAX],
     id_len: u8,
+    /// The app that `MARK` names (length 0: none), kept here so that a request never reads the settings log.
+    noted: [u8; APP_MAX],
+    noted_len: u8,
+    /// The noted app is another one, and is being finished first.
+    earlier: bool,
     /// How the last removal a process asked for ended (0 or an errno), until it hears it.
     ended: Option<i32>,
 }
@@ -120,15 +131,53 @@ impl RemoveJob {
         RemoveJob {
             todo: Todo::None,
             kind: Kind::Remove,
-            marked: false,
             by: 0,
             id: [0; APP_MAX],
             id_len: 0,
+            noted: [0; APP_MAX],
+            noted_len: 0,
+            earlier: false,
             ended: None,
         }
     }
 
+    /// The app whose files and secrets the job is at.
     pub fn id(&self) -> &str {
+        if self.earlier {
+            self.noted()
+        } else {
+            self.asked()
+        }
+    }
+
+    /// The app that `MARK` names, empty for none.
+    pub fn noted(&self) -> &str {
+        core::str::from_utf8(&self.noted[..usize::from(self.noted_len)]).unwrap_or("")
+    }
+
+    /// What `MARK` names now: read from the settings log at the start, before the first removal. A name that no app can
+    /// have is no note.
+    pub fn learn(&mut self, id: &str) {
+        let id = if name_ok(id) { id } else { "" };
+        self.noted[..id.len()].copy_from_slice(id.as_bytes());
+        self.noted_len = id.len() as u8;
+    }
+
+    /// Have `MARK` name the app the job is at; false when the log refused.
+    fn note(&mut self, w: &mut impl World) -> bool {
+        if self.noted() == self.id() {
+            return true;
+        }
+        // the job is at the app that was asked for here: at the noted one there is nothing to write
+        let ok = w.mark(self.asked());
+        if ok {
+            (self.noted, self.noted_len) = (self.id, self.id_len);
+        }
+        ok
+    }
+
+    /// The app whose removal was asked for.
+    pub fn asked(&self) -> &str {
         core::str::from_utf8(&self.id[..usize::from(self.id_len)]).unwrap_or("")
     }
 
@@ -148,9 +197,10 @@ impl RemoveJob {
     }
 
     /// Process `by` wants `id` removed. EINPROGRESS while its removal of `id` is under way (it asks again), EAGAIN while
-    /// another one is or the card is in use, EBUSY for an app that runs, ENOENT for a name no app has; else the job is started, or its end told.
+    /// another one is, the card is in use or an earlier removal cannot be finished, EBUSY for an app that runs, ENOENT
+    /// for a name no app has; else the job is started, or its end told.
     pub fn ask(&mut self, by: u32, id: &str, now: InTheWay) -> Result<Ask, Errno> {
-        let mine = self.by == by && self.id() == id;
+        let mine = self.by == by && self.asked() == id;
         if self.busy() {
             return Err(if mine { err::EINPROGRESS } else { err::EAGAIN });
         }
@@ -172,7 +222,8 @@ impl RemoveJob {
         apprec::may_remove(now.running).map_err(|_| err::EBUSY)?;
         self.id[..id.len()].copy_from_slice(id.as_bytes());
         (self.id_len, self.by, self.ended, self.todo) = (id.len() as u8, by, None, Todo::Read);
-        (self.kind, self.marked) = (kind, kind == Kind::Resume);
+        self.kind = kind;
+        self.earlier = self.noted_len != 0 && self.noted() != id;
         Ok(())
     }
 
@@ -188,11 +239,32 @@ impl RemoveJob {
 
     /// The step the job asked for could not be started, or did not work.
     pub fn fail(&mut self, e: Errno) -> Do {
+        if self.earlier {
+            self.end(err::EAGAIN as i32);
+            return Do::Unfinished(e);
+        }
         self.end(e as i32);
         Do::Failed(e)
     }
 
-    fn done(&mut self, gone: bool) -> Do {
+    /// The card's part is done (`gone` as in `Do::Done`): the secrets, the note, then the end or the app that was asked for.
+    fn finish(&mut self, gone: bool, w: &mut impl World) -> Do {
+        if !gone || w.purge(self.id()) {
+            if self.noted_len != 0 {
+                // a note the log would not clear names an app that is gone: the next one may take its place
+                w.unmark();
+                self.noted_len = 0;
+            }
+        } else if self.earlier {
+            return self.fail(err::EIO);
+        } else {
+            // what could not be forgotten now is tried again later; when the log refuses too, only the log line tells
+            let _ = self.note(w);
+        }
+        if self.earlier {
+            (self.earlier, self.todo) = (false, Todo::Read);
+            return Do::Next;
+        }
         self.end(0);
         Do::Done { gone }
     }
@@ -206,9 +278,8 @@ impl RemoveJob {
     pub fn act(&mut self, step: Do, rec: &[u8; MAX_LEN], w: &mut impl World) -> Option<Do> {
         let started = match step {
             Do::Tombstone(n) => {
-                self.marked = w.mark(self.id());
                 // without the note a cut would leave the rest of the app behind for good: nothing is changed then
-                if self.marked {
+                if self.note(w) {
                     w.put(self.id(), &rec[..n])
                 } else {
                     Err(err::EIO)
@@ -216,22 +287,14 @@ impl RemoveJob {
             }
             Do::Remove(part) => w.remove(self.id(), part),
             Do::Broken => {
-                self.marked = w.mark(self.id());
-                if self.marked && w.purge(self.id()) {
+                if self.note(w) && w.purge(self.id()) {
                     w.remove(self.id(), Part::Elf)
                 } else {
                     Err(err::EIO)
                 }
             }
-            Do::Done { gone } => {
-                // what could not be forgotten now is tried again at the next start
-                let forgotten = !gone || w.purge(self.id());
-                if self.marked && forgotten {
-                    w.unmark();
-                }
-                return Some(step);
-            }
-            Do::Failed(_) => return Some(step),
+            Do::Done { gone } => return Some(self.finish(gone, w)),
+            Do::Next | Do::Failed(_) | Do::Unfinished(_) => return Some(step),
         };
         started.err().map(|e| self.fail(e))
     }
@@ -245,14 +308,18 @@ impl RemoveJob {
             return Some(self.fail(status as Errno));
         }
         let phase = rec.map(|b| AppRecord::decode(b).map(|r| r.phase));
-        Some(match (self.kind, phase) {
+        let kind = if self.earlier { Kind::Resume } else { self.kind };
+        Some(match (kind, phase) {
             (Kind::Resume, Some(Ok(Phase::Removed))) => self.remove(Part::Elf),
             (Kind::Resume | Kind::Remove, Some(Err(_))) => {
                 self.todo = Todo::BadElf;
                 Do::Broken
             }
             // cut before the tombstone, or installed again since: the app stays as it is
-            (Kind::Resume, _) => self.done(false),
+            (Kind::Resume, Some(Ok(Phase::Installed | Phase::Installing))) => Do::Done { gone: false },
+            // another card, without the app: its files are not there to remove, but a person did remove it, and what it kept
+            // is in the badge. Waiting for the card would leave that behind, and every other removal waiting with it.
+            (Kind::Resume, None) => Do::Done { gone: true },
             (Kind::Forget, Some(Ok(Phase::Removed) | Err(_))) => self.remove(Part::Rec),
             // a record that says anything else is an app: remove it first
             (Kind::Forget, _) => self.fail(err::EINVAL),
@@ -286,7 +353,7 @@ impl RemoveJob {
             _ if status != 0 && !gone => self.fail(status as Errno),
             Todo::Tomb => self.remove(Part::Elf),
             Todo::BadElf => self.remove(Part::Rec),
-            _ => self.done(true),
+            _ => Do::Done { gone: true },
         })
     }
 }

@@ -19,11 +19,12 @@ pub const NOTICES: &str = "Notices";
 /// Where installed apps live, one directory per app (`/apps/<id>/app.elf` and its record, #640).
 pub const APPS_DIR: &str = "/sd/apps";
 
-/// Whether the kernel would start an app of this name (`kcore::procman::sd_name_ok`: 1..=32 of `[a-z0-9._-]`). A directory
+/// Whether the kernel would start an app of this name (`kcore::procman::sd_name_ok`: 1..=32 of `[a-z0-9._-]`, no dot at the end). A directory
 /// a hand copy named otherwise (capitals, spaces) has an ELF but every launch of it is refused, so Home leaves it out
 /// instead of offering a card that can only fail.
 pub fn launchable_name(name: &str) -> bool {
     (1..=lichen_sdk::abi::svc::proc::NAME_MAX).contains(&name.len())
+        && !name.ends_with('.')
         && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 

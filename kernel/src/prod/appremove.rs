@@ -12,6 +12,7 @@ use crate::kprintln;
 use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::apprec::{self, Part, MAX_LEN};
 use lichen_abi::svc::blk::{Job, JOB_PATH_MAX};
+use lichen_abi::svc::system::VALUE_MAX;
 use lichen_abi::{err, Errno};
 use lichen_kcore::appinstall;
 use lichen_kcore::rmjob::{Ask, Do, InTheWay, Kind, RemoveJob, World, MARK};
@@ -45,6 +46,18 @@ fn read(job: &mut RemoveJob) -> Result<(), Errno> {
     ready.inspect_err(|_| job.cancel())
 }
 
+/// `read` for a removal that was asked for. Until `tick` knows the note of an earlier one, that has to wait. The note is
+/// not read here: this runs inside the system service's own call, which has the settings log.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn start(job: &mut RemoveJob) -> Result<(), Errno> {
+    // SAFETY: as `make_way`.
+    if super::blk::FS_PID.load(Acquire) != 0 && !*unsafe { RESUMED.get() } {
+        job.cancel();
+        return Err(err::EAGAIN);
+    }
+    read(job)
+}
+
 /// APP_REMOVE from process `pid`: EINPROGRESS until the app is gone (`RemoveJob::ask`).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn ask(pid: u32, id: &str) -> Result<(), Errno> {
@@ -52,7 +65,7 @@ pub(super) fn ask(pid: u32, id: &str) -> Result<(), Errno> {
     let job = unsafe { JOB.get() };
     match job.ask(pid, id, in_the_way(id))? {
         Ask::Removed => Ok(()),
-        Ask::Start => read(job).and(Err(err::EINPROGRESS)),
+        Ask::Start => start(job).and(Err(err::EINPROGRESS)),
     }
 }
 
@@ -63,7 +76,7 @@ pub(super) fn begin(kind: Kind, id: &str) -> Result<(), Errno> {
     // SAFETY: as `make_way`.
     let job = unsafe { JOB.get() };
     job.begin(kind, 0, id, in_the_way(id))?;
-    read(job)
+    start(job)
 }
 
 /// The serve pass: once per start, finish the removal the last one was cut in. A card that is not there or cannot be
@@ -75,8 +88,9 @@ pub(super) fn tick() {
     if *resumed || job.busy() || super::blk::FS_PID.load(Acquire) == 0 {
         return;
     }
-    let mut v = [0u8; lichen_abi::svc::system::VALUE_MAX];
+    let mut v = [0u8; VALUE_MAX];
     let id = stored_kernel(MARK, &mut v).and_then(|n| core::str::from_utf8(&v[..n]).ok());
+    job.learn(id.unwrap_or(""));
     *resumed = match id.map(|id| job.begin(Kind::Resume, 0, id, InTheWay::default())) {
         // the slot is taken for now: the next pass tries again
         Some(Ok(())) => read(job).is_ok(),
@@ -108,15 +122,24 @@ pub(super) fn step_done(kind: Job, status: i32) -> bool {
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 #[inline(never)]
 fn act(job: &mut RemoveJob, step: Do, rec: &[u8; MAX_LEN]) {
-    let e = match job.act(step, rec, &mut Badge) {
+    // `told`: what the one that asked hears
+    let (e, _told) = match job.act(step, rec, &mut Badge) {
         None | Some(Do::Done { gone: false }) => return,
-        Some(Do::Failed(e)) => e,
-        Some(_) => 0,
+        Some(Do::Next) => match read(job) {
+            Ok(()) => return,
+            Err(e) => {
+                let _ = job.fail(e);
+                (e, e)
+            }
+        },
+        Some(Do::Failed(e)) => (e, e),
+        Some(Do::Unfinished(e)) => (e, err::EAGAIN),
+        Some(_) => (0, 0),
     };
     kprintln!("pkg remove errno={e} id={}", job.id());
     #[cfg(feature = "dev-pkgapp")]
     if job.by() == 0 {
-        super::pkgapp::ended(job.id(), e);
+        super::pkgapp::ended(job.asked(), _told);
     }
 }
 
@@ -149,7 +172,11 @@ impl World for Badge {
     }
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn purge(&mut self, id: &str) -> bool {
-        super::appsecrets::removed(id)
+        let ok = super::appsecrets::removed(id);
+        if !ok {
+            kprintln!("pkg remove err reason=secrets_kept id={id}");
+        }
+        ok
     }
 }
 

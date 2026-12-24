@@ -174,6 +174,7 @@ fn a_busy_job_and_bad_names_are_refused() {
     let mut j = InstallJob::new();
     assert_eq!(j.begin("../x"), Err("app_name"));
     assert_eq!(j.begin(".hidden"), Err("app_name"));
+    assert_eq!(j.begin("tetris."), Err("app_name"), "FAT drops the dot: tetris' files");
 }
 
 #[test]

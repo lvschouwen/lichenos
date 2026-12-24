@@ -39,6 +39,8 @@ struct Badge {
     card: BTreeMap<String, Vec<u8>>,
     mark: Option<String>,
     secrets: bool,
+    /// What `notes`, an app removed earlier, kept.
+    earlier: bool,
     power: u32,
     /// The card job in flight.
     job: Option<(Job, String, Vec<u8>)>,
@@ -58,6 +60,7 @@ impl Badge {
             card,
             mark: None,
             secrets: true,
+            earlier: false,
             power: u32::MAX,
             job: None,
             taken: false,
@@ -104,16 +107,27 @@ impl Badge {
         (job, path, status)
     }
 
+    fn read(&self, job: &mut RemoveJob, rec: &mut [u8; MAX_LEN]) -> Do {
+        let old = self.card.get(&Badge::path(job.id(), Part::Rec));
+        let status = if old.is_some() { 0 } else { err::ENOENT as i32 };
+        job.record(status, old.map(|r| &r[..]), rec).unwrap()
+    }
+
     /// Run `job` from its record read to its end.
     fn run(&mut self, job: &mut RemoveJob) -> Do {
         let mut rec = [0u8; MAX_LEN];
-        let old = self.card.get(&Badge::path(job.id(), Part::Rec)).cloned();
-        let status = if old.is_some() { 0 } else { err::ENOENT as i32 };
-        let mut step = job.record(status, old.as_deref(), &mut rec).unwrap();
+        let mut step = self.read(job, &mut rec);
         loop {
-            if let Some(end) = job.act(step, &rec, self) {
-                assert!(!job.busy());
-                return end;
+            match job.act(step, &rec, self) {
+                Some(Do::Next) => {
+                    step = self.read(job, &mut rec);
+                    continue;
+                }
+                Some(end) => {
+                    assert!(!job.busy());
+                    return end;
+                }
+                None => {}
             }
             assert!(job.busy());
             let (kind, path, status) = self.serve();
@@ -126,6 +140,7 @@ impl Badge {
         self.power = u32::MAX;
         if let Some(id) = self.mark.clone() {
             let mut job = RemoveJob::new();
+            job.learn(&id);
             job.begin(Kind::Resume, 0, &id, FREE).unwrap();
             self.run(&mut job);
         }
@@ -167,9 +182,9 @@ impl World for Badge {
     fn remove(&mut self, id: &str, part: Part) -> Result<(), Errno> {
         self.start(Job::Remove, Badge::path(id, part), &[])
     }
-    fn purge(&mut self, _: &str) -> bool {
+    fn purge(&mut self, id: &str) -> bool {
         if !self.store_bad && self.lasts() {
-            self.secrets = false;
+            *(if id == "notes" { &mut self.earlier } else { &mut self.secrets }) = false;
         }
         !self.store_bad
     }
@@ -247,14 +262,132 @@ fn a_note_left_behind_never_removes_an_app_that_is_installed() {
         assert_eq!((b.phase(), b.card.contains_key(ELF), b.secrets), (Some(phase), true, true));
         assert_eq!(b.mark, None);
     }
-    // another card, without the app; and one that cannot be read keeps the note for a later start
-    let mut b = Badge::new(None);
-    b.mark = Some("tetris".into());
-    b.restart();
-    assert!(b.card.contains_key(ELF) && b.mark.is_none());
+    // a card that cannot be read keeps the note for a later start
     let mut job = RemoveJob::new();
     job.begin(Kind::Resume, 0, "tetris", FREE).unwrap();
     assert_eq!(job.record(BAD_CARD, None, &mut [0; MAX_LEN]), Some(Do::Failed(err::EIO)));
+}
+
+/// #892: cut after the tombstone, then started with another card, without the app: what it kept is in the badge and goes.
+#[test]
+fn a_card_without_the_app_does_not_keep_its_secrets() {
+    let mut b = Badge::new(None);
+    b.card.remove(ELF);
+    b.mark = Some("tetris".into());
+    b.store_bad = true;
+    b.restart();
+    assert!(b.secrets && b.mark.is_some(), "the flash refused: tried again");
+    b.store_bad = false;
+    b.restart();
+    assert!(!b.secrets && b.mark.is_none());
+}
+
+/// `notes` was removed, but the flash would not forget what it kept: the note names it.
+fn unfinished() -> Badge {
+    let mut b = Badge::new(Some(record(Phase::Installed)));
+    b.card.insert("/apps/notes/app.rec".into(), record(Phase::Removed));
+    (b.earlier, b.mark) = (true, Some("notes".into()));
+    b
+}
+
+/// `tetris` is asked for while the note is what `b` holds.
+fn asked_on(b: &Badge) -> RemoveJob {
+    let mut job = RemoveJob::new();
+    job.learn(b.mark.as_deref().unwrap_or(""));
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Ok(Ask::Start));
+    job
+}
+
+/// #892: the note of an earlier removal is not written over. That removal is finished first, whatever stopped it.
+#[test]
+fn a_removal_finishes_the_one_before_it() {
+    let mut b = unfinished();
+    b.card.insert("/apps/notes/app.elf".into(), Vec::new());
+    let mut job = asked_on(&b);
+    assert_eq!((job.id(), job.asked()), ("notes", "tetris"));
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Err(err::EINPROGRESS));
+    assert_eq!(b.run(&mut job), Do::Done { gone: true });
+    assert!(b.gone() && !b.earlier && b.mark.is_none() && !b.card.contains_key("/apps/notes/app.elf"));
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Ok(Ask::Removed));
+    // one that is installed again since, and a name that no app can have: nothing to finish
+    for (note, phase) in [("notes", Phase::Installed), ("no/tes", Phase::Removed)] {
+        let mut b = unfinished();
+        b.card.insert("/apps/notes/app.rec".into(), record(phase));
+        b.mark = Some(note.into());
+        assert_eq!(b.run(&mut asked_on(&b)), Do::Done { gone: true });
+        assert!(b.gone() && b.earlier && b.mark.is_none(), "{note}");
+    }
+}
+
+#[test]
+fn a_removal_waits_for_one_that_cannot_be_finished() {
+    let mut b = unfinished();
+    b.store_bad = true;
+    let mut job = asked_on(&b);
+    assert_eq!(b.run(&mut job), Do::Unfinished(err::EIO));
+    assert_eq!((job.id(), job.asked()), ("notes", "tetris"), "the log names the one that is stuck");
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Err(err::EAGAIN));
+    assert!(b.whole() && b.earlier && b.mark.as_deref() == Some("notes"));
+    // the image is what will not go
+    (b.store_bad, b.card_bad) = (false, Some(Job::Remove));
+    b.card.insert("/apps/notes/app.elf".into(), Vec::new());
+    assert_eq!(b.run(&mut asked_on(&b)), Do::Unfinished(err::EIO));
+    assert!(b.whole() && b.mark.as_deref() == Some("notes"));
+    b.card_bad = None;
+    assert_eq!(b.run(&mut asked_on(&b)), Do::Done { gone: true });
+    assert!(b.gone() && !b.earlier && b.mark.is_none());
+}
+
+/// The same within one start: the job knows the note it wrote itself.
+#[test]
+fn a_removal_remembers_the_note_of_the_one_before_it() {
+    let mut b = Badge::new(Some(record(Phase::Installed)));
+    b.earlier = true;
+    b.card.insert("/apps/notes/app.rec".into(), record(Phase::Installed));
+    b.store_bad = true;
+    let mut job = asked("notes");
+    assert_eq!(b.run(&mut job), Do::Done { gone: true }, "the app is gone, the note stays");
+    assert_eq!(job.ask(PAGE, "notes", FREE), Ok(Ask::Removed));
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Ok(Ask::Start));
+    assert_eq!(b.run(&mut job), Do::Unfinished(err::EIO));
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Err(err::EAGAIN));
+    assert!(b.whole() && b.mark.as_deref() == Some("notes"));
+    b.store_bad = false;
+    assert_eq!(job.ask(PAGE, "tetris", FREE), Ok(Ask::Start));
+    assert_eq!(b.run(&mut job), Do::Done { gone: true });
+    assert!(b.gone() && !b.earlier && b.mark.is_none());
+}
+
+/// Whatever change the power goes at, the earlier removal is finished by the next start, and the app asked for is whole
+/// or gone.
+#[test]
+fn a_cut_while_another_note_waits_loses_neither() {
+    let (mut kept, mut finished) = (0, 0);
+    for power in 0..12 {
+        let mut b = unfinished();
+        b.card.insert("/apps/notes/app.elf".into(), Vec::new());
+        b.power = power;
+        b.run(&mut asked_on(&b));
+        b.restart();
+        assert!(!b.earlier && !b.card.contains_key("/apps/notes/app.elf"), "cut after {power} changes");
+        assert!(b.whole() != b.gone() && b.mark.is_none(), "cut after {power} changes");
+        kept += u32::from(b.whole());
+        finished += u32::from(b.gone());
+    }
+    // the older image, its secrets and its note, then as without them
+    assert_eq!((kept, finished), (5, 7));
+}
+
+/// An app without a record needs no note, unless the flash will not forget what it kept.
+#[test]
+fn secrets_that_stay_are_noted_even_without_a_record() {
+    let mut b = Badge::new(None);
+    b.store_bad = true;
+    assert_eq!(b.run(&mut asked("tetris")), Do::Done { gone: true });
+    assert!(b.secrets && b.mark.as_deref() == Some("tetris"));
+    b.store_bad = false;
+    b.restart();
+    assert!(!b.secrets && b.mark.is_none());
 }
 
 #[test]
@@ -290,8 +423,8 @@ fn a_step_that_fails_is_told_and_the_next_start_looks_again() {
 #[test]
 fn what_cannot_be_removed_is_refused_before_anything_starts() {
     let mut job = RemoveJob::new();
-    assert_eq!(job.ask(PAGE, "tetris", InTheWay { running: true, card: false }), Err(err::EBUSY), "it runs");
-    for id in ["", "..", ".", ".hid", "a/b", "../sys", "Tetris"] {
+    assert_eq!(job.ask(PAGE, "tetris", InTheWay { running: true, ..FREE }), Err(err::EBUSY), "it runs");
+    for id in ["", "..", ".", ".hid", "a/b", "../sys", "Tetris", "tetris."] {
         assert_eq!(job.ask(PAGE, id, FREE), Err(err::ENOENT), "{id}");
     }
     assert!(!job.busy());
@@ -308,11 +441,7 @@ fn what_cannot_be_removed_is_refused_before_anything_starts() {
 #[test]
 fn a_removal_and_an_install_never_run_beside_each_other() {
     let mut job = RemoveJob::new();
-    assert_eq!(
-        job.ask(PAGE, "tetris", InTheWay { running: false, card: true }),
-        Err(err::EAGAIN),
-        "it is being installed"
-    );
+    assert_eq!(job.ask(PAGE, "tetris", InTheWay { card: true, ..FREE }), Err(err::EAGAIN), "it is being installed");
     assert!(!job.busy() && job.make_way());
     assert_eq!(job.ask(PAGE, "tetris", FREE), Ok(Ask::Start));
     assert!(!job.make_way(), "no install starts now");
