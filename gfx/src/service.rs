@@ -7,6 +7,8 @@
 //!   reads. A surface's size is the shm object's (`SurfMem::create(bytes)`), with no assumption about any pool.
 //! - **Two mappings at a time.** The PMP view has two shm windows (the framebuffer pair takes the other two), so a
 //!   compose maps the surfaces it needs two at a time and paints in passes (`Compositor::compose_pass`).
+//! - **Each change is painted once** (#876): a compose needs something new (`Compositor::unshown`). What the other buffer
+//!   missed stays booked and is painted together with the next change.
 //! - **The back buffer only.** `Scanout::back` is None while a flip is pending (its window is off). A flip names the
 //!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
 //! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
@@ -108,7 +110,7 @@ struct Slot {
 /// What a compose step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing to do: no damage on the back buffer, or no back buffer (a flip is pending).
+    /// Nothing to do: nothing new to show, or no back buffer (a flip is pending).
     Idle,
     /// Composed and queued a flip over this many physical rows.
     Flipped { rows: u32 },
@@ -446,15 +448,16 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         }
     }
 
-    /// One serve round: compose what the back buffer has not seen and queue the flip.
+    /// One serve round: when something new is to be shown, compose what the back buffer has not seen (that and what it
+    /// missed before) and queue the flip.
     pub fn step(&mut self) -> Step {
         let Service { comp, slots, mem, out, banner, .. } = self;
-        let Some((b, back)) = out.back() else { return Step::Idle };
-        if !comp.dirty(b) {
-            // nothing left to show: every present so far is on the glass or queued
+        if !comp.unshown() {
+            // every present so far is on the glass or queued
             self.report_presents();
             return Step::Idle;
         }
+        let Some((b, back)) = out.back() else { return Step::Idle };
         let Some(rows) = damage_rows(comp.damage_of(b)) else {
             comp.finish(b);
             self.report_presents();

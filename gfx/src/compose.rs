@@ -15,7 +15,8 @@
 //!   change of what covers the screen (show, move, raise, release), becomes screen damage. There are two buffers
 //!   (double buffering): screen damage is booked to both, and `compose` repaints, into the buffer it is given, all
 //!   damage that buffer has not seen yet. So a buffer that was shown while the other was drawn catches up by
-//!   repainting, never by copying from a buffer that may be on the glass.
+//!   repainting, never by copying from a buffer that may be on the glass. It catches up when there is something new to
+//!   show (`unshown`), not before: damage it only missed is on the glass already (#876).
 //! - `Flip`: which buffer is shown and which may be drawn. A queued flip lands when the kernel sees the engine reading
 //!   the new buffer; until then neither buffer may be drawn into.
 //!
@@ -259,6 +260,8 @@ pub struct Compositor {
     next_id: u32,
     /// Screen damage per buffer not yet repainted into it.
     damage: [Damage; 2],
+    /// Damage was booked since the last `finish`: neither buffer has it.
+    unshown: bool,
     /// Presents so far: the frame number a present answers.
     presents: u32,
     /// How surface pictures are stored (`Layout`).
@@ -296,6 +299,7 @@ impl Compositor {
             n: 0,
             next_id: 1,
             damage,
+            unshown: true,
             presents: 0,
             layout: Layout::Upright,
             focused: None,
@@ -314,7 +318,11 @@ impl Compositor {
 
     fn book(&mut self, r: Rect) {
         let r = r.intersect(&Rect::SCREEN);
+        if r.is_empty() {
+            return;
+        }
         self.damage.iter_mut().for_each(|d| d.add(r));
+        self.unshown = true;
     }
 
     /// Repaint `r` of the screen in both buffers: what is drawn over the surfaces there (the banner, #953) came, changed
@@ -527,6 +535,12 @@ impl Compositor {
         !self.damage[b & 1].is_empty()
     }
 
+    /// Whether something changed that no finished compose holds: only then is there a reason to compose. Damage that is
+    /// left without it is what one buffer missed while the other was painted, and the glass shows it already.
+    pub fn unshown(&self) -> bool {
+        self.unshown
+    }
+
     /// The screen damage buffer `b` has not seen yet.
     pub fn damage_of(&self, b: usize) -> &Damage {
         &self.damage[b & 1]
@@ -562,9 +576,11 @@ impl Compositor {
         self.damage[b & 1].rects().iter().map(|r| self.compose_rect(*r, dst, &mut pass, &mut pixels)).sum()
     }
 
-    /// Buffer `b` has been repainted (by `compose_pass` passes): forget its damage.
+    /// Buffer `b` has been repainted (by `compose_pass` passes) and is on its way to the glass: forget its damage. It
+    /// holds every change so far.
     pub fn finish(&mut self, b: usize) {
         self.damage[b & 1].clear();
+        self.unshown = false;
     }
 
     /// The shown surfaces that touch buffer `b`'s damage, topmost first, into `out`; how many. The passes of a

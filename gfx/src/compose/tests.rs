@@ -4,6 +4,13 @@ use crate::frame::to_phys;
 
 const SENTINEL: u16 = 0xDEAD;
 
+impl Compositor {
+    /// The shown surfaces from the bottom up and where each lies: what a test's own painter needs.
+    pub(crate) fn scene(&self) -> Vec<(u32, Rect)> {
+        self.stack().filter(|s| s.shown).map(|s| (s.id, s.at)).collect()
+    }
+}
+
 fn frame(px: &mut [u16]) -> Frame<'_> {
     Frame::new(px, WIDTH as usize).unwrap()
 }

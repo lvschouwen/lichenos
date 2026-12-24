@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::vec;
 use std::vec::Vec;
 
+/// Each change is painted once, and the glass is always right (#876).
+mod once;
+
 #[derive(Default)]
 struct Mem {
     objs: HashMap<u32, Vec<u16>>,
@@ -61,18 +64,30 @@ impl SurfMem for Mem {
     }
 }
 
+/// How a flip is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fail {
+    /// Refused, scan-out unchanged.
+    Refused,
+    /// The kernel could not make certain which buffer the engine reads (`FlipError::Unsure`): an error for the service,
+    /// and the flip lands all the same.
+    LandsAnyway,
+}
+
 struct Out {
     bufs: [Vec<u16>; 2],
+    /// What the panel's engine reads: only the rows a flip names are written back to it.
+    glass: [Vec<u16>; 2],
     front: usize,
     pending: Option<usize>,
     flips: Vec<(u32, u32)>,
-    refuse: bool,
+    fail: Option<Fail>,
 }
 
 impl Out {
     fn new() -> Out {
         let b = || vec![0xDEAD; (WIDTH * HEIGHT) as usize];
-        Out { bufs: [b(), b()], front: 0, pending: None, flips: vec![], refuse: false }
+        Out { bufs: [b(), b()], glass: [b(), b()], front: 0, pending: None, flips: vec![], fail: None }
     }
     fn land(&mut self) {
         if let Some(b) = self.pending.take() {
@@ -87,13 +102,19 @@ impl Scanout for Out {
         self.pending.is_none().then(|| (b, &mut self.bufs[b][..]))
     }
     fn flip(&mut self, first: u32, rows: u32) -> Result<(), isize> {
-        if self.refuse {
-            return Err(err::EBUSY);
-        }
         assert!(self.pending.is_none(), "a flip while one is pending");
         assert!(rows > 0 && first + rows <= HEIGHT);
+        if self.fail == Some(Fail::Refused) {
+            return Err(err::EBUSY);
+        }
+        let b = self.front ^ 1;
+        let span = (first * WIDTH) as usize..((first + rows) * WIDTH) as usize;
+        self.glass[b][span.clone()].copy_from_slice(&self.bufs[b][span]);
+        self.pending = Some(b);
+        if self.fail == Some(Fail::LandsAnyway) {
+            return Err(err::EIO);
+        }
         self.flips.push((first, rows));
-        self.pending = Some(self.front ^ 1);
         Ok(())
     }
 }
@@ -141,18 +162,19 @@ fn a_surface_is_composed_into_the_back_buffer_and_flipped() {
     // a flip is pending: the back buffer is off, nothing more is composed
     assert_eq!(s.step(), Step::Idle);
     s.out.land();
-    assert_eq!(s.step(), Step::Flipped { rows: 720 }, "the other buffer catches up");
-    s.out.land();
-    assert_eq!(s.step(), Step::Idle);
+    assert_eq!(s.step(), Step::Idle, "it is on the glass: the other buffer waits for the next change");
     assert!(s.mem.mapped.is_empty(), "no mapping is kept between steps");
+    paint(&mut s, A, id, 0x2222);
+    assert_eq!(s.step(), Step::Flipped { rows: 720 }, "which brings what it missed along");
+    assert_eq!((at(&s.out, 0, 50, 50), at(&s.out, 0, 100, 0)), (0x2222, 0));
+    s.out.land();
     // now only the changed columns: logical x 0..100 are physical rows 620..720
     paint(&mut s, A, id, 0x4321);
     assert_eq!(s.step(), Step::Flipped { rows: 100 });
     assert_eq!(s.out.flips.last(), Some(&(WIDTH - 100, 100)));
     assert_eq!(at(&s.out, 1, 50, 50), 0x4321);
     s.out.land();
-    assert_eq!(s.step(), Step::Flipped { rows: 100 });
-    assert_eq!(at(&s.out, 0, 50, 50), 0x4321);
+    assert_eq!(s.step(), Step::Idle);
 }
 
 #[test]
@@ -196,9 +218,9 @@ fn a_refused_flip_keeps_the_damage_too() {
     let mut s = service();
     let (id, _) = create(&mut s, A, 50, 50);
     paint(&mut s, A, id, 7);
-    s.out.refuse = true;
+    s.out.fail = Some(Fail::Refused);
     assert_eq!(s.step(), Step::Retry(err::EBUSY));
-    s.out.refuse = false;
+    s.out.fail = None;
     assert!(matches!(s.step(), Step::Flipped { .. }));
 }
 
@@ -608,9 +630,9 @@ fn present_done_comes_only_to_a_subscriber_once_the_frame_is_composed_and_queued
     assert!(frame >= 1);
     assert_eq!(poll(&mut s, A), None, "once");
     assert_eq!(poll(&mut s, B), None, "B never asked, and A's event is not B's");
-    // the other buffer's catch-up flip reports nothing more
+    // the frame on the glass reports nothing more
     s.out.land();
-    assert_eq!(s.step(), Step::Flipped { rows: 720 });
+    assert_eq!(s.step(), Step::Idle);
     assert_eq!(poll(&mut s, A), None);
 }
 
@@ -711,7 +733,7 @@ fn a_banner_covers_a_running_app_takes_nothing_from_it_and_leaves_its_frame_whol
     paint(&mut s, B, app, 0x2222);
     s.call(HOME, Request::Focus { pid: 20 }).unwrap();
     settle(&mut s);
-    let whole = |s: &Service<Mem, Out>, c: u16| s.out.bufs.iter().all(|b| b.iter().all(|&p| p == c));
+    let whole = |s: &Service<Mem, Out>, c: u16| s.out.glass[s.out.front].iter().all(|&p| p == c);
     assert!(whole(&s, 0x2222));
     let focus = s.focus_pid();
 
@@ -721,22 +743,20 @@ fn a_banner_covers_a_running_app_takes_nothing_from_it_and_leaves_its_frame_whol
     assert!(!s.set_banner(Some(c)), "the same banner costs nothing");
     settle(&mut s);
     let (x, y) = (r.x as u32, r.y as u32);
-    for b in 0..2 {
-        assert_ne!(at(&s.out, b, x, y), 0x2222, "buffer {b} shows it");
-        assert_eq!(at(&s.out, b, x, y + r.h), 0x2222, "and only it");
-    }
-    assert_eq!((s.focus_pid(), s.comp.damage_of(0).is_empty()), (focus, true));
+    assert_ne!(at(&s.out, s.out.front, x, y), 0x2222, "the glass shows it");
+    assert_eq!(at(&s.out, s.out.front, x, y + r.h), 0x2222, "and only it");
+    assert_eq!((s.focus_pid(), s.comp.unshown()), (focus, false));
 
     // the app keeps drawing under it, in part and whole
     paint(&mut s, B, app, 0x3333);
     settle(&mut s);
     let mut drawn = std::vec![0x3333u16; (WIDTH * HEIGHT) as usize];
     banner::draw(&mut drawn, &c, Rect::SCREEN);
-    assert!(s.out.bufs.iter().all(|b| *b == drawn));
+    assert!(s.out.glass[s.out.front] == drawn);
     // ... and neither a surface raised over it nor hold-Esc takes its place in the stack
     s.system_raise().unwrap();
     settle(&mut s);
-    assert_ne!(at(&s.out, 0, x, y), 0x1111);
+    assert_ne!(at(&s.out, s.out.front, x, y), 0x1111);
     s.call(HOME, Request::Focus { pid: 20 }).unwrap();
 
     assert!(s.set_banner(None));
@@ -757,7 +777,7 @@ fn a_shorter_banner_after_a_taller_one_leaves_no_rest_of_it() {
     settle(&mut s);
     let mut want = std::vec![0x1111u16; (WIDTH * HEIGHT) as usize];
     banner::draw(&mut want, &bare, Rect::SCREEN);
-    assert!(s.out.bufs.iter().all(|b| *b == want));
+    assert!(s.out.glass[s.out.front] == want);
 }
 
 /// What is on the glass in the middle of the screen once everything is drawn, and who has the keys.
