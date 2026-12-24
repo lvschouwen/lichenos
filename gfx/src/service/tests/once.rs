@@ -202,7 +202,7 @@ fn change(s: &mut Service<Mem, Out>, r: &mut Noise) {
         }
         (10, Some((who, t))) => present(s, who, t.id),
         (11..=13, Some((_, t))) => {
-            let (x, y) = (r.next(1600) as i32 - 800, r.next(1600) as i32 - 800);
+            let (x, y) = (r.next(1000) as i32 - 500, r.next(1000) as i32 - 500);
             s.comp.place(t.comp, t.conn, x, y).unwrap();
         }
         (14, Some((_, t))) => {
@@ -242,6 +242,7 @@ fn restart(s: Service<Mem, Out>, r: &mut Noise) -> Service<Mem, Out> {
 /// repaint, everything is on the glass once nothing is left to do, and there are never more flips than changes.
 #[test]
 fn the_glass_is_always_a_full_repaint() {
+    let mut half_painted = 0;
     for seed in 1..=8u64 {
         let mut r = Noise(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
         let mut s = service();
@@ -261,11 +262,15 @@ fn the_glass_is_always_a_full_repaint() {
                 1 => Some(Fail::LandsAnyway),
                 _ => None,
             };
-            if r.next(12) == 0 {
-                s.mem.mapped = vec![9_000_000, 9_000_001];
+            // the first mapping, or one of a later pass: the buffer is then half painted
+            let maps = (r.next(3) == 0).then(|| [0, 1, MAPPED, MAPPED, 3][r.next(5)]);
+            s.mem.maps_left = maps;
+            let (step, _) = checked_step(&mut s);
+            if step == Step::Retry(err::ENOSPC) && maps.is_some_and(|n| n >= MAPPED) {
+                half_painted += 1;
             }
-            checked_step(&mut s);
-            s.mem.mapped.retain(|k| *k < 9_000_000);
+            assert!(s.mem.mapped.is_empty(), "seed {seed}, round {i}: a refusal leaves nothing mapped");
+            s.mem.maps_left = None;
             s.out.fail = None;
             if r.next(3) != 0 {
                 s.out.land();
@@ -279,4 +284,5 @@ fn the_glass_is_always_a_full_repaint() {
         assert!(s.out.flips.len() <= changes, "seed {seed}: {} flips for {changes} changes", s.out.flips.len());
         assert!(s.out.flips.len() > 60, "seed {seed}: it did show something: {}", s.out.flips.len());
     }
+    assert!(half_painted > 10, "a mapping of a later pass was refused {half_painted} times");
 }

@@ -85,7 +85,7 @@ Enforcement against a hostile P4 or across a lost link is #638.
 **The clock screensaver (#948).** On unless `display.screensaver` is `0`. The clock comes on after half of
 `display.timeout` without a key, but never before 30 s, at the dim level, and the screen goes off at the timeout as
 before. When less than 10 s of clock would be left before that (timeouts under 40 s), there is no clock, only the dim
-tail. With a timeout of never it comes on after 5 min and stays. A screen that shows 10 or more new frames in 2 s (a
+tail. With a timeout of never it comes on after 5 min and stays. A screen that changes 5 or more times in 2 s (a
 game, a video) counts as in use, and the clock never comes on under the pocket lock. The kernel raises Home, which
 draws it (`SCREEN_STATE`), and logs `kernel: screensaver on` / `off`. The key press that ends it is dropped with its
 release. Home then raises the app that was in front.

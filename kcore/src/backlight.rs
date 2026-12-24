@@ -31,10 +31,11 @@ pub const SAVER_MIN_SHOW_MS: u32 = 10_000;
 /// and with a timeout of "never" after this long, to stay.
 pub const SAVER_NEVER_MS: u32 = 300_000;
 
-/// A screen that shows at least `BUSY_FLIPS` new frames in a window of `BUSY_WINDOW_MS` is busy (a game, a video): that
-/// counts as use for the clock, which never covers it. A screen that updates once or twice a second stays below it.
+/// A screen that changes at least `BUSY_FLIPS` times in a window of `BUSY_WINDOW_MS` is busy (a game, a video): that
+/// counts as use for the clock, which never covers it. A change is one flip (#876), so this is two and a half changes a
+/// second: a screen that updates once or twice a second stays below it.
 pub const BUSY_WINDOW_MS: u32 = 2_000;
-pub const BUSY_FLIPS: u32 = 10;
+pub const BUSY_FLIPS: u32 = 5;
 
 /// How long without use until the clock comes on, for a timeout of `limit_ms` (0: never). None: the timeout is too
 /// short for a clock.
@@ -476,13 +477,17 @@ mod tests {
     #[test]
     fn a_screen_that_keeps_changing_is_left_alone_and_one_that_ticks_is_not() {
         let mut video = saver(b"60");
-        let mut ticking = saver(b"60");
+        let mut lively = saver(b"60");
+        let mut ticking = [saver(b"60"), saver(b"60")];
         for i in 1..=59u32 {
             let t = i * 1000;
             assert!(!video.saver_step(t, false, i * 30), "30 frames a second at {t} ms");
-            ticking.saver_step(t, false, i * 2);
+            assert!(!lively.saver_step(t, false, i * 3), "three changes a second at {t} ms");
+            for (b, n) in ticking.iter_mut().zip([1, 2]) {
+                b.saver_step(t, false, i * n);
+            }
         }
-        assert!(ticking.saving(), "a once-a-second update is not use");
+        assert!(ticking.iter().all(Backlight::saving), "an update once or twice a second is not use");
         // the video stops after 25 s of a 60 s timeout: too little would be left of the clock, so it stays away
         let mut late = saver(b"60");
         for i in 1..=59u32 {

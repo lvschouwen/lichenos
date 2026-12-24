@@ -22,6 +22,8 @@ struct Mem {
     /// refuse creates past this many bytes (a pool of a fixed size)
     limit: usize,
     max_mapped: usize,
+    /// Mappings that still work; the one after them is refused (once).
+    maps_left: Option<usize>,
 }
 
 impl SurfMem for Mem {
@@ -45,6 +47,12 @@ impl SurfMem for Mem {
     fn map(&mut self, key: u32) -> Result<(), isize> {
         if self.mapped.len() >= MAPPED {
             return Err(err::ENOSPC);
+        }
+        if let Some(n) = self.maps_left {
+            self.maps_left = n.checked_sub(1);
+            if n == 0 {
+                return Err(err::ENOSPC);
+            }
         }
         assert!(self.objs.contains_key(&key));
         self.mapped.push(key);
