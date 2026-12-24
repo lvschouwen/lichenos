@@ -110,9 +110,9 @@ fn after_a_mount_a_failure_a_reset_and_without_a_clock_the_card_is_read() {
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0));
     let _ = j.attached();
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "a mount");
-    j.card.borrow_mut().broken = true;
+    j.card.borrow_mut().bad = Some(4);
     assert!(dev.read_sectors(4, &mut [0; SECTOR]).is_err());
-    j.card.borrow_mut().broken = false;
+    j.card.borrow_mut().bad = None;
     // the card is well again before anybody asks for the kept sector
     dev.clone().read_sectors(9, &mut [0; SECTOR]).unwrap();
     assert_eq!((look(&mut dev, &mut s), look(&mut dev, &mut s)), (1, 0), "a failure");

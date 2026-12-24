@@ -11,7 +11,7 @@ use lichen_abi::svc::blk::{Info, Job, State};
 use lichen_abi::svc::fs::{open, Inspect, InspectState, Inspection, Reply as FsReply, Request as FsRequest};
 use lichen_kcore::blksvc::{BlkSvc, Host, IoError, Shutdown};
 use lichen_kcore::ingress::Ingress;
-use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
+use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut};
 use std::boxed::Box;
 use std::rc::Rc;
 use std::string::String;
@@ -26,8 +26,15 @@ struct Card {
     disk: Vec<u8>,
     info: Info,
     broken: bool,
-    /// sectors read so far
+    /// a sector that cannot be read
+    bad: Option<u64>,
+    /// sectors read so far, and the card's read and write commands
     reads: Cell<u32>,
+    commands: Cell<(u32, u32)>,
+    /// fs's own memory where the kernel sees it: the block that runs cross in, at `RUN_ADDR`
+    mem: Vec<u8>,
+    /// a kernel from before the runs
+    old: bool,
     now: u64,
     reprobes: u32,
     /// what fs reported of the kernel's jobs
@@ -36,7 +43,38 @@ struct Card {
     apps: Vec<(u32, &'static str)>,
     shutdown: Shutdown,
 }
-struct Fake(Rc<std::cell::RefCell<Card>>, [u8; SECTOR], Option<(Ingress, Vec<u8>)>);
+const RUN_ADDR: u32 = 0x4860_0040;
+
+struct Fake(Rc<std::cell::RefCell<Card>>, Box<Bounce>, Option<(Ingress, Vec<u8>)>);
+/// The kernel's buffer, and the message buffer of the caller's place.
+struct Bounce {
+    run: [[u8; SECTOR]; RUN_MAX],
+    reply: [u8; MSG_MAX],
+}
+impl Bounce {
+    fn new() -> Box<Self> {
+        Box::new(Bounce { run: [[0; SECTOR]; RUN_MAX], reply: [0; MSG_MAX] })
+    }
+}
+impl Card {
+    fn new(sectors: usize) -> Self {
+        Card {
+            disk: std::vec![0; sectors * SECTOR],
+            info: Info { state: State::Ready, generation: 1, sectors: sectors as u64, read_only: false },
+            broken: false,
+            bad: None,
+            reads: Cell::new(0),
+            commands: Cell::new((0, 0)),
+            mem: std::vec![0; RUN_BYTES],
+            old: false,
+            now: 0,
+            reprobes: 0,
+            reports: Vec::new(),
+            apps: Vec::new(),
+            shutdown: Shutdown::No,
+        }
+    }
+}
 impl Host for Fake {
     fn shutdown(&self) -> Shutdown {
         self.0.borrow().shutdown
@@ -51,40 +89,44 @@ impl Host for Fake {
         self.0.borrow().info
     }
     fn buffer(&mut self) -> &mut [u8; SECTOR] {
-        &mut self.1
+        &mut self.1.run[0]
     }
     fn written(&mut self) -> Result<bool, IoError> {
         Ok(true)
     }
     fn reply_buf(&mut self, _: usize) -> &mut [u8; MSG_MAX] {
-        unreachable!()
+        &mut self.1.reply
     }
-    fn owns(&self, _: u32, _: u32) -> bool {
-        false
+    fn owns(&self, addr: u32, len: u32) -> bool {
+        addr == RUN_ADDR && len as usize <= RUN_BYTES
     }
-    fn copy_out(&mut self, _: u32, _: u32) {}
-    fn copy_in(&mut self, _: u32, _: u32) {}
+    fn copy_out(&mut self, _: u32, len: u32) {
+        let len = len as usize;
+        self.0.borrow_mut().mem[..len].copy_from_slice(&self.1.run.as_flattened()[..len]);
+    }
+    fn copy_in(&mut self, _: u32, len: u32) {
+        let len = len as usize;
+        self.1.run.as_flattened_mut()[..len].copy_from_slice(&self.0.borrow().mem[..len]);
+    }
     fn read(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
-        assert_eq!(count, 1);
         let c = self.0.borrow();
-        if c.broken {
+        if c.broken || c.bad.is_some_and(|b| (lba..lba + u64::from(count)).contains(&b)) {
             return Err(IoError::Fault);
         }
-        c.reads.set(c.reads.get() + 1);
-        let at = lba as usize * SECTOR;
-        let src: [u8; SECTOR] = c.disk[at..at + SECTOR].try_into().unwrap();
-        drop(c);
-        *self.buffer() = src;
+        c.reads.set(c.reads.get() + count);
+        c.commands.set((c.commands.get().0 + 1, c.commands.get().1));
+        let (at, len) = (lba as usize * SECTOR, count as usize * SECTOR);
+        self.1.run.as_flattened_mut()[..len].copy_from_slice(&c.disk[at..at + len]);
         Ok(())
     }
     fn write(&mut self, lba: u64, count: u32) -> Result<(), IoError> {
-        assert_eq!(count, 1);
-        if self.0.borrow().broken {
+        let mut c = self.0.borrow_mut();
+        if c.broken {
             return Err(IoError::Fault);
         }
-        let b = *self.buffer();
-        let at = lba as usize * SECTOR;
-        self.0.borrow_mut().disk[at..at + SECTOR].copy_from_slice(&b);
+        c.commands.set((c.commands.get().0, c.commands.get().1 + 1));
+        let (at, len) = (lba as usize * SECTOR, count as usize * SECTOR);
+        c.disk[at..at + len].copy_from_slice(&self.1.run.as_flattened()[..len]);
         Ok(())
     }
     fn fail(&mut self) {
@@ -124,8 +166,35 @@ struct Wire {
     svc: Rc<std::cell::RefCell<BlkSvc<Fake>>>,
     down: Rc<Cell<Option<isize>>>,
     calls: Rc<Cell<u32>>,
+    block: Box<RunBlock>,
+}
+impl Wire {
+    fn new(svc: Rc<std::cell::RefCell<BlkSvc<Fake>>>) -> Self {
+        Wire { svc, down: Rc::default(), calls: Rc::default(), block: Box::new([0; RUN_BYTES]) }
+    }
+
+    /// The answer to a held call, and what became of the block, as the process finds them when it goes on.
+    fn answer(&mut self, out: SvcOut, reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
+        let mut svc = self.svc.borrow_mut();
+        let out = match out {
+            SvcOut::Reply { len, .. } => Ok(len as usize),
+            SvcOut::Fail(e) => Err(e),
+            SvcOut::Hold => {
+                let mut got = None;
+                svc.poll(&mut |_, e| got = Some(e));
+                let Some(SvcEvent::Reply { p: 0, len, .. }) = got else { panic!("{got:?}") };
+                *reply = svc.host().1.reply;
+                Ok(len as usize)
+            }
+        };
+        self.block.copy_from_slice(&svc.host().0.borrow().mem);
+        out
+    }
 }
 impl Transport for Wire {
+    fn run_block(&mut self) -> Option<(u32, &mut RunBlock)> {
+        Some((RUN_ADDR, &mut self.block))
+    }
     fn now_us(&mut self) -> Option<u64> {
         let now = self.svc.borrow_mut().host().0.borrow().now;
         (now != NO_CLOCK).then(|| now * 1000)
@@ -135,13 +204,20 @@ impl Transport for Wire {
         if let Some(e) = self.down.get() {
             return Err(e);
         }
+        let old = {
+            let mut svc = self.svc.borrow_mut();
+            let mut card = svc.host().0.borrow_mut();
+            card.mem.copy_from_slice(&self.block[..]);
+            card.old
+        };
+        if old && matches!(dec::<Request>(msg).unwrap().1, Ok(Request::RunRead { .. } | Request::RunWrite { .. })) {
+            return Err(err::EINVAL);
+        }
         reply[..msg.len()].copy_from_slice(msg);
         let c = ConnInfo { conn: 0, client: 0, pid: FS_PID, badge: 1, caps: 0 };
-        match self.svc.borrow_mut().call(lichen_abi::svc::id::BLK, &c, reply, msg.len(), Moved::NONE, false) {
-            SvcOut::Reply { len, .. } => Ok(len as usize),
-            SvcOut::Fail(e) => Err(e),
-            SvcOut::Hold => panic!("held"),
-        }
+        let id = lichen_abi::svc::id::BLK;
+        let out = self.svc.borrow_mut().call(id, &c, reply, msg.len(), Moved::NONE, false);
+        self.answer(out, reply)
     }
 }
 
@@ -179,22 +255,10 @@ fn rig(formatted: bool) -> Rig {
         crate::format(Lend(shared.clone())).unwrap();
         disk = shared.take();
     }
-    let info = Info { state: State::Ready, generation: 1, sectors: SECTORS as u64, read_only: false };
-    let card = Rc::new(std::cell::RefCell::new(Card {
-        disk,
-        info,
-        broken: false,
-        reads: Cell::new(0),
-        now: 0,
-        reprobes: 0,
-        reports: Vec::new(),
-        apps: Vec::new(),
-        shutdown: Shutdown::No,
-    }));
-    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], None))));
-    let (down, calls) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(0)));
-    let client: &'static Shared<Wire> =
-        Box::leak(Box::new(RefCell::new(BlkClient::new(Wire { svc, down: down.clone(), calls: calls.clone() }))));
+    let card = Rc::new(std::cell::RefCell::new(Card { disk, ..Card::new(SECTORS) }));
+    let wire = Wire::new(Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), Bounce::new(), None)))));
+    let (down, calls) = (wire.down.clone(), wire.calls.clone());
+    let client: &'static Shared<Wire> = Box::leak(Box::new(RefCell::new(BlkClient::new(wire))));
     let token = || -> &'static mut MountToken { Box::leak(Box::new(MountToken::new())) };
     Rig { card, down, calls, srv: Server::new(BlkMedium::new(client, token), SystemOnly) }
 }
@@ -349,30 +413,46 @@ type HybridSrv = Server<
 struct Jobs {
     card: Rc<std::cell::RefCell<Card>>,
     svc: Rc<std::cell::RefCell<BlkSvc<Fake>>>,
+    /// Messages to the block service so far.
+    calls: Rc<Cell<u32>>,
     client: &'static Shared<Wire>,
     srv: HybridSrv,
 }
 
+/// One token for every mount of a rig, as the process has it: a mount finds what the last one left there.
+mod token {
+    use super::*;
+    /// Rigs that live at the same time; the next one takes the place of the oldest.
+    const RIGS: usize = 8;
+    std::thread_local! {
+        static NEXT: Cell<usize> = const { Cell::new(0) };
+        static TOKENS: [Cell<*mut HybridTok>; RIGS] = const { [const { Cell::new(core::ptr::null_mut()) }; RIGS] };
+    }
+
+    #[allow(unsafe_code)]
+    fn of<const N: usize>() -> &'static mut HybridTok {
+        // SAFETY: leaked in `new`, for one rig. `Medium::attach`'s contract: the mount that held the last reference is gone.
+        unsafe { &mut *TOKENS.with(|t| t[N].get()) }
+    }
+
+    /// The medium takes a plain function, so each rig gets one of its own.
+    pub fn new() -> fn() -> &'static mut HybridTok {
+        let of: [fn() -> &'static mut HybridTok; RIGS] =
+            [of::<0>, of::<1>, of::<2>, of::<3>, of::<4>, of::<5>, of::<6>, of::<7>];
+        let i = NEXT.replace((NEXT.get() + 1) % RIGS);
+        TOKENS.with(|t| t[i].set(Box::leak(Box::new(HybridTok::new()))));
+        of[i]
+    }
+}
+
 fn jobs_rig(source: bool) -> Jobs {
-    let info = Info { state: State::Ready, generation: 1, sectors: JOB_SECTORS as u64, read_only: false };
-    let disk = std::vec![0u8; JOB_SECTORS * SECTOR];
-    let card = Rc::new(std::cell::RefCell::new(Card {
-        disk,
-        info,
-        broken: false,
-        reads: Cell::new(0),
-        now: 0,
-        reprobes: 0,
-        reports: Vec::new(),
-        apps: Vec::new(),
-        shutdown: Shutdown::No,
-    }));
+    let card = Rc::new(std::cell::RefCell::new(Card::new(JOB_SECTORS)));
     let staged = source.then(|| (Ingress::new(), std::vec![0u8; 64 * 1024]));
-    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), [0; SECTOR], staged))));
-    let wire = Wire { svc: svc.clone(), down: Rc::new(Cell::new(None)), calls: Rc::new(Cell::new(0)) };
+    let svc = Rc::new(std::cell::RefCell::new(BlkSvc::new(Fake(card.clone(), Bounce::new(), staged))));
+    let wire = Wire::new(svc.clone());
+    let calls = wire.calls.clone();
     let client: &'static Shared<Wire> = Box::leak(Box::new(RefCell::new(BlkClient::new(wire))));
-    let token = || -> &'static mut HybridTok { Box::leak(Box::new(HybridTok::new())) };
-    Jobs { card, svc, client, srv: Server::new(BlkMedium::new(client, token), SystemOnly) }
+    Jobs { card, svc, calls, client, srv: Server::new(BlkMedium::new(client, token::new()), SystemOnly) }
 }
 
 impl Jobs {
@@ -537,10 +617,13 @@ fn a_load_job_sends_the_installed_image_to_the_kernel() {
 
 /// One fs request from a peer that is not a system app: the reply's errno, or the data of a READ.
 fn app_call(j: &mut Jobs, pid: u32, req: FsRequest) -> Result<(u32, Vec<u8>), isize> {
-    let peer = Peer { badge: pid, pid, caps: 0, system: false };
+    app_call_as(j, &Peer { badge: pid, pid, caps: 0, system: false }, req)
+}
+
+fn app_call_as(j: &mut Jobs, peer: &Peer, req: FsRequest) -> Result<(u32, Vec<u8>), isize> {
     let mut buf = [0u8; MSG_MAX];
     let n = enc(&req, 3, &mut buf).unwrap();
-    let len = j.srv.serve(&peer, &mut buf, n);
+    let len = j.srv.serve(peer, &mut buf, n);
     match dec::<FsReply>(&buf[..len]).unwrap().1 {
         Ok(FsReply::Opened { file }) => Ok((file, Vec::new())),
         Ok(FsReply::Data { data }) => Ok((0, data.to_vec())),
@@ -772,3 +855,4 @@ fn a_power_off_flushes_an_open_file_and_then_takes_no_write() {
 mod cache;
 mod exchanged;
 mod inspect;
+mod runs;

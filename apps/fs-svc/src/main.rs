@@ -27,7 +27,7 @@ use abi::svc::id;
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::MaybeUninit;
 use lichen_abi as abi;
-use lichen_fs::blkclient::{BlkClient, BlkMedium, Shared, Transport};
+use lichen_fs::blkclient::{BlkClient, BlkMedium, RunBlock, Shared, Transport, RUN_BYTES};
 use lichen_fs::server::{CardState, Medium, Peer, Server, CARD_LAYOUT};
 use lichen_fs::{HybridBackend, HybridToken};
 
@@ -37,9 +37,8 @@ use lichen_fs::{HybridBackend, HybridToken};
 static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
-/// How long one call to the block service may take: a card transfer is bounded by the kernel's host core at about 0.8 s
-/// at worst (platform sdmmc deadlines), and the service answers in order, so two of those and a margin. A call that is
-/// not answered by then ends with ETIMEDOUT, the card is `Io` for the engine and the next request goes on.
+/// How long one call to the block service may take: a run is bounded by the kernel's host core at about 1.3 s at worst
+/// (platform sdmmc deadlines) and what the card programs after it at 0.5 s, and a margin. A call that is not answered by then ends with ETIMEDOUT, the card is `Io` for the engine and the next request goes on.
 const BLK_TIMEOUT_US: usize = 2_500_000;
 /// How long the serve loop waits for a request before it looks at the card again (microseconds).
 const IDLE_WAIT_US: usize = 1_000_000;
@@ -71,9 +70,21 @@ struct Wire {
     ep: Cell<usize>,
 }
 
+/// Where runs of sectors cross (#830). The kernel copies to and from it, so it lies on a line of its own at both ends.
+#[repr(C, align(64))]
+struct Run(UnsafeCell<RunBlock>);
+const _: () = assert!(align_of::<Run>() == abi::svc::blk::RUN_ALIGN && size_of::<Run>() == RUN_BYTES);
+static RUN: Static<Run> = Static(Run(UnsafeCell::new([0; RUN_BYTES])));
+
 impl Transport for Wire {
     fn now_us(&mut self) -> Option<u64> {
         abi::time_mono().ok()
+    }
+    fn run_block(&mut self) -> Option<(u32, &mut RunBlock)> {
+        let p = RUN.0 .0.get();
+        // SAFETY: `CLIENT` holds the only `Wire`, whose `&mut self` this reference keeps; the kernel uses the block only within a
+        // `call`, which takes that `&mut self` too, so never while the reference lives.
+        Some((p as u32, unsafe { &mut *p }))
     }
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize> {
         if self.ep.get() == 0 {
@@ -248,8 +259,8 @@ fn say(args: core::fmt::Arguments<'_>) {
     abi::write(l.as_str());
 }
 
-// about 32 KiB at worst, the card check (tools/image_stack.py)
-lichen_abi::stack!(64 * 1024);
+// about 32 KiB at worst, the card check (tools/image_stack.py); the 16 KiB that `RUN` takes were this stack's (#830)
+lichen_abi::stack!(48 * 1024);
 
 // Everything the loop below calls keeps a frame of its own (`inline(never)`): inlined, the buffers of a job or a card
 // check would lie under every request too.

@@ -53,5 +53,24 @@ fn the_new_card_gets_nothing_of_what_the_old_one_missed() {
         let f = file_of(&mut j, FsRequest::Open { path: "/sd/notes.txt", flags: open::READ });
         assert!(ask(&mut j, FsRequest::Read { file: f, len: 9 }).is_ok(), "request {first}: the new card works");
         assert!(j.card.borrow().disk == theirs);
+        // and it takes files on both volumes, in the memory that the old card's mounts used
+        for path in ["/sd/apps/new.txt", "/sd/new.txt"] {
+            let f = file_of(&mut j, FsRequest::Open { path, flags: CREATE });
+            ask(&mut j, FsRequest::Write { file: f, data: path.as_bytes() }).unwrap();
+            ask(&mut j, FsRequest::Close { file: f }).unwrap();
+        }
+        let mut later = super::inspect::restarted(&j);
+        for (path, text) in [
+            ("/sd/apps/new.txt", "/sd/apps/new.txt"),
+            ("/sd/new.txt", "/sd/new.txt"),
+            ("/sd/apps/notes.txt", "theirs"),
+            ("/sd/notes.txt", "theirs"),
+        ] {
+            for j in [&mut j, &mut later] {
+                let f = file_of(j, FsRequest::Open { path, flags: open::READ });
+                assert_eq!(app_call_as(j, &A, FsRequest::Read { file: f, len: 64 }).unwrap().1, text.as_bytes());
+                ask(j, FsRequest::Close { file: f }).unwrap();
+            }
+        }
     }
 }

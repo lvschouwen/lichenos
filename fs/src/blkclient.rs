@@ -2,7 +2,9 @@
 //! [`Medium`]. Pure logic over a [`Transport`] (one IPC call with a bounded timeout in the process, the kernel's real
 //! `BlkSvc` in the host tests), so the part protocol, the generation handling and the fault accounting are tested here.
 //!
-//! - A sector moves in `PARTS` messages (`svc::blk`); a transfer is complete or it failed, never half.
+//! - Sectors move in runs of up to `RUN_MAX`, one message and one card command each (#830), a single sector too. A kernel
+//!   from before the runs says so once, and each sector then moves in `PARTS` messages (`svc::blk`). A transfer is
+//!   complete or it failed: what a failed one left behind is unknown.
 //! - The card's state is cached (`card`) and refreshed by an INFO call only when it is not `Ready`, or after a transfer
 //!   answered that the card changed or failed: a healthy transfer costs no extra call.
 //! - A reply that says the card changed (`ESTALE`, `ENODEV`, `EAGAIN`) is `Io` to the engine but not a device fault; EIO,
@@ -13,7 +15,8 @@
 //! - A device (`BlkDev`) belongs to the card that was up when it was attached. Once another one is there, or the same one
 //!   was probed again, it is refused for good: what a mount still had to write never lands on the next card.
 //! - The sectors read one by one last are kept (`cache`, #830): fs is the only writer of the card, and every handle on it
-//!   goes through this client. A copy answers only while the card itself answered in the last `FRESH_US`, so a card that
+//!   goes through this client. Sectors that are read one after another come from the card together, and so does a run that
+//!   was just written and is read back. A copy answers only while the card itself answered in the last `FRESH_US`, so a card that
 //!   was pulled is noticed as before.
 use crate::block::{BlockDevice, BlockError, Stamp, SECTOR};
 use crate::server::{CardState, Medium};
@@ -22,7 +25,9 @@ use cache::Cache;
 use core::cell::RefCell;
 use lichen_abi::err;
 use lichen_abi::msg::{decode, encode, Header, MSG_MAX};
-use lichen_abi::svc::blk::{Info, Job, Reply, Request, State, APP_MAX, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES};
+use lichen_abi::svc::blk::{
+    Info, Job, Reply, Request, State, APP_MAX, ESTALE, JOB_PATH_MAX, PARTS, PART_BYTES, RUN_MAX,
+};
 
 mod cache;
 
@@ -33,7 +38,14 @@ pub trait Transport {
     fn call(&mut self, msg: &[u8], reply: &mut [u8; MSG_MAX]) -> Result<usize, isize>;
     /// Microseconds from any start, never backwards. None, no clock: every read goes to the card then.
     fn now_us(&mut self) -> Option<u64>;
+    /// The block of this process's own memory that runs cross in, on a line of `RUN_ALIGN`, and the address the kernel knows it by.
+    /// The kernel reads or writes it only within a `call`. None: there is none, and every sector goes in parts.
+    fn run_block(&mut self) -> Option<(u32, &mut RunBlock)>;
 }
+
+/// The longest run of sectors one message moves.
+pub const RUN_BYTES: usize = RUN_MAX * SECTOR;
+pub type RunBlock = [u8; RUN_BYTES];
 
 pub struct BlkClient<T: Transport> {
     t: T,
@@ -48,10 +60,37 @@ pub struct BlkClient<T: Transport> {
     failed_seen: u32,
     /// Sector writes tried so far (wrapping): `BlockDevice::stamp`.
     writes: u32,
+    /// This kernel does not know the runs: sectors go in parts.
+    parts: bool,
     /// Sectors of the card that was attached last, and when it answered a read.
     cache: Cache,
     heard_us: Option<u64>,
+    /// What a run brought from the card is still in the run block: more copies, by the same rules.
+    held: Span,
+    /// The last run that was written: LittleFS reads it back at once, sector by sector.
+    wrote: Span,
+    /// The sector behind the last one that was read by itself from the card.
+    next: u64,
 }
+
+/// `count` sectors from `first`; none when it is 0.
+#[derive(Clone, Copy)]
+struct Span {
+    first: u64,
+    count: usize,
+}
+
+impl Span {
+    const NONE: Span = Span { first: 0, count: 0 };
+
+    /// Where `lba` lies in it.
+    fn at(self, lba: u64) -> Option<usize> {
+        lba.checked_sub(self.first).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < self.count)
+    }
+}
+
+/// Sectors that follow each other are read together up to the next multiple of this: a block of LittleFS, a usual cluster of FAT.
+const TOGETHER: u64 = 8;
 
 /// `card` asks for a reset on every this-many sightings of a failed card.
 pub const RESET_EVERY: u32 = 16;
@@ -71,8 +110,12 @@ impl<T: Transport> BlkClient<T> {
             faults: 0,
             failed_seen: 0,
             writes: 0,
+            parts: false,
             cache: Cache::new(),
             heard_us: None,
+            held: Span::NONE,
+            wrote: Span::NONE,
+            next: 0,
         }
     }
 
@@ -114,9 +157,15 @@ impl<T: Transport> BlkClient<T> {
         self.current = false;
     }
 
+    /// Nothing that was read before answers for the card any more.
+    fn forget_all(&mut self) {
+        self.cache.clear();
+        (self.held, self.wrote, self.next) = (Span::NONE, Span::NONE, 0);
+    }
+
     /// What a failed transfer means to the engine; books the fault or the card change.
     fn failed(&mut self, e: isize) -> BlockError {
-        self.cache.clear();
+        self.forget_all();
         match e {
             err::ERANGE => BlockError::OutOfRange,
             err::EROFS => BlockError::ReadOnly,
@@ -149,22 +198,111 @@ impl<T: Transport> BlkClient<T> {
         self.info.state == State::Ready && self.info.generation == generation
     }
 
-    fn read_one(&mut self, generation: u32, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
-        self.ready(generation)?;
-        for part in 0..PARTS {
-            let at = part as usize * PART_BYTES;
-            let dst = out.get_mut(at..at + PART_BYTES).ok_or(BlockError::OutOfRange)?;
-            let got = self.rpc(&Request::Read { generation, lba, part }, |r| match r {
-                Reply::Part { data } if data.len() == PART_BYTES => {
-                    dst.copy_from_slice(data);
+    /// Where a run of `len` bytes crosses, and what lay there is gone; None: in parts.
+    fn run(&mut self, len: usize) -> Option<(u32, &mut [u8])> {
+        self.held = Span::NONE;
+        let (addr, block) = self.t.run_block().filter(|_| !self.parts)?;
+        Some((addr, block.get_mut(..len)?))
+    }
+
+    /// The answer to a run, or None from a kernel that does not know the op: nothing was moved, and no other run is asked.
+    fn answered(&mut self, r: Result<(), isize>) -> Option<Result<(), isize>> {
+        self.parts = matches!(r, Err(err::EINVAL | err::ENOTSUP));
+        (!self.parts).then_some(r)
+    }
+
+    /// `count` sectors, at most `RUN_MAX`, from the card into the run block, where they are `held`.
+    fn try_read_run(&mut self, generation: u32, lba: u64, count: usize) -> Option<Result<(), isize>> {
+        let (addr, _) = self.run(count * SECTOR)?;
+        let req = Request::RunRead { generation, lba, count: count as u8, addr };
+        let r = self.rpc(&req, |r| matches!(r, Reply::RunRead).then_some(()));
+        if r.is_ok() {
+            self.held = Span { first: lba, count };
+            self.heard_us = self.t.now_us();
+        }
+        self.answered(r)
+    }
+
+    /// Sectors from `lba` out of the run block; false when it does not hold all of them.
+    fn copy_held(&mut self, lba: u64, out: &mut [u8]) -> bool {
+        let Some(i) = self.held.at(lba) else { return false };
+        let from = self.t.run_block().and_then(|(_, b)| b.get(i * SECTOR..self.held.count * SECTOR)?.get(..out.len()));
+        from.map(|b| out.copy_from_slice(b)).is_some()
+    }
+
+    fn try_write_run(&mut self, generation: u32, lba: u64, data: &[u8]) -> Option<Result<(), isize>> {
+        let (addr, block) = self.run(data.len())?;
+        block.copy_from_slice(data);
+        let req = Request::RunWrite { generation, lba, count: (data.len() / SECTOR) as u8, addr };
+        let r = self.rpc(&req, |r| matches!(r, Reply::RunWritten).then_some(()));
+        self.answered(r)
+    }
+
+    fn read_parts(&mut self, generation: u32, lba: u64, out: &mut [u8; SECTOR]) -> Result<(), isize> {
+        for (part, dst) in (0..PARTS).zip(out.as_chunks_mut::<PART_BYTES>().0) {
+            self.rpc(&Request::Read { generation, lba, part }, |r| match r {
+                Reply::Part { data } => {
+                    *dst = data.try_into().ok()?;
                     Some(())
                 }
                 _ => None,
-            });
-            got.map_err(|e| self.failed(e))?;
+            })?;
         }
+        Ok(())
+    }
+
+    fn write_parts(&mut self, generation: u32, lba: u64, data: &[u8; SECTOR]) -> Result<(), isize> {
+        for (part, chunk) in (0..PARTS).zip(data.as_chunks::<PART_BYTES>().0) {
+            let req = Request::Write { generation, lba, part, data: chunk };
+            self.rpc(&req, |r| matches!(r, Reply::Written).then_some(()))?;
+        }
+        Ok(())
+    }
+
+    /// Whole sectors, at most `RUN_BYTES`, from the card itself.
+    fn read_run(&mut self, generation: u32, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        self.ready(generation)?;
+        let r = match self.try_read_run(generation, lba, out.len() / SECTOR) {
+            Some(r) => r.and_then(|()| self.copy_held(lba, out).then_some(()).ok_or(err::EPROTO)),
+            None => {
+                (lba..).zip(out.as_chunks_mut::<SECTOR>().0).try_for_each(|(at, s)| self.read_parts(generation, at, s))
+            }
+        };
+        r.map_err(|e| self.failed(e))?;
         self.heard_us = self.t.now_us();
         Ok(())
+    }
+
+    /// Sector `lba` and those that will be asked for after it, into the run block. False: `lba` is to be read by itself, because
+    /// nothing says that there will be any, or because one of the others may be a bad one.
+    fn read_together(&mut self, generation: u32, lba: u64) -> Result<bool, BlockError> {
+        let back = self.wrote.first == lba && self.wrote.count > 1;
+        let count = match lba == self.next && lba != 0 {
+            _ if back => self.wrote.count,
+            true => (TOGETHER - lba % TOGETHER) as usize,
+            false => return Ok(false),
+        };
+        let inside = lba.checked_add(count as u64).is_some_and(|end| end <= self.info.sectors);
+        if self.parts || !inside {
+            return Ok(false);
+        }
+        self.wrote = Span::NONE;
+        match self.try_read_run(generation, lba, count) {
+            Some(Ok(())) => {
+                self.next = lba + count as u64;
+                Ok(true)
+            }
+            // what was just written and cannot be read: that is what the reader wants to know
+            Some(Err(e)) if back => Err(self.failed(e)),
+            // The kernel gives a card up after two failures in a row, and one bad sector must not cost everybody the card. The
+            // sector before this one was read a moment ago: if it still can be, the kernel counts from the start again.
+            Some(Err(_)) => {
+                self.forget_all();
+                self.current = matches!(self.try_read_run(generation, lba - 1, 1), Some(Ok(())));
+                Ok(false)
+            }
+            None => Ok(false),
+        }
     }
 
     /// One sector that is read by itself: a folder, a table, the end of a file. From the copy if there is one.
@@ -173,29 +311,41 @@ impl<T: Transport> BlkClient<T> {
             && self.is_up(generation)
             && let (Some(now), Some(heard)) = (self.t.now_us(), self.heard_us)
             && now.wrapping_sub(heard) < FRESH_US
-            && let Some(copy) = self.cache.get(lba)
         {
-            out.copy_from_slice(copy);
-            return Ok(());
+            if let Some(copy) = self.cache.get(lba) {
+                out.copy_from_slice(copy);
+                return Ok(());
+            }
+            if self.copy_held(lba, out) {
+                self.cache.put(lba, out);
+                return Ok(());
+            }
         }
-        self.read_one(generation, lba, out)?;
+        self.ready(generation)?;
+        if !(self.read_together(generation, lba)? && self.copy_held(lba, out)) {
+            self.read_run(generation, lba, out)?;
+            self.next = lba.wrapping_add(1);
+        }
         self.cache.put(lba, out);
         Ok(())
     }
 
-    fn write_one(&mut self, generation: u32, lba: u64, data: &[u8]) -> Result<(), BlockError> {
-        self.writes = self.writes.wrapping_add(1);
-        self.cache.forget(lba);
+    /// Whole sectors, at most `RUN_BYTES`, to the card. Every one of them counts as written from here on, whatever comes of it.
+    fn write_run(&mut self, generation: u32, lba: u64, data: &[u8]) -> Result<(), BlockError> {
+        let sectors = data.as_chunks::<SECTOR>().0;
+        self.writes = self.writes.wrapping_add(sectors.len() as u32);
+        for at in (lba..).take(sectors.len()) {
+            self.cache.forget(at);
+        }
         if self.ready(generation)?.read_only {
             return Err(BlockError::ReadOnly);
         }
-        for part in 0..PARTS {
-            let at = part as usize * PART_BYTES;
-            let chunk = data.get(at..at + PART_BYTES).ok_or(BlockError::OutOfRange)?;
-            let req = Request::Write { generation, lba, part, data: chunk };
-            let got = self.rpc(&req, |r| matches!(r, Reply::Written).then_some(()));
-            got.map_err(|e| self.failed(e))?;
-        }
+        let r = match self.try_write_run(generation, lba, data) {
+            Some(r) => r,
+            None => (lba..).zip(sectors).try_for_each(|(at, s)| self.write_parts(generation, at, s)),
+        };
+        r.map_err(|e| self.failed(e))?;
+        self.wrote = Span { first: lba, count: sectors.len() };
         Ok(())
     }
 
@@ -314,31 +464,31 @@ impl<T: Transport> Clone for BlkDev<'_, T> {
     }
 }
 
+/// `len` bytes from `lba` are whole sectors, and there are numbers for all of them (and for one run more: `step_by` looks ahead).
+fn whole(lba: u64, len: usize) -> Result<(), BlockError> {
+    let end = lba.checked_add((len / SECTOR + RUN_MAX) as u64);
+    (len.is_multiple_of(SECTOR) && end.is_some()).then_some(()).ok_or(BlockError::OutOfRange)
+}
+
 impl<T: Transport> BlockDevice for BlkDev<'_, T> {
     fn sector_count(&self) -> u64 {
         self.blk.borrow().info.sectors
     }
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        if !buf.len().is_multiple_of(SECTOR) {
-            return Err(BlockError::OutOfRange);
-        }
+        whole(lba, buf.len())?;
         // A longer run is the inside of a file, which nobody reads twice soon: straight from the card, and no line is lost.
         if buf.len() == SECTOR {
             return self.blk.borrow_mut().read_kept(self.generation, lba, buf);
         }
-        for (i, s) in buf.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
-            let at = lba.checked_add(i as u64).ok_or(BlockError::OutOfRange)?;
-            self.blk.borrow_mut().read_one(self.generation, at, s)?;
+        for (at, run) in (lba..).step_by(RUN_MAX).zip(buf.chunks_mut(RUN_BYTES)) {
+            self.blk.borrow_mut().read_run(self.generation, at, run)?;
         }
         Ok(())
     }
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        if !buf.len().is_multiple_of(SECTOR) {
-            return Err(BlockError::OutOfRange);
-        }
-        for (i, s) in buf.as_chunks::<SECTOR>().0.iter().enumerate() {
-            let at = lba.checked_add(i as u64).ok_or(BlockError::OutOfRange)?;
-            self.blk.borrow_mut().write_one(self.generation, at, s)?;
+        whole(lba, buf.len())?;
+        for (at, run) in (lba..).step_by(RUN_MAX).zip(buf.chunks(RUN_BYTES)) {
+            self.blk.borrow_mut().write_run(self.generation, at, run)?;
         }
         Ok(())
     }
@@ -378,7 +528,7 @@ impl<'m, T: Transport, K> Medium<'m> for BlkMedium<'m, T, K> {
         (state == State::Ready).then(|| (BlkDev { blk: self.blk, generation }, (self.token)()))
     }
     fn look_again(&mut self) {
-        self.blk.borrow_mut().cache.clear();
+        self.blk.borrow_mut().forget_all();
     }
     fn failed(&mut self) {
         self.blk.borrow_mut().reset();
