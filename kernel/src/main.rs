@@ -108,6 +108,15 @@ mod prod;
 mod c6;
 #[cfg(any(feature = "blk", feature = "c6-dev", feature = "c6-link-bench"))]
 mod sdhost;
+// The sound output's machine (#874): the images with `prod::snddrv` (its cfg in prod/mod.rs), and check-c's rows.
+#[cfg(any(
+    all(feature = "esp32p4", feature = "check"),
+    all(
+        feature = "blk",
+        not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+    )
+))]
+mod sndhost;
 // The P4 slot update (#640): the inactive P4 slot, its C6 pair, TRIAL; started by the dev words in an image with the C6
 // manager.
 #[cfg(all(feature = "esp32p4", not(feature = "check"), feature = "c6-mgr"))]
@@ -170,6 +179,8 @@ mod bringup_procs;
 mod bringup_psram;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_shapes;
+#[cfg(all(feature = "esp32p4", feature = "check"))]
+mod bringup_sound;
 #[cfg(all(feature = "esp32p4", feature = "check"))]
 mod bringup_u;
 #[cfg(all(feature = "esp32p4", feature = "check"))]

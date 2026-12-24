@@ -8,8 +8,8 @@
 use super::*;
 
 /// Descriptors and blocks of one capture.
-const TAP_BLOCKS: usize = 3;
-/// Samples in one capture (30 ms).
+const TAP_BLOCKS: usize = 4;
+/// Samples in one capture (40 ms: more than the output queues, so it crosses its block ends).
 pub const TAP_SAMPLES: usize = TAP_BLOCKS * SAMPLES;
 
 /// The memory a capture goes to, in internal memory. The DMA writes it, so it shares no cache line with anything else.

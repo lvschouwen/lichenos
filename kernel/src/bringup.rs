@@ -257,6 +257,10 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
     // #659 W2 A: core 1's PMA read back (both halves), then check-b's PSRAM lifecycle stage on core 1.
     crate::bringup_life::core1_pma(&mut t, &mut core1);
     crate::bringup_life::run(&mut t, &mut core1);
+    // #874: the sound output, read back at its pads; after the stage, which brought PSRAM up and is done with place 0
+    if HEAVY_ROWS {
+        crate::bringup_sound::run(&mut t);
+    }
     // #623: the hostile-app suite, a PSRAM attacker next to a victim on core 1, in a lifecycle stage of its own.
     #[cfg(not(feature = "check-a"))]
     crate::bringup_hostile::run(&mut t, &mut core1);

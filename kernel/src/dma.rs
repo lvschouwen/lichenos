@@ -1,7 +1,7 @@
 //! The kernel's one DMA map (#622, review-622 A4): every DMA buffer the kernel hands an engine comes from
 //! `map().buf(..)`, checked against the kernel image and NOLOAD memory minus the U stub page, and against every range
-//! a process can be granted (the U stub page, a check image's two app slots, both PSRAM arenas). The sound output
-//! (`prod::snddrv`, #874) is the first driver that uses `buf`.
+//! a process can be granted (the U stub page, a check image's two app slots, both PSRAM arenas). The SD host, the
+//! C6 link and the sound output (#874) take their buffers here.
 //!
 //! The display framebuffer (#684) is the one PSRAM range a DMA engine may read: `buf` still refuses it, `scanout`
 //! claims the once-per-boot `DisplayFb` capability on core 0 and returns it as a `ScanoutBuf` (the scan-out source

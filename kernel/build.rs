@@ -152,9 +152,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*lichen_abi4wipe*", ".text.*6sdhost*"]);
         // #770: the Ethernet frame link service (`kcore::netlinksvc`, `svc::netlink`); its glue is `c6::cold::netlink` (the `cold` rule).
         g.extend([".text.*10netlinksvc*", ".text.*3svc7netlink*"]);
-        // #874: the sound output (`kcore::sndout`, `svc::sndout`), its glue and its registers; entries in prod/blk.rs
+        // #874: the sound output (`kcore::sndout`, `svc::sndout`), its glue, its machine and its registers; entries in prod/blk.rs
         g.extend([".text.*12lichen_kcore6sndout*", ".text.*3svc6sndout*", ".text.*4prod6snddrv*"]);
-        g.push(".text.*esp32p43i2s*");
+        g.extend([".text.*13lichen_kernel7sndhost*", ".text.*esp32p43i2s*"]);
         // #637: the radio service (`kcore::lorasvc`, `svc::lora`); its glue is `c6::cold::lora` (the `cold` rule).
         g.extend([".text.*7lorasvc*", ".text.*3svc4lora*"]);
         // #952: the owner's radio switches and the Wi-Fi policy they block, reached from the cold C6 and system code only
