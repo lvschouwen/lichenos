@@ -367,6 +367,9 @@ pub fn render_or_truncated<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) 
     }
 }
 
+/// The reason a word gets when the kernel's cold code, which acts on it, is not installed (#856).
+pub const NO_COLD_CODE: &str = "no_cold_code";
+
 pub fn render_ok<W: Write>(w: &mut W) -> fmt::Result {
     w.write_str("ok\n")
 }
@@ -808,7 +811,8 @@ mod tests {
         let mut s = String::new();
         render_error(&mut s, ParseError::PidRange.reason()).unwrap();
         render_error(&mut s, "a b").unwrap();
-        assert_eq!(s, "err reason=pid_range\nerr reason=a_b\n");
+        render_error(&mut s, NO_COLD_CODE).unwrap();
+        assert_eq!(s, "err reason=pid_range\nerr reason=a_b\nerr reason=no_cold_code\n");
         assert_eq!(LineError::Overflow.reason(), "line_too_long");
         assert_eq!(LineError::NonPrintable.reason(), "bad_byte");
     }

@@ -48,6 +48,7 @@ const GATHER_ROUNDS: u32 = 200;
 const BUSY_ROOM: usize = 24;
 /// Room for any `err reason=<token>` reply.
 const ERR_ROOM: usize = 40;
+const _: () = assert!("err reason=\r\n".len() + con::NO_COLD_CODE.len() <= ERR_ROOM);
 const _: () = assert!(pd::reply_room(&Command::Ps, MAX_PROCS, 0, 0) <= 2048);
 const _: () = assert!(pd::reply_room(&Command::Mem, MAX_PROCS, 1, 0) <= 2048);
 const _: () = assert!(pd::reply_room(&Command::Faults, 0, 0, FAULTS) <= 2048);
@@ -138,7 +139,15 @@ crate::kcold_fn!(5, __kcold_entry_5, act_cold(a: *const Action) -> () {
 fn act(a: Action) {
     let a = core::mem::ManuallyDrop::new(a);
     // NotReady (no blob): the word is not acted on; its action is dropped, which owns nothing.
-    let _ = act_cold(&*a);
+    if act_cold(&*a).is_err() {
+        no_cold_code();
+    }
+}
+
+/// A word came in and the code that answers it is not installed (a refused install, a RAM load). Resident, like every
+/// late error: without it such a boot looks like a dead console (#856).
+pub fn no_cold_code() {
+    late_error(con::NO_COLD_CODE);
 }
 
 fn act_body(a: Action) {
@@ -337,8 +346,7 @@ fn reply_error(reason: &str) {
 }
 
 // The console's reply builder (the snapshot of versions, boot, pools, counters, watchdog and its rendering) is cold
-// code (#842): a console word, never on a trap or service path. Before the install (or without the blob) a reply is
-// simply not printed.
+// code (#842): a console word, never on a trap or service path. Without the blob no word gets this far (`act`).
 crate::kcold_fn!(4, __kcold_entry_4, reply_cold(cmd: *const Command, pools: *const PoolInfo, np: usize, procs: *const ProcInfo, nr: usize, faults: *const FaultRecord, nf: usize) -> () {
     // SAFETY: `reply` passes its own live slices (a pointer and the length of each), valid for this call.
     unsafe {

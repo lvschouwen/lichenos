@@ -112,8 +112,10 @@ pub fn console_poll() {
                 continue;
             }
         };
-        // NotReady (no cold blob): the line is dropped, like the console's other dev words.
-        let _ = command_cold(line.as_ptr(), n);
+        // NotReady (no cold blob): the word is not acted on, and says so like every other one (#856).
+        if command_cold(line.as_ptr(), n).is_err() {
+            crate::diag::no_cold_code();
+        }
     }
 }
 
