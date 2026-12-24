@@ -29,6 +29,10 @@ pub const DESCS: usize = 8;
 const _: () = assert!(DESCS > 2 * BLOCKS);
 /// No block finished for this long although some are queued: the DMA is stuck, and the output starts over.
 pub const STALL_MS: u32 = 50;
+/// A block counts as finished when its last word left the DMA; the transmitter's own FIFO still holds the end of it. The
+/// output stays on this long after the last one, or that end would be cut off. At least 3 ms with a clock of whole
+/// milliseconds: more than 64 words of two samples (2.7 ms).
+pub const TAIL_MS: u32 = 4;
 
 /// What the service needs of the machine.
 pub trait Host {
@@ -212,19 +216,28 @@ impl<H: Host> SndOut<H> {
         self.conn.filter(|_| tell)
     }
 
-    /// Book what the DMA finished. An empty queue is the end of the list: the output stops, and that is late unless the
-    /// audio process wanted it (STOP) or had not filled the queue yet.
+    /// Book what the DMA finished. An empty queue is the end of the list: the output stops once the last block is out
+    /// (`TAIL_MS`).
     fn advance(&mut self, now_ms: u32) {
         if self.host.finished().is_some_and(|d| self.chain.finished(d) > 0) {
             self.moved_ms = now_ms;
+            if self.chain.is_empty() {
+                self.ran_dry();
+            }
         }
-        let stuck = now_ms.wrapping_sub(self.moved_ms) > STALL_MS;
-        if !self.chain.is_empty() && !stuck && self.host.present() {
+        let still = now_ms.wrapping_sub(self.moved_ms);
+        let on = if self.chain.is_empty() { still < TAIL_MS } else { still <= STALL_MS };
+        if on && self.host.present() {
             return;
         }
         self.host.stop();
         self.running = false;
         self.chain.clear();
+        self.ran_dry();
+    }
+
+    /// The output has nothing to play: late, once, unless the audio process wanted it (STOP) or had not filled the queue yet.
+    fn ran_dry(&mut self) {
         if let Some(run) = self.run.as_mut().filter(|r| r.filled) {
             run.filled = false;
             self.late = self.late.wrapping_add(1);
@@ -239,6 +252,10 @@ impl<H: Host> SndOut<H> {
     /// a block yet and is looked at again in the next pass. No cache is written back or dropped for this: both cores read
     /// and write PSRAM through the one L1 data cache they share, so fences are enough.
     fn take(&mut self) -> bool {
+        // the list ended and its last samples are on their way out: the next block begins a new list, after the stop
+        if self.running && self.chain.is_empty() {
+            return false;
+        }
         let (Some(run), Some(buf)) = (self.run.as_mut(), self.chain.free()) else { return false };
         if !self.host.present() {
             return false;

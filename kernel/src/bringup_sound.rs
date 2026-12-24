@@ -2,7 +2,7 @@
 //! what is judged is what the pads carry, read back by the receiving half of the same I2S (`hw::i2s::loopback`).
 //! - `sound.end`: one block and nothing behind it: after its last sample zeros or nothing; what the three pads do then;
 //! - `sound.rate`: 48000 samples in a second of the system timer, none late, over the first blocks of a stream;
-//! - `sound.pads`: the samples at the pads are the ones written, one for one, from the first on;
+//! - `sound.pads`: the samples at the pads are the ones written, one for one, from the first on, and the USB port let its two go;
 //! - `sound.late`: a process that stops writing gives silence and one late block, no old sound, and can go on;
 //! - `sound.cycles`: a hundred starts, ended in turn by STOP, by a closed connection and by the end of the process; after
 //!   each one nothing is queued, the clock is off and the DMA idle.
@@ -251,7 +251,13 @@ fn rate_and_pads(t: &mut Tally, r: &mut Rig) {
         format_args!("{samples} samples in {us} us: {hz} Hz (want 48000 within 10), late {late:?}"),
     );
     let heard = Heard::of(&r.tap, r.made);
-    record(t, "sound.pads", Some(ok && heard.is_from_start()), format_args!("{heard} (want all {TAP_SAMPLES})"));
+    let usb = gpio::usj_holds_pads();
+    record(
+        t,
+        "sound.pads",
+        Some(ok && heard.is_from_start() && !usb),
+        format_args!("{heard} (want all {TAP_SAMPLES}); the USB port has LRCLK and the amplifier's pin: {usb}"),
+    );
     let _ = r.call(Request::Stop);
     r.passes(DRAIN_MS, false);
 }

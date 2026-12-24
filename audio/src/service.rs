@@ -14,7 +14,7 @@ use lichen_abi::svc::audio::{
 };
 use lichen_abi::{err, svc::id};
 
-/// Output samples of one `render`: what one message to the kernel carries (240 bytes), 2.5 ms.
+/// Output samples of one `render`: a quarter of the block the kernel takes (240 of its 960 bytes), 2.5 ms.
 pub const PART: usize = 120;
 /// Windows of shared memory the service may hold at once (`kcore::pmp::WINDOWS`).
 pub const MAPPED: usize = 4;

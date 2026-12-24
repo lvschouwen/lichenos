@@ -43,11 +43,35 @@ pub const fn bank_bit(pin: u32) -> (usize, u32) {
     }
 }
 
+/// USB_SERIAL_JTAG_CONF0_REG (`usb_serial_jtag_reg.h`), USB_PAD_ENABLE: 1 after a reset.
+const USJ_CONF0: usize = 0x500D_2018;
+const USJ_PAD_ENABLE: u32 = 1 << 14;
+/// Whether `pin` is a pad of the USB-Serial-JTAG port: D- on 24, D+ on 25 (`soc/usb_pins.h`). The other internal port, on 26
+/// and 27 (USB_WRAP), leaves its pads alone after a reset, and nothing here switches it on.
+pub const fn usj_pad(pin: u32) -> bool {
+    matches!(pin, 24 | 25)
+}
+/// Take `pin` from the USB-Serial-JTAG port, which otherwise goes on driving and pulling it whatever the IO_MUX selects (IDF
+/// `gpio_ll_func_sel`). The console is UART0, so nobody uses that port. Every function that gives a pad a use calls this.
+fn take_from_usb(pin: u32) {
+    if usj_pad(pin) && usj_holds_pads() {
+        // SAFETY: the port's own configuration register, one bit, read-modify-write; its bus clock is on after a reset and
+        // never switched off. Core 0 sets up pads, outside any trap handler.
+        unsafe { modify32(USJ_CONF0, USJ_PAD_ENABLE, 0) };
+    }
+}
+/// The USB-Serial-JTAG port still has its two pads.
+pub fn usj_holds_pads() -> bool {
+    // SAFETY: as above, a read without side effects.
+    unsafe { read32(USJ_CONF0) & USJ_PAD_ENABLE != 0 }
+}
+
 /// Make `pin` a push-pull output at `level`, with the input path on so `level_in` reads the pad back.
 /// The level is latched before the output is enabled, so the pad never glitches through the other level.
 pub fn output(pin: u32, level: bool) {
     check_pin(pin);
     let (bank, bit) = bank_bit(pin);
+    take_from_usb(pin);
     // SAFETY: GPIO matrix / IO_MUX / GPIO registers of this chip for a valid pin; this is the pin's whole setup.
     unsafe {
         write32(if level { OUT_W1TS[bank] } else { OUT_W1TC[bank] }, bit);
@@ -112,6 +136,7 @@ pub const fn pad_word(old: u32, p: Pad) -> u32 {
 /// Set a pad's function, input enable, pull and drive strength.
 pub fn configure_pad(pin: u32, p: Pad) -> Result<(), RouteError> {
     routable(pin)?;
+    take_from_usb(pin);
     let addr = IO_MUX + 4 + 4 * pin as usize;
     // SAFETY: the IO_MUX word of a valid, non-reserved pad; read-modify-write of this pad only.
     unsafe { write32(addr, pad_word(read32(addr), p)) };
@@ -131,6 +156,7 @@ pub fn configure_iomux(pin: u32, func: u32, p: Pad) -> Result<(), RouteError> {
     if func > 7 {
         return Err(RouteError::Signal);
     }
+    take_from_usb(pin);
     let addr = IO_MUX + 4 + 4 * pin as usize;
     // SAFETY: the IO_MUX word of a valid, non-reserved pad; read-modify-write of this pad only.
     unsafe { write32(addr, iomux_word(read32(addr), func, p)) };
@@ -219,6 +245,7 @@ pub fn route_output(pin: u32, signal: u32, oen: Oen, invert: bool) -> Result<(),
     let word = out_sel_word(signal, oen, invert)?;
     let (bank, bit) = bank_bit(pin);
     let mux = IO_MUX + 4 + 4 * pin as usize;
+    take_from_usb(pin);
     // SAFETY: matrix, IO_MUX and GPIO_ENABLE registers of a valid pin; the signal passed the CORE_GPIO check.
     unsafe {
         write32(FUNC_OUT_SEL_CFG + 4 * pin as usize, word);
@@ -233,6 +260,7 @@ pub fn route_output(pin: u32, signal: u32, oen: Oen, invert: bool) -> Result<(),
 pub fn route_input(pin: u32, signal: u32, invert: bool) -> Result<(), RouteError> {
     let word = in_sel_word(signal, pin, invert)?;
     let mux = IO_MUX + 4 + 4 * pin as usize;
+    take_from_usb(pin);
     // SAFETY: matrix and IO_MUX registers of a valid pin and a signal that passed the CORE_GPIO check.
     unsafe {
         modify32(mux, MCU_SEL_MASK, MCU_SEL_GPIO | FUN_IE);
@@ -424,6 +452,14 @@ pub fn scan_core_gpio() -> CoreGpioRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usb_port_has_two_pads_and_its_register_is_the_idf_one() {
+        // io_mux_reg.h hw_ver1: USB_USJ_INT_PHY_DM/DP_GPIO_NUM 24 and 25; usb_serial_jtag_reg.h: CONF0 +0x18, bit 14
+        assert!((0..PADS as u32).all(|p| usj_pad(p) == (p == 24 || p == 25)));
+        assert_eq!((USJ_CONF0, USJ_PAD_ENABLE), (0x500D_2000 + 0x18, 0x4000));
+        assert!(usj_pad(crate::i2s::AMP_PIN) && usj_pad(crate::i2s::LRCLK_PIN), "why it matters");
+    }
 
     #[test]
     fn pad_interrupt_registers_are_the_idf_ones() {

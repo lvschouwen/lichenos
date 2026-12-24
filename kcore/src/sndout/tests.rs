@@ -147,6 +147,14 @@ impl T {
         self.now += 1;
         self.s.poll(self.now)
     }
+    /// The passes after the one that saw the queue empty, until the last samples are out.
+    fn tail(&mut self) {
+        for _ in 0..TAIL_MS {
+            assert!(self.s.host.clocks && self.s.busy(), "the last samples are still on their way");
+            assert_eq!(self.poll(), None);
+        }
+        assert!(!self.s.host.clocks);
+    }
     /// START, and the first three blocks: the output runs.
     fn running(&mut self) {
         self.start();
@@ -176,7 +184,7 @@ fn blocks_play_in_order_and_without_a_gap_and_stop_ends_the_clocks() {
         t.s.host.play();
         t.poll();
     }
-    assert!(!t.s.host.clocks);
+    t.tail();
     assert_eq!(t.s.host.played, (1..=1000).map(|n| n as i16).collect::<Vec<_>>());
     assert_eq!((t.status().late, t.s.host.starts), (0, 1));
 }
@@ -220,7 +228,38 @@ fn a_long_pause_of_core_0_is_one_late_block_and_no_repeat() {
     t.now += 400;
     t.poll();
     assert_eq!(t.s.host.played, [1, 2, 3]);
-    assert_eq!((t.s.host.clocks, t.status().late), (false, 1));
+    assert_eq!(t.status().late, 1);
+    t.tail();
+    assert_eq!(t.status().late, 1);
+}
+
+#[test]
+fn the_last_samples_leave_the_transmitter_before_the_stop() {
+    let mut t = T::new();
+    t.running();
+    for _ in 0..3 {
+        t.s.host.play();
+    }
+    t.poll();
+    // late at that moment; a new block in the tail does not take it back and does not cut the end off
+    assert_eq!((t.status().late, t.status().running), (1, true));
+    t.publish(4);
+    for _ in 1..TAIL_MS {
+        assert_eq!(t.poll(), None);
+        assert!(t.s.host.clocks);
+    }
+    // the pass that stops takes the block that waited: it begins the next list
+    assert_eq!((t.poll(), t.s.host.clocks), (Some(AUDIO.conn), false));
+    assert_eq!((t.status().taken, t.status().late), (4, 1));
+    for n in 5..=6 {
+        t.publish(n);
+        assert_eq!(t.poll(), Some(AUDIO.conn));
+    }
+    assert_eq!((t.s.host.clocks, t.s.host.starts), (true, 2));
+    // an output that failed is switched off at once
+    t.s.host.broken = true;
+    t.poll();
+    assert!(!t.s.host.clocks);
 }
 
 #[test]
@@ -351,11 +390,11 @@ fn a_closed_connection_ends_its_start() {
     assert!(t.s.run.is_some());
     t.s.conn_closed(AUDIO.conn);
     t.publish(4);
-    for _ in 0..4 {
+    for _ in 0..3 {
         t.s.host.play();
         assert_eq!(t.poll(), None);
     }
-    assert!(!t.s.host.clocks);
+    t.tail();
     assert_eq!((t.s.host.played.as_slice(), t.s.late), (&[1, 2, 3][..], 0));
 }
 
@@ -370,7 +409,8 @@ fn a_sound_shorter_than_the_queue_is_played_at_stop() {
     assert!(t.s.host.clocks);
     t.s.host.play();
     t.poll();
-    assert_eq!((t.s.host.played.as_slice(), t.s.host.clocks, t.s.late), (&[1][..], false, 0));
+    t.tail();
+    assert_eq!((t.s.host.played.as_slice(), t.s.late), (&[1][..], 0));
     assert_eq!(t.call(&AUDIO, Request::Stop), Ok(Reply::Stopped), "a STOP without a START is fine");
     assert!(!t.s.host.clocks);
 }
@@ -407,7 +447,7 @@ fn without_sound_a_pass_touches_nothing() {
     quiet(&mut t);
     t.status();
     quiet(&mut t);
-    // busy to the last block, which is also the end of the clocks
+    // busy to the last sample, which is also the end of the clocks
     t.running();
     t.call(&AUDIO, Request::Stop).unwrap();
     for _ in 0..3 {
@@ -415,7 +455,7 @@ fn without_sound_a_pass_touches_nothing() {
         t.s.host.play();
         t.poll();
     }
-    assert!(!t.s.host.clocks);
+    t.tail();
     quiet(&mut t);
 }
 
@@ -429,6 +469,7 @@ fn a_hundred_starts_and_stops_leave_nothing_behind() {
             t.s.host.play();
         }
         t.poll();
+        t.tail();
         assert_eq!((t.s.host.starts, t.s.host.clocks, t.s.chain.len(), t.s.busy()), (round, false, 0, false));
         assert!(t.s.host.list.borrow().is_empty());
     }
