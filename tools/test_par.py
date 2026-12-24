@@ -151,6 +151,19 @@ class Par(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("left", out)
 
+    def test_the_compiler_cache_starts_first_on_a_folder_that_stays(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = os.path.join(d, "calls")
+            with open(os.path.join(d, "sccache"), "w") as f:
+                f.write('#!/bin/sh\necho "$1 $TMPDIR" >> %s\nexit 1\n' % calls)  # 1: it is running already
+            os.chmod(os.path.join(d, "sccache"), 0o755)
+            for path in (d + ":/usr/bin:/bin", "/usr/bin:/bin"):  # with an sccache, then without one
+                p = subprocess.run([sys.executable, "-I", par.__file__], input="a\t-\techo step >> %s\n" % calls, text=True,
+                                   env={"HOME": d, "PATH": path, "XDG_CACHE_HOME": d + "/cache"}, stdout=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 0)
+            with open(calls) as f:
+                self.assertEqual(f.read().splitlines(), ["--start-server %s/cache/sccache-tmp" % d, "step", "step"])
+
     def test_a_bad_plan_is_refused(self):
         for text in ("", "a\t-\n", "a\tb\ttrue\nb\t-\ttrue\n", "a\t-\ttrue\na\t-\ttrue\n"):
             with self.assertRaises(ValueError):

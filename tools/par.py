@@ -195,6 +195,19 @@ def run(steps, places, out=sys.stdout, jobs=None):
         shutil.rmtree(base, ignore_errors=True)
 
 
+def start_sccache(env=os.environ):
+    """The sccache server keeps the TMPDIR of whoever starts it. Started by a step, it loses that folder when the step
+    ends, and every later build of the run fails with "Failed to create temp dir" (#839). So it starts here, before the
+    first step, on a folder that stays. When it runs already, or there is no sccache, this does nothing."""
+    tmp = os.path.join(env.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "sccache-tmp")
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        subprocess.run(["sccache", "--start-server"], env={**env, "TMPDIR": tmp}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # a build without the server says so itself
+
+
 def main(argv):
     jobs = Jobserver.from_env()
     places = None if jobs else os.environ.get("CARGO_BUILD_JOBS") or str(os.cpu_count() or 2)
@@ -213,6 +226,7 @@ def main(argv):
     except ValueError as e:
         print("par.py: %s" % e, file=sys.stderr)
         return 2
+    start_sccache()
     return run(steps, int(places) if places else len(steps), jobs=jobs)
 
 
