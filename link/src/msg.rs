@@ -63,6 +63,9 @@ pub mod bt_refusal {
     pub const FAULT: u8 = 4;
 }
 
+/// The longest a device may take to answer BT_SET: its radio finishes a join or a scan first. The host gives up after it.
+pub const BT_ANSWER_MS: u32 = 20_000;
+
 /// What the device's Bluetooth controller is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BtState {

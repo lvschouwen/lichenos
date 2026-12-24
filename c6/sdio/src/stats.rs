@@ -34,7 +34,9 @@ pub struct Stats {
     pub wifi_bad: u32,
     /// The Ethernet channel (#870), not in the diag line (its field set is pinned; `NetLog` prints them): frames accepted from
     /// the host for the radio, bodies refused, frames sent to the host, NOT_UP signals sent, and frames dropped because the
-    /// station was down (either direction), no session was up, or a queue was full (either direction, tail drop).
+    /// station was down (either direction), no session was up, or a queue was full (either direction, tail drop). From the air the
+    /// queue is full only for a host that has read nothing for `NET_STALL_MS`: a unicast frame in `net_drop_full` means that the
+    /// host stood still that long, not that the air was faster than the link (those frames wait in the driver).
     pub net_rx: u32,
     pub net_bad: u32,
     pub net_tx: u32,

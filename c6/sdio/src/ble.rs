@@ -12,11 +12,12 @@
 //!
 //! **One command at a time.** The controller's library halts the chip when commands find it without a buffer. The host has one
 //! credit on this channel, and it goes back with the answer to its command (or when the controller stops).
+use crate::attempt::{JOIN_LIMIT_MS, SCAN_LIMIT_MS};
 use crate::fifo::Fifo;
 use crate::stats::Stats;
 use lichen_link::BtState;
 use lichen_link::hci::{self, Answer, Packet, event, opcode};
-use lichen_link::msg::bt_refusal;
+use lichen_link::msg::{BT_ANSWER_MS, bt_refusal};
 
 /// The longest command on the list: indicator, opcode, length, an event mask.
 pub const CMD_MAX: usize = 4 + MASK_LEN;
@@ -61,6 +62,8 @@ pub enum Do {
 /// Between the end of a controller and the next start, so that a host that keeps switching does not hold up the radio thread,
 /// which serves Wi-Fi too. A stop never waits.
 pub const START_PAUSE_MS: u32 = 1_000;
+/// A start waits for the join or the scan that runs, and for the pause; the host waits no longer than this.
+const _: () = assert!(JOIN_LIMIT_MS + START_PAUSE_MS < BT_ANSWER_MS && SCAN_LIMIT_MS + START_PAUSE_MS < BT_ANSWER_MS);
 
 /// The controller, as the radio thread last said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -27,8 +27,8 @@ pub fn parse(line: &str) -> Result<Bt, &'static str> {
     }
 }
 
-/// How long the C6 may take to answer the switch: its radio thread finishes a join or a scan first.
-pub const SWITCH_MS: u32 = 20_000;
+/// How long the C6 may take to answer the switch.
+pub const SWITCH_MS: u32 = lichen_link::msg::BT_ANSWER_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
