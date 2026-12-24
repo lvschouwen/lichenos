@@ -403,8 +403,8 @@ guard_sys_dev_stays_out_of_every_other_image() {
   # The settings dev commands with their synthetic caps: their module's symbols (command is #[inline(never)], the parser
   # is kcore's setcmd) and the parser's refusal text in the loaded image (the reply lines are format pieces, too short
   # to grep). Prod proves the caps gate with a real manifest (#634).
-  sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|pkgcmd::|prod::jobcmd::|prod::pkgapp::|c6upcmd::|p4upcmd::|wificmd::|c6::mgr::cold::word|p4up::cold::word|c6::cold::wifi::word|prod::shot::|fbcap::'
-  sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_pkg_cmd|bad_c6up_cmd|bad_p4up_cmd|bad_wifi_cmd'
+  sd_syms='sysdev::|setcmd::|keycmd::|fscmd::|pkgcmd::|prod::jobcmd::|prod::pkgapp::|c6upcmd::|p4upcmd::|wificmd::|c6::mgr::cold::word|p4up::cold::word|c6::cold::wifi::word|btcmd::|c6::cold::bt::|lichen_bt::|bt_hci::|prod::shot::|fbcap::'
+  sd_text='bad_caps|bad_power|bad_key_cmd|bad_fs_cmd|bad_pkg_cmd|bad_c6up_cmd|bad_p4up_cmd|bad_wifi_cmd|bad_bt_cmd'
   sd_nm=$("$NM" -C target/lichen/esp32p4/kernel-sys-dev.elf)
   if ! grep -Eq "$sd_syms" <<<"$sd_nm" || ! grep -aqE "$sd_text" target/lichen/esp32p4/kernel-sys-dev.bin; then
     echo "guard self-test failed: the sys-dev image shows no settings dev symbol or text" >&2
@@ -436,18 +436,19 @@ guard_sys_dev_stays_out_of_every_other_image() {
       exit 1
     fi
   done
-  # #909: the dev console's C6 words are split. The P4 update words (p4up) are in sys-dev-prod only; the C6 install (c6up) and
-  # the Wi-Fi bench words (wifi) in sys-dev-net only, each in the one image that carries its bench rows.
+  # #909: the dev console's C6 words are split. The P4 update words (p4up) are in sys-dev-prod only; the C6 install (c6up),
+  # the Wi-Fi bench words (wifi) and Bluetooth (bt, #873) in sys-dev-net only, each in the one image that carries its bench rows.
   if ! grep -Eq 'p4up::cold::word' <<<"$sdp_nm" || ! grep -aq 'bad_p4up_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin; then
     echo "guard self-test failed: kernel-sys-dev-prod lacks the p4up words" >&2
     exit 1
   fi
   if ! grep -Eq 'c6::mgr::cold::word' <<<"$sdn_nm" || ! grep -aq 'bad_c6up_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin \
-    || ! grep -Eq 'c6::cold::wifi::word' <<<"$sdn_nm" || ! grep -aq 'bad_wifi_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin; then
-    echo "guard self-test failed: kernel-sys-dev-net lacks the c6up or wifi words" >&2
+    || ! grep -Eq 'c6::cold::wifi::word' <<<"$sdn_nm" || ! grep -aq 'bad_wifi_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin \
+    || ! grep -Eq 'c6::cold::bt::word' <<<"$sdn_nm" || ! grep -aq 'bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin; then
+    echo "guard self-test failed: kernel-sys-dev-net lacks the c6up, wifi or bt words" >&2
     exit 1
   fi
-  if grep -Eq 'c6::mgr::cold::word|c6::cold::wifi::word|c6upcmd::|wificmd::' <<<"$sdp_nm" || grep -aqE 'bad_c6up_cmd|bad_wifi_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin \
+  if grep -Eq 'c6::mgr::cold::word|c6::cold::wifi::word|c6upcmd::|wificmd::|btcmd::|c6::cold::bt::|lichen_bt::' <<<"$sdp_nm" || grep -aqE 'bad_c6up_cmd|bad_wifi_cmd|bad_bt_cmd' target/lichen/esp32p4/kernel-sys-dev-prod.bin \
     || grep -Eq 'p4up::cold::word|p4upcmd::' <<<"$sdn_nm" || grep -aq 'bad_p4up_cmd' target/lichen/esp32p4/kernel-sys-dev-net.bin; then
     echo "a dev console word group is in the wrong dev image (#909)" >&2
     exit 1

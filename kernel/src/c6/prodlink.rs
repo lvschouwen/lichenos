@@ -130,6 +130,8 @@ fn step(want: Levels) {
     super::cold::netlink::pump(&mut n.session, (now / 1000) as u32);
     #[cfg(feature = "c6-mgr")]
     super::cold::lora::pump(&mut n.session, (now / 1000) as u32);
+    #[cfg(feature = "dev-bt")]
+    super::cold::bt::pump(&mut n.session);
     DARK.store(n.light.dark(), Relaxed);
 }
 
@@ -154,6 +156,8 @@ fn on_event(n: &mut Net, e: HostEvent) {
             }
             n.light.lost();
             super::cold::wifi::link_down();
+            #[cfg(feature = "dev-bt")]
+            super::cold::bt::link_down();
         }
         HostEvent::Wifi(st) => super::cold::wifi::status(&mut n.session, st, (now_us() / 1000) as u32),
         HostEvent::WifiScan(st) => {
@@ -161,6 +165,8 @@ fn on_event(n: &mut Net, e: HostEvent) {
             #[cfg(feature = "sys-dev")]
             kprintln!("c6 wifi: scan {st:?} n={}", n.session.scan().len());
         }
+        #[cfg(feature = "dev-bt")]
+        HostEvent::Bt(b) => super::cold::bt::said(&mut n.session, b),
         // [op, status, screen %, keyboard %]: status 0 is done, and the levels are the PWM's read back
         HostEvent::Backlight([op, status, screen, keyboard]) => {
             if status == 0 && op & !0x80 != BL_GET {

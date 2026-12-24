@@ -1212,6 +1212,20 @@ class P4UpTests(unittest.TestCase):
         self.assertEqual(capture.Reply("wifi scan").feed("err reason=busy"), "err")
         self.assertIsNone(capture.Reply("wifi scan").feed("ok"))
 
+    def test_the_bt_words_are_answered_like_the_wifi_words(self):
+        for ok in ("bt start", "bt info", "bt stop"):
+            self.assertTrue(capture.word_ok(ok), ok)
+        for bad in ("bt", "bt start now", "bt adv", "bt  start"):
+            self.assertFalse(capture.word_ok(bad), bad)
+        self.assertIn("bt", capture.NO_RETRY)
+        r = capture.Reply("bt info")
+        for line in ("bt info phase=on tx=3 rx=3 bad=0", "c6 ble mem: free=1", "wifi list n=0", "bt info hci=12"):
+            self.assertIsNone(r.feed(line), line)
+        self.assertEqual(r.feed("ok"), "ok")
+        self.assertEqual(len(r.lines), 3)
+        self.assertEqual(capture.Reply("bt start").feed("err reason=no_link"), "err")
+        self.assertIsNone(capture.Reply("bt start").feed("ok"))
+
     def test_the_pkg_words_have_their_own_grammar(self):
         key = "ab" * 32
         for ok in ("pkg list", "pkg clear", f"pkg add {key}", "pkg remove " + "0f" * 8):

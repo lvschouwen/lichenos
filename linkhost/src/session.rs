@@ -13,10 +13,14 @@
 //!
 //! Every failure (a bus error, a HELLO that is not answered, a refused handshake, a peer lost, a frame the host cannot
 //! take, a transmit that finds no buffer for `STUCK_MS`) ends in step 1: the same procedure is the recovery for all.
+#[cfg(feature = "bt")]
+mod bt;
 #[cfg(feature = "lora")]
 mod lora;
 use crate::counters::Counters;
 use crate::{Wire, BL_REPLY, DIAG_ECHO_REPLY, DIAG_LINE, INTR_RESYNC, REG_GEN, REG_RESYNC};
+#[cfg(feature = "bt")]
+pub use bt::{BtCounts, BtSlots, HCI_MAX};
 #[cfg(feature = "net")]
 use lichen_link::net::{decode as net_decode, NetMsg, MAX_ETH};
 use lichen_link::wifi::{Request as WifiRequest, Status as WifiStatus, BODY_MAX as WIFI_MAX, W_STATUS};
@@ -60,13 +64,16 @@ pub const fn host_config(build_id: u32) -> Config {
     let net = if cfg!(feature = "net") { Channel::Net.cap() } else { 0 };
     // the LoRa channel (#637, feature `lora`): one credit: a heard frame keeps it until it is taken
     let lora = if cfg!(feature = "lora") { Channel::Lora.cap() } else { 0 };
+    // Bluetooth (#873, feature `bt`): the switch and the HCI channel, one packet's slot
+    let bt = if cfg!(feature = "bt") { Channel::Hci.cap() | lichen_link::CAP_BT } else { 0 };
     Config {
         caps: Channel::Control.cap()
             | Channel::Diag.cap()
             | Channel::Backlight.cap()
             | Channel::Wifi.cap()
             | net
-            | lora,
+            | lora
+            | bt,
         required: Channel::Control.cap(),
         max_frame: MAX_FRAME as u16,
         window: 4,
@@ -76,7 +83,7 @@ pub const fn host_config(build_id: u32) -> Config {
             2,
             if cfg!(feature = "lora") { 1 } else { 0 },
             2,
-            0,
+            if cfg!(feature = "bt") { 1 } else { 0 },
             0,
             if cfg!(feature = "net") { 1 } else { 0 },
         ],
@@ -166,6 +173,9 @@ pub enum HostEvent {
     /// A scan finished (`Session::scan`): `Done` with the list, or refused (`Busy` during a join, `Fault`).
     #[cfg(feature = "wifi-scan")]
     WifiScan(ScanStatus),
+    /// The C6's Bluetooth controller: the answer to `Session::bt_switch`, and any later change (#873).
+    #[cfg(feature = "bt")]
+    Bt(lichen_link::BtState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +434,9 @@ pub struct Session {
     /// What this session's device said of parameters and sweeps while there are no slots yet (`lora_attach` hands it on).
     #[cfg(feature = "lora")]
     lora_early: lora::Early,
+    /// Bluetooth's slots, in the kernel's PSRAM too (`bt_attach`).
+    #[cfg(feature = "bt")]
+    bt: Option<&'static BtSlots>,
     #[cfg(feature = "wifi-scan")]
     scan_ask: bool,
     #[cfg(feature = "wifi-scan")]
@@ -556,6 +569,8 @@ impl Session {
             f!((*dst).lora).write(None);
             #[cfg(feature = "lora")]
             f!((*dst).lora_early).write(lora::Early::NONE);
+            #[cfg(feature = "bt")]
+            f!((*dst).bt).write(None);
             #[cfg(feature = "wifi-scan")]
             {
                 f!((*dst).scan_ask).write(false);
@@ -604,6 +619,8 @@ impl Session {
             lora: None,
             #[cfg(feature = "lora")]
             lora_early: lora::Early::NONE,
+            #[cfg(feature = "bt")]
+            bt: None,
             #[cfg(feature = "wifi-scan")]
             scan_ask: false,
             #[cfg(feature = "wifi-scan")]
@@ -799,6 +816,8 @@ impl Session {
         // a frame the service already reported refused (link down) must not go out after a re-link
         #[cfg(feature = "lora")]
         self.lora_reset();
+        #[cfg(feature = "bt")]
+        self.bt_reset();
         self.drop_waiting();
         self.out_len = 0;
         self.burst = 0;
@@ -1101,6 +1120,8 @@ impl Session {
                 self.stats.up = self.stats.up.saturating_add(1);
                 self.hello_misses = 0;
                 self.phase = Phase::Up;
+                #[cfg(feature = "bt")]
+                self.bt_up();
                 self.event(HostEvent::Up { peer_build: e.peer_build });
             }
             Event::Refused { .. } => self.fail(now, DownWhy::Refused, None),
@@ -1141,6 +1162,12 @@ impl Session {
                     let _ = self.link.grant(Channel::Lora, 1);
                 }
             }
+            #[cfg(feature = "bt")]
+            Event::Data { channel: Channel::Hci, payload } => {
+                if Self::bt_received(self.bt, payload) {
+                    let _ = self.link.grant(Channel::Hci, 1);
+                }
+            }
             #[cfg(feature = "wifi-scan")]
             Event::Data { channel: Channel::Wifi, payload } if payload.first() == Some(&W_SCAN_RESULT) => {
                 match ScanPage::decode(payload) {
@@ -1164,7 +1191,11 @@ impl Session {
                 }
                 let _ = self.link.grant(channel, 1);
             }
-            Event::Control(_) => {
+            Event::Control(_c) => {
+                #[cfg(feature = "bt")]
+                if let lichen_link::msg::Control::BtState(s) = _c {
+                    self.res.push(HostEvent::Bt(s));
+                }
                 let _ = self.link.grant(Channel::Control, 1);
             }
             Event::Ack | Event::PeerLost => {}
@@ -1191,6 +1222,8 @@ impl Session {
         }
         #[cfg(feature = "lora")]
         self.lora_drop_unoffered();
+        #[cfg(feature = "bt")]
+        self.bt_credit();
         if !self.wants_out() || !self.buffer_free(w)? {
             return Ok(());
         }
@@ -1207,6 +1240,7 @@ impl Session {
             || self.net_pending()
             || self.lora_wants()
             || self.scan_pending()
+            || self.bt_pending()
             || self.link.needs_carrier()
     }
 
@@ -1222,6 +1256,26 @@ impl Session {
 
     #[cfg(not(feature = "wifi-scan"))]
     fn scan_pending(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "bt")]
+    fn bt_pending(&self) -> bool {
+        self.bt_wants()
+    }
+
+    #[cfg(not(feature = "bt"))]
+    fn bt_pending(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "bt")]
+    fn build_bt_opt(&mut self, now: u32) -> bool {
+        self.build_bt(now)
+    }
+
+    #[cfg(not(feature = "bt"))]
+    fn build_bt_opt(&mut self, _now: u32) -> bool {
         false
     }
 
@@ -1276,7 +1330,7 @@ impl Session {
                 return true;
             }
         }
-        self.build_scan(now) || self.build_net(now) || self.build_lora_opt(now)
+        self.build_scan(now) || self.build_net(now) || self.build_lora_opt(now) || self.build_bt_opt(now)
     }
 
     #[cfg(feature = "wifi-scan")]
@@ -1319,7 +1373,16 @@ impl Session {
     }
 
     fn build_carrier(&mut self, now: u32) -> bool {
-        for ch in [Channel::Control, Channel::Diag, Channel::Backlight, Channel::Lora, Channel::Wifi, Channel::Net] {
+        for ch in [
+            Channel::Control,
+            Channel::Diag,
+            Channel::Backlight,
+            Channel::Lora,
+            Channel::Wifi,
+            Channel::Net,
+            #[cfg(feature = "bt")]
+            Channel::Hci,
+        ] {
             match self.link.carrier(ch, &mut self.tx) {
                 Ok(n) => {
                     self.commit(n, now);

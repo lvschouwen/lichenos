@@ -116,6 +116,8 @@ sys-dev = ["esp32p4", "lichen-link-host?/wifi-scan"]
 dev-p4up = ["sys-dev", "c6-mgr"]
 dev-c6up = ["sys-dev", "c6-mgr"]
 dev-wifi = ["sys-dev", "c6-mgr"]
+# #873: `bt start|info|stop`, the C6's Bluetooth controller through `lichen-bt`. sys-dev-net only: nothing else links the library.
+dev-bt = ["sys-dev", "c6-mgr", "dep:lichen-bt", "dep:critical-section", "lichen-link-host/bt"]
 # #916: the `screen` word, the frame on the glass as console lines (prod/shot.rs, cold code; fbcap in kcore). Needs the display service: the
 # images with the prod bundle (sys-dev-prod, sys-dev-net).
 dev-screen = ["sys-dev"]
@@ -143,6 +145,9 @@ lichen-platform-esp32p4 = { path = "../platform/esp32p4", optional = true }
 # #794: the P4 end of the C6 link (prod and the c6-link-bench image).
 lichen-link-host = { path = "../linkhost", optional = true }
 lichen-link = { path = "../link", optional = true }
+# #873: the Bluetooth host's side (`dev-bt`), and the critical section its wakers ask the image for.
+lichen-bt = { path = "../bt", optional = true }
+critical-section = { version = "1", features = ["restore-state-bool"], optional = true }
 
 # build.rs decodes the C6 manifest with the kernel's own parser (#734).
 [build-dependencies]

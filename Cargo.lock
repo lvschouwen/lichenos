@@ -640,7 +640,9 @@ name = "lichen-kernel"
 version = "0.1.0"
 dependencies = [
  "boot-core",
+ "critical-section",
  "lichen-abi",
+ "lichen-bt",
  "lichen-gfx",
  "lichen-kcore",
  "lichen-link",
@@ -660,6 +662,8 @@ dependencies = [
 name = "lichen-link-host"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
+ "lichen-bt",
  "lichen-c6-sdio",
  "lichen-link",
  "lichen-link-host",

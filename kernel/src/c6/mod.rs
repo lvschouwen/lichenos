@@ -48,8 +48,12 @@ mod sdio;
 #[cfg(feature = "c6-link")]
 pub mod prodlink;
 // Cold code by path (#770: the Wi-Fi station's P4 side), reached from prodlink only.
+#[cfg(feature = "dev-bt")]
+mod btpipe;
 #[cfg(feature = "c6-link")]
 pub mod cold;
+#[cfg(feature = "dev-bt")]
+mod critsec;
 #[cfg(any(feature = "c6-link", feature = "c6-link-bench"))]
 mod wire;
 #[cfg(feature = "c6-dev")]

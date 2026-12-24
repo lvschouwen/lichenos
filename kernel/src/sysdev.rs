@@ -123,6 +123,7 @@ fn is_word(l: &str) -> bool {
         || (cfg!(feature = "dev-c6up") && l.starts_with("c6up "))
         || (cfg!(feature = "dev-p4up") && l.starts_with("p4up "))
         || (cfg!(feature = "dev-wifi") && l.starts_with("wifi "))
+        || (cfg!(feature = "dev-bt") && l.starts_with("bt "))
         // #916: a prefix test, resident; the grammar is `lichen_kcore::fbcap`'s, run in cold code
         || (cfg!(feature = "dev-screen") && (l == "screen" || l.starts_with("screen ")))
 }
@@ -171,6 +172,11 @@ fn command(line: &str) {
     #[cfg(feature = "dev-wifi")]
     if lichen_kcore::wificmd::is_wifi(line) {
         return crate::c6::cold::wifi::word(line);
+    }
+    // #873: the C6's Bluetooth controller
+    #[cfg(feature = "dev-bt")]
+    if lichen_kcore::btcmd::is_bt(line) {
+        return crate::c6::cold::bt::word(line);
     }
     // #640: the P4 slot update's words (`dev-p4up`, #909)
     #[cfg(feature = "dev-p4up")]

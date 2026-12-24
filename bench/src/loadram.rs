@@ -146,6 +146,7 @@ pub fn retry_ok(word: &str) -> bool {
                 | "time"
                 | "fs"
                 | "wifi"
+                | "bt"
         )
     )
 }
@@ -292,8 +293,8 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
     if is_c6(word) {
         return pick_c6_reply(lines);
     }
-    if word.starts_with("wifi ") {
-        return pick_wifi_reply(lines);
+    if let Some(own) = ["wifi ", "bt "].iter().find(|p| word.starts_with(**p)) {
+        return pick_own_reply(own, lines);
     }
     if is_line_reply(word) {
         // the helper framed exactly the reply line; an `err` token in it ends it as an err
@@ -329,12 +330,12 @@ pub fn pick_reply(word: &str, lines: &[&str]) -> Option<Reply> {
     None
 }
 
-/// A wifi word's reply (#871): `wifi ...` lines (a scan list has several), each free text, then `ok`; or `err reason=<x>` before
+/// A wifi or bt word's reply (#871, #873): `wifi ...` lines (a scan list has several), each free text, then `ok`; or `err reason=<x>` before
 /// any. They are not `tag key=value` records, so the reply carries none; only its terminator counts. Other lines are ignored.
-fn pick_wifi_reply(lines: &[&str]) -> Option<Reply> {
+fn pick_own_reply(own: &str, lines: &[&str]) -> Option<Reply> {
     let mut seen = false;
     for &l in lines {
-        if l.starts_with("wifi ") {
+        if l.starts_with(own) {
             seen = true;
         } else if l == "ok" && seen {
             return Some(Reply { records: Vec::new(), err: None });
@@ -551,7 +552,10 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
 
     #[test]
     fn the_wifi_words_reply_with_their_own_lines_then_ok_or_err_871() {
-        let cases: [(&str, &[&str]); 5] = [
+        let cases: [(&str, &[&str]); 8] = [
+            ("bt start", &["bt start asked"]),
+            ("bt info", &["bt info phase=on tx=3 rx=3 bad=0", "bt info hci=12 rev=0x1"]),
+            ("bt stop", &["bt stop asked"]),
             ("wifi scan", &["wifi scan asked"]),
             (
                 "wifi list",
@@ -578,6 +582,7 @@ ver kernel=v3 stage=9be7 build=abc\nok\n\n--- got ver kernel=v3 stage=9be7 build
         let r = pick_reply("wifi scan", &["err reason=busy"]).unwrap();
         assert_eq!(r.err.as_deref(), Some("busy"));
         assert!(pick_reply("wifi scan", &["kernel ready"]).is_none());
+        assert!(pick_reply("bt info", &["wifi list n=0", "ok"]).is_none(), "another word's line");
     }
 
     #[test]

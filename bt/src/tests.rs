@@ -348,3 +348,11 @@ fn nonsense_never_panics() {
         read_error(&p);
     }
 }
+
+#[test]
+fn a_reason_names_the_byte_that_matters() {
+    assert_eq!(Error::Refused(bt_hci::param::Error::CMD_DISALLOWED).reason(), ("refused", 0x0C));
+    assert_eq!(Error::Hardware(3).reason(), ("hardware error", 3));
+    assert_eq!(Error::Answer(0x0C03).reason().1, 0x0C03);
+    assert_eq!(Error::Timeout.reason(), ("timeout", 0));
+}

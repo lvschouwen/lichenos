@@ -34,7 +34,7 @@ use crate::frame::{
     decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CAP_BT, CHANNELS, HEADER_LEN, KNOWN_CAPS,
     MAX_FRAME, MINOR_DELTAS, MINOR_TIME, RADIO_CAPS, VERSION_MAJOR, VERSION_MINOR,
 };
-use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK, T_REFUSE};
+use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_BT_SET, T_HELLO, T_HELLO_ACK, T_REFUSE};
 
 /// Smallest agreed frame size: a control message and a header must fit.
 pub const MIN_FRAME: u16 = 128;
@@ -956,6 +956,14 @@ impl Link {
         let mut body = [0u8; MAX_CONTROL];
         let n = msg.encode(&mut body).ok_or(SendError::TooLarge)?;
         self.send(Channel::Control, body.get(..n).unwrap_or(&[]), out)
+    }
+
+    /// `send_control` of a BT_SET, without the code of every other message: the P4 has little room for it.
+    pub fn send_bt_set(&mut self, on: bool, out: &mut [u8]) -> Result<usize, SendError> {
+        if !self.control_allowed(&Control::BtSet { on }, true) {
+            return Err(SendError::NotAllowed);
+        }
+        self.send(Channel::Control, &[T_BT_SET, u8::from(on)], out)
     }
 
     /// The receiver has `n` more free buffers on `ch`: promise them to the peer with the next frame or carrier.

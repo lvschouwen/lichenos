@@ -10,6 +10,7 @@ pub mod blksvc;
 pub mod appinstall;
 pub mod apppkg;
 pub mod bme690;
+pub mod btcmd;
 pub mod c6bench;
 pub mod c6boot;
 pub mod c6gate;

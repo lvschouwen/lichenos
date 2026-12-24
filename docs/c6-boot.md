@@ -339,7 +339,10 @@ clears status and notifies it.
   stops at once with its session, with a lost host and with a QUIESCE (whose ack waits for that), also while Wi-Fi joins or
   scans, and a new session gets a new controller. The C6 passes it one command at a time, and only Reset, the reads of version,
   features, address and buffer sizes, and the two event masks, each with its exact length. Any other command is answered
-  "command disallowed" and counted, so nothing is advertised, scanned or connected, whatever the P4 sends.
+  "command disallowed" and counted, so nothing is advertised, scanned or connected, whatever the P4 sends. On the P4 only the
+  `sys-dev-net` image asks for it: `bt start` switches it on and reads its version and buffer sizes (`lichen_bt::Session::start`),
+  `bt info` prints them with the packets that crossed, `bt stop` switches it off. Any failure, airplane mode included, switches it
+  off too (`lichen_kcore::btcmd`).
 - **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour
   (`lichen_link::airtime`), the Wi-Fi country and transmit power (`txpower`), and the pauses between attempts and scans.
 

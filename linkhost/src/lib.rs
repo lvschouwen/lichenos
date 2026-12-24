@@ -33,6 +33,8 @@ pub mod session;
 mod tests;
 
 pub use counters::Counters;
+#[cfg(feature = "bt")]
+pub use session::{BtCounts, BtSlots, HCI_MAX};
 #[cfg(feature = "lora")]
 pub use session::{Heard, Slots};
 pub use session::{HostEvent, Phase, ReqError, Session, Stats};

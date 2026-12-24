@@ -1474,6 +1474,7 @@ fn the_bluetooth_switch_needs_both_ends_to_know_it() {
         assert_eq!((h.caps() & CAP_BT, d.caps() & CAP_BT), (0, 0));
         assert_eq!(h.send_control(&set, &mut b), Err(SendError::NotAllowed));
         assert_eq!(d.send_control(&state, &mut b), Err(SendError::NotAllowed));
+        assert_eq!(h.send_bt_set(true, &mut b), Err(SendError::NotAllowed));
         // sent all the same, it is refused and changes nothing
         h.caps_for_test(ALL | CAP_BT);
         let n = h.send_control(&set, &mut b).unwrap();
@@ -1496,8 +1497,16 @@ fn the_host_asks_for_bluetooth_and_the_device_says_what_is() {
     let (mut b, mut r) = ([0u8; 2048], [0u8; 8]);
     let n = h.send_control(&set, &mut b).unwrap();
     assert_eq!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Control(set));
+    for on in [false, true] {
+        let n = h.send_bt_set(on, &mut b).unwrap();
+        assert_eq!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Control(Control::BtSet { on }));
+        d.grant(Channel::Control, 1).unwrap();
+        let n = d.carrier(Channel::Control, &mut b).unwrap();
+        h.on_frame(&b[..n], &mut r).unwrap();
+    }
     let n = d.send_control(&state, &mut b).unwrap();
     assert_eq!(h.on_frame(&b[..n], &mut r).unwrap().event, Event::Control(state));
+    assert_eq!(d.send_bt_set(true, &mut b), Err(SendError::NotAllowed));
     // neither end may play the other
     assert_eq!(d.send_control(&set, &mut b), Err(SendError::NotAllowed));
     assert_eq!(h.send_control(&state, &mut b), Err(SendError::NotAllowed));

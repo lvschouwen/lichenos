@@ -58,4 +58,4 @@ for f in esp32p4 esp32p4,perf esp32p4,check esp32p4,check,perf esp32p4,check-a,p
   cl lichen-kernel --target $TARGET --no-default-features --features $f
 done
 LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,wifi-bench
-LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-pkgapp,dev-clock # #909, #944
+LICHEN_WIFI_FILE=$WIFI_DUMMY cl lichen-kernel --target $TARGET --no-default-features --features esp32p4,kcold,blk,sys-dev,c6-mgr,wifi-bench,dev-c6up,dev-wifi,dev-bt,dev-pkgapp,dev-clock # #909, #944

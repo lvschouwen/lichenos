@@ -696,6 +696,7 @@ fn init_in_place_matches_new() {
     assert!(placed.scan().is_empty());
 }
 
+mod bt;
 mod lora;
 
 #[test]

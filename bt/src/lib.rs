@@ -63,6 +63,26 @@ pub enum Error {
     Advert,
 }
 
+impl Error {
+    /// What went wrong and the byte or opcode that goes with it (0: none), for an image that has no room for `Debug`.
+    pub fn reason(&self) -> (&'static str, u16) {
+        match self {
+            Error::Pipe(PipeError::Down) => ("no channel", 0),
+            Error::Pipe(PipeError::Oversize) => ("packet too long", 0),
+            Error::Packet(_) => ("bad packet", 0),
+            Error::Direction => ("command from the controller", 0),
+            Error::Content => ("bad content", 0),
+            Error::Command(op) => ("command not known here", *op),
+            Error::Answer(op) => ("bad answer", *op),
+            Error::Refused(e) => ("refused", u16::from(e.to_status().into_inner())),
+            Error::Buffers => ("bad buffer sizes", 0),
+            Error::Hardware(code) => ("hardware error", u16::from(*code)),
+            Error::Timeout => ("timeout", 0),
+            Error::Advert => ("bad advertisement", 0),
+        }
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{self:?}")
