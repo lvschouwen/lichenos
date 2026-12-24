@@ -46,6 +46,9 @@ pub const fn bank_bit(pin: u32) -> (usize, u32) {
 /// USB_SERIAL_JTAG_CONF0_REG (`usb_serial_jtag_reg.h`), USB_PAD_ENABLE: 1 after a reset.
 const USJ_CONF0: usize = 0x500D_2018;
 const USJ_PAD_ENABLE: u32 = 1 << 14;
+/// PAD_PULL_OVERRIDE (0 after a reset): the four pull bits after it count. DP_PULLUP (1 after a reset): the pull-up on D+.
+const USJ_PULL_OVERRIDE: u32 = 1 << 8;
+const USJ_DP_PULLUP: u32 = 1 << 9;
 /// Whether `pin` is a pad of the USB-Serial-JTAG port: D- on 24, D+ on 25 (`soc/usb_pins.h`). The other internal port, on 26
 /// and 27 (USB_WRAP), leaves its pads alone after a reset, and nothing here switches it on.
 pub const fn usj_pad(pin: u32) -> bool {
@@ -54,10 +57,19 @@ pub const fn usj_pad(pin: u32) -> bool {
 /// Take `pin` from the USB-Serial-JTAG port, which otherwise goes on driving and pulling it whatever the IO_MUX selects (IDF
 /// `gpio_ll_func_sel`). The console is UART0, so nobody uses that port. Every function that gives a pad a use calls this.
 fn take_from_usb(pin: u32) {
-    if usj_pad(pin) && usj_holds_pads() {
-        // SAFETY: the port's own configuration register, one bit, read-modify-write; its bus clock is on after a reset and
-        // never switched off. Core 0 sets up pads, outside any trap handler.
-        unsafe { modify32(USJ_CONF0, USJ_PAD_ENABLE, 0) };
+    if usj_pad(pin) {
+        let (clear, set) = usj_release(pin);
+        // SAFETY: the port's own configuration register, only the bits of its two pads, read-modify-write; its bus clock is
+        // on after a reset and never switched off. Core 0 sets up pads, outside any trap handler.
+        unsafe { modify32(USJ_CONF0, clear, set) };
+    }
+}
+/// The bits of CONF0 to clear and to set so that the port lets go of `pin`, one of its two. D+ also has a pull-up of the
+/// port's, which stays on without its pad function (IDF `gpio_ll_pullup_dis`).
+const fn usj_release(pin: u32) -> (u32, u32) {
+    match pin {
+        25 => (USJ_PAD_ENABLE | USJ_DP_PULLUP, USJ_PULL_OVERRIDE),
+        _ => (USJ_PAD_ENABLE, 0),
     }
 }
 /// The USB-Serial-JTAG port still has its two pads.
@@ -458,6 +470,12 @@ mod tests {
         // io_mux_reg.h hw_ver1: USB_USJ_INT_PHY_DM/DP_GPIO_NUM 24 and 25; usb_serial_jtag_reg.h: CONF0 +0x18, bit 14
         assert!((0..PADS as u32).all(|p| usj_pad(p) == (p == 24 || p == 25)));
         assert_eq!((USJ_CONF0, USJ_PAD_ENABLE), (0x500D_2000 + 0x18, 0x4000));
+        // the same header: PAD_PULL_OVERRIDE bit 8, DP_PULLUP bit 9 (D+ is 25); from its value after a reset
+        let after = |pin| {
+            let (clear, set) = usj_release(pin);
+            (0x4200 & !clear) | set
+        };
+        assert_eq!((after(24), after(25)), (0x0200, 0x0100));
         assert!(usj_pad(crate::i2s::AMP_PIN) && usj_pad(crate::i2s::LRCLK_PIN), "why it matters");
     }
 
