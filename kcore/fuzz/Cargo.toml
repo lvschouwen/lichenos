@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+lichen-abi = { path = "../../abi" }
 lichen-kcore = { path = ".." }
 
 [workspace]

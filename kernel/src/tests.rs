@@ -393,9 +393,11 @@ fn restart_moved(k: &mut Kernel, ci: usize) {
     if k.procs[C].state.alive() {
         crate::sched::end_proc(k, C, End::Killed);
     }
+    // this may take more than one pass, so its end says who ended it: a copy that faulted or left by itself fails the case
+    k.harness.peer_failed |= k.procs[C].end != Some(End::Killed);
     if !k.ipc.busy(C) && !k.calls.busy(C) {
         k.harness.again = true;
-        k.harness.peer_failed = !k.procs[A].state.alive() || !load_moved(k, C, 1);
+        k.harness.peer_failed |= !k.procs[A].state.alive() || !load_moved(k, C, 1);
     }
 }
 

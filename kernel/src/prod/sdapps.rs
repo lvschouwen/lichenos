@@ -183,12 +183,10 @@ fn start(l: &mut Link, file: &[u8]) {
     if !super::plaunch::loaded(place, places) {
         return;
     }
-    if let Some(table) = card.moves.filter(|_| place != card.place) {
-        if !moves::apply(table, card.image, card.place, place) {
-            return super::plaunch::refused(place, err::EINVAL);
-        }
-        // what a program counter in a fault line has to be taken back by, to find it in the app's ELF
-        kprintln!("sd: {id}: linked for place {}, runs at {place}", card.place);
+    if let Some(table) = card.moves.filter(|_| place != card.place)
+        && !moves::apply(table, card.image, card.place, place)
+    {
+        return super::plaunch::refused(place, err::EINVAL);
     }
     let name = remember(place, id);
     // who it is for the secret service, from the very bytes that are about to run (#772)
@@ -196,6 +194,9 @@ fn start(l: &mut Link, file: &[u8]) {
     super::appsecrets::launched(place, id, secrets.then_some(file));
     // the app-window path a launched core app takes, under this image's own grant (SD origin: SD places, SD heap band)
     match reaper::start_card(l, place, name, card.image, card.grant) {
+        // what a program counter in a fault line has to be taken back by, to find it in the app's ELF; said once it
+        // runs, for a start that is put off comes through here again
+        Ok(()) if place != card.place => kprintln!("sd: {id}: linked for place {}, runs at {place}", card.place),
         Ok(()) => {}
         Err(e) if later(&e) => super::plaunch::deferred(place, now()),
         Err(e) => {
