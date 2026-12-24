@@ -22,7 +22,7 @@ use lichen_settings::wifi::Mode;
 use lichen_settings::wifiscreen::{press_of, Press, WifiScreen};
 
 const SPEC: Spec = Spec {
-    name: "WiFi",
+    name: "Wi-Fi",
     version: "0.1.0",
     // SETTINGS_WRITE: the scan, join and saved networks
     caps: lichen_sdk::abi::manifest::cap::SETTINGS_WRITE,

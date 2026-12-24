@@ -253,7 +253,7 @@ class ProdBundle(unittest.TestCase):
 
     def table(self):
         d = pathlib.Path(mkdtemp())
-        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps", "WiFi", "Files", "Logs", "Notices")):
+        for e, name in zip(self.spec()["images"], ("gfx-svc", "fs-svc", "rng-svc", "net-svc", "Home", "Settings", "Status", "Updater", "Apps", "Wi-Fi", "Files", "Logs", "Notices")):
             (d / e["elf"]).write_bytes(elf(e["place"], manifest(name), core=e["window"] == "app"))
         (d / "spec.json").write_text(json.dumps(self.spec()))
         imgs = sb.load_images(d / "spec.json", d)
