@@ -317,6 +317,8 @@ fn load_backlight(s: &mut SystemSvc<Badge>) {
     if let Some(n) = s.stored(lichen_gfx::SETTING_KEY, &mut v) {
         lichen_gfx::set_from_setting(Some(&v[..n]));
     }
+    // the owner's correction of the air temperature (#771)
+    super::sensors::restore(|key, v| s.stored(key, v));
     // the publishers the owner confirmed on this badge, if any (#864)
     super::pkginstall::restore(s.load_publishers());
 }
@@ -338,7 +340,7 @@ pub(crate) fn stored_kernel(key: &str, out: &mut [u8; lichen_abi::svc::system::V
 }
 
 /// Saves a kernel-owned value in the settings log (empty deletes it). False when the log refused.
-#[cfg(feature = "c6-mgr")]
+#[cfg(any(feature = "c6-mgr", feature = "blk"))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn save_kernel(key: &str, value: &[u8]) -> bool {
     with(|s| s.save_kernel(key, value).is_ok())

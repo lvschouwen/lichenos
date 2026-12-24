@@ -78,11 +78,18 @@ mod thermal {
         die: Thermal,
         board: Thermal,
         sensor: Bme690,
+        /// When the measurement that the next poll reads was started.
+        started_us: u64,
         /// The board sensor's first reading was logged (the bench reads it).
         seen: bool,
     }
-    static WATCH: Global<Watch> =
-        Global::new(Watch { die: Thermal::new(), board: Thermal::new(), sensor: Bme690::new(), seen: false });
+    static WATCH: Global<Watch> = Global::new(Watch {
+        die: Thermal::new(),
+        board: Thermal::new(),
+        sensor: Bme690::new(),
+        started_us: 0,
+        seen: false,
+    });
 
     struct I2c0;
     impl Bus for I2c0 {
@@ -112,6 +119,10 @@ mod thermal {
         let w = unsafe { WATCH.get() };
         let mc = millicelsius();
         act("die", mc, w.die.update(&DIE, mc));
+        let started_us = w.started_us;
+        if board {
+            w.started_us = crate::timebase::now_us();
+        }
         // no bus is "no reading": the board monitor reports itself blind after a minute
         let mc = if board { w.sensor.poll(&mut I2c0) } else { 0 };
         if mc != 0 && !w.seen {
@@ -119,6 +130,11 @@ mod thermal {
             kprintln!("kernel: thermal: board sensor {mc} mC");
         }
         act("board", mc, w.board.update(&BOARD, mc));
+        // Last: pressure and humidity for the apps (#771), once the protection has what it needs. A bus that was not
+        // free leaves this measurement for the next poll.
+        if board {
+            crate::prod::sensors::polled(started_us, mc, &mut w.sensor, &mut I2c0);
+        }
     });
 
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]

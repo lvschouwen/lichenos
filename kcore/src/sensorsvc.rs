@@ -1,7 +1,9 @@
 //! The sensor service's logic (#771, `svc::sensor`): what the kernel keeps between the bus and the apps. Pure state; the
-//! kernel's sensor task feeds it samples (`push_env`, `push_motion`, `push_event`, `set_state`) and the router calls
-//! `handle` for each request. It never touches a bus, so an app can never reach one through it (#629).
+//! kernel feeds it samples (`env_polled`, `push_motion`, `push_event`, `set_state`) and the router calls `call` for each
+//! request. It never touches a bus, so an app can never reach one through it (#629).
 //!
+//! - **The air values are the thermal watch's:** the BME690 guards the cells (#631), and its one measurement every
+//!   `ENV_PERIOD_MS` is also the apps' sample. No request makes it measure sooner.
 //! - **Rate limited by construction:** a sample closer than the sensor's minimum interval to the last one is refused
 //!   (`push_*` returns false), and a read returns the latest sample, so a fast caller sees the same `seq` again.
 //! - **Explicit states:** a read of an absent, disabled, starting or faulted sensor is an errno, never an old value
@@ -9,12 +11,15 @@
 //! - **History:** the last `HIST` environment samples (raw temperature; the offset is applied when served, so changing it
 //!   corrects the whole window) and the gas *trend* over the newest samples: a direction, not an air-quality claim.
 //! - **Motion events** are queued only while some connection has armed them; the queue is bounded and the loss is reported.
+use crate::ipc::{ConnInfo, Moved, SvcOut, MSG_MAX};
 use lichen_abi::err;
 use lichen_abi::manifest::permits;
+use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::sensor::{
     op, valid, EnvReading, Event, EventKind, GasTrend, MotionReading, Reply, Request, SensorInfo, State, EVENTS_MAX,
     HISTORY_MAX, OFFSET_MAX_MC,
 };
+use lichen_abi::wire::WireError;
 
 /// Environment samples kept.
 pub const HIST: usize = 32;
@@ -22,7 +27,15 @@ pub const HIST: usize = 32;
 pub const EVENTQ: usize = 16;
 /// Connections that may arm the motion engine at once.
 pub const ARMERS: usize = 8;
+/// The time between environment samples, as `INFO` tells it: the thermal watch's schedule.
+pub const ENV_PERIOD_MS: u16 = crate::power::THERMAL_POLL_MS as u16;
+/// Samples closer than this are refused: the watch catches up after a late reading, so two may come closer than its period.
 pub const ENV_MIN_MS: u16 = 1000;
+/// Polls in a row without a reading before a sensor that worked is a `Fault`, and one that never did is `Absent`. A single
+/// failed transaction costs two: the next poll only sets the chip up again.
+const MISSES: u8 = 3;
+/// `CALIBRATE` writes flash: not more often than this.
+const CAL_MIN_MS: u16 = 1000;
 pub const MOTION_MIN_MS: u16 = 20;
 /// Gas samples the trend looks at (the older half against the newer half).
 const TREND_N: usize = 8;
@@ -51,15 +64,18 @@ pub struct SensorSvc {
     env_count: usize,
     env_seq: u32,
     last_env_us: Option<u64>,
+    env_misses: u8,
     motion_last: Option<MotionReading>,
     motion_seq: u32,
     last_motion_us: Option<u64>,
-    events: [Event; EVENTQ],
+    /// None where none was queued yet: a service at rest is all zeros, so its static costs the loaded image nothing.
+    events: [Option<Event>; EVENTQ],
     ev_count: usize,
     ev_head: usize,
     ev_seq: u32,
     armers: [Option<u32>; ARMERS],
     offset_mc: i32,
+    last_cal_us: Option<u64>,
 }
 
 const BLANK_ENV: EnvReading = EnvReading {
@@ -72,7 +88,6 @@ const BLANK_ENV: EnvReading = EnvReading {
     gas_ohm: 0,
     gas_trend: GasTrend::Unknown,
 };
-const BLANK_EVENT: Event = Event { seq: 0, mono_us: 0, kind: EventKind::AnyMotion, arg: 0 };
 const ABSENT: SensorState = SensorState { state: State::Absent, error: 0 };
 
 impl Default for SensorSvc {
@@ -90,15 +105,17 @@ impl SensorSvc {
             env_count: 0,
             env_seq: 0,
             last_env_us: None,
+            env_misses: 0,
             motion_last: None,
             motion_seq: 0,
             last_motion_us: None,
-            events: [BLANK_EVENT; EVENTQ],
+            events: [None; EVENTQ],
             ev_count: 0,
             ev_head: 0,
             ev_seq: 0,
             armers: [None; ARMERS],
             offset_mc: 0,
+            last_cal_us: None,
         }
     }
 
@@ -139,6 +156,27 @@ impl SensorSvc {
         for a in self.armers.iter_mut().filter(|a| **a == Some(pid)) {
             *a = None;
         }
+    }
+
+    /// What one poll of the BME690 gave: the values of the measurement started at `at_us`, or none. The last sample stays
+    /// readable, with its own time, until `MISSES` polls in a row gave nothing.
+    pub fn env_polled(&mut self, at_us: u64, raw: Option<RawEnv>) {
+        let Some(raw) = raw else {
+            self.env_misses = self.env_misses.saturating_add(1);
+            if self.env_misses == MISSES {
+                match self.env.state {
+                    State::Ready => self.set_state(false, State::Fault, -err::EIO as u16),
+                    State::Starting => self.set_state(false, State::Absent, 0),
+                    _ => {}
+                }
+            }
+            return;
+        };
+        self.env_misses = 0;
+        if self.env.state != State::Ready {
+            self.set_state(false, State::Ready, 0);
+        }
+        self.push_env(at_us, raw);
     }
 
     /// A BME690 sample at `now_us`. Refused (false) while the sensor is not ready or when it comes sooner than the
@@ -229,7 +267,7 @@ impl SensorSvc {
             self.ev_head = (self.ev_head + 1) % EVENTQ;
             self.ev_count -= 1;
         }
-        self.events[(self.ev_head + self.ev_count) % EVENTQ] = e;
+        self.events[(self.ev_head + self.ev_count) % EVENTQ] = Some(e);
         self.ev_count += 1;
         true
     }
@@ -256,6 +294,53 @@ impl SensorSvc {
         r
     }
 
+    /// One message from connection `c`: the router's entry. `save` keeps an offset over a reboot, false when it could not.
+    pub fn call(
+        &mut self,
+        c: &ConnInfo,
+        buf: &mut [u8; MSG_MAX],
+        len: usize,
+        now_us: u64,
+        save: impl FnOnce(i32) -> bool,
+    ) -> SvcOut {
+        let Some(msg) = buf.get(..len) else { return SvcOut::Fail(err::EINVAL) };
+        let (h, req) = match decode::<Request>(msg) {
+            Ok((h, Ok(r))) => (h, r),
+            Err(WireError::Version) => return SvcOut::Fail(err::ENOTSUP),
+            _ => return SvcOut::Fail(err::EINVAL),
+        };
+        let rep = match req {
+            Request::Calibrate { offset_mc } => self.calibrate(c, offset_mc, now_us, save),
+            _ => self.handle(c.pid, c.caps, &req),
+        };
+        match rep.map(|r| encode_at(&r, h.version, h.txn, buf)) {
+            Ok(Ok(n)) => SvcOut::Reply { len: n as u32, give: Moved::NONE },
+            Ok(Err(_)) => SvcOut::Fail(err::EINVAL),
+            Err(e) => SvcOut::Fail(e),
+        }
+    }
+
+    /// `CALIBRATE`, saved before it is in force. The offset already in force costs no write.
+    fn calibrate(
+        &mut self,
+        c: &ConnInfo,
+        offset_mc: i32,
+        now_us: u64,
+        save: impl FnOnce(i32) -> bool,
+    ) -> Result<Reply, isize> {
+        permits(c.caps, lichen_abi::svc::id::SENSOR, op::CALIBRATE, None)?;
+        if offset_mc != self.offset_mc {
+            if too_soon(self.last_cal_us, now_us, CAL_MIN_MS) {
+                return Err(err::EAGAIN);
+            }
+            self.last_cal_us = Some(now_us);
+            if !save(offset_mc) {
+                return Err(err::EIO);
+            }
+        }
+        self.handle(c.pid, c.caps, &Request::Calibrate { offset_mc })
+    }
+
     /// One request from connection `pid` with the kernel-attested `out_caps`. `Err` is the errno of the reply.
     pub fn handle(&mut self, pid: u32, out_caps: u32, req: &Request) -> Result<Reply, isize> {
         let o = match req {
@@ -270,7 +355,7 @@ impl SensorSvc {
         permits(out_caps, lichen_abi::svc::id::SENSOR, o, None)?;
         match *req {
             Request::Info => Ok(Reply::Info {
-                env: self.info(&self.env, ENV_MIN_MS),
+                env: self.info(&self.env, ENV_PERIOD_MS),
                 motion: self.info(&self.motion, MOTION_MIN_MS),
                 armed: self.armed(),
                 offset_mc: self.offset_mc,
@@ -332,7 +417,7 @@ impl SensorSvc {
         let mut n = 0;
         let mut lost = 0;
         for i in 0..self.ev_count {
-            let e = self.events[(self.ev_head + i) % EVENTQ];
+            let Some(e) = self.events[(self.ev_head + i) % EVENTQ] else { continue };
             if e.seq.wrapping_sub(after).wrapping_sub(1) >= u32::MAX / 2 {
                 continue; // at or before `after`
             }

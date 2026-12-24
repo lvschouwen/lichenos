@@ -58,11 +58,12 @@ const OP_NETLINK_CLOSED: u32 = 5;
 const OP_LORA: u32 = 6;
 #[cfg(feature = "c6-mgr")]
 const OP_LORA_CLOSED: u32 = 7;
-
 /// The sound output (#874): a call, a closed connection, and the end of the audio process (its index in `len`).
 const OP_SND: u32 = 8;
 const OP_SND_CLOSED: u32 = 9;
 const OP_SND_ENDED: u32 = 10;
+/// The sensor service (#771): a call, or with a null buffer the end of a connection.
+const OP_SENSOR: u32 = 11;
 
 crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut [u8; MSG_MAX], len: usize, out: *mut SvcOut) -> () {
     // SAFETY: `ColdBlk` passes its own live arguments, valid for this call (null where the op has none); core 0 alone.
@@ -87,6 +88,8 @@ crate::kcold_fn!(2, __kcold_entry_2, cold(op: u32, c: *const ConnInfo, buf: *mut
             OP_SND => *out = snddrv::call(&*c, &mut *buf, len),
             OP_SND_CLOSED => snddrv::closed(&*c),
             OP_SND_ENDED => snddrv::ended(len),
+            OP_SENSOR if buf.is_null() => super::sensors::closed(&*c),
+            OP_SENSOR => *out = super::sensors::call(&*c, &mut *buf, len),
             _ => {
                 poll_driver();
                 entropydrv::poll();
@@ -115,6 +118,7 @@ impl Services for ColdBlk {
         service == id::BLK
             || service == id::ENTROPY
             || service == id::SNDOUT
+            || service == id::SENSOR
             || (cfg!(feature = "c6-mgr") && (service == id::NETLINK || service == id::LORA))
             || (service == id::PROC && super::plaunch::exists())
     }
@@ -143,6 +147,7 @@ impl Services for ColdBlk {
         let op = match s {
             id::ENTROPY => OP_ENTROPY,
             id::SNDOUT => OP_SND,
+            id::SENSOR => OP_SENSOR,
             id::NETLINK => OP_NETLINK,
             id::LORA => OP_LORA,
             _ => OP_CALL,
@@ -151,6 +156,7 @@ impl Services for ColdBlk {
         let op = match s {
             id::ENTROPY => OP_ENTROPY,
             id::SNDOUT => OP_SND,
+            id::SENSOR => OP_SENSOR,
             _ => OP_CALL,
         };
         let _ = cold(op, c, buf, len, &mut out);
@@ -164,6 +170,10 @@ impl Services for ColdBlk {
     }
     fn closed(&mut self, s: u16, c: &ConnInfo) {
         if s == id::PROC {
+            return;
+        }
+        if s == id::SENSOR {
+            let _ = cold(OP_SENSOR, c, core::ptr::null_mut(), 0, core::ptr::null_mut());
             return;
         }
         #[cfg(feature = "c6-mgr")]

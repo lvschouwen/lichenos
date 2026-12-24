@@ -2,7 +2,8 @@
 //! motion sensor (BMI270), with timestamps, validity and an explicit state. The kernel serves it and keeps the I2C bus
 //! (#629): no app ever gets a raw bus capability, and a reading is a value the service already judged, never a register.
 //!
-//! **Rate limiting by design.** The service samples at its own pace (`SensorInfo::min_interval_ms`); `READ_*` returns the
+//! **Rate limiting by design.** The service samples at its own pace (`SensorInfo::min_interval_ms`; the environment sensor
+//! is the thermal watch's, which measures every 5 s); `READ_*` returns the
 //! latest sample, so a faster caller gets the same `seq` again, never a new bus transaction. Nothing here waits: no sample
 //! yet is `EAGAIN`, an absent chip `ENODEV`, a disabled one `EACCES` (the owner switched it off), a faulted one `EIO`.
 //!
@@ -95,7 +96,7 @@ wire_enum! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SensorInfo {
     pub state: State,
-    /// Shortest time between samples; a faster reader sees the same sample.
+    /// The time between samples, as a rule; a faster reader sees the same sample.
     pub min_interval_ms: u16,
     /// The errno magnitude of a `Fault`, else 0.
     pub error: u16,
@@ -106,14 +107,14 @@ pub struct SensorInfo {
 pub struct EnvReading {
     /// Counts samples since boot; a repeated `seq` is a repeated sample.
     pub seq: u32,
-    /// `TIME_MONO` of the sample.
+    /// `TIME_MONO` of the start of the measurement.
     pub mono_us: u64,
     /// `valid::*` bits; a field whose bit is clear is zero.
     pub valid: u32,
     /// Milli-degrees C, offset applied.
     pub temp_mc: i32,
     pub pressure_pa: u32,
-    /// Relative humidity in tenths of a percent (0..=1000).
+    /// Relative humidity in tenths of a percent (0..=1000), at the sensor's own temperature (without the offset).
     pub humidity_pm: u16,
     /// Raw gas resistance in ohms.
     pub gas_ohm: u32,

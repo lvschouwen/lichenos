@@ -157,6 +157,8 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*13lichen_kernel7sndhost*", ".text.*esp32p43i2s*"]);
         // #637: the radio service (`kcore::lorasvc`, `svc::lora`); its glue is `c6::cold::lora` (the `cold` rule).
         g.extend([".text.*7lorasvc*", ".text.*3svc4lora*"]);
+        // #771: the sensor service (`kcore::sensorsvc`, `svc::sensor`); its glue is `prod::sensors`, cold by attribute.
+        g.extend([".text.*12lichen_kcore9sensorsvc*", ".text.*3svc6sensor*"]);
         // #952: the owner's radio switches and the Wi-Fi policy they block, reached from the cold C6 and system code only
         g.extend([".text.*12lichen_kcore6radios*", ".text.*12lichen_kcore10wifipolicy*"]);
         // #841: the proc service (`kcore::procsvc`), the launch and ELF load paths, the jobs; entry in prod/plaunch.rs.

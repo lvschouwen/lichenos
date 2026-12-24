@@ -12,7 +12,10 @@
 use super::{read, Bus};
 
 /// The largest temperature either way, in degrees C times 2^16: a little over the sensor's 85 C.
-pub(super) const T_MAX: i64 = 86 << 16;
+const T_MAX: i64 = 86 << 16;
+/// `super::take` lets nothing past it (its milli-degrees are cut to tens).
+const _: () = assert!(((*super::RANGE_MC.end() as i64 + 10) << 16) / 1000 <= T_MAX);
+const _: () = assert!(((*super::RANGE_MC.start() as i64 - 10) << 16) / 1000 >= -T_MAX);
 
 const REG_P_LOW: u8 = 0x8E; // par_p5 (2), p6 (2), p7, p8, p1 (2), p2 (2), p3, p4
 const REG_P_HIGH: u8 = 0x9C; // par_p9 (2), p10, p11
@@ -22,6 +25,13 @@ const REG_HUM: u8 = 0x25; // the humidity's raw value, high byte first
 /// The full accuracy range of the pressure (table 9), in Pa. Outside it is no reading.
 const RANGE_PA: core::ops::RangeInclusive<i64> = 30_000..=110_000;
 const FULL_PM: i64 = 1000;
+
+/// `x t + c 2^up`, down by 2^down: one step of a polynomial. Out of line, for size.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+#[inline(never)]
+fn step(x: i64, t: i64, c: i64, up: u32, down: u32) -> i64 {
+    (x * t + (c << up)) >> down
+}
 
 /// The calibration of pressure (`p[0]` is par_p1) and humidity (`h[0]` is par_h1).
 ///
@@ -80,30 +90,28 @@ impl Calib {
     /// - `N ((p5 - 2^14) + (p6 - 2^14) T/2^9 + p7 T^2/2^12 + p8 T^3/2^17) / 2^20`,
     /// - `(N/2^24)^2 (p9 + p10 T + p11 N/2^17)`,
     ///
-    /// each worked from the highest power of T down, so that no product needs more than 64 bits.
+    /// each worked from the highest power of T down, so that no product needs more than 64 bits. A line's comment gives
+    /// the power of two its result is held in, the bound of the sum in `step` and the bound of the result.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub(super) fn pressure_q8(&self, t: i64, adc: u32) -> i64 {
-        let p = self.p.map(i64::from);
+        let p = |i: usize| i64::from(self.p[i]);
         let n = i64::from(adc & 0x00FF_FFFF);
-        // offset: (p4 T/2^7 + p3), 2^23
-        let x = p[3] * t + (p[2] << 23); // < 2^32
-                                         // (x T/2^2 + p2), 2^41, then down to 2^16
-        let x = (x * t + (p[1] << 41)) >> 25; // before: < 2^58, after: < 2^33
-                                              // (x T/2^6 + 8 p1), 2^38, then down to 2^16
-        let offset = (x * t + (p[0] << 41)) >> 22; // before: < 2^58, after: < 2^36
-
-        // slope: (p8 T/2^5 + p7), 2^21
-        let x = p[7] * t + (p[6] << 21); // < 2^31
-                                         // (x T/2^3 + (p6 - 2^14)), 2^40, then down to 2^16
-        let x = (x * t + ((p[5] - 16_384) << 40)) >> 24; // before: < 2^57, after: < 2^33
-                                                         // (x T/2^9 + (p5 - 2^14)), 2^41, then down to 2^16
-        let slope = (x * t + ((p[4] - 16_384) << 41)) >> 25; // before: < 2^58, after: < 2^33
-        let linear = (slope * n) >> 20; // before: < 2^57 (2^36), after: 2^16
-
-        // bend: (p9 + p10 T + p11 N/2^17), 2^17, and (N/2^24)^2, 2^26
-        let x = (p[8] << 17) + p[9] * t * 2 + p[10] * n; // < 2^34
-        let bend = (x * ((n * n) >> 22)) >> 27; // before: < 2^60 (2^43), after: 2^16
-        (offset + linear + bend) >> 8
+        // the offset: p4 T/2^7 + p3 (2^23, < 2^32), that by T/2^2 + p2 (2^41 to 2^16, < 2^58 to < 2^33), that by T/2^6 + 8 p1
+        // (2^38 to 2^16, < 2^58 to < 2^36)
+        let x = step(p(3), t, p(2), 23, 0);
+        let x = step(x, t, p(1), 41, 25);
+        let offset = step(x, t, p(0), 41, 22);
+        // the slope: p8 T/2^5 + p7 (2^21, < 2^31), that by T/2^3 + (p6 - 2^14) (2^40 to 2^16, < 2^57 to < 2^33), that by
+        // T/2^9 + (p5 - 2^14) (2^41 to 2^16, < 2^58 to < 2^33)
+        let x = step(p(7), t, p(6), 21, 0);
+        let x = step(x, t, p(5) - 16_384, 40, 24);
+        let slope = step(x, t, p(4) - 16_384, 41, 25);
+        // the slope times N/2^20 (2^36 to 2^16, < 2^57 to < 2^37) with the offset
+        let straight = step(slope, n, offset, 20, 20);
+        // the bend: p9 + p10 T + p11 N/2^17 (2^17, < 2^34), and that by (N/2^24)^2 at 2^26 (2^43 to 2^16, < 2^60 to < 2^33)
+        let x = step(p(9) * 2, t, p(8), 17, 0) + p(10) * n;
+        let bend = step(x, (n * n) >> 22, 0, 0, 27);
+        (straight + bend) >> 8
     }
 
     /// The relative humidity in percent times 2^16, before it is cut to 0..=100 %.
@@ -113,16 +121,18 @@ impl Calib {
     /// (its first line, `5120 T - 76800`, is 5120 D).
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub(super) fn humidity_q16(&self, t: i64, adc: u16) -> i64 {
-        let h = self.h.map(i64::from);
-        let d5 = (t - (15 << 16)) * 5; // 5 D, 2^16: < 2^25
-        let raw = ((i64::from(adc) - 64 * h[0]) << 20) - h[1] * d5; // 2^20: < 2^39
-        let gain = (raw * h[4]) >> 20; // before: < 2^51 (2^36), after: 2^16
-                                       // the two temperature factors, 2^32 each, multiplied as 2^24
-        let warm = |k: i64| ((1 << 32) + k * d5) >> 8; // < 2^26
-        let warmth = (warm(h[3]) * warm(h[2])) >> 24; // before: < 2^51, after: < 2^27
-        let d = (gain * warmth) >> 24; // before: < 2^58 (2^40), after: < 2^33
-        let d8 = d >> 8; // 2^8: < 2^25
-        d - ((h[5] * d8 * d8) >> 19) // before: < 2^58 (2^16)
+        let h = |i: usize| i64::from(self.h[i]);
+        // 5 D at 2^16, < 2^25
+        let d5 = (t - (15 << 16)) * 5;
+        // N - 64 h1 - h2 D 5/2^4 at 2^20, < 2^39; by h5/2^16: 2^36 to 2^16, < 2^51 to < 2^31
+        let raw = step(-h(1), d5, i64::from(adc) - 64 * h(0), 20, 0);
+        let gain = step(raw, h(4), 0, 0, 20);
+        // the two temperature factors: 2^32 to 2^24, < 2^34 to < 2^26 each; their product: 2^48 to 2^24, < 2^51 to < 2^27
+        let warmth = step(step(h(3), d5, 1, 32, 8), step(h(2), d5, 1, 32, 8), 0, 0, 24);
+        // d: 2^40 to 2^16, < 2^58 to < 2^33; its square's part from d at 2^8 (< 2^25): 2^16 times 2^19, < 2^58
+        let d = step(gain, warmth, 0, 0, 24);
+        let d8 = d >> 8;
+        d - step(h(5) * d8, d8, 0, 0, 19)
     }
 
     /// The pressure in Pa, None outside the sensor's range.

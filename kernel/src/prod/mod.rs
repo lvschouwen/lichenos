@@ -59,6 +59,24 @@ pub(crate) mod appsecrets {
     feature = "blk",
     not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
 ))]
+mod sensors;
+/// The images without the block service's cold entry serve no sensors (SVC_CONNECT answers as for any absent service);
+/// their thermal watch, where they have one, is the same.
+#[cfg(not(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+)))]
+mod sensors {
+    #[cfg(feature = "kcold")]
+    pub(super) fn polled(_: u64, _: i32, _: &mut lichen_kcore::bme690::Bme690, _: &mut impl lichen_kcore::bme690::Bus) {
+    }
+    #[cfg(feature = "blk")]
+    pub(super) fn restore(_: impl FnOnce(&str, &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize>) {}
+}
+#[cfg(all(
+    feature = "blk",
+    not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench"))
+))]
 mod blkdrv;
 #[cfg(all(
     feature = "blk",

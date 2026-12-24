@@ -205,3 +205,97 @@ fn the_motion_reading_is_the_latest_sample() {
     let Ok(Reply::Motion(m)) = s.handle(1, 0, &Request::ReadMotion) else { panic!() };
     assert_eq!((m.seq, m.accel_mg, m.gyro_dps10), (1, [10, -20, 1000], [1, 2, 3]));
 }
+
+fn state(s: &mut SensorSvc) -> (State, u16) {
+    let Ok(Reply::Info { env, .. }) = s.handle(1, 0, &Request::Info) else { panic!() };
+    (env.state, env.error)
+}
+
+#[test]
+fn one_missed_poll_keeps_the_last_sample_and_three_are_a_fault() {
+    let mut s = SensorSvc::new();
+    s.set_state(false, State::Starting, 0);
+    s.env_polled(0, None); // the first poll only sets the chip up
+    assert_eq!(read(&mut s), Err(err::EAGAIN));
+    s.env_polled(5 * S, Some(env(21_000, None)));
+    let first = read(&mut s).unwrap();
+    assert_eq!((first.seq, first.mono_us, first.temp_mc), (1, 5 * S, 21_000));
+    // a failed transaction: that poll and the one that sets the chip up again
+    s.env_polled(10 * S, None);
+    s.env_polled(15 * S, None);
+    assert_eq!(read(&mut s), Ok(first), "the old sample, with its own time");
+    s.env_polled(20 * S, Some(env(22_000, None)));
+    assert_eq!(read(&mut s).unwrap().seq, 2);
+    for i in 5..8 {
+        s.env_polled(i * 5 * S, None);
+    }
+    assert_eq!((state(&mut s), read(&mut s)), ((State::Fault, 5), Err(err::EIO)));
+    s.env_polled(60 * S, Some(env(23_000, None)));
+    assert_eq!((state(&mut s), read(&mut s).unwrap().seq), ((State::Ready, 0), 3));
+    let Ok(Reply::History { n, .. }) = s.handle(1, 0, &Request::History { after: 0 }) else { panic!() };
+    assert_eq!(n, 1, "nothing from before the fault");
+}
+
+#[test]
+fn a_chip_that_never_answers_is_absent_and_a_late_one_is_ready() {
+    let mut s = SensorSvc::new();
+    s.set_state(false, State::Starting, 0);
+    for i in 0..300 {
+        s.env_polled(i * 5 * S, None);
+    }
+    assert_eq!(state(&mut s), (State::Absent, 0));
+    s.env_polled(1501 * S, Some(env(20_000, None)));
+    assert_eq!(state(&mut s), (State::Ready, 0));
+}
+
+#[test]
+fn the_interval_told_is_the_thermal_watchs() {
+    let Ok(Reply::Info { env, .. }) = ready().handle(1, 0, &Request::Info) else { panic!() };
+    assert_eq!(u32::from(env.min_interval_ms), crate::power::THERMAL_POLL_MS);
+}
+
+fn conn(caps: u32) -> ConnInfo {
+    ConnInfo { conn: 0, client: 0, pid: 7, badge: 0, caps }
+}
+
+/// One message through `call`, with what was saved.
+fn call(s: &mut SensorSvc, caps: u32, now_us: u64, req: &Request, saves: bool) -> (Result<Reply, isize>, Option<i32>) {
+    let mut buf = [0u8; MSG_MAX];
+    let len = lichen_abi::msg::encode(req, 3, &mut buf).unwrap();
+    let mut saved = None;
+    let out = s.call(&conn(caps), &mut buf, len, now_us, |o| {
+        saved = Some(o);
+        saves
+    });
+    let r = match out {
+        SvcOut::Reply { len, .. } => Ok(decode::<Reply>(&buf[..len as usize]).unwrap().1.unwrap()),
+        SvcOut::Fail(e) => Err(e),
+        SvcOut::Hold => panic!("held"),
+    };
+    (r, saved)
+}
+
+#[test]
+fn a_message_is_answered_and_a_bad_one_refused() {
+    let mut s = ready();
+    s.push_env(S, env(21_000, None));
+    let (r, saved) = call(&mut s, 0, S, &Request::ReadEnv, true);
+    assert!(matches!(r, Ok(Reply::Env(e)) if e.temp_mc == 21_000 && e.pressure_pa == 101_000));
+    assert_eq!(saved, None);
+    let mut buf = [0u8; MSG_MAX];
+    assert_eq!(s.call(&conn(0), &mut buf, 0, S, |_| true), SvcOut::Fail(err::EINVAL));
+    assert_eq!(s.call(&conn(0), &mut buf, MSG_MAX + 1, S, |_| true), SvcOut::Fail(err::EINVAL));
+}
+
+#[test]
+fn an_offset_is_in_force_once_it_is_saved_and_flash_is_written_only_for_a_new_one() {
+    let mut s = ready();
+    let cal = |o| Request::Calibrate { offset_mc: o };
+    assert_eq!(call(&mut s, 0, S, &cal(500), true), (Err(err::EPERM), None));
+    assert_eq!(call(&mut s, cap::SETTINGS_WRITE, S, &cal(500), false), (Err(err::EIO), Some(500)));
+    assert_eq!(s.offset_mc(), 0, "not saved, not in force");
+    assert_eq!(call(&mut s, cap::SETTINGS_WRITE, S + 1, &cal(500), true), (Err(err::EAGAIN), None));
+    assert_eq!(call(&mut s, cap::SETTINGS_WRITE, 2 * S, &cal(500), true), (Ok(Reply::Calibrated), Some(500)));
+    assert_eq!(s.offset_mc(), 500);
+    assert_eq!(call(&mut s, cap::SETTINGS_WRITE, 2 * S + 1, &cal(500), true), (Ok(Reply::Calibrated), None));
+}
