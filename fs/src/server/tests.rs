@@ -839,7 +839,9 @@ mod clients {
 
         let purged = secrets(&up_os);
         let mut page = lichen_appmgr::SdkPlatform::connect(&up_os);
-        assert_eq!(page.list().unwrap().len(), 2);
+        let mut listed = Vec::new();
+        page.list(&mut listed).unwrap();
+        assert_eq!(listed.len(), 2);
         page.remove("tetris").unwrap();
         // #772: what the app kept went with it
         assert_eq!(*purged.borrow(), ["tetris"]);
@@ -849,7 +851,9 @@ mod clients {
         // the SDK's own remove (its temporary file and rename) under the same role
         apps::remove(&mut up_fs, "hand", false).unwrap();
         assert_eq!(apps::info(&mut up_fs, "hand").map(|_| ()), Err(Error::NOENT));
-        assert_eq!(page.list().unwrap().len(), 0);
+        listed.clear();
+        page.list(&mut listed).unwrap();
+        assert!(listed.is_empty());
     }
 
     /// The launch half of #891: Home offers only names the kernel's launch accepts (`sd_name_ok`), and the path it
