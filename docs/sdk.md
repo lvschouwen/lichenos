@@ -187,7 +187,9 @@ then show early, until its own present.
 
 `sdk/examples/src/bin/framerate.rs` is the measuring app (no capability): a moving 320x200 palette picture at scale 2, the next one drawn
 when the last one's PresentDone ends the wait. Every 5 s it prints `PERF gfx.game_fps fps=.. draw_us=.. wait_us=.. frames=..` (`perf/targets.toml`:
-milestone 30, target 60): what one picture cost the app, and how long the app then waited for its PresentDone. Any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
+milestone 30, target 60): what one picture cost the app, and how long the app then waited for its PresentDone. Before that, once, `PERF gfx.next_change whole_us=.. first_us=.. second_us=..`: from the
+present to its PresentDone for the first whole picture and for two small changes after a pause each; the first small one also paints what
+the compositor's other buffer missed. Any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
 
 ## Sound (#874)
 

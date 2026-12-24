@@ -3,6 +3,10 @@
 //! (`draw_us`) and how long it then waited for it to be done (`wait_us`: the compositor's part and the panel's); any key
 //! quits. The picture moves by its palette, so the figures hold the way to the panel and no game logic.
 //!
+//! It starts with one line about a screen at rest (`PERF gfx.next_change`): how long its first whole picture took from the
+//! present to `PresentDone`, and then two small changes, each after a pause. The first of them also paints what the
+//! compositor's other buffer missed (`docs/abi.md`, "A change is painted once"), the second only itself.
+//!
 //! One wait serves the frames, the keys and the report: nothing here asks on a timer. A frame that never comes back
 //! shows as `fps=0.00`. When the graphics service ends, the app goes on without a surface and makes a new one as soon as
 //! the service is back.
@@ -12,9 +16,10 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::time::Duration;
 use lichen_sdk::abi::svc::id;
 use lichen_sdk::events::{fired, Hub};
-use lichen_sdk::gfx::{rgb565, Event, Gfx, Palette, PanelPixels, PixelFormat, Surface};
+use lichen_sdk::gfx::{rgb565, Event, Gfx, Palette, PanelPixels, PixelFormat, Rect, Surface};
 use lichen_sdk::input::{self, Input, KeyAction};
 use lichen_sdk::manifest::{services, Spec};
 use lichen_sdk::rt::Args;
@@ -38,6 +43,10 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 200;
 const SCALE: usize = 2;
 const REPORT_US: u32 = 5_000_000;
+/// The small change of the start: about a letter.
+const SMALL: Rect = Rect { x: 0, y: 0, w: 16, h: 16 };
+/// Long enough for every flip before it to have landed.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// What happened since the last report.
 #[derive(Default)]
@@ -55,6 +64,32 @@ impl Stats {
         let (draw, wait) = (each(self.draw_us), each(self.wait_us));
         let (whole, cents) = (fps / 100, fps % 100);
         println!("PERF gfx.game_fps fps={whole}.{cents:02} draw_us={draw} wait_us={wait} frames={}", self.frames);
+    }
+}
+
+/// The changes the app starts with: a whole picture and two small ones.
+#[derive(Default)]
+struct Start {
+    took_us: [u64; 3],
+    done: usize,
+}
+
+impl Start {
+    /// Whether the next change is a small one after a pause.
+    fn small(&self) -> bool {
+        (1..self.took_us.len()).contains(&self.done)
+    }
+    /// A change took `us` to be done. True when it was the last of them, and the line is out.
+    fn took(&mut self, us: u64) -> bool {
+        let Some(t) = self.took_us.get_mut(self.done) else { return false };
+        *t = us;
+        self.done += 1;
+        let [whole, first, second] = self.took_us;
+        let last = self.done == self.took_us.len();
+        if last {
+            println!("PERF gfx.next_change whole_us={whole} first_us={first} second_us={second}");
+        }
+        last
     }
 }
 
@@ -114,7 +149,7 @@ fn main(_: Args) -> Result<()> {
     timer.set(since + u64::from(REPORT_US), REPORT_US)?;
     let (mut stats, mut n) = (Stats::default(), 0u8);
     let (mut next, mut quit) = (false, false);
-    let mut drawn = since;
+    let (mut drawn, mut begin) = (since, Start::default());
     let mut surface = None;
     while !quit {
         if surface.is_none() {
@@ -124,10 +159,16 @@ fn main(_: Args) -> Result<()> {
         }
         if let Some(s) = surface.as_mut().filter(|_| next) {
             let start = clock.now()?.as_micros();
-            draw(s, &picture, n)?;
+            let changed = if begin.small() {
+                clock.sleep(PAUSE)?;
+                SMALL
+            } else {
+                draw(s, &picture, n)?;
+                s.rect()
+            };
             drawn = clock.now()?.as_micros();
             stats.draw_us += drawn - start;
-            let shown = gfx.damage(s, s.rect()).and_then(|()| gfx.present(s));
+            let shown = gfx.damage(s, changed).and_then(|()| gfx.present(s));
             (n, next) = (n.wrapping_add(1), false);
             if unless_lost(&gfx, shown)?.is_none() {
                 surface = None;
@@ -144,7 +185,12 @@ fn main(_: Args) -> Result<()> {
                 surface = None;
             }
             if next {
-                stats.wait_us += clock.now()?.as_micros() - drawn;
+                let now = clock.now()?.as_micros();
+                stats.wait_us += now - drawn;
+                if begin.took(now - drawn) {
+                    // the frame rate counts from here
+                    (stats, since) = (Stats::default(), now);
+                }
             }
         }
         if input.ready(bits) {
