@@ -35,6 +35,12 @@ fn main() {
     if p4 && (!test_apps || check) && !check_b_only && !c6_dev {
         println!("cargo:rustc-cfg=shm_palloc");
     }
+    // The images whose own words come first on UART0 (#720, #757, #797, #794, #845): they hand every other line to `diag::line`.
+    println!("cargo:rustc-check-cfg=cfg(own_console)");
+    let own = ["C6_DEV", "SYS_DEV", "SVC_KILL", "C6_LINK_BENCH", "RNG_DUMP"];
+    if own.iter().any(|f| std::env::var(format!("CARGO_FEATURE_{f}")).is_ok()) {
+        println!("cargo:rustc-cfg=own_console");
+    }
     println!("cargo:rerun-if-changed=link-{plat}.ld");
     // The P4 link script keeps the L2MEM app slots (the U data page) for the check images only (#662b): prod's apps
     // run in PSRAM, so without `check` the slots stay empty and free.
@@ -151,6 +157,9 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
         g.extend([".text.*sdmmc*", ".text.*sdcard*", ".text.*blksvc*", ".text.*4prod6blkdrv*", ".text.*3svc3blk*"]);
         g.extend([".text.*entropysvc*", ".text.*4prod10entropydrv*", ".text.*3svc7entropy*", ".text.*esp32p43rng*"]);
         g.extend([".text.*lichen_abi4wipe*", ".text.*6sdhost*"]);
+        if has("RNG_DUMP") {
+            g.push(".text.*12lichen_kcore6rngcap*"); // #845: the capture's words and lines
+        }
         // #770: the Ethernet frame link service (`kcore::netlinksvc`, `svc::netlink`); its glue is `c6::cold::netlink` (the `cold` rule).
         g.extend([".text.*10netlinksvc*", ".text.*3svc7netlink*"]);
         // #874: the sound output (`kcore::sndout`, `svc::sndout`), its glue, its machine and its registers; entries in prod/blk.rs

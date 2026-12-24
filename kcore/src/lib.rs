@@ -78,6 +78,8 @@ pub mod pubtrust;
 pub mod radios;
 pub mod restart;
 pub mod ring;
+#[cfg(any(test, feature = "rngcap"))]
+pub mod rngcap;
 pub mod saverraise;
 pub mod sched;
 pub mod sdfault;

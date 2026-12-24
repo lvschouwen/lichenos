@@ -194,6 +194,22 @@ pub unsafe fn set_sar_enable(on: bool) {
     }
 }
 
+/// Bench only (`rng-dump`, #845): four words of the LP SRAM, right below `lpret`'s. A software system reset keeps them, an EN
+/// reset or a power-off does not (#764).
+const BENCH_STORE: usize = 0x5010_8000 + 32 * 1024 - 32;
+
+pub fn bench_store() -> [u32; 4] {
+    // SAFETY: four aligned words inside the LP SRAM, readable in M-mode.
+    core::array::from_fn(|i| unsafe { read32(BENCH_STORE + 4 * i) })
+}
+
+pub fn set_bench_store(words: [u32; 4]) {
+    for (i, w) in words.into_iter().enumerate() {
+        // SAFETY: as `bench_store`; nothing else uses these words.
+        unsafe { write32(BENCH_STORE + 4 * i, w) };
+    }
+}
+
 /// Bench only (`rng-dump`): the registers that decide whether the ADC feeds the RNG, in a fixed order, for the log: RNG_CFG,
 /// PMU CK_POWER, CLK_TO_HP, LP_ADC FORCE_WPD_SAR, ADC CTRL, CTRL2, ARB_CTRL, DMA_CONF, SAR1_PATT_TAB1, HP SOC_CLK_CTRL2,
 /// PERI_CLK_CTRL22, PERI_CLK_CTRL23, LP_ADC MEAS1_MUX, MEAS1_CTRL2, LPPERI_CLK_EN. (The analog SAR registers are not read

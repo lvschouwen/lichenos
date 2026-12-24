@@ -10,6 +10,8 @@ description = "Lichen v3 kernel pure logic: no hardware, no asm, host-tested."
 probe-646 = []
 # #842: the system service's settings code is cold (linked into KCOLD by the kernel's `kcold` feature); host builds keep it in .text.
 kcold = []
+# #845: the noise source capture, for the kernel's `rng-dump` image alone: compiled in, it would move code in every other image.
+rngcap = []
 
 [dependencies]
 lichen-abi = { path = "../abi" }

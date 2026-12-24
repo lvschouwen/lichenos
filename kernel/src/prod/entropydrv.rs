@@ -8,8 +8,8 @@
 //! system process only (`RNG_PID`, the supervisor's role for service `RNG`). Reads are paced: the source was characterised at
 //! about 75 kHz, so two reads are at least `MIN_READ_INTERVAL_US` apart; the host waits out the rest (at most 14 us a word).
 //!
-//! The `rng-dump` bench image (`rng_dump`) also prints raw words on the console for SP 800-90B estimation: first with the
-//! noise source NOT brought up (the register alone), then with it up. Never in prod; check.sh keeps the marker out.
+//! The `rng-dump` bench image (`rng_dump`) also prints raw codes on the console for SP 800-90B: one long capture, then
+//! the first codes of a thousand starts (`capture`). Never in prod; check.sh keeps the marker out.
 //!
 //! Linker: the glob `prod::entropydrv` puts every function here into KCOLD (kernel/build.rs).
 use crate::global::Global;
@@ -200,9 +200,9 @@ pub(super) fn svc() -> &'static mut EntropySvc<Board> {
     unsafe { SVC.get() }
 }
 
-/// The raw dump (bench image `rng-dump`), in phases, all on the console, one chunk per serve pass so the serve loop's other work
-/// goes on. ENTROPY stays `Down` for the whole dump (the rng process gets no samples while the bench measures), and goes `Up` (or
-/// `Failed`) only at its end.
+/// What the bench image `rng-dump` has on top of prod: the captures of #845 (`capture`), and the older dump of #773 (`rng
+/// probe`), in phases, all on the console, one chunk per serve pass so the serve loop's other work goes on. ENTROPY stays `Down`
+/// for the whole older dump (the rng process gets no samples while the bench measures), and goes `Up` (or `Failed`) only at its end.
 /// - `A`: words with the source NOT brought up: the register alone (what a boot without our bring-up would give).
 /// - `B`: the bring-up done, `RNG_SAR_ENABLE` clear (what prod runs). `rngdump B c=<RNG_CFG 28..16>` heads each line of 8 words.
 /// - `S1`: raw ADC1 codes with RNG_CFG 28..16 (`rng::sar3_debug`), `<field> <code>` pairs, for SP 800-90B on the codes themselves.
@@ -215,6 +215,8 @@ pub(super) fn svc() -> &'static mut EntropySvc<Board> {
 mod rng_dump {
     use super::*;
     use crate::kprint;
+
+    mod capture;
 
     /// Wait until the line just printed has left the UART. The console's ring buffer is small and a dump line is long: without
     /// this the dump outruns 115200 baud, the ring overflows and bytes are lost (the f4d466e9 bench run). A line takes about
@@ -411,8 +413,11 @@ mod rng_dump {
         sent();
     }
 
-    /// True while the dump owns this pass.
+    /// True: the pass is done here, bring-up included.
     pub(super) fn poll(s: &mut Source) -> bool {
+        if !capture::poll(s) {
+            return true;
+        }
         // SAFETY: core 0's serve loop only, like `src`.
         let (phase, n, hw) = unsafe { ST.get() };
         // phases 0 A words, 1 bring-up, 2 B words, 3 S1, 4 bit 9 on, 5 C words, 6 S2, 7 end
@@ -461,7 +466,7 @@ mod rng_dump {
                 sent();
                 *phase = 8;
             }
-            _ => return false,
+            _ => capture::probe_done(),
         }
         true
     }
