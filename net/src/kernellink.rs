@@ -45,8 +45,8 @@ impl<T: Transport> KernelLink<T> {
     }
 
     /// Reads the link state; call before each `NetStack::poll`. A changed epoch means the link went down and up (a C6 reset)
-    /// even if `up` was never seen false: the caller's stack is told it is down for one poll.
-    pub fn refresh(&mut self) {
+    /// even if `up` was never seen false: the caller's stack is told it is down for one poll. True then: look again at once.
+    pub fn refresh(&mut self) -> bool {
         let mut b = [0u8; MSG_MAX];
         match self.call(&Request::Status, &mut b) {
             Ok(Reply::Status { link_up, epoch, mac, .. }) => {
@@ -57,13 +57,14 @@ impl<T: Transport> KernelLink<T> {
                     // a reset the service did not see happen: show one down before the up
                     if self.up && link_up {
                         self.up = false;
-                        return;
+                        return true;
                     }
                 }
                 self.up = link_up;
             }
             _ => self.up = false,
         }
+        false
     }
 }
 

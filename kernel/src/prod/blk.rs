@@ -227,6 +227,10 @@ impl Services for ColdBlk {
                 each(id::BLK, e);
             }
         }
+        #[cfg(feature = "c6-mgr")]
+        if let Some(conn) = crate::c6::cold::netlink::SIGNAL.swap(0, Relaxed).checked_sub(1) {
+            each(id::NETLINK, SvcEvent::Signal { conn });
+        }
         if let Some(conn) = SND_SIGNAL.swap(0, Relaxed).checked_sub(1) {
             each(id::SNDOUT, SvcEvent::Signal { conn });
         }

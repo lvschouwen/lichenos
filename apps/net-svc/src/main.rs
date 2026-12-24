@@ -14,6 +14,8 @@
 //!   goes away (PEER_CLOSED) loses every socket.
 //! - **Signals** (#766): when a socket, a lookup or the network changed, the service raises the bit the client bound to its
 //!   connection (EP_SIGNAL); the client then asks. Which changes count is `lichen_net`'s `ready`.
+//! - **One sleep** (#986): a request, a frame and a change of the link end it, and else the stack's next timer (`sleep_ms`, a second
+//!   at most). An idle network wakes the service about once a second, and a frame is read when it is there.
 //! - It stays up with no link, no frame service and no random service: requests are answered ENETDOWN until the stack exists,
 //!   so the health window (#783) sees a running service whatever the radio does.
 #![no_std]
@@ -28,7 +30,8 @@ use lichen_abi as abi;
 use lichen_net::sntp::schedule::Outcome;
 use lichen_net::sntp::Wall;
 use lichen_net::{
-    empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, SyncEvent, TimeSync, Transport, V4Mode,
+    empty_slots, Aux, Class, Config, KernelLink, NetStack, Quota, Server, Slots, SyncEvent, TimeSync, Transport,
+    V4Mode, IDLE_MS, REST_MS,
 };
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -50,8 +53,12 @@ const QUOTA: Quota = Quota { sockets: 4, bytes: 4 * 2 * CLASS.tcp_buf as u32, dn
 
 /// How long one call to the kernel's frame service may take (it answers at once from its queues).
 const LINK_TIMEOUT_US: usize = 200_000;
-/// How long the serve loop waits for a request before it polls the stack: the stack's own timers need a poll at least this often.
-const POLL_US: usize = 20_000;
+/// The notification's bits: a request or a notice waits; the kernel has a frame, or the link changed.
+const CLIENTS: usize = 0;
+const LINK: usize = 1;
+/// How long the loop stays in IPC_RECV after a request. An app that moves data asks again at once, and then a request costs
+/// one system call and not three; a frame that comes meanwhile waits this long at most.
+const LINGER_US: usize = 1_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
 
@@ -70,17 +77,24 @@ fn ipc(nr: usize, a0: usize, d: &mut IpcDesc, timeout: usize) -> isize {
 /// The calls to a kernel service by id: connected on first use and again after the connection died.
 struct Wire {
     service: u16,
+    /// The notification the service raises `LINK` of when it has something; 0: none.
+    notify: usize,
     ep: Cell<usize>,
 }
 
 impl Wire {
     const fn new(service: u16) -> Self {
-        Wire { service, ep: Cell::new(0) }
+        Wire { service, notify: 0, ep: Cell::new(0) }
+    }
+
+    const fn signalled(service: u16, notify: usize) -> Self {
+        Wire { service, notify, ep: Cell::new(0) }
     }
 
     fn call(&self, req: &[u8], rep: &mut [u8; MSG_MAX], timeout: usize) -> Result<usize, isize> {
         if self.ep.get() == 0 {
-            let h = abi::syscall(abi::sys::SVC_CONNECT, self.service as usize, 0, 0);
+            let bit = if self.notify == 0 { 0 } else { LINK };
+            let h = abi::syscall(abi::sys::SVC_CONNECT, self.service as usize, self.notify, bit);
             if h <= 0 {
                 return Err(if h < 0 { h } else { abi::err::ENODEV });
             }
@@ -104,6 +118,52 @@ impl Wire {
                 abi::handle_close(self.ep.get());
                 self.ep.set(0);
                 Err(e)
+            }
+        }
+    }
+}
+
+/// Where the loop sleeps (#986): the clients' endpoint and the kernel's frame service are two bits of one notification
+/// (EP_BIND, SVC_CONNECT), so a frame ends the sleep as a request does.
+struct Inbox {
+    recv: usize,
+    notify: usize,
+    /// The endpoint may hold something. It signals once until the next receive, so it is emptied before the sleep.
+    maybe: bool,
+    /// How long that receive may block: `LINGER_US` right after a request, else it only looks.
+    linger: usize,
+}
+
+impl Inbox {
+    /// Without a notification the service could not sleep: the process ends, and the supervisor starts it again.
+    fn new(recv: usize) -> Self {
+        let notify = abi::syscall(abi::sys::NOTIFY_CREATE, 0, 0, 0);
+        if notify <= 0 || abi::syscall(abi::sys::EP_BIND, recv, notify as usize, CLIENTS) < 0 {
+            abi::write("net-svc: nothing to wait on\n");
+            abi::exit(abi::err::ENOMEM)
+        }
+        Inbox { recv, notify: notify as usize, maybe: true, linger: 0 }
+    }
+
+    /// True: a message or a notice is in `d`. False: a frame or a change of the link came, or `sleep_ms` passed.
+    fn next(&mut self, d: &mut IpcDesc, sleep_ms: u64) -> bool {
+        loop {
+            if self.maybe {
+                if ipc(abi::sys::IPC_RECV, self.recv, d, self.linger) == 0 {
+                    self.linger = if d.out_flags & recv::PEER_CLOSED == 0 { LINGER_US } else { 0 };
+                    return true;
+                }
+                (self.maybe, self.linger) = (false, 0);
+            }
+            let bits = match abi::syscall(abi::sys::EVENT_WAIT, self.notify, sleep_ms as usize * 1000, 0) {
+                abi::err::ETIMEDOUT => 0,
+                e if e < 0 => abi::exit(e),
+                bits => bits as usize,
+            };
+            self.maybe = bits & 1 << CLIENTS != 0;
+            // the frames first: what a client asks for may be in them
+            if !self.maybe || bits & 1 << LINK != 0 {
+                return false;
             }
         }
     }
@@ -240,9 +300,9 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
 
 /// Lays the stack out in the heap block and serves forever.
 extern "C" fn run(base: usize, recv_handle: usize) -> ! {
-    let class = CLASS;
     let seed = seed();
-    let mut link = KernelLink::new(Frames(Wire::new(id::NETLINK)));
+    let mut inbox = Inbox::new(recv_handle);
+    let mut link = KernelLink::new(Frames(Wire::signalled(id::NETLINK, inbox.notify)));
     let mut server = Server::new(QUOTA);
     // the station's MAC comes with the first status; until then requests are answered ENETDOWN
     let mac = loop {
@@ -250,49 +310,71 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
         if link.mac() != [0; 6] {
             break link.mac();
         }
-        idle_until_poll(recv_handle, &mut server);
+        refuse_next(&mut inbox, &mut server);
     };
+    let net = lay_out(base, link, mac, seed);
+    if TimeSync::register(net).is_err() {
+        abi::write("net-svc: no time sync slot\n");
+    }
+    abi::write("net-svc: stack up\n");
+    serve_forever(net, &mut server, &mut inbox)
+}
+
+/// Builds the stack in the heap block. Not inlined, nor is `put`: what they move by value (25 KB together) must not stay in
+/// the frame of `run`, below which the service works for the rest of its life.
+#[inline(never)]
+fn lay_out(
+    base: usize,
+    link: KernelLink<Frames>,
+    mac: [u8; 6],
+    seed: u64,
+) -> &'static mut NetStack<'static, KernelLink<Frames>> {
+    let class = CLASS;
     let slots_at = align_up(base + STACK, 16);
     let aux_at = align_up(slots_at + core::mem::size_of::<Slots<'static>>(), 16);
     let net_at = align_up(aux_at + core::mem::size_of::<Aux>(), 16);
     let arena_at = align_up(net_at + core::mem::size_of::<NetStack<'static, KernelLink<Frames>>>(), 16);
     assert!(arena_at + class.arena_bytes() <= base + BLOCK, "the class does not fit the block");
+    let mut cfg = Config::new(mac, seed);
+    // dev only (#770): `LICHEN_NET_V6_ONLY=1 ./build.sh esp32p4 sys-dev-net` leaves IPv4 off (no DHCPv4, no address), so a
+    // bench can prove an IPv6-only network (DNS from RDNSS); build.sh refuses the variable for any other profile
+    cfg.ipv4 = if option_env!("LICHEN_NET_V6_ONLY") == Some("1") { V4Mode::Off } else { V4Mode::Dhcp };
     // SAFETY: the regions are inside the heap block (checked above), aligned, disjoint and zeroed by the kernel; each
     // is written once before any reference to it exists and lives as long as the process (`run` never returns).
-    let net: &'static mut NetStack<'static, KernelLink<Frames>> = unsafe {
-        let slots = slots_at as *mut Slots<'static>;
-        slots.write(empty_slots());
-        let aux = aux_at as *mut Aux;
-        aux.write(Aux::new());
+    unsafe {
+        let slots = put(slots_at, empty_slots);
+        let aux = put(aux_at, Aux::new);
         let arena = core::slice::from_raw_parts_mut(arena_at as *mut u8, class.arena_bytes());
-        let mut cfg = Config::new(mac, seed);
-        // dev only (#770): `LICHEN_NET_V6_ONLY=1 ./build.sh esp32p4 sys-dev-net` leaves IPv4 off (no DHCPv4, no address), so a
-        // bench can prove an IPv6-only network (DNS from RDNSS); build.sh refuses the variable for any other profile
-        cfg.ipv4 = if option_env!("LICHEN_NET_V6_ONLY") == Some("1") { V4Mode::Off } else { V4Mode::Dhcp };
-        let stack = match NetStack::new(link, cfg, class, arena, &mut *aux, &mut (&mut *slots)[..]) {
+        put(net_at, || match NetStack::new(link, cfg, class, arena, aux, &mut slots[..]) {
             Ok(s) => s,
             Err(_) => {
                 abi::write("net-svc: stack does not fit\n");
                 abi::exit(abi::err::ENOMEM)
             }
-        };
-        let p = net_at as *mut NetStack<'static, KernelLink<Frames>>;
-        p.write(stack);
-        &mut *p
-    };
-    if TimeSync::register(net).is_err() {
-        abi::write("net-svc: no time sync slot\n");
+        })
     }
-    abi::write("net-svc: stack up\n");
-    serve_forever(net, &mut server, recv_handle)
 }
 
-/// Waits up to `POLL_US` for a request. With no stack yet every request is answered ENETDOWN, and `server` remembers who asked:
-/// that client may wait for the signal that the network is there.
-fn idle_until_poll(recv_handle: usize, server: &mut Server) {
+/// Writes what `make` makes at `at`.
+///
+/// # Safety
+/// `at` is aligned for a `T`, and its bytes are this process's, valid for as long as it lives and used by nothing else.
+#[inline(never)]
+unsafe fn put<T>(at: usize, make: impl FnOnce() -> T) -> &'static mut T {
+    let p = at as *mut T;
+    // SAFETY: the caller's promise; the value is written before the one reference to it is made.
+    unsafe {
+        p.write(make());
+        &mut *p
+    }
+}
+
+/// Waits for a request, or for the kernel to know the station's address. With no stack yet every request is answered
+/// ENETDOWN, and `server` remembers who asked: that client may wait for the signal that the network is there.
+fn refuse_next(inbox: &mut Inbox, server: &mut Server) {
     let mut buf = [0u8; MSG_MAX];
     let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-    if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) == 0 {
+    if inbox.next(&mut d, IDLE_MS) {
         if d.out_flags & recv::PEER_CLOSED != 0 {
             return server.forget(d.out_badge);
         }
@@ -305,20 +387,22 @@ fn idle_until_poll(recv_handle: usize, server: &mut Server) {
     }
 }
 
-fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, recv_handle: usize) -> ! {
+fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut Server, inbox: &mut Inbox) -> ! {
     let mut buf = [0u8; MSG_MAX];
     let (rng_wire, sys_wire) = (Wire::new(id::RNG), Wire::new(id::SYSTEM));
     let mut sync = TimeSync::new();
     loop {
-        net.dev_link().refresh();
+        let again = net.dev_link().refresh();
         net.poll(now_ms());
         // what the poll changed is told here, at one place in the loop: at most one call per client and pass (#766)
-        server.signal(net, |badge| abi::syscall(abi::sys::EP_SIGNAL, recv_handle, badge as usize, 0));
+        server.signal(net, |badge| abi::syscall(abi::sys::EP_SIGNAL, inbox.recv, badge as usize, 0));
         if let Some(ev) = sync.poll(net, now_ms(), &mut || random_u64(&rng_wire), &mut || wall(&sys_wire)) {
             apply(&mut sync, &sys_wire, ev);
         }
         let mut d = IpcDesc { recv_ptr: buf.as_mut_ptr() as u32, recv_cap: buf.len() as u32, ..IpcDesc::default() };
-        if ipc(abi::sys::IPC_RECV, recv_handle, &mut d, POLL_US) != 0 {
+        // soon again: the link was down unseen, or the kernel had no room to signal a client
+        let sleep = if again || server.owes() { REST_MS } else { net.sleep_ms(now_ms()) };
+        if !inbox.next(&mut d, sleep) {
             continue;
         }
         if d.out_flags & recv::PEER_CLOSED != 0 {
@@ -335,6 +419,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
         if d.out_reply == 0 {
             continue;
         }
+        net.at(now_ms());
         let req_len = d.out_len as usize;
         let mut out = [0u8; MSG_MAX];
         let n = match buf.get(..req_len) {

@@ -8,6 +8,9 @@
 //!   (a completed frame that finds the queue full is dropped and the call is EAGAIN). Nothing here blocks or grows.
 //! - **Link loss:** `set_link(false)` empties both queues and abandons a half-sent frame; the epoch changes at every change,
 //!   so a service that did not see the link go down still sees that it did.
+//! - **Signal, then pull (#986):** the router's `poll` tells the connection of the last call once that something is new (a frame
+//!   queued, the link or the MAC changed); net-svc then reads until the queue is empty. The router holds a further signal back
+//!   until net-svc's next call, so a burst costs one wake.
 //! - **Frames are untrusted bytes:** the kernel checks only the length (14..=1514); the IP stack judges the rest.
 use crate::ipc::{ConnInfo, Moved, Services, SvcEvent, SvcOut, MSG_MAX};
 use lichen_abi::err;
@@ -93,6 +96,10 @@ pub struct NetLinkSvc<H: Host, const RX: usize, const TX: usize> {
     epoch: u16,
     rx_dropped: u32,
     tx_dropped: u32,
+    /// The connection to signal, plus one; 0: none (an all-zero service is a fresh one).
+    conn: u8,
+    /// Something came or changed that this connection was not signalled for.
+    news: bool,
 }
 
 impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
@@ -114,6 +121,8 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
             epoch: 0,
             rx_dropped: 0,
             tx_dropped: 0,
+            conn: 0,
+            news: false,
         }
     }
 
@@ -128,6 +137,7 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
 
     /// `set_link` with the station's MAC (from the Wi-Fi channel's STATUS), kept across loss.
     pub fn set_link_mac(&mut self, up: bool, mac: [u8; 6]) {
+        self.news |= mac != self.mac || up != self.up;
         self.mac = mac;
         if up == self.up {
             return;
@@ -145,6 +155,7 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
             return false;
         }
         let ok = self.rx.push(frame);
+        self.news |= ok;
         if !ok {
             self.rx_dropped = self.rx_dropped.wrapping_add(1);
         }
@@ -154,6 +165,13 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
     /// The link driver: the next frame to send on channel 7, if any. Call `tx_sent` once it is on its way.
     pub fn take_tx(&self) -> Option<&[u8]> {
         self.tx.front()
+    }
+
+    /// The connection to signal, if something is new that it was not told of; it counts as told from here on.
+    pub fn take_news(&mut self) -> Option<u8> {
+        let conn = self.conn.checked_sub(1).filter(|_| self.news)?;
+        self.news = false;
+        Some(conn)
     }
 
     pub fn tx_sent(&mut self) {
@@ -247,6 +265,7 @@ impl<H: Host, const RX: usize, const TX: usize> Services for NetLinkSvc<H, RX, T
         if !self.host.is_net(c.pid) {
             return SvcOut::Fail(err::EPERM);
         }
+        self.conn = c.conn.wrapping_add(1);
         let Some(msg) = buf.get(..len) else { return SvcOut::Fail(err::EINVAL) };
         let (h, req) = match decode::<Request>(msg) {
             Ok((h, Ok(r))) => (h, r),
@@ -277,15 +296,22 @@ impl<H: Host, const RX: usize, const TX: usize> Services for NetLinkSvc<H, RX, T
     }
 
     fn closed(&mut self, _svc: u16, c: &ConnInfo) {
-        // net-svc's connection ended: a half-sent frame is abandoned
-        if self.host.is_net(c.pid) {
+        // net-svc's connection ended: a half-sent frame is abandoned, and nobody is signalled until the next call. Told by the
+        // connection, not the pid: an ended process is no longer the net process when its connection goes, and the number
+        // may be another app's next.
+        if self.conn == c.conn.wrapping_add(1) {
+            self.conn = 0;
             self.staged = 0;
         }
     }
 
     fn rejected(&mut self, _svc: u16, _give: Moved) {}
 
-    fn poll(&mut self, _each: &mut dyn FnMut(u16, SvcEvent)) {}
+    fn poll(&mut self, each: &mut dyn FnMut(u16, SvcEvent)) {
+        if let Some(conn) = self.take_news() {
+            each(id::NETLINK, SvcEvent::Signal { conn });
+        }
+    }
 }
 
 #[cfg(test)]

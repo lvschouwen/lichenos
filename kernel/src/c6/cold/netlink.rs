@@ -10,7 +10,7 @@
 //! - **Pace:** the link is polled every 10 ms when idle; while frames move it is polled at every serve pass for `HOT_MS` more.
 use crate::c6::cold::wifi;
 use crate::kprintln;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use lichen_abi::err;
 use lichen_abi::svc::id;
 use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut, MSG_MAX};
@@ -27,6 +27,9 @@ const HOT_MS: u32 = 50;
 static HOT_UNTIL: AtomicU32 = AtomicU32::new(0);
 /// The PSRAM block's cached address, 0 until taken.
 static PTR: AtomicUsize = AtomicUsize::new(0);
+/// net-svc's connection, plus one, when it is to be signalled (#986): `pump` sets it, the router's next poll takes it
+/// (`prod::blk`), so that a poll without news does not enter cold code. 0: none.
+pub static SIGNAL: AtomicU8 = AtomicU8::new(0);
 
 struct IsNet;
 
@@ -84,6 +87,10 @@ pub fn closed(c: &ConnInfo) {
         && let Some(s) = svc()
     {
         s.closed(id::NETLINK, c);
+        // the number may be another connection's before the router polls
+        if SIGNAL.load(Relaxed) == c.conn.wrapping_add(1) {
+            SIGNAL.store(0, Relaxed);
+        }
     }
 }
 
@@ -103,7 +110,8 @@ pub fn hot(now_ms: u32) -> bool {
     HOT_UNTIL.load(Relaxed).wrapping_sub(now_ms) < (1 << 31)
 }
 
-/// One serve pass after the session's poll: the link state to the service, then one frame each way.
+/// One serve pass after the session's poll: the link state to the service, one frame each way, and a signal to net-svc for what
+/// is new.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub fn pump(s: &mut Session, now_ms: u32) {
     if NET_PID.load(Relaxed) == 0 {
@@ -112,9 +120,17 @@ pub fn pump(s: &mut Session, now_ms: u32) {
     let Some(svc) = svc() else { return };
     let up = s.is_up() && s.net_on() && wifi::station_up();
     svc.set_link_mac(up, wifi::station_mac());
-    if !up {
-        return;
+    if up && move_frames(s, svc) {
+        HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);
     }
+    if let Some(conn) = svc.take_news() {
+        SIGNAL.store(conn + 1, Relaxed);
+    }
+}
+
+/// One frame each way, if there is one: whether any moved.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn move_frames(s: &mut Session, svc: &mut Svc) -> bool {
     let mut moved = false;
     if let Some(f) = s.net_take() {
         // a full queue drops the frame (counted by the service): the slot and its credit are free either way
@@ -128,7 +144,5 @@ pub fn pump(s: &mut Session, now_ms: u32) {
         svc.tx_sent();
         moved = true;
     }
-    if moved {
-        HOT_UNTIL.store(now_ms.wrapping_add(HOT_MS), Relaxed);
-    }
+    moved
 }

@@ -23,6 +23,10 @@ pub const SERVICE_OWNER: crate::types::OwnerId = crate::types::OwnerId(CLIENT_OW
 const DAD_MS: u64 = 1000;
 /// Event-loop bound per `poll`: smoltcp reports a change per packet processed.
 const POLL_ROUNDS: usize = 16;
+/// The bounds of `NetStack::sleep_ms`. Frames and requests wake the service themselves (#986); once a second is for what only
+/// a look finds (the time sync's schedule, an expired DNS server).
+pub const IDLE_MS: u64 = 1_000;
+pub const REST_MS: u64 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum V4Mode {
@@ -233,20 +237,29 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
-    /// When `poll` should run next at the latest (None: only on events). Socket deadlines are checked on every
-    /// poll, so a caller that polls at least every 100 ms meets them.
+    /// The time, for the deadlines of a request that ended the sleep: the last `poll` may be a second old.
+    pub fn at(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// When `poll` should run next at the latest (None: only on events): smoltcp's timers and our own deadlines. What has
+    /// no moment of its own here (the lifetime of an advertised DNS server) waits for the caller's next look anyway.
     pub fn next_wakeup(&mut self) -> Option<u64> {
         match self.phase {
             Phase::Down => None,
             Phase::Dad => Some(self.dad_until),
             Phase::Running => {
-                let now = self.now_ms;
-                let ts = Instant::from_millis(now as i64);
-                let iface = self.iface.as_mut()?;
-                let at = iface.poll_at(ts, &self.sockets).map_or(u64::MAX, |t| t.total_millis().max(0) as u64);
-                Some(at.min(now.saturating_add(100)))
+                let ts = Instant::from_millis(self.now_ms as i64);
+                let timers = self.iface.as_mut()?.poll_at(ts, &self.sockets).map(|t| t.total_millis().max(0) as u64);
+                [timers, self.tcp_deadline(), self.dns_deadline()].into_iter().flatten().min()
             }
         }
+    }
+
+    /// How long the service may sleep when no frame and no request wakes it: until `next_wakeup`, at most `IDLE_MS`, and at
+    /// least `REST_MS`, so that a timer that stays due does not keep the processor busy.
+    pub fn sleep_ms(&mut self, now_ms: u64) -> u64 {
+        self.next_wakeup().map_or(IDLE_MS, |at| at.saturating_sub(now_ms)).clamp(REST_MS, IDLE_MS)
     }
 
     pub fn status(&self) -> Status {

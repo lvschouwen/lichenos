@@ -165,6 +165,15 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.dnsq[i] = DnsJob { gen_no: j.gen_no.wrapping_add(1), ..DnsJob::FREE };
     }
 
+    /// When the first lookup under way runs out of time or of patience for its second family (`step_dns`).
+    pub(crate) fn dns_deadline(&self) -> Option<u64> {
+        let of = |j: &DnsJob| {
+            let late = j.started.saturating_add(self.cfg.dns_timeout_ms);
+            j.first_at.map_or(late, |t| t.saturating_add(self.cfg.dns_grace_ms).min(late))
+        };
+        self.dnsq.iter().filter(|j| j.owner.is_some() && j.fin.is_none()).map(of).min()
+    }
+
     /// Collects answers; a lookup ends when every family answered, when the first answer's grace passed, or at
     /// the timeout.
     pub(crate) fn step_dns(&mut self) {

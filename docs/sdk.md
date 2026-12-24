@@ -151,7 +151,7 @@ loop {
   next `Hub::wait`. `Net::cancel` ends a pending connect.
 - **A lost service** is as above: a call answers EPIPE or ETIMEDOUT, `Net::is_connected()` is false, every socket and lookup is gone, and
   the wait ends by itself until a call connects again.
-- **How soon:** the service looks at the network with every request and at least every 20 ms, so the bit comes within about that time.
+- **How soon:** a frame from the network wakes the service (#986), so the bit comes within a few milliseconds of it.
 
 **The fallback is the SDK's, not the app's.** On a kernel without `EP_SIGNAL` (`Net::signals()` is false) the connection has a timer on
 the same bit, which runs every 20 ms while a socket or a lookup is open, or a call

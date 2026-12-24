@@ -581,7 +581,18 @@ impl<'a, L: Link> NetStack<'a, L> {
         }
     }
 
-    /// Per-poll TCP bookkeeping: connect completion, failure, timeout, accepted listeners.
+    /// When the first of the deadlines `step_tcp` and `step_hosts` look at passes.
+    pub(crate) fn tcp_deadline(&self) -> Option<u64> {
+        let of = |t: &TcpSlot| match (t.phase, t.job) {
+            (TcpPhase::Connecting, Some(j)) if !j.resolved => Some(j.total_deadline),
+            (TcpPhase::Connecting, _) => Some(t.deadline),
+            (TcpPhase::Listening, _) => (t.deadline != 0).then_some(t.deadline),
+            _ => None,
+        };
+        self.tcp.iter().filter(|t| t.owner.is_some()).filter_map(of).min()
+    }
+
+    /// Per-poll TCP bookkeeping:connect completion, failure, timeout, accepted listeners.
     pub(crate) fn step_tcp(&mut self) {
         let now = self.now_ms;
         for i in 0..self.class.tcp {

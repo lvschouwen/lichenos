@@ -63,7 +63,7 @@ impl Path {
             s.deliver(&f);
         }
         while let Some(f) = s.take_tx() {
-            if w.up {
+            if w.up && !w.drop_to_peer.as_mut().is_some_and(|lost| lost(f)) {
                 w.to_peer.push_back(f.to_vec());
             }
             s.tx_sent();
@@ -90,6 +90,93 @@ impl Path {
         }
         f(self)
     }
+}
+
+/// net-svc's loop as it runs since #986: it looks when the kernel signals or when its own sleep is over, never otherwise.
+struct Sleeper {
+    next: u64,
+    looks: u32,
+}
+
+impl Sleeper {
+    fn run(&mut self, p: &mut Path, ms: u64) {
+        for _ in 0..ms {
+            p.now += 1;
+            p.peer.step(p.now);
+            p.driver();
+            let mut woken = false;
+            p.svc.borrow_mut().poll(&mut |_, _| woken = true);
+            if woken || p.now >= self.next {
+                self.looks += 1;
+                let again = p.net.dev_link().refresh();
+                p.net.poll(p.now);
+                self.next = p.now + if again { REST_MS } else { p.net.sleep_ms(p.now) };
+                p.driver();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_frame_is_answered_without_waiting_for_a_look_and_an_idle_service_sleeps() {
+    let mut p = path(PeerCfg { rdnss: Some(REMOTE6), dns: names(), ..PeerCfg::default() });
+    let mut s = Sleeper { next: 0, looks: 0 };
+    s.run(&mut p, 8000);
+    assert!(p.net.status().ipv4.is_some() && p.net.status().global6.is_some(), "{:?}", p.net.status());
+
+    p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
+    let t = p.net.tcp_open(APP, Family::V4).unwrap();
+    p.net.tcp_connect(APP, t, IpAddr::V4(ROUTER4), 7).unwrap();
+    // a request wakes the service: the loop polls after it
+    p.net.poll(p.now);
+    s.run(&mut p, 10);
+    assert_eq!(p.net.tcp_status(APP, t).unwrap().phase, TcpPhase::Established, "ten 1 ms steps, no 20 ms look");
+    p.net.tcp_send(APP, t, b"hello lichen").unwrap();
+    p.net.poll(p.now);
+    s.run(&mut p, 10);
+    let mut b = [0u8; 32];
+    assert_eq!(p.net.tcp_recv(APP, t, &mut b), Ok(12), "and the echo as soon as it is there");
+
+    // nothing to do: about one look a second, where a look every 20 ms made 500 in ten
+    s.run(&mut p, 1000);
+    s.looks = 0;
+    s.run(&mut p, 10_000);
+    assert!((9..=25).contains(&s.looks), "{} looks in 10 s", s.looks);
+}
+
+/// A connect nobody answers ends when its time is over, not at the next look after it.
+#[test]
+fn a_deadline_ends_the_sleep() {
+    let mut p = path(PeerCfg::default());
+    let mut s = Sleeper { next: 0, looks: 0 };
+    s.run(&mut p, 8000);
+    // the request ends a sleep of up to a second, and its time counts from now
+    p.net.at(p.now);
+    // every IPv4 TCP frame of ours is lost
+    p.wire.borrow_mut().drop_to_peer =
+        Some(Box::new(|f: &[u8]| f.get(12..14) == Some(&[0x08, 0x00]) && f.get(23) == Some(&6)));
+    p.net.register_owner(APP, Caps::ALL, QUOTA).unwrap();
+    let t = p.net.tcp_open(APP, Family::V4).unwrap();
+    p.net.tcp_connect(APP, t, IpAddr::V4(ROUTER4), 7).unwrap();
+    p.net.poll(p.now);
+    s.next = p.now + p.net.sleep_ms(p.now);
+    let limit = p.net.cfg.connect_timeout_ms;
+    s.run(&mut p, limit - 1);
+    assert_eq!(p.net.tcp_status(APP, t).unwrap().phase, TcpPhase::Connecting);
+    s.run(&mut p, 1 + REST_MS);
+    assert_eq!(p.net.tcp_status(APP, t).unwrap().error, Some(Error::TimedOut));
+}
+
+/// The service sleeps up to a second, so a loss it did not see must bring the next look by itself.
+#[test]
+fn an_unseen_reset_is_over_at_the_next_look() {
+    let mut p = path(PeerCfg::default());
+    let mut s = Sleeper { next: 0, looks: 0 };
+    s.run(&mut p, 8000);
+    p.svc.borrow_mut().set_link(false);
+    p.svc.borrow_mut().set_link(true);
+    s.run(&mut p, 1 + REST_MS);
+    assert_eq!((p.net.link_losses, p.net.status().link_up), (1, true), "down and up again");
 }
 
 #[test]

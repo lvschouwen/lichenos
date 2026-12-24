@@ -163,6 +163,11 @@ impl Server {
         }
     }
 
+    /// Whether a client is still to be signalled (EAGAIN): `signal` is due again soon.
+    pub fn owes(&self) -> bool {
+        self.conns.iter().flatten().any(|c| c.owed)
+    }
+
     /// The whole boundary for one message over the connection `badge`: bytes in, bytes out (the reply length). A request
     /// that does not decode, or speaks another version, is answered the way every service does (`EPROTO`/`ENOTSUP` replies
     /// cannot be built without a header, so an undecodable header is `None`: the loop drops it).

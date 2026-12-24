@@ -28,6 +28,13 @@ opt-level = "z"
 [profile.release.package.hadris-fat-raw]
 opt-level = "z"
 
+# net-svc's text place is 128 KiB and had 1.6 KB left (#986): our own part of it is built for size; smoltcp, which touches
+# every byte that passes, stays as it was.
+[profile.release.package.net-svc]
+opt-level = "z"
+[profile.release.package.lichen-net]
+opt-level = "z"
+
 # KCOLD (cold kernel code, 256 KiB, fixed) ran full (#976): the kernel crate is built for size, which gave 20 KB of KCOLD
 # and 12 KB of fast memory in prod. The few functions on the way of a switch and a service call are built for speed one by
 # one (#[optimize(speed)] in the sources). Measured against all "s" (check-b, median and p95): a switch got slower, 12.2 to

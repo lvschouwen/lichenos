@@ -211,6 +211,59 @@ impl Host for Zst {
     }
 }
 
+fn signals(s: &mut Svc) -> std::vec::Vec<u8> {
+    let mut v = std::vec::Vec::new();
+    s.poll(&mut |svc, e| match e {
+        SvcEvent::Signal { conn } if svc == id::NETLINK => v.push(conn),
+        e => panic!("{svc} {e:?}"),
+    });
+    v
+}
+
+/// #986: net-svc sleeps until it is signalled, so every piece of news is told, once, and nothing else is.
+#[test]
+fn news_is_signalled_once_and_only_while_the_connection_lives() {
+    let mut s = svc();
+    assert!(signals(&mut s).is_empty(), "nobody has called yet");
+    call(&mut s, &NET, &Request::Status).unwrap();
+    assert_eq!(signals(&mut s), [NET.conn], "the link came up before the first call");
+    assert!(signals(&mut s).is_empty(), "told once");
+    // frames: a burst is one signal, a frame the service did not take is none
+    assert!(s.deliver(&frame(60, 1)) && s.deliver(&frame(60, 2)));
+    assert_eq!(signals(&mut s), [NET.conn]);
+    assert!(signals(&mut s).is_empty());
+    assert!(!s.deliver(&[0; 13]));
+    s.set_link(true);
+    send(&mut s, &frame(60, 3)).unwrap();
+    assert!(signals(&mut s).is_empty(), "no frame came and the link is as it was");
+    // the link and the station's address
+    s.set_link(false);
+    assert_eq!(signals(&mut s), [NET.conn]);
+    s.set_link_mac(false, [2, 0, 0, 0, 0, 9]);
+    assert_eq!(signals(&mut s), [NET.conn]);
+    s.set_link_mac(true, [2, 0, 0, 0, 0, 9]);
+    assert_eq!(signals(&mut s), [NET.conn]);
+    // a stranger's call is refused and does not take the signal over
+    let other = ConnInfo { conn: 5, pid: 8, ..NET };
+    assert_eq!(call(&mut s, &other, &Request::Status), Err(err::EPERM));
+    s.deliver(&frame(60, 4));
+    assert_eq!(signals(&mut s), [NET.conn]);
+    // another connection's end is not this one's; its own end is, also when the process is no longer the net process
+    s.closed(id::NETLINK, &other);
+    s.deliver(&frame(60, 5));
+    assert_eq!(signals(&mut s), [NET.conn]);
+    s.host().0 = 0;
+    s.closed(id::NETLINK, &NET);
+    s.deliver(&frame(60, 6));
+    s.set_link(false);
+    assert!(signals(&mut s).is_empty(), "the connection has ended");
+    // the next life hears of what waits after its first call
+    s.host().0 = 9;
+    let next = ConnInfo { conn: 3, pid: 9, ..NET };
+    call(&mut s, &next, &Request::Status).unwrap();
+    assert_eq!(signals(&mut s), [3]);
+}
+
 /// #986: the windows of four connections (8 KB each, in frames of 1,460 bytes of payload) arrive before net-svc had its turn, and
 /// two connections send theirs: nothing is dropped, and it all still fits the block.
 #[test]
