@@ -240,14 +240,14 @@ reason = "the badge test that runs out of stack on purpose: how often it can be 
 # ---- card apps of the lichen-apps repository ----
 
 [[call]]
-from = ["<notes_app::NotesApp>::refresh", "<notes_app::NotesApp>::save", "app_main"]
+from = ["<notes_app::NotesApp>::refresh", "<notes_app::NotesApp>::save", "notes::main"]
 to = ["<lichen_apps_kit::* as lichen_apps_kit::app::Io>::*"]
 cards = true
 reason = "the card, or its stand-in without a card, behind the app's `dyn Io`"
 [call.calls]
 "<notes_app::NotesApp>::refresh" = 3
 "<notes_app::NotesApp>::save" = 3
-"app_main" = 2
+"notes::main" = 2
 
 [[call]]
 from = ["<lichen_apps_kit::run::SdIo<*> as lichen_apps_kit::app::Io>::list"]
@@ -265,9 +265,9 @@ reason = "the screen behind the app's `dyn Canvas`"
 
 [[recursion]]
 function = "<calc_app::expr::P>::unary"
-times = 97
+times = 17
 cards = true
-reason = "a sign or a `^` calls it again for the next character, and an expression has at most 96 (EXPR_MAX)"
+reason = "parentheses and `^` together nest 16 deep (DEPTH_MAX), and the outermost expression has neither; signs are a loop"
 
 [[recursion]]
 function = "<calc_app::expr::P>::expr"
