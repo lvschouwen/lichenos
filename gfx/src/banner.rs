@@ -4,6 +4,7 @@
 //! title, the text in up to two lines, and a rim of the sheet's colour so the card stands off whatever is under it.
 use crate::compose::Rect;
 use crate::frame::{HEIGHT, WIDTH};
+use crate::glyphs::text_cells;
 use crate::notices::Card;
 use crate::palette::{Palette, DARK, LIGHT};
 use crate::upright::{blit_text_panel, Clip};
@@ -21,7 +22,7 @@ const LINE: i32 = 20;
 const CHAR: i32 = 10;
 const TEXT_X: i32 = EDGE + RIM + BORDER + TAB + BORDER + PAD;
 const TEXT_W: i32 = WIDTH as i32 - EDGE - RIM - BORDER - PAD - TEXT_X;
-/// Characters of body text on a line.
+/// Cells of body text on a line.
 pub const COLS: usize = (TEXT_W / CHAR) as usize;
 
 /// The lines of a card: `(small line, title, first line of the text, second line)`.
@@ -35,7 +36,7 @@ fn lines(c: &Card) -> (&str, &str, &str, &str) {
 
 /// The title large where it fits on one line, else at body size: a name is never cut (ui-standard R2).
 fn title_scale(title: &str) -> i32 {
-    if title.chars().count() * 2 <= COLS {
+    if text_cells(title) * 2 <= COLS {
         2
     } else {
         1

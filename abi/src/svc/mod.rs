@@ -12,6 +12,7 @@ pub mod echo;
 pub mod entropy;
 pub mod fs;
 pub mod gfx;
+pub mod glyphs;
 pub mod input;
 pub mod lora;
 pub mod net;

@@ -5,6 +5,7 @@
 //! set bits in a glyph row becomes `scale` slice fills, so a glyph costs a handful of `fill` calls instead of a
 //! rectangle intersection per font pixel. With a background colour the text box is filled first, one fill per row.
 //! Positions are pixel exact (the generic path truncates them to a multiple of the scale) and any text is clipped.
+use crate::glyphs::{cells, lower_accent, rows_of, text_cells, Rows};
 use embedded_graphics::{
     geometry::OriginDimensions,
     image::{ImageDrawable, ImageDrawableExt},
@@ -15,7 +16,7 @@ use embedded_graphics::{
     Pixel,
 };
 
-/// The widest glyph (columns) and tallest (rows) taken: a row is a `u16` of bits, a glyph at most 32 rows.
+/// The widest glyph (columns) and tallest (rows) taken: and a glyph at most 32 rows.
 const COLS_MAX: usize = 16;
 const ROWS_MAX: usize = 32;
 /// Scales past this decline (the generic path draws them).
@@ -32,8 +33,18 @@ pub struct Clip {
 
 /// One glyph as a bit mask per row (bit `gx` = column `gx` is foreground).
 struct GlyphRows {
-    rows: [u16; ROWS_MAX],
+    rows: Rows,
     cw: usize,
+}
+
+/// The rows of an ASCII character of `font`, whose cell is at most 16 x 32.
+pub(crate) fn decode(font: &MonoFont, c: char) -> Rows {
+    let (cw, ch) = (font.character_size.width as usize, font.character_size.height as usize);
+    let mut glyph = GlyphRows { rows: [0; ROWS_MAX], cw };
+    let (g, per_row) = (font.glyph_mapping.index(c), (font.image.size().width as usize / cw.max(1)).max(1));
+    let cell = Rectangle::new(Point::new((g % per_row * cw) as i32, (g / per_row * ch) as i32), font.character_size);
+    let _ = font.image.sub_image(&cell).draw(&mut glyph);
+    glyph.rows
 }
 
 impl OriginDimensions for GlyphRows {
@@ -178,7 +189,7 @@ fn blit(
     {
         return None;
     }
-    let n = s.chars().count();
+    let n = text_cells(s);
     if scale == 0 || n == 0 {
         return Some(0);
     }
@@ -188,48 +199,75 @@ fn blit(
     if let Some(bg) = bg {
         sink.block(x0, y0, (n * cw) as i64 * sc, ch as i64 * sc, RawU16::from(bg).into_inner());
     }
-    draw_glyphs(&mut sink, s, font, (cw, ch), (x0, y0, sc), RawU16::from(fg).into_inner());
+    let fg = RawU16::from(fg).into_inner();
+    let (left, right) = (clip.x0 as i64, clip.x1 as i64);
+    // A glyph wholly outside the window costs nothing.
+    let seen = |x: i64, w: i64| x + w * sc > left && x < right;
+    draw_glyphs(s, font, (x0, y0, sc), seen, |x, y, w, h| sink.block(x, y, w, h, fg));
     Some(sink.fills)
 }
 
-/// The foreground runs of every glyph.
-fn draw_glyphs(
-    sink: &mut Sink,
+/// The foreground runs of every glyph of a text on one line, as blocks `(x, y, w, h)`. `seen` says whether anything of a glyph
+/// at `x`, `w` font pixels wide, can show.
+pub(crate) fn draw_glyphs(
     s: &str,
     font: &MonoFont,
-    (cw, ch): (usize, usize),
     (x0, y0, sc): (i64, i64, i64),
-    fg: u16,
+    seen: impl Fn(i64, i64) -> bool,
+    mut block: impl FnMut(i64, i64, i64, i64),
 ) {
-    let per_row = font.image.size().width as usize / cw;
-    let mut glyph = GlyphRows { rows: [0; ROWS_MAX], cw };
+    let (cw, ch) = (font.character_size.width as i64, font.character_size.height as usize);
+    let mut rows: Rows = [0; ROWS_MAX];
     let mut last = None;
-    for (i, c) in s.chars().enumerate() {
-        // Padded text repeats characters (runs of spaces): decode a glyph only when it changes.
-        if last != Some(c) {
-            let g = font.glyph_mapping.index(c);
-            let cell =
-                Rectangle::new(Point::new((g % per_row * cw) as i32, (g / per_row * ch) as i32), font.character_size);
-            let _ = font.image.sub_image(&cell).draw(&mut glyph);
-            last = Some(c);
-        }
-        let gx0 = x0 + (i * cw) as i64 * sc;
-        // A glyph wholly outside the window costs nothing.
-        if gx0 + cw as i64 * sc <= sink.clip.x0 as i64 || gx0 >= sink.clip.x1 as i64 {
+    let mut x = x0;
+    // the character an accent goes over: where it is, how wide, and its first row once that is known
+    let mut under: Option<(i64, i64, Option<usize>)> = None;
+    for (i, c) in s.char_indices() {
+        let n = if c.is_ascii() { 1 } else { cells(c) };
+        let w = n as i64 * cw;
+        if n == 0 {
+            let mut accent = [0; ROWS_MAX];
+            let Some((ux, uw, top)) = under.filter(|u| seen(u.0, u.1)) else { continue };
+            if rows_of(&s[i..], 0, font, &mut accent, |_, _| {}) {
+                let top = top.unwrap_or_else(|| rows.iter().position(|r| *r != 0).unwrap_or(ch));
+                under = Some((ux, uw, Some(lower_accent(&mut accent, top, ch))));
+                runs(&accent[..ch], (ux + (uw - cw) / 2 * sc, y0, sc), &mut block);
+            }
             continue;
         }
-        for (gy, &row) in glyph.rows.iter().enumerate().take(ch) {
-            let mut bits = row as u32;
-            let mut at = 0u32;
-            while bits != 0 {
-                let skip = bits.trailing_zeros();
-                bits >>= skip;
-                at += skip;
-                let run = bits.trailing_ones();
-                sink.block(gx0 + at as i64 * sc, y0 + gy as i64 * sc, run as i64 * sc, sc, fg);
-                bits = bits.checked_shr(run).unwrap_or(0);
-                at += run;
+        let at = x;
+        x += w * sc;
+        under = Some((at, w, None));
+        if !seen(at, w) {
+            last = None;
+            continue;
+        }
+        // Padded text repeats characters (runs of spaces): decode a glyph only when it changes.
+        if last != Some(c) {
+            if c.is_ascii() {
+                rows = decode(font, c);
+            } else {
+                rows_of(&s[i..], n, font, &mut rows, |l, rows| *rows = decode(font, l));
             }
+            last = Some(c);
+        }
+        runs(&rows[..ch], (at, y0, sc), &mut block);
+    }
+}
+
+/// The runs of set bits in `rows` as blocks, the first row at `(x0, y0)`.
+fn runs(rows: &[u32], (x0, y0, sc): (i64, i64, i64), block: &mut impl FnMut(i64, i64, i64, i64)) {
+    for (gy, &row) in rows.iter().enumerate() {
+        let mut bits = row;
+        let mut at = 0u32;
+        while bits != 0 {
+            let skip = bits.trailing_zeros();
+            bits >>= skip;
+            at += skip;
+            let run = bits.trailing_ones();
+            block(x0 + at as i64 * sc, y0 + gy as i64 * sc, run as i64 * sc, sc);
+            bits = bits.checked_shr(run).unwrap_or(0);
+            at += run;
         }
     }
 }

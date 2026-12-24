@@ -1,5 +1,6 @@
 //! Short texts from strangers (#953): a fixed-size string, what is made of hostile text before it is kept, and the break
 //! into lines of a fixed width. Everything here takes any UTF-8 and never fails.
+use crate::glyphs::{fit_cells, text_cells};
 use lichen_abi::words::{glyph, Glyph};
 
 /// A string of at most `N` bytes.
@@ -69,10 +70,17 @@ impl<const N: usize> Words<N> {
     }
 }
 
-/// `s` split into its first line of at most `cols` characters and the rest: at the last space that fits, or in the
-/// middle of a word longer than the line.
+/// `s` split into its first line of at most `cols` cells (`cells`) and the rest: at the last space that fits, or in the
+/// middle of a word longer than the line. A character wider than the whole line is left out, so that the rest always gets
+/// shorter.
 pub fn split_line(s: &str, cols: usize) -> (&str, &str) {
-    let Some((end, _)) = s.char_indices().nth(cols) else { return (s, "") };
+    let end = fit_cells(s, cols);
+    if end == s.len() {
+        return (s, "");
+    }
+    if end == 0 {
+        return ("", s.get(s.chars().next().map_or(0, char::len_utf8)..).unwrap_or(""));
+    }
     let at = match s[..end].rfind(' ') {
         // the space after a word that just fits
         _ if s[end..].starts_with(' ') => end,
@@ -82,15 +90,14 @@ pub fn split_line(s: &str, cols: usize) -> (&str, &str) {
     (s[..at].trim_end_matches(' '), s[at..].trim_start_matches(' '))
 }
 
-/// `s` on two lines of `cols` characters: broken at a space when all of it then fits, else in the middle of a word. What
-/// has at most `2 * cols` characters is shown whole.
+/// `s` on two lines of `cols` cells: broken at a space when all of it then fits, else in the middle of a word. What takes
+/// at most `2 * cols` cells is shown whole, but for a wide character that meets the end of the first line.
 pub fn two_lines(s: &str, cols: usize) -> (&str, &str) {
     let (one, rest) = split_line(s, cols);
-    if rest.chars().nth(cols).is_none() {
+    if !one.is_empty() && text_cells(rest) <= cols {
         return (one, rest);
     }
-    let end = s.char_indices().nth(cols).map_or(s.len(), |(i, _)| i);
-    let (one, rest) = s.split_at(end);
+    let (one, rest) = s.split_at(fit_cells(s, cols));
     (one, split_line(rest, cols).0)
 }
 
@@ -141,8 +148,9 @@ pub(crate) mod tests {
             assert_eq!(Words::<80>::clean(t), w);
             let cols = r.next(60) + 1;
             let (a, b) = two_lines(t, cols);
-            assert!(a.chars().count() <= cols && b.chars().count() <= cols, "{t:?} at {cols}");
-            if t.chars().count() <= 2 * cols {
+            assert!(text_cells(a) <= cols && text_cells(b) <= cols, "{t:?} at {cols}");
+            // one cell of the first line may stay free before a wide character
+            if text_cells(t) < 2 * cols {
                 let bare = |s: &str| s.replace(' ', "");
                 assert_eq!(bare(a) + &bare(b), bare(t), "nothing is lost at {cols}");
             }

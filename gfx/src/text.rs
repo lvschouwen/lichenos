@@ -7,6 +7,8 @@
 //! once and copied to the `scale` physical rows the column covers. Rotation and bounds checks happen once per
 //! text, not per pixel.
 use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::glyphs::text_cells;
+use crate::upright::draw_glyphs;
 use embedded_graphics::{
     geometry::OriginDimensions,
     image::{ImageDrawable, ImageDrawableExt},
@@ -61,7 +63,7 @@ impl Target for Frame<'_> {
 
 impl Frame<'_> {
     /// The blitter alone: true when it drew the text (or there was nothing to draw), false when it declined and wrote
-    /// nothing (text not wholly on the panel and in the buffer, `bg` None, line breaks, a font or scale it does not
+    /// nothing (text not wholly on the panel and in the buffer, `bg` None, line breaks, not ASCII, a font or scale it does not
     /// take). `draw_text` falls back to the generic path then; this is public so a test can pin which path ran.
     pub fn blit_text(
         &mut self,
@@ -79,10 +81,10 @@ impl Frame<'_> {
     }
 }
 
-/// The width in pixels of `s` (its widest line) at `scale`: what a caller needs to right-align or clear text.
+/// The width in pixels of `s` (its widest line, `cells` of its characters) at `scale`: what a caller needs to right-align or clear text.
 pub fn text_width(s: &str, font: &MonoFont, scale: u32) -> u32 {
     let step = font.character_size.width.saturating_add(font.character_spacing);
-    let chars = s.split('\n').map(|l| l.trim_end_matches('\r').chars().count()).max().unwrap_or(0) as u32;
+    let chars = s.split('\n').map(|l| text_cells(l.trim_end_matches('\r'))).max().unwrap_or(0) as u32;
     // The last character carries no spacing after it.
     let w = (chars.saturating_mul(step)).saturating_sub(if chars > 0 { font.character_spacing } else { 0 });
     w.saturating_mul(scale)
@@ -103,6 +105,10 @@ pub(crate) fn draw_text_generic<D: DrawTarget<Color = Rgb565>>(
     if scale == 0 || scale > WIDTH || pos.x >= WIDTH as i32 || pos.y >= HEIGHT as i32 {
         return;
     }
+    if !s.is_ascii() && font.character_size.width <= 16 && font.character_size.height <= 32 {
+        draw_letters(fb, pos, s, font, scale, fg, bg);
+        return;
+    }
     let mut st = MonoTextStyleBuilder::new().font(font).text_color(fg);
     if let Some(bg) = bg {
         st = st.background_color(bg);
@@ -111,6 +117,39 @@ pub(crate) fn draw_text_generic<D: DrawTarget<Color = Rgb565>>(
     let mut t = Scaled { fb, scale };
     let at = Point::new(pos.x / scale as i32, pos.y / scale as i32);
     let _ = Text::with_baseline(s, at, st, Baseline::Top).draw(&mut t);
+}
+
+/// The generic path of a text that is not all ASCII (#884): the same places, its glyphs from `draw_glyphs`.
+fn draw_letters<D: DrawTarget<Color = Rgb565>>(
+    fb: &mut D,
+    pos: Point,
+    s: &str,
+    font: &MonoFont,
+    scale: u32,
+    fg: Rgb565,
+    bg: Option<Rgb565>,
+) {
+    let sc = i64::from(scale);
+    let snap = |v: i32| i64::from(v / scale as i32) * sc;
+    let x = snap(pos.x);
+    let mut fill = |x: i64, y: i64, w: i64, h: i64, c| {
+        // what lies past an i32 is far off any target
+        if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+            let size = Size::new(w.min(i64::from(i32::MAX)) as u32, h as u32);
+            let _ = fb.fill_solid(&Rectangle::new(Point::new(x, y), size), c);
+        }
+    };
+    let h = i64::from(font.character_size.height) * sc;
+    for (i, line) in s.split('\n').map(|l| l.trim_end_matches('\r')).enumerate() {
+        let y = snap(pos.y) + i as i64 * h;
+        if y >= i64::from(HEIGHT) {
+            break;
+        }
+        if let Some(bg) = bg {
+            fill(x, y, text_cells(line) as i64 * i64::from(font.character_size.width) * sc, h, bg);
+        }
+        draw_glyphs(line, font, (x, y, sc), |_, _| true, |x, y, w, h| fill(x, y, w, h, fg));
+    }
 }
 
 /// Draws through a DrawTarget at an integer pixel scale (the built-in fonts have one size).
@@ -188,7 +227,7 @@ impl DrawTarget for Columns {
 /// or the run is too tall): nothing is written then and the generic path draws it, clipped.
 fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb565, bg: Rgb565) -> bool {
     let (cw, ch) = (font.character_size.width as usize, font.character_size.height as usize);
-    let n = s.chars().count();
+    let n = s.len();
     if scale == 0 || n == 0 {
         return true;
     }
@@ -205,8 +244,10 @@ fn blit(f: &mut Frame, pos: Point, s: &str, font: &MonoFont, scale: u32, fg: Rgb
         || pos.x < 0
         || pos.y < 0
         || s.contains(['\n', '\r'])
+        || !s.is_ascii()
     {
-        // Also a string with a line break: embedded-graphics' `Text` starts a new line at '\n' and drops '\r'.
+        // Also a string with a line break: embedded-graphics' `Text` starts a new line at '\n' and drops '\r'. What is not
+        // ASCII (#884) goes the generic way too: this is the kernel's blitter, and its texts are ASCII.
         return false;
     }
     let (x0, y0) = ((pos.x / scale as i32) as usize * sc, (pos.y / scale as i32) as usize * sc);

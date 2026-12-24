@@ -82,8 +82,7 @@ fn the_blitter_matches_embedded_graphics_everywhere() {
         // inside, partly off every edge, and not a multiple of the scale
         let pos = Point::new(rnd(900) - 100, rnd(900) - 100);
         let s =
-            ["Hi", "lichen", "a\nb\t~\u{e9}", "", "Build 0123456789 abcdefghij", "aab  b   ", "up 1:02:03          "]
-                [k % 7];
+            ["Hi", "lichen", "a\nb\t~", "", "Build 0123456789 abcdefghij", "aab  b   ", "up 1:02:03          "][k % 7];
         let (mut a, mut b) = (vec![0xBEEFu16; 720 * 720], vec![0xBEEFu16; 720 * 720]);
         let (mut wa, mut wb) = (Wb(vec![]), Wb(vec![]));
         let mut ga = FrameMut::new(frame(&mut a), &mut wa);
