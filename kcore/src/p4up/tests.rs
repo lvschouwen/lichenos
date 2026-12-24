@@ -258,3 +258,26 @@ fn an_abort_blanks_a_slot_only_when_this_update_wrote_to_it() {
     assert_eq!(abort_plan(Stage::Idle), Abort::Refuse("idle"));
     assert_eq!(abort_plan(Stage::Pairing), Abort::Refuse("c6_installing"));
 }
+
+/// #861: an update that failed or was cut off erased the header first; the record's old GOOD is no way back then.
+#[test]
+fn a_slot_that_does_not_begin_with_an_image_is_shown_empty_whatever_the_record_says() {
+    use lichen_abi::svc::updater::SlotState::{Bad, Empty, Good, Trial, Unknown};
+    let mut head = [0u8; HEADER_LEN as usize];
+    head.copy_from_slice(&image(5000)[..HEADER_LEN as usize]);
+    for recorded in [Empty, Trial, Good, Bad, Unknown] {
+        assert_eq!(slot_shown(recorded, Some(&head)), recorded);
+        assert_eq!(slot_shown(recorded, Some(&[0xFF; HEADER_LEN as usize])), Empty, "an erased header");
+        assert_eq!(slot_shown(recorded, None), Unknown, "the flash did not answer");
+    }
+    // the header an update leaves when it fails after its first erase
+    let img = image(9000);
+    let (mut w, mut io) = (Writer::new(expect(&img), SLOT).unwrap(), Nor::new(0));
+    let mut copy = [0u8; SECTOR as usize];
+    io.mem[..img.len()].copy_from_slice(&img);
+    while !w.touched() {
+        assert_eq!(w.step(&mut io, Some((0, &img[..])), &mut copy), Step::Busy);
+    }
+    head.copy_from_slice(&io.mem[..HEADER_LEN as usize]);
+    assert_eq!(slot_shown(Good, Some(&head)), Empty);
+}

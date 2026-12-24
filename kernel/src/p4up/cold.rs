@@ -33,7 +33,7 @@ use boot_core::{c6man, layout, slotwrite};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use lichen_abi::svc::blk::{JOB_PATH_MAX, JOB_WINDOW};
 use lichen_kcore::ingress::Refusal;
-use lichen_kcore::p4up::{Head, IoError, SlotIo, Step, Writer, SECTOR};
+use lichen_kcore::p4up::{slot_shown, Head, IoError, SlotIo, Step, Writer, HEADER_LEN, SECTOR};
 #[cfg(feature = "dev-p4up")]
 use lichen_kcore::p4upcmd::{self, P4Up};
 use lichen_kcore::palloc::{Kind, Life, Purpose, CACHED_BASE};
@@ -443,7 +443,8 @@ pub(crate) fn abort_install() -> Result<(), lichen_abi::Errno> {
 }
 
 /// What the updater app shows: the update's phase and how the last one ended, the running slot, its version and the
-/// boot record's slot states (read from the flash now; `Unknown` while the flash driver is busy with the update).
+/// boot record's slot states (read from the flash now; `Unknown` while the flash driver is busy with the update). The
+/// other slot is `Empty` when it does not begin with an image, whatever the record says (`slot_shown`).
 pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
     use lichen_abi::svc::updater::{Phase as P, SlotState as S, Status, NO_SLOT};
     let state = |s: SlotState| match s {
@@ -457,8 +458,11 @@ pub(crate) fn status() -> lichen_abi::svc::updater::Status<'static> {
     if let (Some(slot), Some(mut f)) = (slot, SpiFlash::take())
         && let Some(r) = bw::read_current(&mut f).ok().and_then(|c| c.rec)
     {
-        (running, other, preferred) =
-            (state(r.slots[usize::from(slot & 1)].state), state(r.slots[usize::from(!slot & 1)].state), r.preferred);
+        let o = usize::from(!slot & 1);
+        let mut head = [0u8; HEADER_LEN as usize];
+        let read = f.read(layout::KERNEL_SLOTS[o].offset, &mut head).is_ok();
+        other = slot_shown(state(r.slots[o].state), read.then_some(&head));
+        (running, preferred) = (state(r.slots[usize::from(slot & 1)].state), r.preferred);
     }
     let (phase, progress, reason, c6_fw) = match up() {
         None => (P::Idle, 0, "", 0),

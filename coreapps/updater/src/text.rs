@@ -24,6 +24,15 @@ pub fn state_name(s: SlotState) -> &'static str {
     }
 }
 
+/// The other slot as a way back. It is empty from the first moment of an update until its image is complete, so after an
+/// update that failed there is nothing to go back to.
+pub fn other_slot(s: SlotState) -> &'static str {
+    match s {
+        SlotState::Empty => "Empty, nothing to go back to",
+        s => state_name(s),
+    }
+}
+
 /// "Slot a, version 5".
 pub fn running(st: &UpdaterStatus) -> Line {
     let mut l = Line::new();
@@ -94,51 +103,110 @@ pub fn notice(st: &UpdaterStatus) -> [Line; 2] {
     out
 }
 
-/// The refusal in plain words, and what to do about it (ui-standard 5).
+/// The kernel's short reasons in plain words: what happened, and what to do about it (ui-standard 5). A reason that only
+/// a fault in the software can give is not here: the page names it, so that it can be reported. `tests/reasons.rs` reads
+/// the kernel's source and fails for a reason that is in neither place.
+pub const REASONS: &[(&[&str], &str, &str)] = &[
+    (
+        &["sig_unknown_key"],
+        "This build has no key for updates yet.",
+        "It accepts no update until the owner's key is installed.",
+    ),
+    (&["sig_bad"], "The update's signature is wrong.", "It was not installed. Get the update again."),
+    (&["sig_rollback"], "This update is older than the system running.", "Updates only go forward. Use a newer one."),
+    (&["sig_too_old"], "This update is too old for this badge.", "Use a newer one."),
+    (&["sig_hash"], "The files do not match their signature.", "Copy the files to the card again."),
+    (&["sig_version"], "The update's version does not match its image.", "It was not installed. Get the update again."),
+    (&["sig_length", "sig_format"], "manifest.sig is not a valid update manifest.", "Copy it to /update/ again."),
+    (&["sig_link_major"], "The update needs another C6 software generation.", "Use the matching update."),
+    (&["manifest_read"], "Could not read /update/manifest.sig.", "Check the SD card and the file, then try again."),
+    (&["no_file"], "A file of the update is not on the card.", "/update/ needs manifest.sig, p4.bin and c6.bundle."),
+    (&["nofs", "notready"], "The SD card is not available.", "Insert it and try again."),
+    (&["sd_read", "sd_timeout", "window_lost"], "The card could not be read.", "Check the card and try again."),
+    (&["short"], "The card ended before the image did.", "Copy p4.bin and c6.bundle to /update/ again."),
+    (&["digest"], "The system image is damaged.", "Copy p4.bin to /update/ again."),
+    (
+        &[
+            "not_image",
+            "too_long",
+            "image",
+            "image_len",
+            "p4_image",
+            "p4_no_manifest",
+            "p4_manifest_ambiguous",
+            "no_c6_manifest",
+            "c6_manifest_ambiguous",
+            "no_version",
+            "version_ambiguous",
+        ],
+        "p4.bin is not a valid system image.",
+        "Copy it to /update/ again.",
+    ),
+    (
+        &["bundle_header", "bundle_layout", "stage_body", "stage_window", "kernel_body", "plan_stage", "plan_kernel"],
+        "c6.bundle is not a valid C6 bundle.",
+        "Copy it to /update/ again.",
+    ),
+    (
+        &["c6_pair", "stage_major"],
+        "The files on the card are from different updates.",
+        "Copy all three files of one update to /update/.",
+    ),
+    (
+        &["flash", "arm", "flash_busy", "readback", "bootstate", "changed"],
+        "The badge could not write its memory.",
+        "Try again. If it stays, report it.",
+    ),
+    (
+        &[
+            "record",
+            "exhausted",
+            "stage_md5",
+            "kernel_md5",
+            "selected",
+            "not_selected",
+            "wrong_chip",
+            "secure_boot",
+            "flash_encryption",
+            "secure_download",
+            "md5",
+            "rom_timeout",
+            "rom_status",
+            "rom_short",
+            "rom_rejected",
+            "rom_stray",
+            "rom_bad_reply",
+        ],
+        "The radio chip did not take its new software.",
+        "The running system is unchanged. Try again.",
+    ),
+    (
+        &["not_confirmed", "not_good", "not_healthy", "on_trial", "p4_trial", "unchecked"],
+        "This start has not been confirmed yet.",
+        "Wait a minute, then try again.",
+    ),
+    (&["trial_pending"], "An update waits for its first start.", "Restart to try it, then come back."),
+    (&["no_bootinfo", "layout"], "The badge cannot tell which system it runs.", "Restart it. If it stays, report it."),
+    (
+        &["busy", "fs_busy", "installing", "c6_installing"],
+        "Something else is using the card.",
+        "Try again in a moment.",
+    ),
+    (&["aborted"], "The update was cancelled.", "The running system is unchanged."),
+];
+
+/// The two lines for a reason; one that the table lacks is shown by its name, never hidden.
 pub fn reason(r: &str) -> [Line; 2] {
-    let (a, b) = match r {
-        "sig_unknown_key" => {
-            ("This build has no key for updates yet.", "It accepts no update until the owner's key is installed.")
-        }
-        "sig_bad" => ("The update's signature is wrong.", "It was not installed. Get the update again."),
-        "sig_rollback" => {
-            ("This update is older than the system running.", "Updates only go forward. Use a newer one.")
-        }
-        "sig_too_old" => ("This update is too old for this badge.", "Use a newer one."),
-        "sig_hash" => ("The image does not match its signature.", "Copy the files to the card again."),
-        "sig_version" => {
-            ("The update's version does not match its image.", "It was not installed. Get the update again.")
-        }
-        "sig_length" | "sig_format" => ("manifest.sig is not a valid update manifest.", "Copy it to /update/ again."),
-        "sig_link_major" => ("The update needs another C6 software generation.", "Use the matching update."),
-        "manifest_read" => ("Could not read /update/manifest.sig.", "Check the SD card and the file, then try again."),
-        "not_confirmed" | "not_good" => ("This start has not been confirmed yet.", "Wait a minute, then try again."),
-        "nofs" | "notready" => ("The SD card is not available.", "Insert it and try again."),
-        "short" | "sd_timeout" | "window_lost" => {
-            ("The card ended before the image did.", "Check p4.bin and try again.")
-        }
-        "image"
-        | "image_len"
-        | "p4_image"
-        | "p4_no_manifest"
-        | "p4_manifest_ambiguous"
-        | "no_c6_manifest"
-        | "c6_manifest_ambiguous"
-        | "no_version"
-        | "version_ambiguous" => ("p4.bin is not a valid system image.", "Copy it to /update/ again."),
-        "sd_read" => ("The card could not be read.", "Check the card and try again."),
-        "bundle_header" | "bundle_layout" => ("c6.bundle is not a valid C6 bundle.", "Copy it to /update/ again."),
-        "aborted" => ("The update was cancelled.", "The running system is unchanged."),
-        "busy" | "c6_installing" => ("Something else is using the card.", "Try again in a moment."),
-        _ => ("The update stopped.", ""),
-    };
     let mut out = [Line::new(); 2];
-    let _ = out[0].write_str(a);
-    if b.is_empty() {
-        // an unknown reason is shown as it is
-        let _ = write!(out[1], "Reason: {r}");
-    } else {
-        let _ = out[1].write_str(b);
+    match REASONS.iter().find(|(names, _, _)| names.contains(&r)) {
+        Some((_, what, next)) => {
+            let _ = out[0].write_str(what);
+            let _ = out[1].write_str(next);
+        }
+        None => {
+            let _ = out[0].write_str("The update stopped. Try again.");
+            let _ = write!(out[1], "If it stays, report this reason: {r}");
+        }
     }
     out
 }

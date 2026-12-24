@@ -118,6 +118,11 @@ fn the_kernels_refusals_are_shown_with_their_reason_and_what_to_do() {
     assert!(text::reason("sig_unknown_key")[0].as_str().contains("no key"));
     // a reason the table lacks is shown, never dropped
     assert!(text::reason("c6_odd_thing")[1].as_str().contains("c6_odd_thing"));
+    // #861, seen on the badge: a damaged image read "Reason: digest"
+    assert_eq!(text::reason("digest")[0].as_str(), "The system image is damaged.");
+    // an update that failed has erased the header of the other slot: there is no way back, and the row says so
+    assert_eq!(text::other_slot(SlotState::Empty), "Empty, nothing to go back to");
+    assert_eq!(text::other_slot(SlotState::Good), "Confirmed");
     let failed = UpdaterStatus { reason: Label::new("sig_rollback"), ..st(Phase::Failed) };
     assert!(text::notice(&failed)[0].as_str().contains("older"));
     // Restart, never Reboot (R9)

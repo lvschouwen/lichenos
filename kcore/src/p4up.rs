@@ -22,6 +22,7 @@
 //!   (a refusal there makes the kernel erase sector 0 again).
 //! - The writer only sees the slot (offsets from its start, below `align_up(len)`); the kernel's flash driver refuses
 //!   any write outside the one slot armed for it, and never arms the booted slot.
+use lichen_abi::svc::updater::SlotState;
 use sha2::{Digest, Sha256};
 
 pub const SECTOR: u32 = 0x1000;
@@ -136,6 +137,17 @@ pub fn precheck(b: &[u8]) -> bool {
         && (1..=MAX_SEGMENTS).contains(&b[1])
         && u16::from_le_bytes([b[12], b[13]]) == CHIP_ID_ESP32P4
         && b[23] == 1
+}
+
+/// The state of the other slot as a person may count on it (#861). The boot record keeps the slot's old GOOD while an
+/// update that failed or was cut off has erased its header already, and the stage skips such a slot: it is empty then,
+/// whatever the record says. `head` is the slot's first bytes, None when the flash did not answer.
+pub fn slot_shown(recorded: SlotState, head: Option<&[u8; HEADER_LEN as usize]>) -> SlotState {
+    match head {
+        Some(h) if precheck(h) => recorded,
+        Some(_) => SlotState::Empty,
+        None => SlotState::Unknown,
+    }
 }
 
 impl Writer {

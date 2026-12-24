@@ -112,7 +112,7 @@ impl<P: Platform> Updater<P> {
             Some(s) => {
                 v[0] = text::running(s);
                 let _ = core::fmt::Write::write_str(&mut v[1], text::state_name(s.running));
-                let _ = core::fmt::Write::write_str(&mut v[2], text::state_name(s.other));
+                let _ = core::fmt::Write::write_str(&mut v[2], text::other_slot(s.other));
                 v[3] = text::next_start(s);
                 v[4] = text::c6_pair(s);
                 v[5] = text::update(s);
