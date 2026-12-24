@@ -3,11 +3,13 @@ use super::*;
 use crate::abi::err;
 use crate::abi::msg;
 use crate::abi::svc::input;
+use crate::abi::svc::net::{Dad, ADDRS_MAX};
 use crate::client::testutil::{error, reply};
 use crate::client::RETRY_US;
 use crate::events::Hub;
 use crate::input::Input;
 use crate::mock::MockOs;
+use core::net::Ipv4Addr;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -40,6 +42,19 @@ fn serve(os: &MockOs) -> Shared {
         }
         match req.unwrap() {
             Request::Info => reply(&h, &Reply::Info { link_up: s.online, has_v4: s.online, has_v6: false }, None),
+            Request::Addrs => {
+                let a = AddrInfo {
+                    link_up: s.online,
+                    dad: Dad::Off,
+                    ipv4: s.online.then_some((Ipv4Addr::new(192, 0, 2, 9), 24)),
+                    gateway4: None,
+                    link_local: None,
+                    global6: None,
+                    dns: [None; ADDRS_MAX],
+                };
+                reply(&h, &Reply::Addrs(a), None)
+            }
+            Request::Connect { .. } if !s.online => error(&h, err::ENETUNREACH),
             Request::Open { .. } => {
                 let n = s.unread.len() as u32 + 1;
                 s.unread.insert(n, Vec::new());
@@ -307,6 +322,19 @@ fn without_the_signal_a_refusal_for_want_of_a_network_keeps_the_timer_running() 
     assert!(wakes(&net));
     net.release(a).unwrap();
     assert!(!wakes(&net), "the network is there and nothing is open");
+
+    // a socket opens without a network; that it finds no way is what is left to wait for after its release
+    s.borrow_mut().online = false;
+    net.info().unwrap();
+    let a = net.tcp(Family::Any).unwrap();
+    assert_eq!(net.connect_addr(a, IpAddr::from([192, 0, 2, 1]), 7), Err(Error::NETUNREACH));
+    net.release(a).unwrap();
+    assert!(wakes(&net));
+    net.addrs().unwrap();
+    assert!(wakes(&net), "still none");
+    s.borrow_mut().online = true;
+    net.addrs().unwrap();
+    assert!(!wakes(&net), "the addresses show it as well as `info`");
 }
 
 #[test]

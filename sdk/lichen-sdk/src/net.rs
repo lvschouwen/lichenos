@@ -81,7 +81,7 @@ struct Pace<O: Os> {
     running: bool,
     /// Open sockets and lookups.
     open: u32,
-    /// A call or the last `info` said that there is no network yet.
+    /// A call, or the last `info` or `addrs`, said that there is no network yet.
     offline: bool,
 }
 
@@ -138,7 +138,8 @@ impl<O: Os> Net<O> {
         self.bit.is_some_and(|b| fired(bits, b))
     }
     /// Whether the service raises the bit itself. If not (a kernel without EP_SIGNAL) a timer raises it every 20 ms while a
-    /// socket or a lookup is open, or a call (NETDOWN) or the last `info` found no network; the app does nothing else for it.
+    /// socket or a lookup is open, or a call (NETDOWN, NETUNREACH) or the last `info` or `addrs` found no
+    /// network; the app does nothing else for it.
     pub fn signals(&self) -> bool {
         self.bit.is_some() && self.pace.is_none()
     }
@@ -168,14 +169,17 @@ impl<O: Os> Net<O> {
         self.heed(r.as_ref().err());
         r
     }
-    /// The network is not there: something to look for, as an `info` without one.
+    /// The network, or a way through it, is not there: something to look for, as an `info` without one.
     fn heed(&mut self, e: Option<&Error>) {
-        if e == Some(&Error::NETDOWN) {
-            if let Some(p) = &mut self.pace {
-                p.offline = true;
-            }
-            self.keep_pace();
+        if matches!(e, Some(&(Error::NETDOWN | Error::NETUNREACH))) {
+            self.found(false);
         }
+    }
+    fn found(&mut self, network: bool) {
+        if let Some(p) = &mut self.pace {
+            p.offline = !network;
+        }
+        self.keep_pace();
     }
 
     /// A call whose reply carries nothing but its kind.
@@ -192,10 +196,7 @@ impl<O: Os> Net<O> {
     pub fn info(&mut self) -> Result<Info> {
         match self.call(&Request::Info, &mut [0; MSG_MAX])? {
             Reply::Info { link_up, has_v4, has_v6 } => {
-                if let Some(p) = &mut self.pace {
-                    p.offline = !(link_up && (has_v4 || has_v6));
-                }
-                self.keep_pace();
+                self.found(link_up && (has_v4 || has_v6));
                 Ok(Info { link_up, has_v4, has_v6 })
             }
             _ => Err(Error::PROTO),
@@ -207,7 +208,9 @@ impl<O: Os> Net<O> {
         // `AddrsReply` decodes this one body: the full `Reply` decoder is 3 KB an app that only asks for addresses need not carry
         let r = self.c.call_plain::<_, crate::abi::svc::net::AddrsReply>(&Request::Addrs, &mut [0; MSG_MAX]);
         self.heed(r.as_ref().err());
-        r.map(|r| r.0)
+        let a = r?.0;
+        self.found(a.link_up && (a.ipv4.is_some() || a.global6.is_some() || a.link_local.is_some()));
+        Ok(a)
     }
 
     /// The NTP servers the network offered by DHCP (option 42); none when it offered none. A service older than the
