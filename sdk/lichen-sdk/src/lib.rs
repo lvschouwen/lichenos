@@ -7,7 +7,7 @@
 //! - `handle`: owned, typed capability handles (notification, timer, shared memory, endpoint) that close on drop.
 //! - `events`, `time`: notification bits, timers, sleeping.
 //! - `utc`: the wall clock's userspace half: validity for a purpose, calendar dates, time zones.
-//! - `client`, `fs`, `gfx`, `input`, `net`, `proc`, `random`, `secret`, `system`, `log`: the service protocols of `lichen_abi::svc`.
+//! - `client`, `audio`, `fs`, `gfx`, `input`, `net`, `proc`, `random`, `secret`, `system`, `log`: the service protocols of `lichen_abi::svc`.
 //! - `rt`, `heap`: `entry!`, the panic handler and the SBRK-backed global allocator (target only).
 //!
 //! Everything that crosses the kernel boundary goes through `Os`, so the descriptor building is unit-tested as pure
@@ -19,6 +19,7 @@ extern crate std;
 pub use lichen_abi as abi;
 
 pub mod apps;
+pub mod audio;
 pub mod client;
 pub mod events;
 pub mod fs;

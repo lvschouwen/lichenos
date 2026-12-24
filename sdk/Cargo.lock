@@ -155,6 +155,13 @@ name = "lichen-abi"
 version = "0.1.0"
 
 [[package]]
+name = "lichen-audio"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+]
+
+[[package]]
 name = "lichen-kcore"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +191,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "lichen-abi",
+ "lichen-audio",
  "linked_list_allocator",
 ]
 

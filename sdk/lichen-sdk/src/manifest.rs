@@ -54,8 +54,19 @@ pub const fn services(ids: &[u16]) -> u32 {
     m
 }
 
-const SERVICES_ALL: u32 =
-    services(&[id::SYSTEM, id::PROC, id::FS, id::GFX, id::INPUT, id::RNG, id::NET, id::AUDIO, id::SENSOR, id::LORA, id::SECRET]);
+const SERVICES_ALL: u32 = services(&[
+    id::SYSTEM,
+    id::PROC,
+    id::FS,
+    id::GFX,
+    id::INPUT,
+    id::RNG,
+    id::NET,
+    id::AUDIO,
+    id::SENSOR,
+    id::LORA,
+    id::SECRET,
+]);
 
 const fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> usize {
     let mut i = 0;

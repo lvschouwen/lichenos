@@ -183,6 +183,37 @@ then show early, until its own present.
 when the last one's PresentDone ends the wait. Every 5 s it prints `PERF gfx.game_fps fps=.. draw_us=.. wait_us=.. frames=..` (`perf/targets.toml`:
 milestone 30, target 60): what one picture cost the app, and how long the app then waited for its PresentDone. Any key quits. `fps=0.00`: in those 5 s no frame was reported as done.
 
+## Sound (#874)
+
+Name `id::AUDIO` in the manifest's services; no capability is needed. No image carries the audio service yet, so for now every sound is
+silent. Sound is optional for an app: without the service or without an output it goes on in silence. Only the app in front is heard, so
+it needs a surface on the screen.
+
+`lichen_sdk::audio::Sounds` is for effects and loops, and never fails:
+
+```rust
+const COIN: Sound = Sound::Tones(&[Tone::new(Wave::Pulse, 988, 60), Tone::new(Wave::Pulse, 1319, 180).decay()]);
+let mut sounds = Sounds::new(Sys);
+sounds.play(&COIN, 60);                       // volume 0..=100; and forget it
+let engine = sounds.play_loop(&ENGINE, 30);   // until sounds.stop(engine); set_volume while it plays
+let bits = hub.wait(sounds.tick().unwrap_or(TIMEOUT_FOREVER))?;
+```
+
+- A `Sound` is a few `Tone`s (square, pulse, triangle, saw, sine or noise, with a slide and a decay), made while they play, or the app's own
+  samples (`Sound::Pcm`). No sound files are needed.
+- `tick` queues more and says how soon it wants to be called again (`None`: nothing needs it). An effect of up to a quarter of a second
+  plays without it. An effect that is not fed in time ends early, and a loop has a gap.
+- Up to seven at once; the oldest effect makes room for a new one, a loop never does. `last_error` says why it is silent.
+
+`lichen_sdk::audio::Audio` is the layer below, for an app that makes its own samples: `open(rate, volume)`, `write` as much as `room` allows
+(no call to the service while the stream plays), `finish` or `stop`. With `connect_with(os, &mut hub)` the hub's wait ends when half the
+ring is free, when it ran dry and when the stream ended (`ready`, then `events`). The ring holds 4096 samples, 85 ms at 48 kHz.
+After a restart of the service the old streams answer `Error::BADF`: open new ones.
+
+An app's own host tests use `audio::mock::FakeAudio` (feature `mock`): `FakeAudio::serve(&os)`, then `advance(&os, ms)` lets time go by,
+`heard(n)` is what stream `n` played and `set_front` takes the app out of front. The SDK's tests run the same script against this fake and
+the real service's core. `sdk/examples/src/bin/tone.rs` plays effects, a loop and a streamed sine, and prints what the service answers.
+
 ## utc (#764): the wall clock in userspace
 
 `lichen_sdk::utc` is what a program does with `System::time()` (TIME_GET), which gives UTC, a state (`Unknown`, `Estimated`, `Trusted`) and an uncertainty; uptime is never offered as UTC.

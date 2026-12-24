@@ -19,8 +19,8 @@
 //! is dropped instead, or all of them would sound at once on the return.
 //!
 //! Errors are errnos on the call: `ENODEV` (OPEN: this badge or this image has no sound output), `ENOSPC` (all streams of
-//! the connection, or of the service, are taken), `EINVAL` (a rate or volume out of range), `EBADF` (not an open stream of
-//! this connection). Sound is optional for an app: with `ENODEV`, or `ENOENT` on the connect, it goes on in silence.
+//! the connection, or of the service, are taken), `EPROTO` (a rate or volume out of range, which no
+//! payload may carry), `EBADF` (not an open stream of this connection). Sound is optional for an app: with `ENODEV`, or `ENOENT` on the connect, it goes on in silence.
 use super::{id, payload};
 use crate::msg::Kind;
 use crate::wire::{Reader, WireError, WireResult, Writer};

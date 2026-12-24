@@ -21,5 +21,7 @@ linked_list_allocator = { version = "0.10", default-features = false, optional =
 lichen-abi = { path = "../../abi" }
 
 [dev-dependencies]
+# The real service's core (#874), so the client and its fake are tested against it
+lichen-audio = { path = "../../audio" }
 # Only to compile `getrandom_custom_backend!` (#772): the app brings its own getrandom 0.3
 getrandom = "0.3"

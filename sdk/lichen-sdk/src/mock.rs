@@ -239,6 +239,13 @@ impl MockOs {
         let data = Data::Shm { buf, len, mapped: Rc::new(Cell::new(0)), revoked: Rc::default() };
         self.add(Kind::Shm, granted, data)
     }
+    /// The memory behind a shared-memory object, for a fake service that keeps its side of it.
+    pub(crate) fn shm_cells(&self, h: u32) -> Rc<[Cell<u64>]> {
+        match &self.st.borrow().objs[&h].data {
+            Data::Shm { buf, .. } => buf.clone(),
+            _ => panic!("not shm"),
+        }
+    }
     /// Reads the bytes of a shared-memory object (what the "server" sees of the app's pixels).
     pub fn shm_bytes(&self, h: u32) -> Vec<u8> {
         match &self.st.borrow().objs[&h].data {
