@@ -41,9 +41,9 @@ fn step(x: i64, t: i64, c: i64, up: u32, down: u32) -> i64 {
 /// The datasheet names the registers and does not say which values are signed. The arithmetic below holds for both
 /// readings of every value; the choice is made in `parse`, and stands on this:
 /// - **p4 and p11 signed: likely.** Theirs are the only top bits set on the development badge (2026-12-24). All four
-///   readings of the two give a possible air pressure, but only as signed values do the corrections get smaller with each
-///   power: unsigned, p4's cube of the temperature would be some forty times p3's square at 65 C, and p11's cube of the raw
-///   value larger than p9's square.
+///   readings of the two give a possible air pressure, but only as signed values are the highest powers no larger than the
+///   ones below them: at 65 C p4's cube of the temperature is about the size of p3's square, unsigned some forty times it,
+///   and p11's cube of the raw value is an eighth of p9's square, unsigned nearly three times it. An argument, no proof.
 /// - **p1, h1 and h5 unsigned: by what they are.** 8 p1 is the pressure at a raw value of 0, from which the slope goes down:
 ///   a negative one leaves no pressure. h5 is the gain of the humidity and 64 h1 its zero on a 16-bit scale: neither is
 ///   negative in a sensor that works.
