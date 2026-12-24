@@ -31,7 +31,9 @@ or the tail isn't clean, the SET compacts instead: it erases the other sector, c
 one (each read back), and writes the new header last. A power cut therefore leaves either the old sector in force or
 the new one complete. A torn append fails its CRC, which ends the scan, and the next SET compacts past it. The host
 tests cut the power at every erase and every 16-byte program step, in both byte orders, and check that every key
-reads its last committed value or the one in flight, and that later SETs survive a reopen.
+reads its last committed value or the one in flight, and that later SETs survive a reopen. When no header is valid any
+more, the new log goes into the sector whose header is not the damaged one, so that a cut during that repair still reads
+as damage and not as a fresh badge.
 
 Keys are 1..=32 bytes of `[a-z0-9._-]`, values 0..=160 bytes. An empty value deletes the key. The store holds at most
 32 live keys (`settings::KEYS`), and a live set larger than one sector is ENOSPC. RAM: a 256-byte index.

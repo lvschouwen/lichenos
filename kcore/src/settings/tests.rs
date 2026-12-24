@@ -255,6 +255,43 @@ fn run_cut(ram: &mut [u8], budget: usize, tail_first: bool) -> CutRun {
     (committed, None, true)
 }
 
+/// #955: the only header is damaged, and the power fails while the next SET makes a new store. Until that one stands, the
+/// flash still reads as damaged (and so as airplane mode), never as a badge without settings.
+#[test]
+fn a_cut_during_the_repair_of_a_damaged_store_still_reads_as_damaged() {
+    let mut cuts = 0;
+    for (sector, byte, tail_first) in [0, 1]
+        .into_iter()
+        .flat_map(|s| [0, 5, 13].into_iter().flat_map(move |b| [false, true].into_iter().map(move |t| (s, b, t))))
+    {
+        let mut hurt = vec![0xFF; WINDOW];
+        {
+            let (mut s, mut f) = reopen(&mut hurt);
+            s.set(&mut f, "radio.airplane", b"1").unwrap();
+        }
+        hurt.rotate_right(sector * SECTOR_BYTES);
+        hurt[sector * SECTOR_BYTES + byte] ^= 0x10;
+        for budget in 0.. {
+            let mut ram = hurt.clone();
+            let done = {
+                let mut f = Cut { nor: Nor::new(0, &mut ram).unwrap(), budget, steps: 0, tail_first };
+                let mut s = Settings::open(&mut f).unwrap();
+                assert!(s.damaged(), "sector {sector} byte {byte}");
+                s.set(&mut f, "ui.theme", b"2").is_ok()
+            };
+            let (s, mut f) = reopen(&mut ram);
+            let new = get(&s, &mut f, "ui.theme").is_some();
+            assert!(s.damaged() || new, "sector {sector} byte {byte} tail {tail_first} budget {budget}: a fresh badge");
+            cuts += 1;
+            if done {
+                assert!(new && !s.damaged());
+                break;
+            }
+        }
+    }
+    assert!(cuts > 40, "fewer cuts than expected: {cuts}");
+}
+
 fn foreign() -> Vec<u8> {
     (0..WINDOW).map(|i| (i * 31 + 5) as u8).collect()
 }

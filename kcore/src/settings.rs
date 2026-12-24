@@ -370,7 +370,11 @@ impl Settings {
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn compact(&mut self, f: &mut impl Flash, skip: Option<usize>, h: u32, rec: &[u8]) -> Result<(), Error> {
         let deleted = rec[1] == 0;
-        let target = self.active.map_or(0, |s| 1 - s);
+        // With no valid header left, a damaged one stays until the new one stands: a cut in between must not look like a fresh badge.
+        let target = match self.active {
+            Some(s) => 1 - s,
+            None => u32::from(header(f, 0)?.bad),
+        };
         let tb = target * SECTOR;
         let mut buf = [0u8; REC_MAX];
         let mut need = HEADER as usize + if deleted { 0 } else { rec.len() };
