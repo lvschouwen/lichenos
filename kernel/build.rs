@@ -169,8 +169,15 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             ".text.*12lichen_kcore7ingress*",
             ".text.*12lichen_kcore5fscmd*",
         ]);
-        // #794: the C6 link, and its 1 KiB CRC table, which only that cold code reads; entry in c6/prodlink.rs.
-        g.extend([".text.*2c64wire*", ".text.*2c68prodlink*", ".text.*16lichen_link_host*", ".text.*11lichen_link*"]);
+        // #794: the C6 link, and its 1 KiB CRC table, which only that cold code reads; entry in c6/prodlink.rs. The digit after
+        // a crate's name keeps to the crate's own items, as with the Ed25519 code below: built for size, `lichen_link` held the
+        // one copy of `copy_from_slice` that resident code shares (#873).
+        g.extend([
+            ".text.*2c64wire*",
+            ".text.*2c68prodlink*",
+            ".text.*16lichen_link_host[1-9]*",
+            ".text.*11lichen_link[1-9]*",
+        ]);
         g.extend([".text.*esp32p44sdio*", ".rodata.*11lichen_link*9CRC_TABLE*"]);
         // #734: the C6 manager (`c6::mgr`), its ROM session (`c6::link`, kcore `c6rom`, `c6mgr`) and the boot-core parts
         // only it uses (`c6img`, `md5`, `c6man`, `c6sel`, `bootstate::slot_good`), and its UART.
