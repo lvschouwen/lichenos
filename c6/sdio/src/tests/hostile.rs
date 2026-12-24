@@ -1,12 +1,15 @@
 //! A hostile host against the engine (#638): whatever arrives in `rx_done` and in whatever order, a radio is on only while
 //! a host that is alive asks for it, and it stays inside the band, the power and the airtime the C6 allows.
 use super::*;
+use crate::attempt::{JOIN_LIMIT_MS, SCAN_LIMIT_MS, Stop, stop};
 use lichen_link::QuiesceReason;
 use lichen_link::airtime::frame_airtime_us;
 use lichen_link::lora::{Class, Prio, RadioMode, RadioParams, RadioState, Request as Lora};
 use lichen_link::wifi::{Request, StaState, Status, W_LEAVE, W_SCAN_REQ};
 
 mod arbitrary;
+
+const NEVER: u32 = u32::MAX;
 
 /// One LoRa frame on air.
 struct Shot {
@@ -15,12 +18,28 @@ struct Shot {
     params: RadioParams,
 }
 
+fn report(s: &mut Sim, state: StaState) {
+    s.eng.set_wifi_status(Status { state, ..Status::OFF });
+}
+
+/// A join or a scan that runs.
+struct Doing {
+    began: u32,
+    scan: bool,
+    /// The radio was on before it.
+    on_before: bool,
+}
+
 /// The two radio threads as the engine sees them: they follow what it says and report back.
 #[derive(Default)]
 struct Radios {
     wifi_on: bool,
     joins: u32,
     leaves: u32,
+    /// How long a join or a scan takes from now on (0: done at once; `NEVER`: its event does not come).
+    takes_ms: u32,
+    doing: Option<Doing>,
+    given_up: Vec<Stop>,
     /// When each scan ran.
     scans: Vec<u32>,
     lora_on: bool,
@@ -36,27 +55,64 @@ impl Radios {
         self.lora(s);
     }
 
+    /// The loop of `c6/kernel/src/station.rs`: while a join or a scan runs, the thread takes nothing else.
     fn station(&mut self, s: &mut Sim) {
+        if !self.attempt(s) {
+            return;
+        }
         while let Some(r) = s.eng.take_wifi() {
-            let state = match r {
+            match r {
+                // a JOIN of the network in use is a no-op
+                Request::Join(_) if self.wifi_on => report(s, StaState::Up),
                 Request::Join(_) => {
                     self.wifi_on = true;
                     self.joins += 1;
-                    StaState::Up
+                    report(s, StaState::Joining);
+                    self.doing = Some(Doing { began: s.now, scan: false, on_before: false });
                 }
                 Request::Leave => {
                     self.wifi_on = false;
                     self.leaves += 1;
-                    StaState::Off
+                    report(s, StaState::Off);
                 }
-                _ => continue,
-            };
-            s.eng.set_wifi_status(Status { state, ..Status::OFF });
+                _ => {}
+            }
+            if !self.attempt(s) {
+                return;
+            }
         }
         if s.eng.take_scan() {
             self.scans.push(s.now);
-            s.eng.put_scan(&[]);
+            self.doing = Some(Doing { began: s.now, scan: true, on_before: self.wifi_on });
+            self.wifi_on = true;
+            self.attempt(s);
         }
+    }
+
+    /// One look at what runs; true when nothing does (any more).
+    fn attempt(&mut self, s: &mut Sim) -> bool {
+        let Some(d) = &self.doing else { return true };
+        if s.now - d.began >= self.takes_ms {
+            if d.scan {
+                self.wifi_on = d.on_before;
+                s.eng.put_scan(&[]);
+            } else {
+                report(s, StaState::Up);
+            }
+        } else {
+            let limit = if d.scan { SCAN_LIMIT_MS } else { JOIN_LIMIT_MS };
+            let Some(why) = stop(d.began, s.now, limit, s.eng.leave_waits()) else { return false };
+            self.given_up.push(why);
+            self.wifi_on = false;
+            if !d.scan || d.on_before {
+                report(s, StaState::Off);
+            }
+            if d.scan {
+                s.eng.put_scan_fault();
+            }
+        }
+        self.doing = None;
+        true
     }
 
     /// `sx1262::Service::step`, without a chip.
@@ -264,6 +320,82 @@ fn a_silent_host_loses_both_radios_at_the_silence_limit() {
     b.run(1100, false);
     assert_eq!(b.s.eng.stats.peer_lost, 1);
     assert!(!b.r.wifi_on && !b.r.lora_on);
+}
+
+#[test]
+fn a_join_that_never_ends_does_not_outlive_its_host() {
+    let mut b = Bench::up();
+    b.r.takes_ms = NEVER;
+    b.join();
+    b.run(100, false);
+    assert!(b.r.wifi_on);
+    b.run(LOSS_MS, false);
+    assert!(!b.r.wifi_on);
+    assert_eq!(b.r.given_up, [Stop::Unwanted]);
+    // the same after a resync, where the station has its 5 s
+    let mut b = Bench::up();
+    b.r.takes_ms = NEVER;
+    b.join();
+    b.run(100, true);
+    b.resync();
+    b.run(LOSS_MS + 100, false);
+    assert!(!b.r.wifi_on);
+}
+
+#[test]
+fn a_scan_ends_with_the_session_that_asked_for_it() {
+    for end in [Bench::resync as fn(&mut Bench), |b| b.s.hello()] {
+        let mut b = Bench::up();
+        b.r.takes_ms = NEVER;
+        b.s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+        b.run(100, true);
+        assert!(b.r.wifi_on);
+        end(&mut b);
+        b.run(50, false);
+        assert!(!b.r.wifi_on);
+    }
+}
+
+#[test]
+fn a_scan_beside_an_association_does_not_cost_a_reconnecting_host_the_connection() {
+    let mut b = Bench::joined();
+    b.r.takes_ms = 3000;
+    b.s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    b.run(100, true);
+    b.resync();
+    b.s.hello();
+    b.join();
+    b.run(2 * LOSS_MS, true);
+    assert!(b.r.wifi_on && b.r.given_up.is_empty() && b.r.leaves == 0);
+}
+
+#[test]
+fn a_quiesce_during_a_join_or_a_scan_is_answered_at_once() {
+    for body in [join_body(b"a"), vec![W_SCAN_REQ]] {
+        let mut b = Bench::up();
+        b.r.takes_ms = NEVER;
+        b.s.send(Channel::Wifi, &body).unwrap();
+        b.run(100, true);
+        assert!(b.r.wifi_on);
+        b.quiesce(7);
+        assert!(!b.acked(7));
+        b.run(100, true);
+        assert!(b.acked(7) && !b.r.wifi_on);
+    }
+}
+
+#[test]
+fn a_join_or_a_scan_whose_end_never_comes_is_given_up_at_its_limit() {
+    for (body, limit) in [(join_body(b"a"), JOIN_LIMIT_MS), (vec![W_SCAN_REQ], SCAN_LIMIT_MS)] {
+        let mut b = Bench::up();
+        b.r.takes_ms = NEVER;
+        b.s.send(Channel::Wifi, &body).unwrap();
+        b.run(limit - 100, true);
+        assert!(b.r.wifi_on);
+        b.run(200, true);
+        assert!(!b.r.wifi_on);
+        assert_eq!(b.r.given_up, [Stop::TimeUp]);
+    }
 }
 
 #[test]

@@ -37,6 +37,10 @@ pub const HELLO_MS: u32 = 1000;
 pub const COMPAT_AFTER: u8 = 2;
 /// A host with a committed frame and no slave buffer, or with frames out and no ack, for this long starts over.
 pub const STUCK_MS: u32 = 2000;
+/// A pass of the link this long after the last one says nothing about the peer: what came in the meantime is still unread. The
+/// C6 has at most 6 frames under way, one is read per pass, and the newest carries the right ack, so shorter pauses cannot
+/// add up to [`STUCK_MS`].
+pub const STALL_MS: u32 = 100;
 /// After a bus error: this long before step 1 again.
 pub const ERR_BACKOFF_MS: u32 = 10;
 /// A burst is at most this many frames, and at most this many are written in one `poll` (the serve loop serves every
@@ -390,6 +394,8 @@ pub struct Session {
     /// Our last frame the peer has acked, and since when that has not moved with later ones out.
     acked: u32,
     acked_since: u32,
+    /// When the acks were last looked at.
+    acks_seen: u32,
     /// Length of the last SESSION frame written (never HELLO), for the burst; 0 until one was sent in this session.
     last_len: usize,
     rx: [u8; MAX_FRAME],
@@ -527,6 +533,7 @@ impl Session {
             f!((*dst).out_since).write(0);
             f!((*dst).acked).write(0);
             f!((*dst).acked_since).write(0);
+            f!((*dst).acks_seen).write(0);
             f!((*dst).last_len).write(0);
             f!((*dst).rx).write_bytes(0, 1);
             f!((*dst).diag).write_bytes(0, 1);
@@ -573,6 +580,7 @@ impl Session {
             out_since: 0,
             acked: 0,
             acked_since: 0,
+            acks_seen: 0,
             last_len: 0,
             rx: [0; MAX_FRAME],
             diag: [0; DIAG_MAX],
@@ -981,10 +989,13 @@ impl Session {
     }
 
     /// A frame that did not reach the peer whole is never acked, nor is any after it: start over while the peer still holds
-    /// what the last session asked for (the C6 keeps the station for its silence limit).
+    /// what the last session asked for (the C6 keeps the station for its silence limit). Only time in which this end was
+    /// looking counts.
     fn watch_acks(&mut self, now: u32) {
         let (acked, out) = self.link.acks();
-        if out == 0 || acked != self.acked {
+        let stalled = now.wrapping_sub(self.acks_seen) >= STALL_MS;
+        self.acks_seen = now;
+        if out == 0 || acked != self.acked || stalled {
             (self.acked, self.acked_since) = (acked, now);
         } else if self.phase == Phase::Up && now.wrapping_sub(self.acked_since) >= STUCK_MS {
             self.fail(now, DownWhy::Stuck, None);

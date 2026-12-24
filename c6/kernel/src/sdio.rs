@@ -472,6 +472,12 @@ pub fn scan_take() -> bool {
     threads::irq_off(|| engine().take_scan())
 }
 
+/// What the radio thread is doing is to end now: a LEAVE waits (#638).
+#[cfg_attr(not(feature = "radio"), allow(dead_code))]
+pub fn leave_waits() -> bool {
+    threads::irq_off(|| engine().leave_waits())
+}
+
 /// The scan's networks, for the host.
 #[cfg_attr(not(feature = "radio"), allow(dead_code))]
 pub fn scan_put(found: &[lichen_link::wifi::ScanEntry]) {

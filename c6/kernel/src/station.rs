@@ -8,13 +8,14 @@
 //! Every start applies #637's facts: power save NONE (esp-radio's default, applied by `WifiController::new`), the
 //! country NL set and read back. The UART shows no SSID, BSSID, passphrase or MAC (bench logs are quoted in a public
 //! issue): channel, RSSI, counters and the driver's reason code only.
-use crate::radio::{LINE, block_on, now_us, say};
+use crate::radio::{LINE, now_us, say};
 use crate::{sdio, threads};
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
     AuthenticationMethodConfig, Config, ConnectionError, ControllerConfig, DisconnectReason, Password, Ssid,
     WifiController,
 };
+use lichen_c6_sdio::attempt::{self, JOIN_LIMIT_MS, LEAVE_LIMIT_MS, SCAN_LIMIT_MS, Stop};
 use lichen_c6_sdio::station::{Do, Station};
 use lichen_link::wifi::{Auth, Creds, ScanEntry, StaState, Status};
 
@@ -27,6 +28,23 @@ const IDLE_MS: u32 = 50;
 
 fn ms() -> u32 {
     (now_us() / 1000) as u32
+}
+
+/// Polls `f` every 10 ms (asleep in between) until it is done, a LEAVE waits (`leave_waits`) or `limit_ms` is over. A future
+/// given up is dropped; its driver call goes on until the caller drops the controller ([`leave`]).
+fn within<F: core::future::Future>(f: F, limit_ms: u32, leave_waits: fn() -> bool) -> Result<F::Output, Stop> {
+    let began = ms();
+    let mut f = core::pin::pin!(f);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    loop {
+        if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return Ok(v);
+        }
+        if let Some(why) = attempt::stop(began, ms(), limit_ms, leave_waits()) {
+            return Err(why);
+        }
+        threads::sleep_ms(10);
+    }
 }
 
 /// The radio thread's loop in every build without `radio-scan`.
@@ -47,6 +65,9 @@ pub fn run() -> ! {
         }
         if sdio::scan_take() {
             scan(&mut st, &mut ctl);
+            publish(&mut st);
+            // what the host said during the scan comes before the next join
+            continue;
         }
         match st.next(ms()) {
             Do::Join(c) => join(&mut st, &mut ctl, &c),
@@ -93,9 +114,21 @@ fn scan(st: &mut Station, ctl: &mut Option<WifiController<'static>>) {
             None => return sdio::scan_fault(),
         }
     }
-    let Some(w) = ctl.as_mut() else { return };
+    let Some(w) = ctl.as_mut() else { return sdio::scan_fault() };
     let cfg = ScanConfig::default().with_max(lichen_link::wifi::SCAN_MAX_APS);
-    match block_on(w.scan_async(&cfg)) {
+    let found = match within(w.scan_async(&cfg), SCAN_LIMIT_MS, sdio::leave_waits) {
+        Ok(found) => found,
+        Err(why) => {
+            say(format_args!("c6 wifi: scan given up ({why:?})"));
+            // the driver may still be scanning: stop it whole. A network still wanted is joined again after the pause
+            leave(ctl);
+            if !started_here {
+                st.left(ms());
+            }
+            return sdio::scan_fault();
+        }
+    };
+    match found {
         Ok(mut aps) => {
             aps.sort_by_key(|a| core::cmp::Reverse(a.signal_strength));
             let list: alloc::vec::Vec<ScanEntry> = aps
@@ -182,7 +215,7 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
                 st.set_mac(mac);
             }
             None => {
-                st.fault();
+                st.fault(ms());
                 return;
             }
         }
@@ -192,7 +225,7 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         say(format_args!("c6 wifi: credentials refused by the driver"));
         // a fault leaves nothing running: the station's `active` is cleared, so no later LEAVE would stop it
         leave(ctl);
-        st.fault();
+        st.fault(ms());
         return;
     };
     let Some(w) = ctl.as_mut() else { return };
@@ -220,15 +253,23 @@ fn join(st: &mut Station, ctl: &mut Option<WifiController<'static>>, c: &Creds) 
         st.failed(0, ms());
         return;
     }
-    match block_on(w.connect_async()) {
-        Ok(info) => {
+    match within(w.connect_async(), JOIN_LIMIT_MS, sdio::leave_waits) {
+        Ok(Ok(info)) => {
             let rssi = w.rssi().map_or(0, |r| r.clamp(-128, 127) as i8);
             st.joined(info.channel, rssi);
         }
-        Err(ConnectionError::Failed(d)) => st.failed(reason_code(d.reason), ms()),
-        Err(e) => {
+        Ok(Err(ConnectionError::Failed(d))) => st.failed(reason_code(d.reason), ms()),
+        Ok(Err(e)) => {
             say(format_args!("c6 wifi: connect FAIL {e:?}"));
             st.failed(0, ms());
+        }
+        Err(why) => {
+            say(format_args!("c6 wifi: join given up ({why:?})"));
+            leave(ctl);
+            match why {
+                Stop::Unwanted => st.left(ms()),
+                Stop::TimeUp => st.failed(0, ms()),
+            }
         }
     }
 }
@@ -348,10 +389,13 @@ fn station_mac() -> [u8; 6] {
     mac
 }
 
-/// Disconnect (a deauthentication on air when associated), then drop the controller: Wi-Fi stops and deinitialises.
+/// Disconnect (a deauthentication on air when associated; it also cancels an attempt in progress), then drop the controller:
+/// Wi-Fi stops and deinitialises, whether the driver confirmed the disconnect or not.
 fn leave(ctl: &mut Option<WifiController<'static>>) {
     if let Some(mut w) = ctl.take() {
-        let _ = block_on(w.disconnect_async());
+        if within(w.disconnect_async(), LEAVE_LIMIT_MS, || false).is_err() {
+            say(format_args!("c6 wifi: disconnect not confirmed, stopping"));
+        }
         drop(w);
         say(format_args!("c6 wifi: stopped"));
     }

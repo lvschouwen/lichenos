@@ -958,15 +958,38 @@ fn a_scan_during_a_join_is_refused_busy_and_never_reaches_the_radio() {
 }
 
 #[test]
-fn a_second_scan_while_one_is_pending_is_busy_and_a_new_session_forgets_a_scan() {
+fn a_second_scan_request_gets_the_result_of_the_first_and_a_new_session_forgets_a_scan() {
     use lichen_link::wifi::{ScanStatus, W_SCAN_REQ};
     let mut s = Sim::up();
     s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
     s.pump();
     s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
     s.pump();
-    assert_eq!(scan_pages(&mut s).iter().map(|p| p.status).collect::<Vec<_>>(), vec![ScanStatus::Busy]);
+    // waiting for its pause or running: no answer of its own, and no scan of its own
+    assert!(scan_pages(&mut s).is_empty());
+    assert!(s.eng.take_scan());
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(scan_pages(&mut s).is_empty());
+    s.eng.put_scan(&[]);
+    s.pump();
+    assert_eq!(scan_pages(&mut s).iter().map(|p| p.status).collect::<Vec<_>>(), vec![ScanStatus::Done]);
+    s.now += SCAN_PAUSE_MS;
+    s.pump();
+    assert!(!s.eng.take_scan());
+    // one asked for and one that runs are both void in the next session
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
     s.host = Link::new(Role::Host, host_cfg());
     s.hello();
     assert!(!s.eng.take_scan(), "the old session's scan is void");
+    s.send(Channel::Wifi, &[W_SCAN_REQ]).unwrap();
+    s.pump();
+    assert!(s.eng.take_scan());
+    s.host = Link::new(Role::Host, host_cfg());
+    s.hello();
+    assert!(s.eng.leave_waits(), "nobody asks for the radio any more");
+    s.eng.put_scan(&[]);
+    s.pump();
+    assert!(scan_pages(&mut s).is_empty(), "nor for the result");
 }

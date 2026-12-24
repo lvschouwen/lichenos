@@ -213,6 +213,18 @@ fn classify(ev: Event<'_>) -> Act {
     }
 }
 
+/// Where a scan (#871) stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scan {
+    None,
+    /// The host asked; the radio thread has not taken it.
+    Asked,
+    /// The radio thread scans, and this session waits for the result.
+    Runs,
+    /// The radio thread still scans, for a session that is over: nobody gets the result.
+    Void,
+}
+
 /// The link device end with its pools. `B` drives the backlight.
 pub struct Engine<B: Backlight> {
     link: Link,
@@ -246,8 +258,8 @@ pub struct Engine<B: Backlight> {
     /// The station's latest status: `wifi_out` waits for the Wi-Fi credit, `wifi_last` is sent again at every link-up.
     wifi_out: Option<Status>,
     wifi_last: Option<Status>,
-    /// A scan the host asked for and the radio thread has not taken; the pages of a finished one waiting for the host (#871).
-    scan_ask: bool,
+    /// The scan of the host (#871), and below the pages of a finished one waiting for the host.
+    scan: Scan,
     /// When the last scan ended; a new session does not forget it.
     scan_ended: Option<u32>,
     scan_out: Fifo<ScanPage, SCAN_MAX_PAGES>,
@@ -300,7 +312,7 @@ impl<B: Backlight> Engine<B> {
             wifi_ask: false,
             wifi_out: None,
             wifi_last: None,
-            scan_ask: false,
+            scan: Scan::None,
             scan_ended: None,
             scan_out: Fifo::new(),
             station: false,
@@ -448,6 +460,10 @@ impl<B: Backlight> Engine<B> {
     fn end_session(&mut self) {
         self.drop_work();
         self.wish.session_over(self.now_ms);
+        // a scan is no reason to keep the radio on for a session that is over
+        if self.scan == Scan::Void && !self.wish.joined() {
+            self.wish.leave();
+        }
     }
 
     /// Everything waiting for a peer that is gone or a session that is void.
@@ -465,7 +481,10 @@ impl<B: Backlight> Engine<B> {
         self.net_notup = false;
         self.net_notup_sent = false;
         self.lora.session_reset();
-        self.scan_ask = false;
+        self.scan = match self.scan {
+            Scan::Runs | Scan::Void => Scan::Void,
+            Scan::None | Scan::Asked => Scan::None,
+        };
         self.scan_out.clear();
         self.tx.drop_queued();
     }
@@ -730,25 +749,47 @@ impl<B: Backlight> Engine<B> {
         Stats::bump(&mut self.stats.wifi_reqs);
     }
 
-    /// A scan request (#871): refused with `Busy` while a join is in progress, one scan at a time, else the radio thread's.
+    /// A scan request (#871), for the radio thread; `Busy` while a join is in progress. One scan at a time: a request while one
+    /// waits for its pause or runs is answered by that one's result.
     fn scan_request(&mut self) {
         let joining = self.wifi_last.is_some_and(|s| s.state == StaState::Joining);
-        if joining || self.scan_ask || !self.scan_out.is_empty() {
-            let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
-        } else {
-            self.scan_ask = true;
-        }
+        self.scan = match self.scan {
+            Scan::Asked => Scan::Asked,
+            Scan::Runs | Scan::Void => Scan::Runs,
+            Scan::None if joining || !self.scan_out.is_empty() => {
+                let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
+                Scan::None
+            }
+            Scan::None => Scan::Asked,
+        };
+    }
+
+    /// The radio thread, in a join or a scan: a LEAVE waits, so what it is doing is to end now ([`crate::attempt::stop`]).
+    pub fn leave_waits(&self) -> bool {
+        self.wish.leave_waits()
     }
 
     /// The radio thread: a scan was asked for (once per request) and the last one is long enough ago.
     pub fn take_scan(&mut self) -> bool {
         let rested = self.scan_ended.is_none_or(|at| self.now_ms.wrapping_sub(at) >= SCAN_PAUSE_MS);
-        rested && core::mem::take(&mut self.scan_ask)
+        let start = rested && self.scan == Scan::Asked;
+        if start {
+            self.scan = Scan::Runs;
+        }
+        start
+    }
+
+    /// The scan is over; whether anybody waits for its result.
+    fn scan_over(&mut self) -> bool {
+        self.scan_ended = Some(self.now_ms);
+        core::mem::replace(&mut self.scan, Scan::None) == Scan::Runs
     }
 
     /// The radio thread: the scan's networks, strongest first and at most `SCAN_MAX_APS` of them, paged for the host.
     pub fn put_scan(&mut self, found: &[ScanEntry]) {
-        self.scan_ended = Some(self.now_ms);
+        if !self.scan_over() {
+            return;
+        }
         let found = found.get(..found.len().min(SCAN_MAX_APS)).unwrap_or(&[]);
         let pages = found.len().div_ceil(SCAN_PAGE_ENTRIES).max(1);
         for (i, chunk) in (0..pages).zip(found.chunks(SCAN_PAGE_ENTRIES).chain(core::iter::repeat(&[][..]))) {
@@ -758,10 +799,11 @@ impl<B: Backlight> Engine<B> {
         }
     }
 
-    /// The radio thread: the scan could not run.
+    /// The radio thread: the scan could not run, or was given up.
     pub fn put_scan_fault(&mut self) {
-        self.scan_ended = Some(self.now_ms);
-        let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Fault));
+        if self.scan_over() {
+            let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Fault));
+        }
     }
 
     /// A control message from the host: queue the answer (its credit is returned when the answer is built), or
@@ -797,16 +839,18 @@ impl<B: Backlight> Engine<B> {
         if self.station {
             self.wish.leave();
         }
-        if core::mem::take(&mut self.scan_ask) {
+        if self.scan == Scan::Asked {
+            self.scan = Scan::None;
             let _ = self.scan_out.push(ScanPage::refused(ScanStatus::Busy));
         }
         self.lora.switch_off();
     }
 
-    /// Both radio threads have stopped: the station's has taken the LEAVE (so it is in no scan and no join) and reports
+    /// Both radio threads have stopped: the station's has taken the LEAVE, is in no scan and no join, and reports
     /// itself off, LoRa's is not ready and holds no frame.
     fn radios_off(&self) -> bool {
-        let wifi = !self.station || (!self.wish.waits() && station_off(self.wifi_last));
+        let scans = matches!(self.scan, Scan::Runs | Scan::Void);
+        let wifi = !self.station || (!self.wish.waits() && !scans && station_off(self.wifi_last));
         wifi && self.lora.is_quiet()
     }
 

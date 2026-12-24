@@ -277,7 +277,8 @@ clears status and notifies it.
   failures). JOIN is the wanted state, sent at every link-up (LEAVE by every image but the `wifi-bench` and `sys-dev-net` ones); a QUIESCE
   reads as LEAVE. The C6 starts Wi-Fi only on a JOIN and drops the controller on LEAVE. A failed join or a lost link is
   retried after 1, 4, 16, then 60 s (`lichen_c6_sdio::station`), and never within 1 s of the end of the last attempt or
-  association; a scan starts at the earliest 3 s after the last one. Power save NONE. Country NL (channels 1 to 13, manual
+  association; a scan starts at the earliest 3 s after the last one, and a request while one
+  waits or runs is answered by its result. Power save NONE. Country NL (channels 1 to 13, manual
   policy) is set and read back at every start and before every attempt; when it does not hold, the radio does not start and
   the station reports a fault or a failed join. No SSID, passphrase, BSSID or MAC is printed on either side.
 - **Backlight hardware** (`c6/kernel/src/backlight.rs`): LEDC low-speed timer 0, 25 kHz, 8 bits, crystal clock; channel 0 on GPIO15 (display),
@@ -318,9 +319,15 @@ clears status and notifies it.
 - **A live session.** The radio channels (LoRa, Wi-Fi, HCI, Ethernet) are granted only to a host that speaks link minor 1 or
   later, which sends heartbeats; an older one gets control, diag and backlight. A host that is silent for 5 s (`LOSS_MS`)
   is lost and both radios stop. A HELLO that was seen before is refused and is no sign of life.
+- **How soon the station stops.** A LEAVE also ends a join or a scan that runs: the radio thread looks every 10 ms, gives the
+  driver 1 s at most to confirm the disconnect, and stops Wi-Fi either way. Only a start of the driver is not interrupted.
+  Without a LEAVE a join is given up after 10 s (then the usual backoff) and a scan after 10 s (answered `Fault`), so an event
+  the driver never sends does not keep the radio on. On the bench the slowest of 51 joins took 3.1 s, a scan about 2.2 s
+  (`lichen_c6_sdio::attempt`).
 - **The end of a session** (a counter resync, a new HELLO): LoRa stops at once. The station keeps its association for 5 s at
   most (`lichen_c6_sdio::wish`), so a host that comes back and sends its JOIN again keeps the connection; without that JOIN
-  the station leaves, also when the new session is alive. A JOIN the radio had not yet taken is void.
+  the station leaves, also when the new session is alive. A JOIN the radio had not yet taken is void. A scan ends with its
+  session: its result is dropped, and when no network was asked for the radio stops at once.
 - **QUIESCE** stops both radios. QUIESCE_ACK goes out when the station has left and is in no scan or join, and LoRa has no
   frame on air and is off. A scan that was asked for and had not started is answered `Busy`.
 - **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour

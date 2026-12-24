@@ -55,6 +55,16 @@ impl Wish {
         }
     }
 
+    /// A host asked for the station, and no LEAVE followed.
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// A LEAVE the radio thread has not taken: what it is doing is not wanted any more.
+    pub fn leave_waits(&self) -> bool {
+        self.next == Some(Request::Leave)
+    }
+
     /// Something the radio thread has not taken.
     pub fn waits(&self) -> bool {
         self.next.is_some()

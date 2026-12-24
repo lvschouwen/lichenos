@@ -204,7 +204,8 @@ impl Station {
     }
 
     /// The radio could not be started: nothing more until the next JOIN.
-    pub fn fault(&mut self) {
+    pub fn fault(&mut self, now: u32) {
+        self.ended_at = Some(now);
         self.active = None;
         self.status.channel = 0;
         self.status.rssi = 0;
@@ -364,11 +365,12 @@ mod tests {
     fn a_fault_waits_for_the_next_join() {
         let mut s = Station::new();
         s.request(Request::Join(net(b"a")), 0);
-        s.fault();
+        s.fault(0);
         assert_eq!(s.take_status().map(|t| t.state), Some(StaState::Fault));
         assert_eq!(s.next(1_000_000), Do::Idle);
         s.request(Request::Join(net(b"a")), 5);
-        assert_eq!(s.next(5), Do::Join(net(b"a")));
+        assert_eq!(s.next(PAUSE_MS - 1), Do::Idle, "the driver rests after a fault too");
+        assert_eq!(s.next(PAUSE_MS), Do::Join(net(b"a")));
     }
 
     #[test]

@@ -1,9 +1,13 @@
-//! The Wi-Fi TX power ladder (#770, owner decisions of 2026-12-17): the station starts quiet and climbs only on
+//! The Wi-Fi TX power ladder (#770): the station starts quiet and climbs only on
 //! evidence that the air needs more. Pure policy, no driver calls and no clock reads (time is a wrapping ms count).
 //!
 //! Levels are the C6 driver's real steps in its 0.25 dBm unit (the `esp_wifi_set_max_tx_power` header table: a set value
 //! between two steps behaves as the lower one), so one rung is one real change. Start and floor 8.5 dBm, hard cap 20 dBm
 //! (the EU 2.4 GHz limit, country NL); nothing is stored across a reboot.
+//!
+//! The owner decided (2026-12-17): the start level, the cap, climbing only on evidence, back to the start after a full failed
+//! round, nothing stored. The rest is this module's own detail, also that the level belongs to the network's name: a LEAVE and
+//! a JOIN of the same network keep it (#638), another network starts quiet.
 //!
 //! Up, one rung at a time:
 //! - a join attempt that fails with an authentication or association timeout from an access point we can hear

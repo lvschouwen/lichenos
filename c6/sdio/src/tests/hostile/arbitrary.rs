@@ -38,8 +38,9 @@ struct Seen {
     /// The session the device is in (its count), and when the one before ended.
     session: Option<u32>,
     ended_ms: Option<u32>,
-    /// A JOIN, and a RADIO Rx, went out in this session.
+    /// A JOIN, a scan request and a RADIO Rx went out in this session.
     join: bool,
+    scan: bool,
     rx: bool,
 }
 
@@ -84,6 +85,7 @@ impl Fuzz {
         let body = frame.get(HEADER_LEN..).unwrap_or(&[]);
         let on = |c: Channel| frame.get(2) == Some(&(c.index() as u8));
         self.seen.join |= on(Channel::Wifi) && body.first() == Some(&W_JOIN);
+        self.seen.scan |= on(Channel::Wifi) && body.starts_with(&[W_SCAN_REQ]);
         self.seen.rx |= on(Channel::Lora) && body.starts_with(&[L_RADIO, RadioMode::Rx as u8]);
         if self.old.len() < 8 {
             self.old.push(frame.to_vec());
@@ -93,7 +95,7 @@ impl Fuzz {
         }
     }
 
-    /// The device works, the radios follow (now and then they are slow), and everything is checked.
+    /// The device works, the radios follow (now and then a join, a scan or a frame on air takes long), and everything is checked.
     fn settle(&mut self) {
         self.b.s.pump();
         self.note_session();
@@ -105,7 +107,7 @@ impl Fuzz {
         let e = &self.b.s.eng;
         let session = (e.link().state() == State::Up).then_some(e.stats.up);
         if session != self.seen.session {
-            self.seen = Seen { session, ended_ms: Some(self.b.s.now), join: false, rx: false };
+            self.seen = Seen { session, ended_ms: Some(self.b.s.now), join: false, scan: false, rx: false };
             self.seq = 0;
             self.by_hand = self.b.s.host.session() != self.b.s.eng.link().session();
         }
@@ -119,7 +121,10 @@ impl Fuzz {
             assert!(silent <= LOSS_MS, "a session or a radio outlives its host: silent for {silent} ms");
         }
         let grace = seen.ended_ms.is_some_and(|at| s.now - at <= LOSS_MS);
-        assert!(!r.wifi_on || (seen.session.is_some() && seen.join) || grace, "the station is on and nobody asked");
+        assert!(
+            !r.wifi_on || (seen.session.is_some() && (seen.join || seen.scan)) || grace,
+            "the station is on and nobody asked"
+        );
         assert!(!r.lora_on || (seen.session.is_some() && seen.rx), "LoRa is on and nobody asked");
         s.assert_books();
     }
@@ -267,7 +272,10 @@ impl Fuzz {
                 }
             }
             4 | 5 => self.junk(),
-            6 => self.b.r.stuck = self.g.one_in(4),
+            6 => {
+                self.b.r.stuck = self.g.one_in(4);
+                self.b.r.takes_ms = self.g.pick(&[0, 0, 3000, NEVER]);
+            }
             7 => self.b.s.now += self.g.pick(&[900, LOSS_MS - 1, LOSS_MS, LOSS_MS + 1, 20_000, 300_000]),
             _ if self.by_hand != self.g.one_in(40) => {
                 let (ch, body) = self.body();
@@ -290,6 +298,8 @@ impl Fuzz {
 #[test]
 fn whatever_arrives_the_radios_keep_their_rules() {
     let (mut joins, mut lora, mut shots, mut sessions) = (0, 0, 0, 0);
+    // joins and scans ended by a LEAVE, and at their limit
+    let mut given_up = [0usize; 2];
     for seed in 1..=SEEDS {
         let mut f = Fuzz::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for i in 0..STEPS {
@@ -298,11 +308,15 @@ fn whatever_arrives_the_radios_keep_their_rules() {
             lora += u32::from(f.b.r.lora_on);
         }
         assert_lawful(&f.b.r);
+        for (n, why) in given_up.iter_mut().zip([Stop::Unwanted, Stop::TimeUp]) {
+            *n += f.b.r.given_up.iter().filter(|w| **w == why).count();
+        }
         joins += f.b.r.joins;
         shots += f.b.r.shots.len();
         sessions += f.b.s.eng.stats.up;
         // and an honest host is served after all that
         f.b.r.stuck = false;
+        f.b.r.takes_ms = 0;
         f.b.s.hello();
         f.b.join();
         f.b.lora(&Lora::Radio { mode: RadioMode::Rx });
@@ -310,5 +324,6 @@ fn whatever_arrives_the_radios_keep_their_rules() {
         assert!(f.b.r.wifi_on && f.b.r.lora_on, "seed {seed}");
     }
     // the cases are only worth something when they get past the first check
+    assert!(given_up.iter().all(|n| *n > 5), "{given_up:?}");
     assert!(joins > 1000 && lora > 1000 && shots > 100 && sessions > 1000, "{joins} {lora} {shots} {sessions}");
 }

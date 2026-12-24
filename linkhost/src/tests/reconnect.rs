@@ -153,6 +153,31 @@ fn an_idle_link_and_a_busy_one_are_not_taken_for_a_stuck_one() {
     assert_eq!((h.joins, h.r.s.eng.stats.up), (1, 1));
 }
 
+/// Core 0 does not look at the link for a while. A frame the C6 built before it saw ours waits on the wire and carries an
+/// older ack; the right one is a frame behind it.
+#[test]
+fn a_host_that_stalls_with_an_older_ack_waiting_does_not_take_the_link_for_stuck() {
+    // the host reads every other step: one of the two finds its frame leaving before it reads
+    for offset in 0..2 {
+        let mut h = Home::joined();
+        h.run(offset);
+        h.r.s.eng.set_wifi_status(Status { state: StaState::Up, channel: 6, ..Status::OFF });
+        h.r.s.service();
+        assert!(h.r.s.inflight.is_some());
+        h.r.s.frozen = true;
+        let sent = h.r.s.host_frames;
+        h.r.h.request_wifi(&Request::StatusReq).unwrap();
+        h.until("our frame out", 10, |h| h.r.s.host_frames > sent);
+        h.r.s.frozen = false;
+        for _ in 0..STUCK_MS + 500 {
+            h.r.s.now += 1;
+            h.r.s.service();
+        }
+        h.run(2 * LOSS_MS);
+        assert_eq!((h.joins, h.leaves, h.r.s.eng.stats.up), (1, 0, 1), "offset {offset}");
+    }
+}
+
 #[test]
 fn a_host_that_goes_away_ends_the_station_and_comes_back_to_it() {
     let mut h = Home::joined();
