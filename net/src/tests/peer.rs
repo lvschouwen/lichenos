@@ -48,6 +48,9 @@ pub struct PeerCfg {
     pub lease_secs: u32,
     pub ra_valid_secs: u32,
     pub router_secs: u32,
+    /// TCP echo sockets, and the bytes each buffers per direction.
+    pub echo: usize,
+    pub echo_buf: usize,
     /// The router option of the DHCP reply.
     pub router: Option<Ipv4Addr>,
 }
@@ -98,6 +101,8 @@ impl Default for PeerCfg {
             lease_secs: 3600,
             ra_valid_secs: 86400,
             router_secs: 1800,
+            echo: 3,
+            echo_buf: 4096,
             router: Some(ROUTER4),
         }
     }
@@ -172,8 +177,8 @@ pub struct Peer {
     pub dad_probes_seen: u32,
 }
 
-fn tcp_sock() -> tcp::Socket<'static> {
-    tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 4096]), tcp::SocketBuffer::new(vec![0; 4096]))
+fn tcp_sock(buf: usize) -> tcp::Socket<'static> {
+    tcp::Socket::new(tcp::SocketBuffer::new(vec![0; buf]), tcp::SocketBuffer::new(vec![0; buf]))
 }
 
 fn udp_sock(port: u16) -> udp::Socket<'static> {
@@ -204,7 +209,7 @@ impl Peer {
             }
         });
         let mut sockets = SocketSet::new(Vec::new());
-        let echo = (0..3).map(|_| sockets.add(tcp_sock())).collect();
+        let echo = (0..cfg.echo).map(|_| sockets.add(tcp_sock(cfg.echo_buf))).collect();
         let udp_echo = sockets.add(udp_sock(7));
         let udp_dns = sockets.add(udp_sock(53));
         let udp_dhcp = sockets.add(udp_sock(67));
@@ -356,9 +361,10 @@ impl Peer {
             if !s.is_open() {
                 s.listen(7).unwrap();
             }
+            let room = s.send_capacity() - s.send_queue();
             if s.can_recv() && s.can_send() {
                 let mut buf = [0u8; 1024];
-                let n = s.recv_slice(&mut buf).unwrap();
+                let n = s.recv_slice(&mut buf[..room.min(1024)]).unwrap();
                 s.send_slice(&buf[..n]).unwrap();
             }
             if !s.may_recv() && s.may_send() {
@@ -375,7 +381,7 @@ impl Peer {
 
     /// Peer-initiated connection to the host.
     pub fn connect_to_host(&mut self, dst: IpAddress, port: u16, local: u16) -> SocketHandle {
-        let h = self.sockets.add(tcp_sock());
+        let h = self.sockets.add(tcp_sock(4096));
         let cx = self.iface.context();
         self.sockets.get_mut::<tcp::Socket>(h).connect(cx, (dst, port), local).unwrap();
         self.clients.push(h);

@@ -17,15 +17,9 @@ use lichen_abi::err;
 use lichen_abi::msg::{decode, encode_at};
 use lichen_abi::svc::id;
 use lichen_abi::svc::netlink::{Reply, Request, CHUNK, FRAME_MAX, FRAME_MIN};
+pub use lichen_abi::svc::netlink::{RX_FRAMES, TX_FRAMES};
 use lichen_abi::wire::WireError;
 
-/// Frames the kernel holds for net-svc, and frames of net-svc it holds for the C6 (#986). A sender may have a whole receive
-/// window of every connection under way, and what finds a full queue is lost: the sender then stands still until its timer
-/// runs out, a second and more. 28 full frames are the 12 KB windows of three busy connections with room for the network's
-/// chatter, 14 what two connections send at once. The two and the frame being put together fill the 64 KiB block the kernel's
-/// allocator makes of them (powers of two); 32 and 16 would take one of 128 KiB.
-pub const RX_FRAMES: usize = 28;
-pub const TX_FRAMES: usize = 14;
 /// The block the queues are meant to fit.
 pub const BLOCK: usize = 64 * 1024;
 
@@ -106,6 +100,11 @@ impl<H: Host, const RX: usize, const TX: usize> NetLinkSvc<H, RX, TX> {
     /// Frames dropped for a full queue since boot: `(from the C6, to the C6)` (the sys-dev word `wifi net` prints them).
     pub const fn dropped(&self) -> (u32, u32) {
         (self.rx_dropped, self.tx_dropped)
+    }
+
+    /// Frames that wait: `(for net-svc, for the C6)`.
+    pub const fn queued(&self) -> (usize, usize) {
+        (self.rx.count, self.tx.count)
     }
 
     pub const fn new(host: H) -> Self {

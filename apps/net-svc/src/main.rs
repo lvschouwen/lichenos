@@ -306,7 +306,7 @@ extern "C" fn run(base: usize, recv_handle: usize) -> ! {
     let mut server = Server::new(QUOTA);
     // the station's MAC comes with the first status; until then requests are answered ENETDOWN
     let mac = loop {
-        link.refresh();
+        link.refresh(now_ms());
         if link.mac() != [0; 6] {
             break link.mac();
         }
@@ -392,7 +392,7 @@ fn serve_forever(net: &mut NetStack<'static, KernelLink<Frames>>, server: &mut S
     let (rng_wire, sys_wire) = (Wire::new(id::RNG), Wire::new(id::SYSTEM));
     let mut sync = TimeSync::new();
     loop {
-        net.dev_link().refresh();
+        net.dev_link().refresh(now_ms());
         net.poll(now_ms());
         // what the poll changed is told here, at one place in the loop: at most one call per client and pass (#766)
         server.signal(net, |badge| abi::syscall(abi::sys::EP_SIGNAL, inbox.recv, badge as usize, 0));

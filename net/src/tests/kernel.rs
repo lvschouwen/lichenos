@@ -10,6 +10,8 @@ use lichen_kcore::ipc::{ConnInfo, Moved, Services, SvcOut};
 use lichen_kcore::netlinksvc::{Host, NetLinkSvc, RX_FRAMES, TX_FRAMES};
 use std::rc::Rc;
 
+mod waits;
+
 struct IsNet;
 impl Host for IsNet {
     fn is_net(&self, pid: u32) -> bool {
@@ -46,6 +48,36 @@ struct Path {
     net: NetStack<'static, KernelLink<Ipc>>,
     now: u64,
     fail: Fail,
+    /// The way out at the pace of the real one; None: every frame goes at once.
+    air: Option<Air>,
+}
+
+/// One frame per ms goes from the kernel to the C6, which holds 4 in the link's queue and 8 in the driver, and one per `ms` from
+/// there on.
+#[derive(Default)]
+struct Air {
+    ms: u64,
+    held: std::collections::VecDeque<std::vec::Vec<u8>>,
+    pass_at: u64,
+    air_at: u64,
+}
+
+impl Air {
+    fn pass(&mut self, now: u64, s: &mut Svc, w: &mut Wire) {
+        if now >= self.air_at + self.ms {
+            self.air_at = now;
+            w.to_peer.extend(self.held.pop_front());
+        }
+        if now > self.pass_at {
+            self.pass_at = now;
+            if self.held.len() < 12
+                && let Some(f) = s.take_tx()
+            {
+                self.held.push_back(f.to_vec());
+                s.tx_sent();
+            }
+        }
+    }
 }
 
 fn path(pc: PeerCfg) -> Path {
@@ -60,7 +92,7 @@ fn path(pc: PeerCfg) -> Path {
     cfg.ipv4 = V4Mode::Dhcp;
     let net = NetStack::new(KernelLink::new(Ipc(svc.clone(), 7, fail.clone())), cfg, class, arena, aux, &mut slots[..])
         .unwrap();
-    Path { wire: wire.clone(), peer: Peer::new(pc, wire), svc, net, now: 0, fail }
+    Path { wire: wire.clone(), peer: Peer::new(pc, wire), svc, net, now: 0, fail, air: None }
 }
 
 impl Path {
@@ -72,6 +104,9 @@ impl Path {
         let mut w = self.wire.borrow_mut();
         while let Some(f) = w.to_host.pop_front() {
             s.deliver(&f);
+        }
+        if let Some(air) = &mut self.air {
+            return air.pass(self.now, &mut s, &mut w);
         }
         while let Some(f) = s.take_tx() {
             if w.up && !w.drop_to_peer.as_mut().is_some_and(|lost| lost(f)) {
@@ -86,7 +121,7 @@ impl Path {
             self.now += 5;
             self.peer.step(self.now);
             self.driver();
-            self.net.dev_link().refresh();
+            self.net.dev_link().refresh(self.now);
             self.net.poll(self.now);
             self.driver();
         }
@@ -140,9 +175,10 @@ impl Port for Clock<'_> {
 impl Sleeper {
     /// A request was served: the loop polls and works out its sleep again.
     fn request(&mut self, p: &mut Path) {
+        p.net.dev_link().refresh(p.now);
         p.net.poll(p.now);
         p.driver();
-        self.next = p.now + p.net.sleep_ms(p.now);
+        self.next = p.now + p.net.loop_sleep_ms(p.now, false);
     }
 
     fn new() -> Sleeper {
@@ -161,7 +197,7 @@ impl Sleeper {
                 return;
             }
             self.looks += 1;
-            p.net.dev_link().refresh();
+            p.net.dev_link().refresh(p.now);
             p.net.poll(p.now);
             self.next = p.now + p.net.loop_sleep_ms(p.now, false);
             p.driver();

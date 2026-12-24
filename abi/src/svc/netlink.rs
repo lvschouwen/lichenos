@@ -23,6 +23,15 @@ pub const CHUNK: usize = 200;
 pub const FRAME_MAX: usize = 1514;
 pub const FRAME_MIN: usize = 14;
 
+/// Frames the kernel holds for net-svc, and frames of net-svc it holds for the C6 (#986). A sender may have a whole receive
+/// window of every connection under way, and what finds a full queue is lost: the sender then stands still until its timer
+/// runs out, a second and more. 28 full frames are the 12 KB windows of three busy connections with room for the network's
+/// chatter, 14 what two connections send at once; what more there is waits with its socket, since net-svc counts the
+/// room (`STATUS`). The two and the frame being put together fill the 64 KiB block the kernel's
+/// allocator makes of them (powers of two); 32 and 16 would take one of 128 KiB.
+pub const RX_FRAMES: usize = 28;
+pub const TX_FRAMES: usize = 14;
+
 pub mod op {
     pub const STATUS: u16 = 1;
     pub const RX_READ: u16 = 2;

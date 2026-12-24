@@ -610,7 +610,7 @@ impl<'a, L: Link> NetStack<'a, L> {
         self.tcp.iter().filter(|t| t.owner.is_some()).filter_map(of).min()
     }
 
-    /// Per-poll TCP bookkeeping:connect completion, failure, timeout, accepted listeners.
+    /// Per-poll TCP bookkeeping: connect completion, failure, timeout, accepted listeners.
     pub(crate) fn step_tcp(&mut self) {
         let now = self.now_ms;
         for i in 0..self.class.tcp {

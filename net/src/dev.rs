@@ -30,8 +30,8 @@ pub trait Link {
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
     /// Queues one frame; false when the link is full or down (the frame is dropped, IP retransmits).
     fn send(&mut self, frame: &[u8]) -> bool;
-    /// Whether `send` is worth a try in this look. While it is not, the stack keeps what it has to send.
-    fn ready(&self) -> bool {
+    /// Whether `send` takes a frame now; asked when there is one. While it does not, the stack keeps what it has to send.
+    fn ready(&mut self) -> bool {
         true
     }
 }
