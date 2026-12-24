@@ -189,6 +189,12 @@ impl<H: Host> SndOut<H> {
         }
     }
 
+    /// Something plays or a START is in force. If not, `poll` needs no time and touches neither the DMA nor the process's
+    /// memory: it only compares the focus.
+    pub const fn busy(&self) -> bool {
+        self.running || self.run.is_some()
+    }
+
     /// One pass of core 0's serve loop. The connection to signal, if the audio process has something to look at.
     pub fn poll(&mut self, now_ms: u32) -> Option<u8> {
         if self.running {

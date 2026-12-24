@@ -58,6 +58,14 @@ const SIG_SD_IN: u32 = 28;
 const SIG_BCK_IN: u32 = 29;
 const SIG_WS_IN: u32 = 30;
 
+/// Is the output at rest: the transmitter's clock off, the transmitter stopped, the DMA channel's list machine idle
+/// (OUTLINK_PARK)?
+pub fn at_rest() -> [bool; 3] {
+    // SAFETY: reads without side effects of the output's own registers (`Out::new` clocked them).
+    let (clk, conf, link) = unsafe { (read32(PERI_CLK_CTRL13), read32(TX_CONF), read32(DMA_OUT_LINK)) };
+    [clk & TX_CLK_EN == 0, conf & TX_START == 0, link & 1 << 3 != 0]
+}
+
 /// The receiving half, set up. Core 0's, outside any trap handler.
 pub struct Tap {
     mem: KernelBuf,

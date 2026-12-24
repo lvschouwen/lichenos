@@ -4,7 +4,8 @@
 //! - `sound.rate`: 48000 samples in a second of the system timer, none late, over the first blocks of a stream;
 //! - `sound.pads`: the samples at the pads are the ones written, one for one, from the first on;
 //! - `sound.late`: a process that stops writing gives silence and one late block, no old sound, and can go on;
-//! - `sound.cycles`: fifty starts, ended in turn by STOP, by a closed connection and by the end of the process.
+//! - `sound.cycles`: a hundred starts, ended in turn by STOP, by a closed connection and by the end of the process; after
+//!   each one nothing is queued, the clock is off and the DMA idle.
 //!
 //! The rows play the audio process: they own a data block in PSRAM as process 0 and speak the service's own protocol, so
 //! the allocator's book, the copy and the queue are the ones that ship (`crate::sndhost`).
@@ -34,7 +35,8 @@ const STEP: u32 = 0x9E37;
 const RATE_BLOCKS: u32 = 100;
 /// Longer than the whole queue.
 const DRAIN_MS: u64 = 45;
-const CYCLES: u32 = 50;
+const CYCLES: u32 = 100;
+const IDLE_PASSES: u32 = 1000;
 
 /// Sample `n` of a stream. The first 65535 are not 0.
 fn pattern(n: u32) -> i16 {
@@ -74,7 +76,7 @@ impl Rig {
         // SAFETY: a page of PSRAM the allocator just gave to process 0, which does not run: zeroed (a valid `Block`), page
         // aligned, larger than a `Block`, and named by nothing else until `run` releases it, after the last use.
         let block = unsafe { &mut *(addr as *mut Block) };
-        let mut s = SndOut::new(Board::new(|| 0));
+        let mut s = SndOut::new(Board::new());
         s.host().bring_up();
         if !s.host().present() {
             return Err("output");
@@ -305,8 +307,15 @@ fn cycles(t: &mut Tally, r: &mut Rig) {
         // whichever way it ended, what was queued plays out
         r.passes(DRAIN_MS, false);
         let clean = r.status().is_some_and(|s| s.present && !s.running && s.queued == 0 && s.taken == 0);
-        bad += u32::from(!(played && clean));
+        bad += u32::from(!(played && clean && !r.s.busy() && loopback::at_rest() == [true; 3]));
     }
+    let rest = loopback::at_rest();
+    // what a pass costs while nothing plays
+    let c0 = crate::csr::mcycle() as u32;
+    for _ in 0..IDLE_PASSES {
+        core::hint::black_box(r.s.poll(0));
+    }
+    let idle = (crate::csr::mcycle() as u32).wrapping_sub(c0) / IDLE_PASSES;
     let armed = r.tap.capture() && r.start();
     r.passes(80, true);
     let heard = Heard::of(&r.tap, r.made);
@@ -316,6 +325,9 @@ fn cycles(t: &mut Tally, r: &mut Rig) {
         t,
         "sound.cycles",
         Some(bad == 0 && armed && heard.is_from_start() && late == 0),
-        format_args!("{CYCLES} starts, {bad} bad; the next one: {heard}; late {late}"),
+        format_args!(
+            "{CYCLES} starts, {bad} bad; at rest (clock off, stopped, DMA idle) {rest:?}, a pass without sound {idle} \
+             cycles; the next one: {heard}; late {late}"
+        ),
     );
 }

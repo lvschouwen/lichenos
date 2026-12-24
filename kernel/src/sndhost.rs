@@ -20,13 +20,14 @@ static MEM: Global<Mem> = Global::new(Mem::new());
 pub struct Board {
     pub out: Option<Out>,
     tried: bool,
-    /// The process whose window is in front, 0 for none.
-    front: fn() -> u32,
+    /// The process whose window is in front, 0 for none. Its user sets it before each call: a function pointer here would be
+    /// resident data that names cold code, which tools/check_image.py refuses.
+    pub front: u32,
 }
 
 impl Board {
-    pub const fn new(front: fn() -> u32) -> Board {
-        Board { out: None, tried: false, front }
+    pub const fn new() -> Board {
+        Board { out: None, tried: false, front: 0 }
     }
 
     /// Bring I2S0 up, once per boot. A failure leaves the output absent.
@@ -56,7 +57,7 @@ impl Host for Board {
         self.out.as_ref().is_some_and(Out::ok)
     }
     fn focus(&self) -> u32 {
-        (self.front)()
+        self.front
     }
     fn owns(&self, index: usize, addr: u32, len: u32) -> bool {
         // a process's index is its owner number in the allocator's book

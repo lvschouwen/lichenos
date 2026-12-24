@@ -34,6 +34,8 @@ struct Rig {
     done: Option<usize>,
     clocks: bool,
     starts: u32,
+    /// Calls that touch the output's registers or its list.
+    dma: Cell<u32>,
 }
 
 impl Host for Rig {
@@ -62,6 +64,7 @@ impl Host for Rig {
         }
     }
     fn queue(&mut self, desc: usize, buf: usize, after: Option<usize>, running: bool) {
+        self.dma.set(self.dma.get() + 1);
         let mut l = self.list.borrow_mut();
         assert_eq!(running, self.clocks);
         // while the DMA runs it may be further than the kernel has seen, so its list can be shorter, never longer
@@ -80,13 +83,16 @@ impl Host for Rig {
     fn start(&mut self, desc: usize) {
         assert_eq!(self.list.borrow().first().map(|x| x.0), Some(desc));
         assert!(!self.clocks);
+        self.dma.set(self.dma.get() + 1);
         self.clocks = true;
         self.starts += 1;
     }
     fn finished(&self) -> Option<usize> {
+        self.dma.set(self.dma.get() + 1);
         self.done
     }
     fn stop(&mut self) {
+        self.dma.set(self.dma.get() + 1);
         self.clocks = false;
         self.list.borrow_mut().clear();
     }
@@ -388,18 +394,45 @@ fn a_start_while_the_last_sound_plays_out_joins_it() {
 }
 
 #[test]
-fn fifty_starts_and_stops_leave_nothing_behind() {
+fn without_sound_a_pass_touches_nothing() {
     let mut t = T::new();
-    for round in 1..=50 {
+    let quiet = |t: &mut T| {
+        assert!(!t.s.busy());
+        let before = (t.s.host.dma.get(), t.s.host.reads.get());
+        for _ in 0..100 {
+            assert_eq!(t.poll(), None);
+        }
+        assert_eq!((t.s.host.dma.get(), t.s.host.reads.get()), before);
+    };
+    quiet(&mut t);
+    t.status();
+    quiet(&mut t);
+    // busy to the last block, which is also the end of the clocks
+    t.running();
+    t.call(&AUDIO, Request::Stop).unwrap();
+    for _ in 0..3 {
+        assert!(t.s.busy() && t.s.host.clocks);
+        t.s.host.play();
+        t.poll();
+    }
+    assert!(!t.s.host.clocks);
+    quiet(&mut t);
+}
+
+#[test]
+fn a_hundred_starts_and_stops_leave_nothing_behind() {
+    let mut t = T::new();
+    for round in 1..=100 {
         t.running();
         t.call(&AUDIO, Request::Stop).unwrap();
         for _ in 0..3 {
             t.s.host.play();
         }
         t.poll();
-        assert_eq!((t.s.host.starts, t.s.host.clocks, t.s.chain.len()), (round, false, 0));
+        assert_eq!((t.s.host.starts, t.s.host.clocks, t.s.chain.len(), t.s.busy()), (round, false, 0, false));
+        assert!(t.s.host.list.borrow().is_empty());
     }
-    assert_eq!((t.s.host.played.len(), t.s.late), (150, 0));
+    assert_eq!((t.s.host.played.len(), t.s.late), (300, 0));
 }
 
 #[test]
