@@ -171,8 +171,8 @@ class Judge(unittest.TestCase):
         wrong = dict(switch, to="target")
         self.refused("is not what the list says", image(dis), rules(switch=[wrong]))
 
-    def test_an_entry_for_the_examples_is_not_missed_in_the_bundle(self):
-        r = rules([RULE, dict(RULE, examples=True)])
+    def test_an_entry_for_card_apps_is_not_missed_in_the_bundle(self):
+        r = rules([RULE, dict(RULE, cards=True)])
         self.assertEqual(r.unused(), [RULE])
 
     def test_an_entry_needs_a_reason(self):

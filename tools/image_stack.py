@@ -96,8 +96,8 @@ class Rules:
         return [r for _, _, r in self.calls] + [r for _, _, r in self.recursion] + [r for _, _, r in self.switches]
 
     def unused(self):
-        """The entries that no image of the bundle needed, without those that say they are for the SDK's examples."""
-        return [r for r in self.entries() if id(r) not in self.used and not r.get("examples")]
+        """The entries that no image of the bundle needed, without those that say they are for card apps."""
+        return [r for r in self.entries() if id(r) not in self.used and not r.get("cards")]
 
 
 class Image:

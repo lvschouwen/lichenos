@@ -7,6 +7,7 @@
 #                `empty`: why it is right that no function of `to` is in the image. Without it an empty set fails.
 # [[recursion]]  `function` can be on the stack `times` times at once.
 # [[switch]]     `from` moves the stack pointer to a stack of `room` bytes (a constant in the source) and calls `to`.
+# `cards = true`: only card apps need the entry, so no image of the bundle has to match it.
 
 # ---- formatting (core::fmt) ----
 
@@ -16,6 +17,7 @@ to = [
   "<* as core::fmt::Display>::fmt*",
   "<* as core::fmt::Debug>::fmt*",
   "<* as core::fmt::LowerHex>::fmt*",
+  "<* as core::fmt::UpperHex>::fmt*",
   "<* as core::fmt::Write>::write_*",
 ]
 reason = "the engine calls the formatter of each argument and the writer for the text between them"
@@ -31,6 +33,7 @@ from = [
   "<* as core::fmt::Display>::fmt*",
   "<* as core::fmt::Debug>::fmt*",
   "<* as core::fmt::LowerHex>::fmt*",
+  "<* as core::fmt::UpperHex>::fmt*",
 ]
 to = ["<* as core::fmt::Write>::write_*"]
 reason = "a formatter only calls the writer in its Formatter; `<&dyn Debug>` has the entry above as well. The Formatter's own functions stand here by name: others (debug_struct_field1_finish) take a `&dyn Debug`"
@@ -41,7 +44,22 @@ reason = "a formatter only calls the writer in its Formatter; `<&dyn Debug>` has
 "<&core::panic::panic_info::PanicInfo as core::fmt::Display>::fmt" = 2
 "<&str as core::fmt::Display>::fmt" = 4
 "<char as core::fmt::Debug>::fmt" = 4
+"<core::array::TryFromSliceError as core::fmt::Debug>::fmt" = 5
 "<core::net::ip_addr::Ipv6Addr as core::fmt::Display>::fmt" = 10
+
+[[call]]
+from = ["<core::fmt::builders::PadAdapter as core::fmt::Write>::write_*"]
+to = ["<* as core::fmt::Write>::write_*"]
+cards = true
+reason = "the indenting writer of `{:#?}` calls the writer it stands before; a derived Debug brings it in, used or not"
+[call.calls]
+"<core::fmt::builders::PadAdapter as core::fmt::Write>::write_*" = 2
+
+[[recursion]]
+function = "<core::fmt::builders::PadAdapter as core::fmt::Write>::write_*"
+times = 2
+cards = true
+reason = "one for each level of a value printed with `{:#?}`: a struct in a struct"
 
 [[recursion]]
 function = "core::fmt::write"
@@ -216,5 +234,5 @@ reason = "it calls frame() only after it has set another page than the root"
 [[recursion]]
 function = "memtool::deeper"
 times = 1
-examples = true
+cards = true
 reason = "the badge test that runs out of stack on purpose: how often it can be there is what the test finds out"
