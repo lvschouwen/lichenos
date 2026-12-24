@@ -77,16 +77,16 @@ class Folder(t.Bench):
 
     def images(self):
         return {r.STAGE: stage(self.tree.slots), r.TABLE: table(), r.KERNEL: kernel(),
-                r.C6REC: bundle(f"{FW_ID ^ 0xFFFFFFFF:08x}", kernel=C6_REC)}
+                r.BUNDLE: bundle(COMMIT[:8]), r.C6REC: bundle(f"{FW_ID ^ 0xFFFFFFFF:08x}", kernel=C6_REC)}
 
-    def make(self, request=True, bundled=None, **install):
-        """A folder as `build` leaves it; `install` replaces images (stage=, table=, kernel=, c6rec=)."""
+    def make(self, request=True, **install):
+        """A folder as `build` leaves it; `install` replaces images (stage=, table=, kernel=, bundled=, c6rec=)."""
         files = self.images()
         for name, data in install.items():
-            files[{"stage": r.STAGE, "table": r.TABLE, "kernel": r.KERNEL, "c6rec": r.C6REC}[name]] = data
+            files[{"stage": r.STAGE, "table": r.TABLE, "kernel": r.KERNEL, "bundled": r.BUNDLE, "c6rec": r.C6REC}[name]] = data
         out = self.dir / f"r{len(list(self.dir.iterdir()))}"
         req = r.sign_update.build_manifest(0, 2, 3, files[r.KERNEL], C6, C6_STAGE) if request else None
-        r.assemble(out, self.tree, files, bundled or bundle(COMMIT[:8]), req)
+        r.assemble(out, self.tree, files, req)
         return out
 
     def bad(self, out, words):
@@ -129,8 +129,8 @@ class Folder(t.Bench):
     def test_the_arguments_for_esptool(self):
         args = shlex.split((self.make() / "install/flash_args").read_text())
         self.assertEqual(args[:6], ["--chip", "esp32p4", "--baud", "460800", "write-flash", "--erase-all"])
-        self.assertEqual(args[-8:], ["0x2000", "stage.bin", "0x8000", "partition-table.bin", "0x10000", "kernel.bin",
-                                     "0xcd0000", "c6rec.bin"])
+        self.assertEqual(args[-10:], ["0x2000", "stage.bin", "0x8000", "partition-table.bin", "0x10000", "kernel.bin",
+                                      "0x410000", "c6.bundle", "0xcd0000", "c6rec.bin"])
         self.assertFalse([a for a in args if re.search("fuse|encrypt|force|secure", a)])
 
     def test_the_real_table_has_the_places(self):
@@ -138,6 +138,8 @@ class Folder(t.Bench):
         src = (HERE.parent / "boot/boot-core/src/layout.rs").read_text()
         for name in r.PARTITION.values():
             self.assertRegex(src, rf'part\("{name}", ')
+        at = r.one(r"^pub const SLOT_C6_OFFSET: u32 = (\w+);", "boot/boot-core/src/layout.rs")
+        self.assertEqual(int(at, 16), r.SLOT_C6_AT)
 
     def test_the_boot_area_is_written_completely_or_not_at_all(self):
         for change in ({"stage": stage([self.public, None])[:-1]}, {"table": table()[:-32]}):
@@ -145,10 +147,15 @@ class Folder(t.Bench):
                 self.make(**change)
 
     def test_an_image_that_does_not_fit_its_partition_is_refused(self):
-        with self.assertRaisesRegex(r.Refused, "the partition kernel_a has 16"):
+        with self.assertRaisesRegex(r.Refused, "kernel.bin is .* its place in kernel_a has 16"):
             self.make(table=table(kernel_size=16))
-        with self.assertRaisesRegex(r.Refused, "the partition c6rec has 4096"):
+        with self.assertRaisesRegex(r.Refused, "its place in c6rec has 4096"):
             self.make(table=table(c6rec_size=4096))
+        # two files share the slot: the kernel stays below the bundle, the bundle inside the slot
+        with self.assertRaisesRegex(r.Refused, "kernel.bin is .* its place in kernel_a has 4194304"):
+            self.make(kernel=kernel() + bytes(r.SLOT_C6_AT))
+        with self.assertRaisesRegex(r.Refused, "c6.bundle is .* its place in kernel_a has 4096"):
+            self.make(table=table(kernel_size=r.SLOT_C6_AT + 4096))
         broken = bytearray(table())
         broken[5] ^= 1  # the offset of kernel_a: only the MD5 shows it
         with self.assertRaisesRegex(r.Refused, "not a partition table"):
@@ -177,7 +184,8 @@ class Folder(t.Bench):
                                   ("install/flash_args", b"--chip esp32p4 write-flash 0x0 kernel.bin\n", "flash_args"),
                                   ("RELEASE.md", b"# Lichen OS, version 99\n", "RELEASE.md"),
                                   ("release.req.txt", b"another text", "something else than release.req"),
-                                  ("update/p4.bin", kernel() + b"!", "different kernels"),
+                                  ("update/p4.bin", kernel() + b"!", "different images"),
+                                  ("update/c6.bundle", bundle("ffffffff"), "different images"),
                                   ("update/manifest.sig", bytes(188), "not the answer")):
             out = self.make()
             (out / name).write_bytes(data)
@@ -224,7 +232,7 @@ class Folder(t.Bench):
         self.assertEqual([p.name for p in self.dir.iterdir()], ["key"])
 
     def test_a_build_makes_the_whole_folder(self):
-        images = (self.images(), bundle(COMMIT[:8]))
+        images = self.images()
         with mock.patch.object(r, "build_images", lambda _tree, _tmp: images):
             code, said, err = self.call(r.main, ["build", self.out, "--key-id", 0, "--min-version", 3])
             self.assertEqual((code, err), (0, ""))

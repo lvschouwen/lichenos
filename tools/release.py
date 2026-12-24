@@ -7,8 +7,8 @@
   release.py check OUT                                  check a folder again
 
 OUT holds:
-  install/      the first installation over USB: the boot stage, the partition table, one kernel, the C6 recovery image, and
-                `flash_args`, the arguments for esptool 5 (`esptool --port PORT @flash_args`, started inside install/)
+  install/      the first installation over USB: the boot stage, the partition table, one kernel, the C6 bundle that goes behind
+                it in its slot, the C6 recovery image, and `flash_args`, the arguments for esptool 5 (`esptool --port PORT @flash_args`, started inside install/)
   update/       what goes into /update/ on the card: p4.bin, c6.bundle and, once it is signed, manifest.sig
   release.req   the request for the offline machine, and release.req.txt, the same in words
   RELEASE.md, LICENSE, NOTICE, THIRD_PARTY_NOTICES.txt, SHA256SUMS
@@ -39,9 +39,10 @@ P4 = ROOT / "target/lichen/esp32p4"
 C6_STAGE, C6_KERNEL = ROOT / "boot/target/c6stage/stage-c6.bin", ROOT / "c6/target/kernel-c6.bin"
 TEXTS = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
 # file in install/: the partition it goes to, or its place in the boot area (the ROM reads the stage at 0x2000)
-STAGE, TABLE, KERNEL, C6REC = "stage.bin", "partition-table.bin", "kernel.bin", "c6rec.bin"
+STAGE, TABLE, KERNEL, BUNDLE, C6REC = "stage.bin", "partition-table.bin", "kernel.bin", "c6.bundle", "c6rec.bin"
 STAGE_AT, STAGE_LEN, TABLE_AT, TABLE_LEN = 0x2000, 0x6000, 0x8000, 0xC00
-PARTITION = {KERNEL: "kernel_a", C6REC: "c6rec"}
+PARTITION = {KERNEL: "kernel_a", BUNDLE: "kernel_a", C6REC: "c6rec"}
+SLOT_C6_AT = 0x400000  # the bundle's place inside the kernel's slot (boot-core `layout::SLOT_C6_OFFSET`)
 # the build variables that steer how a build runs; every other LICHEN_ variable changes what is in an image
 RUN_ONLY = ("LOCK_", "MIN_", "RAM_", "HEAVY_", "ELF_", "PREFLIGHT")
 
@@ -147,9 +148,11 @@ def install_places(files):
     out = [(STAGE_AT, STAGE), (TABLE_AT, TABLE)]
     for name, partition in PARTITION.items():
         at, size = parts.get(partition, (0, 0))
-        if len(files[name]) > size:
-            raise Refused(f"{name} is {len(files[name])} bytes, the partition {partition} has {size}")
-        out.append((at, name))
+        # the kernel's slot holds two files: the kernel up to SLOT_C6_AT, the C6 bundle from there
+        start, end = {KERNEL: (0, min(size, SLOT_C6_AT)), BUNDLE: (SLOT_C6_AT, size)}.get(name, (0, size))
+        if len(files[name]) > end - start:
+            raise Refused(f"{name} is {len(files[name])} bytes, its place in {partition} has {max(end - start, 0)}")
+        out.append((at + start, name))
     return out
 
 
@@ -225,16 +228,16 @@ def check_request(out, have, kernel, c6, stage):
 def check(out, tree):
     """Everything about a release folder that the files and the sources can show. Returns what to say about it."""
     have = check_sums(out)
-    install = {n: (out / "install" / n).read_bytes() for n in (STAGE, TABLE, KERNEL, C6REC)}
+    install = {n: (out / "install" / n).read_bytes() for n in (STAGE, TABLE, KERNEL, BUNDLE, C6REC)}
     want = {f"install/{n}" for n in (*install, "flash_args")} | {"update/p4.bin", "update/c6.bundle", "RELEASE.md", *TEXTS}
     extra = have - want - {"update/manifest.sig", "release.req", "release.req.txt"}
     if want - have or extra:
         raise Refused(f"missing: {sorted(want - have)}, not part of a release: {sorted(extra)}")
-    bundle = (out / "update/c6.bundle").read_bytes()
-    if (out / "update/p4.bin").read_bytes() != install[KERNEL]:
-        raise Refused("install/ and update/ hold different kernels")
+    bundle = install[BUNDLE]
+    if (out / "update/p4.bin").read_bytes() != install[KERNEL] or (out / "update/c6.bundle").read_bytes() != bundle:
+        raise Refused("install/ and update/ hold different images")
     check_kernel(install[KERNEL], tree)
-    for name, data in (*install.items(), ("c6.bundle", bundle)):
+    for name, data in install.items():
         check_forbidden(name, data, tree)
     c6, stage = check_pairs(install[KERNEL], bundle, install[C6REC], tree)
     if check_update_images.stage_record(install[STAGE]) != tree.slots:
@@ -273,7 +276,7 @@ def describe(out, tree, state):
     (out / "SHA256SUMS").write_text("".join(sums))
 
 
-def assemble(out, tree, install, bundle, request):
+def assemble(out, tree, install, request):
     """Writes the folder from the images; `request` is the 124 bytes to sign, or None."""
     (out / "install").mkdir(parents=True)
     (out / "update").mkdir()
@@ -281,7 +284,7 @@ def assemble(out, tree, install, bundle, request):
         (out / "install" / name).write_bytes(data)
     (out / "install/flash_args").write_text(flash_args(install_places(install)))
     (out / "update/p4.bin").write_bytes(install[KERNEL])
-    (out / "update/c6.bundle").write_bytes(bundle)
+    (out / "update/c6.bundle").write_bytes(install[BUNDLE])
     for name, data in tree.texts.items():
         (out / name).write_bytes(data)
     state = "UNSIGNED, without a request: no badge takes this update"
@@ -320,8 +323,8 @@ def build_images(tree, tmp):
     run(["python3", "-I", "tools/check_image.py", "--prod", "--kcold", "--flash-only", elf, P4 / "kernel.bin"])
     run(["python3", "-I", "tools/kcold_pack.py", "verify-slot", P4 / "kernel.slot.bin", elf])
     paths = {STAGE: ROOT / "boot/target/stage/stage-slice.bin", TABLE: ROOT / "boot/target/stage/table.bin",
-             KERNEL: P4 / "kernel.slot.bin", C6REC: rescue}
-    return {n: p.read_bytes() for n, p in paths.items()}, bundle.read_bytes()
+             KERNEL: P4 / "kernel.slot.bin", BUNDLE: bundle, C6REC: rescue}
+    return {n: p.read_bytes() for n, p in paths.items()}
 
 
 def build(o):
@@ -336,13 +339,13 @@ def build(o):
     try:
         tmp = part / "tmp"
         tmp.mkdir()
-        install, bundle = build_images(tree, tmp)
+        install = build_images(tree, tmp)
         shutil.rmtree(tmp)
         request = None
         if not o.no_request:
-            _, stage, c6 = pair_of(bundle, "c6.bundle")
+            _, stage, c6 = pair_of(install[BUNDLE], BUNDLE)
             request = sign_update.build_manifest(o.key_id, tree.link_major, o.min_version or 0, install[KERNEL], c6, stage)
-        assemble(part, tree, install, bundle, request)
+        assemble(part, tree, install, request)
         if read_tree() != tree:
             raise Refused("the tree moved to another commit while it was building")
         state = check(part, tree)

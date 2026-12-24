@@ -39,10 +39,12 @@ Inside a kernel slot (offsets from the slot's start; `layout::SLOT_*`, `kcore::k
 |---|---|---|
 | 0x000000 | up to 256 KiB | the kernel's ESP image (what the stage verifies and copies) |
 | 0x040000 | up to 256 KiB + 256 B | the KCOLD blob, vouched for by the image's descriptor |
-| 0x090000 | 5568 KiB | the system bundle (services and core apps); in `c6-dev` the C6 bundle |
+| 0x090000 | 3520 KiB | the system bundle (services and core apps); in `c6-dev` the C6 bundle |
+| 0x400000 | 2 MiB | the tail: the C6 bundle of this slot's kernel (`layout::SLOT_C6_OFFSET`, #984) |
 
 The blob sits below the bundle so that a slot image is no longer than its content (about 1.5 MB for prod) while the
-bundle can grow to the slot's end.
+bundle can grow to the tail. The first installation writes the tail of slot a (`tools/release.py`, which refuses a slot
+image that reaches it); an update does not touch it, so after one it may hold an older bundle or nothing.
 
 ## L2MEM (0x4FF00000-0x4FFC0000, 768 KB)
 

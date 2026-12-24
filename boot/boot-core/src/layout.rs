@@ -36,9 +36,17 @@ pub const SUBTYPE_CRASH: u8 = 0x53;
 pub const SUBTYPE_C6REC: u8 = 0x56;
 
 /// Inside a kernel slot: the kernel's ESP image from 0, the KCOLD blob from `SLOT_KCOLD_OFFSET`, the system bundle from
-/// `SLOT_BUNDLE_OFFSET` to the slot's end (kcore `kcold::SLOT_OFFSET`, `sysimg::BUNDLE_OFFSET`; the kernel asserts both).
+/// `SLOT_BUNDLE_OFFSET` (kcore `kcold::SLOT_OFFSET`, `sysimg::BUNDLE_OFFSET`; the kernel asserts both).
 pub const SLOT_KCOLD_OFFSET: u32 = 0x4_0000;
 pub const SLOT_BUNDLE_OFFSET: u32 = 0x9_0000;
+/// The slot's tail: the C6 bundle (`c6img`) of this slot's kernel, written by the first installation, from which the
+/// kernel repairs a C6 that runs c6rec (#984). Nothing vouches for it here: the reader holds it to the manifest in the
+/// verified kernel image. `tools/release.py` keeps the slot's image below it.
+pub const SLOT_C6_OFFSET: u32 = 0x40_0000;
+pub const SLOT_C6_LEN: u32 = KERNEL_A.size - SLOT_C6_OFFSET;
+const _: () = assert!(KERNEL_A.size == KERNEL_B.size && SLOT_C6_OFFSET.is_multiple_of(SLOT_ALIGN));
+const _: () = assert!(SLOT_BUNDLE_OFFSET < SLOT_C6_OFFSET && SLOT_C6_OFFSET < KERNEL_A.size);
+const _: () = assert!(SLOT_C6_LEN >= 2 * C6REC.size, "a full C6 bundle is larger than the recovery one");
 
 pub const SLOT_ALIGN: u32 = 0x1_0000;
 pub const RECORD_ALIGN: u32 = 0x1000;
