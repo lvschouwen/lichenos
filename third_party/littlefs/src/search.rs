@@ -8,6 +8,9 @@
 //! anything was handed out or any directory changed since (`Search::stamp`), and only those two can give a block an owner
 //! that the walk did not see: data comes into blocks that were handed out, and a file or a pair gets another place by a
 //! commit. A map that is complete stays right, because every block that gets an owner after that comes out of the map.
+//!
+//! After a change that ended in an error memory and card may not agree on who owns what (`Fs::interrupted`). The next change
+//! puts that right first, and until then nothing is searched.
 
 use crate::dir::{MDir, StructureKind, Survivors};
 use crate::file::{F_DIRTY, F_DUSTY, F_PENDING_PARENT, F_WRITING};
@@ -18,6 +21,10 @@ use crate::{Buffer, Error, Result, Storage};
 /// With fewer free blocks than this left in the map the next search is due, while there is still something for the changes
 /// that cannot wait for it: the files of a program that ended, a power-off.
 const LOW: u32 = 64;
+
+/// So many blocks that an operation took can be told apart while nothing refers to them yet. A new directory in a folder that
+/// splits takes four; the data of a file has one at a time.
+const TAKEN: usize = 8;
 
 /// What is known of the free blocks (`Volume::free_map`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +87,14 @@ pub(crate) struct Search<L> {
     some: bool,
     /// Some of the blocks in use belong to open files only: they can come free without a change of a directory.
     held: bool,
+    /// The first blocks handed out since the last checkpoint, and how many there were. No walk can see that they are in use.
+    taken: [u32; TAKEN],
+    count: usize,
+    /// The map is from before the last checkpoint: what it calls used may be free by now.
+    before: bool,
     stage: Stage,
-    /// `Fs::changes` and `Counting::taken` when the walk began, or when it was through.
+    /// `Fs::changes` and `Counting::taken` when the walk began, or when it was through; `changes` one less after a walk inside
+    /// an operation.
     stamp: (u32, u32),
     walk: Walk,
 }
@@ -100,6 +113,9 @@ impl<L: Buffer> Search<L> {
             covered: 0,
             some: false,
             held: false,
+            taken: [0; TAKEN],
+            count: 0,
+            before: false,
             stage: Stage::None,
             stamp: (0, 0),
             walk: START,
@@ -124,6 +140,9 @@ impl<L: Buffer> Search<L> {
             addr_of_mut!((*p).covered).write(0);
             addr_of_mut!((*p).some).write(false);
             addr_of_mut!((*p).held).write(false);
+            addr_of_mut!((*p).taken).write([0; TAKEN]);
+            addr_of_mut!((*p).count).write(0);
+            addr_of_mut!((*p).before).write(false);
             addr_of_mut!((*p).stage).write(Stage::None);
             addr_of_mut!((*p).stamp).write((0, 0));
             addr_of_mut!((*p).walk).write(START);
@@ -132,6 +151,25 @@ impl<L: Buffer> Search<L> {
 
     pub fn forget(&mut self) {
         self.stage = Stage::None;
+    }
+
+    /// Everything that was handed out has an owner now, or is given up.
+    pub fn checkpoint(&mut self) {
+        (self.count, self.before) = (0, true);
+    }
+
+    pub fn took(&mut self, block: u32) {
+        if let Some(place) = self.taken.get_mut(self.count) { *place = block; }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// `block` was handed out since the checkpoint, and may be again.
+    pub fn gave_back(&mut self, block: u32) {
+        let known = self.count.min(TAKEN);
+        if let Some(i) = self.taken.iter().take(known).position(|b| *b == block) {
+            self.taken.copy_within(i + 1..known, i);
+            self.count -= 1;
+        }
     }
 
     fn mark(&mut self, block: u32, count: u32) -> Result<()> {
@@ -165,7 +203,8 @@ impl<L: Buffer> Search<L> {
 /// Compile-time guard for `Search::init_at`: every field named, so a new one breaks the build until it is initialised.
 #[allow(dead_code)]
 fn init_at_names_every_field<L>(s: Search<L>) {
-    let Search { map: _, start: _, size: _, at: _, left: _, found: _, covered: _, some: _, held: _, stage: _, stamp: _, walk: _ } = s;
+    let Search { map: _, start: _, size: _, at: _, left: _, found: _, covered: _, some: _, held: _, taken: _, count: _, before: _, stage: _,
+        stamp: _, walk: _ } = s;
 }
 
 impl crate::fs::Lookahead {
@@ -182,6 +221,8 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
     }
 
     pub fn free_map(&self) -> FreeMap {
+        // Nothing to wait for: the next change recovers before it takes a block, and a map from before the error still holds.
+        if self.interrupted() { return FreeMap::Known; }
         let s = &self.search;
         let left = s.left + self.la.free();
         match s.stage {
@@ -193,9 +234,9 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
         }
     }
 
-    fn begin_search(&mut self, size: u32, covered: u32) {
+    fn begin_search(&mut self, size: u32, covered: u32, why: FreeMap) {
         self.normalize_alloc_start();
-        let (why, stamp, start) = (self.free_map(), self.stamp(), self.la.start);
+        let (stamp, start) = (self.stamp(), self.la.start);
         let s = &mut self.search;
         s.map.as_mut().fill(0);
         (s.start, s.size, s.at, s.covered) = (start, size, 0, covered);
@@ -207,9 +248,10 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
     /// Goes on with the search until `reads` reads are done or it is through (true). The unit it is in is finished first:
     /// an entry, a link of a file or a directory pair, about 16 reads at most.
     pub fn search_step(&mut self, reads: u32) -> Result<bool> {
-        if self.search.stage == Stage::Ready && self.free_map() == FreeMap::Known { return Ok(true); }
+        let why = self.free_map();
+        if self.interrupted() || self.search.stage == Stage::Ready && why == FreeMap::Known { return Ok(true); }
         let whole = Self::LOOKAHEAD_BITS.min(self.dev.block_count);
-        if !self.search_goes_on() { self.begin_search(whole, 0); }
+        if !self.search_goes_on() { self.begin_search(whole, 0, why); }
         let from = self.dev.reads;
         while !self.search_unit(None).inspect_err(|_| self.search.forget())? {
             if self.dev.reads.wrapping_sub(from) >= reads { return Ok(false); }
@@ -221,7 +263,8 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
         s.some |= s.left > 0;
         if if covered < count { s.left < LOW } else { s.left == 0 && s.some } {
             self.la.start = advance(s.start, s.size, count);
-            self.begin_search(whole, covered);
+            // For the same reason: whoever waited for this part waits for the next one too.
+            self.begin_search(whole, covered, why);
             return Ok(false);
         }
         Ok(true)
@@ -240,7 +283,9 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
 
     /// The allocator has nothing left: the next part of the map, or all of a search now.
     pub fn refill_from_search(&mut self, survivor: Option<&Survivors<'_>>) -> Result<()> {
-        if self.take_free() || self.la.ckpoint == 0 { return Ok(()); }
+        if self.take_free() { return Ok(()); }
+        if self.map_is_old() { self.la.ckpoint = self.dev.block_count; }
+        if self.la.ckpoint == 0 { return Ok(()); }
         if !self.search_goes_on() {
             let covered = self.none_free();
             if covered >= self.dev.block_count && !self.search.held {
@@ -248,7 +293,8 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
                 self.la.ckpoint = 0;
                 return Ok(());
             }
-            self.begin_search(Self::LOOKAHEAD_BITS.min(self.la.ckpoint), covered);
+            self.begin_search(Self::LOOKAHEAD_BITS.min(self.la.ckpoint), covered, FreeMap::Missing);
+            self.mark_taken()?;
         }
         loop {
             match self.search_unit(survivor) {
@@ -260,7 +306,25 @@ impl<S: Storage, const N: usize> Fs<'_, S, N> {
                 }
             }
         }
+        // It may have looked while a commit was under way that gives blocks back: that change is after the search.
+        if !self.search.before { self.search.stamp.0 = self.changes.wrapping_sub(1); }
         self.take_free();
+        Ok(())
+    }
+
+    /// What the map calls used may be free by now, and this operation went past it: all of the volume is to be looked at once
+    /// more. Not when too many blocks were taken to mark them (`mark_taken`): the checkpoint alone keeps the search from
+    /// them then, and "no space" may come too early.
+    pub fn map_is_old(&self) -> bool {
+        let s = &self.search;
+        s.before && s.count <= TAKEN && s.stage == Stage::Ready && (s.held || s.stamp.0 != self.changes)
+    }
+
+    /// The walk that begins inside an operation: the blocks that the operation has taken are in use.
+    fn mark_taken(&mut self) -> Result<()> {
+        self.search.before = false;
+        let taken = self.search.taken;
+        for block in taken.into_iter().take(self.search.count) { self.mark_used(block)?; }
         Ok(())
     }
 

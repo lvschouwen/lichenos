@@ -1381,6 +1381,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
                     // this single spare to preserve a file after abandoning a split.
                     self.la.start = active;
                     self.la.ckpoint = 1;
+                    self.search.gave_back(active); // LOCAL
                 }
             })?;
             // This member will join the thread without a write. Check its

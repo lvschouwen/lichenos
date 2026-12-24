@@ -683,6 +683,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
     #[inline]
     pub fn alloc_ckpoint(&mut self) {
         self.la.ckpoint = self.dev.block_count;
+        self.search.checkpoint();
     }
 
     pub fn alloc_drop(&mut self) {
@@ -780,7 +781,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
 
     pub fn alloc_with_survivor(&mut self, survivor: Option<&Survivors<'_>>) -> Result<u32> {
         while self.la.size == 0 {
-            if self.la.ckpoint == 0 { return Err(Error::NoSpace); }
+            if self.la.ckpoint == 0 && !self.map_is_old() { return Err(Error::NoSpace); }
             self.refill_allocation(survivor)?;
         }
         let block = self.la.start;
@@ -790,6 +791,7 @@ impl<'s, S: Storage, const N: usize> Fs<'s, S, N> {
             }
         }
         self.counting.taken = self.counting.taken.wrapping_add(1);
+        self.search.took(block);
         // Put the cursor on the next free block before renewing a checkpoint.
         while self.consume(1) {}
         Ok(block)

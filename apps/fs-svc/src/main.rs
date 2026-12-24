@@ -45,6 +45,9 @@ const BLK_TIMEOUT_US: usize = 2_500_000;
 const IDLE_WAIT_US: usize = 1_000_000;
 /// How often the kernel is asked for a storage job, and so the serve loop's wait while it has a job source.
 const JOB_POLL_US: usize = 200_000;
+/// A job that waits for the search for free blocks gets a step this long after its last one, also while clients keep the queue
+/// full: 918 steps for 100 MB in use, so well under a minute and not three, and requests are served for 20 ms in between.
+const JOB_STEP_US: u64 = 20_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
 /// Files open at once: four over all clients and one for the kernel's jobs (`server::quota`, #968). Each costs about 4 KB of
@@ -206,7 +209,12 @@ impl Jobs {
     /// Ask when due and do what comes: true after a job, which may have changed the volume.
     #[inline(never)]
     fn poll(&mut self, srv: &mut Srv) -> bool {
-        self.when_due(|| srv.serve_job(&CLIENT.0, &CARD_LAYOUT))
+        let did = self.when_due(|| srv.serve_job(&CLIENT.0, &CARD_LAYOUT));
+        if srv.busy_job() {
+            let soon = abi::time_mono().unwrap_or(0) + JOB_STEP_US;
+            self.0 = self.0.map(|due| due.min(soon));
+        }
+        did
     }
 
     /// `take` when it is time to ask again: true when it found a job.

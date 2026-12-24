@@ -21,6 +21,7 @@ mod lfs_mount;
 mod lfs_oracle;
 mod lfs_runs;
 mod lfs_search;
+mod lfs_waiting;
 mod mount;
 mod mutants;
 mod never_writes;

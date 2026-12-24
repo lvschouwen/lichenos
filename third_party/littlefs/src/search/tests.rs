@@ -1,4 +1,6 @@
 use super::*;
+use crate::dir::{Attr, Src};
+use crate::tag::{Tag, DIRSTRUCT};
 use crate::{ram::RamStorage, FileId, Filesystem, OpenFlags, Volume};
 use std::{format, string::String, vec::Vec};
 
@@ -14,7 +16,7 @@ fn volume(image: &mut [u8]) -> Vol<'_> {
 }
 
 fn used(v: &mut Vol<'_>) -> Vec<bool> {
-    let mut used = std::vec![false; BLOCKS];
+    let mut used = std::vec![false; v.fs.dev.block_count as usize];
     v.visit_blocks(&mut |block| used[block as usize] = true).unwrap();
     used
 }
@@ -24,7 +26,7 @@ fn free_is_free(v: &mut Vol<'_>) -> Vec<bool> {
     let used = used(v);
     let (s, la) = (&v.fs.search, &v.fs.la);
     if s.stage == Stage::Ready {
-        let is_used = |from: u32, i: u32| used[(from + i) as usize % BLOCKS];
+        let is_used = |from: u32, i: u32| used[(from + i) as usize % used.len()];
         let free = (s.at..s.size).filter(|&i| s.word(i) & 1 == 0);
         assert_eq!(free.clone().count() as u32, s.left);
         free.for_each(|i| assert!(!is_used(s.start, i), "free in the map: {}", s.start + i));
@@ -276,4 +278,117 @@ fn what_an_open_file_held_is_found_on_a_full_volume() {
     let old = v.open(b"/old", OpenFlags::WRITE).unwrap();
     assert_eq!(v.write(old, &[2; 9000]), Ok(9000));
     v.close(old).unwrap();
+}
+
+/// A volume of `blocks` without room but for `spare` bytes, a map of it that begins at `start`, and then a large file that
+/// goes. What the map says of that one's blocks is not true any more.
+fn with_an_old_map(image: &mut [u8], spare: usize, start: u32) -> Vol<'_> {
+    let mut v = volume(image);
+    v.mkdir(b"/d").unwrap();
+    [("/spare", spare), ("/between", 25_000), ("/big", 60_000)].iter().for_each(|f| put(&mut v, f.0, f.1).unwrap());
+    let mut n = 0;
+    for len in [30_000, 300] {
+        while put(&mut v, &format!("/d/f{n}"), len).is_ok() { n += 1; }
+        v.remove(format!("/d/f{n}").as_bytes()).unwrap();
+        n += 1;
+    }
+    v.remove(b"/spare").unwrap();
+    v.fs.la.start = start;
+    v.fs.alloc_drop();
+    while !v.search_step(8).unwrap() {}
+    v.remove(b"/big").unwrap();
+    v
+}
+
+/// "No space" is said only when there is none: a file that needs more than the few blocks that the map has left gets the
+/// ones that came free since, wherever they lie.
+#[test]
+fn what_came_free_behind_the_map_is_room() {
+    let mut old = 0;
+    for start in (0..500).step_by(20) {
+        let mut image = std::vec![0u8; 512 * 500];
+        let mut v = with_an_old_map(&mut image, 7_000, start);
+        if v.free_map() != FreeMap::Known { continue; }
+        old += 1;
+        assert_eq!(put(&mut v, "/new", 30_000), Ok(()), "from {start}");
+    }
+    assert!(old > 5, "{old}");
+}
+
+/// From one checkpoint to the next every free block comes once: none twice, although nothing refers to those that came
+/// already, and none is left out when the map had few.
+#[test]
+fn an_operation_gets_every_free_block_once() {
+    for (blocks, spare) in [(500, 400), (500, 1500), (500, 9000), (BLOCKS, 1500)] {
+        for start in (0..blocks).step_by(blocks / 20) {
+            let mut image = std::vec![0u8; 512 * blocks];
+            let mut v = with_an_old_map(&mut image, spare, start as u32);
+            let known = v.fs.search.left + v.fs.la.free();
+            let used = used(&mut v);
+            let free = used.iter().filter(|u| !**u).count();
+            v.fs.alloc_ckpoint();
+            let mut got = std::vec![false; blocks];
+            let mut n = 0;
+            while let Ok(block) = v.fs.alloc() {
+                assert!(!used[block as usize], "in use: {block}");
+                assert!(!core::mem::replace(&mut got[block as usize], true), "{blocks}, {spare}, {start}: {block} twice");
+                n += 1;
+            }
+            assert!(n == free || known as usize > TAKEN && n >= known as usize, "{blocks}, {spare}, {start}: {n} of {free}");
+        }
+    }
+}
+
+/// The only free block of the volume, taken for a pair that needs two, is there for whatever comes instead.
+#[test]
+fn a_block_that_was_given_back_is_handed_out_again() {
+    let mut image = std::vec![0u8; 512 * 500];
+    let mut v = with_an_old_map(&mut image, 400, 0);
+    v.fs.alloc_ckpoint();
+    let free = used(&mut v).iter().filter(|u| !**u).count();
+    // all but one have an owner that is no file
+    let f = v.open(b"/d/last", OpenFlags::WRITE | OpenFlags::CREATE).unwrap();
+    for _ in 1..free { v.write(f, &[1; 504]).unwrap(); }
+    while used(&mut v).iter().filter(|u| !**u).count() > 1 { v.write(f, &[1; 100]).unwrap(); }
+    let only = used(&mut v).iter().position(|u| !*u).unwrap() as u32;
+    v.fs.alloc_ckpoint();
+    assert_eq!(v.fs.dir_alloc(&mut MDir::NULL.clone()), Err(Error::NoSpace));
+    assert_eq!(v.fs.alloc(), Ok(only));
+}
+
+/// A power cut while a folder moves to another pair can leave a pair that only the folder's entry names. It is in use.
+#[test]
+fn a_pair_that_only_an_entry_names_is_in_use() {
+    let mut image = std::vec![0u8; 512 * BLOCKS];
+    let mut v = volume(&mut image);
+    v.mkdir(b"/d").unwrap();
+    let from_the_start = |v: &mut Vol<'_>| {
+        v.fs.la.start = 0;
+        v.fs.alloc_drop();
+    };
+    from_the_start(&mut v);
+    let mut moved = MDir::NULL;
+    v.fs.dir_alloc(&mut moved).unwrap();
+    v.fs.commit(&mut moved, &[]).unwrap();
+    let (mut root, at) = (MDir::NULL, v.fs.root);
+    v.fs.fetch(&mut root, at).unwrap();
+    // entry 0 is the superblock's
+    v.fs.commit(&mut root, &[Attr::new(Tag::new(DIRSTRUCT, 1, 8), Src::Pair(moved.pair))]).unwrap();
+    // a map of the part that the pair lies in
+    from_the_start(&mut v);
+    while !step(&mut v, 8) {}
+    let map = &v.fs.search;
+    assert!(moved.pair.iter().all(|&block| block < map.size && map.word(block) & 1 != 0));
+}
+
+/// A search inside an operation may look before that operation gives blocks back: it is no proof that there are none after it.
+#[test]
+fn a_search_inside_an_operation_does_not_settle_that_there_is_no_room() {
+    let mut image = std::vec![0u8; 512 * 500];
+    let mut v = with_an_old_map(&mut image, 400, 0);
+    let f = v.open(b"/d/last", OpenFlags::WRITE | OpenFlags::CREATE).unwrap();
+    while v.write(f, &[1; 504]).is_ok() {}
+    v.fs.alloc_drop();
+    assert_eq!(v.fs.alloc(), Err(Error::NoSpace));
+    assert_eq!((v.free_map(), v.fs.none_free()), (FreeMap::Stale, 0));
 }

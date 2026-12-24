@@ -25,6 +25,8 @@ struct State {
     mix: Option<u64>,
     /// The write call that holds this sector write lands, and answers `Io` all the same. The power stays on.
     no_answer_at: Option<usize>,
+    /// The write call that holds this sector write fails and lands in part: which sectors, by a seed.
+    part_at: Option<(usize, u64)>,
     /// The read call with this index fails once with `Io`.
     read_err_at: Option<usize>,
     /// The read call with this index returns with one bit flipped: (call, byte, mask).
@@ -85,6 +87,11 @@ impl Disk {
 
     pub fn no_answer_at(&self, n: usize) {
         self.0.borrow_mut().no_answer_at = Some(n);
+    }
+
+    /// The write call that holds sector write `n` answers an error, once: all of it landed, none, or some sectors, by `seed`.
+    pub fn fail_in_part_at(&self, n: usize, seed: u64) {
+        self.0.borrow_mut().part_at = Some((n, seed));
     }
 
     pub fn fail_read(&self, call: usize) {
@@ -197,6 +204,23 @@ impl BlockDevice for Disk {
         {
             Self::land_mixed(&mut s, at, buf, seed);
             s.powered = false;
+            return Err(BlockError::Io);
+        }
+        if let Some((n, seed)) = s.part_at
+            && run.contains(&n)
+        {
+            s.part_at = None;
+            for (i, chunk) in buf.chunks(SECTOR).enumerate() {
+                let lands = match seed % 3 {
+                    0 => true,
+                    1 => false,
+                    _ => seed >> (i % 32 + 8) & 1 == 0,
+                };
+                if lands {
+                    s.data[at + i * SECTOR..][..SECTOR].copy_from_slice(chunk);
+                }
+            }
+            s.writes += buf.len() / SECTOR;
             return Err(BlockError::Io);
         }
         for (i, chunk) in buf.chunks(SECTOR).enumerate() {

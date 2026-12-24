@@ -56,6 +56,8 @@
    the stack for each refill and kept the first part of it; that function and its packed encoding are gone. A geometry
    whose cache holds the whole map takes upstream's way as before. What is in use is found as `BlockView::inventory` and
    `visit_open_files` find it: a change there belongs in `search.rs` too. `bd::Media::reads` counts the reads of a step.
+   `alloc_ckpoint`, `alloc_with_survivor` and the way back in `dir_alloc` tell `Search` which blocks an operation holds that
+   nothing refers to yet, so a search inside the operation can look at the whole volume again and does not find them free.
 
 Upstream's own suite (`tests/`, in-source tests, doc tests: 174 passed, 0 failed) runs identically on the pristine and
 the patched source (checked in a scratch clone with the patched `src/` copied over `66f0f09`).

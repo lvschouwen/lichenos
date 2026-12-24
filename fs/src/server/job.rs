@@ -90,7 +90,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         Ok(true)
     }
 
-    /// A job is taken and waits for its turn.
+    /// A job is taken and waits for the free blocks: `serve_job` does a step for it, so ask again soon.
     pub fn busy_job(&self) -> bool {
         self.waiting.is_some()
     }
