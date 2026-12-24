@@ -17,6 +17,15 @@ pub const BATT_OFF_MV: u16 = 3_300;
 pub const BATT_OFF_DWELL_MS: u32 = 10_000;
 /// One sensor's limits in milli-degrees C (v2 `thermal_rules.c`). A rise of `rise` inside the window also shuts down,
 /// from `rise_floor` up only: a cold badge warming in a pocket must not trip it.
+/// What a monitor saw since the start (the console's `clk`, #860): the newest reading, the highest one, and the steepest
+/// rise inside its window, which is what `Limits::rise` judges. In milli-degrees; all 0 before the first reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub now_mc: i32,
+    pub peak_mc: i32,
+    pub rise_mc: i32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub warn: i32,
@@ -145,6 +154,7 @@ pub struct Thermal {
     missing: u8,
     warned: bool,
     latched: bool,
+    seen: Seen,
 }
 
 /// `count + 1` while `hold`, otherwise 0.
@@ -159,7 +169,12 @@ fn streak(count: u8, hold: bool) -> u8 {
 impl Thermal {
     pub const fn new() -> Self {
         let hist = [0; WINDOW];
-        Self { hist, head: 0, len: 0, hot: 0, crit: 0, cool: 0, missing: 0, warned: false, latched: false }
+        let seen = Seen { now_mc: 0, peak_mc: 0, rise_mc: 0 };
+        Self { hist, head: 0, len: 0, hot: 0, crit: 0, cool: 0, missing: 0, warned: false, latched: false, seen }
+    }
+
+    pub const fn seen(&self) -> Seen {
+        self.seen
     }
 
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
@@ -169,6 +184,7 @@ impl Thermal {
         }
         if temp_mc == 0 || !(-40_000..=125_000).contains(&temp_mc) {
             (self.len, self.hot, self.crit, self.cool) = (0, 0, 0, 0);
+            self.seen.now_mc = 0;
             self.missing = self.missing.saturating_add(1);
             return if self.missing == BLIND { Event::Lost } else { Event::None };
         }
@@ -182,6 +198,8 @@ impl Thermal {
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn judge(&mut self, l: &Limits, temp_mc: i32) -> Event {
         let rise = temp_mc - self.push(temp_mc);
+        let peak_mc = if self.seen.peak_mc == 0 { temp_mc } else { self.seen.peak_mc.max(temp_mc) };
+        self.seen = Seen { now_mc: temp_mc, peak_mc, rise_mc: self.seen.rise_mc.max(rise) };
         let crit = temp_mc >= l.off || (temp_mc >= l.rise_floor && rise >= l.rise);
         self.crit = streak(self.crit, crit);
         self.hot = streak(self.hot, temp_mc >= l.warn);

@@ -386,6 +386,39 @@ pub fn judge(records: &[Json], limits: &Limits) -> Verdict {
     }
 }
 
+/// The temperatures of the run (#860), a line per sensor: from the samples, and what the badge kept since its start.
+fn heat(records: &[Json]) -> String {
+    let mut seen: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    for s in samples(records) {
+        let Some(Json::Arr(list)) = s.get("heat") else { continue };
+        for h in list {
+            let (name, mc) = (text(h, "sensor").to_string(), num(h, "mc"));
+            let at = seen.iter().position(|x| x.0 == name).unwrap_or_else(|| {
+                seen.push((name, mc, mc, 0.0, 0.0));
+                seen.len() - 1
+            });
+            let x = &mut seen[at];
+            (x.1, x.2) = (x.1.min(mc), x.2.max(mc));
+            (x.3, x.4) = (x.3.max(num(h, "peak_mc")), x.4.max(num(h, "rise_mc")));
+        }
+    }
+    let c = |mc: f64| format!("{:.1}", mc / 1000.0);
+    let line = |x: &(String, f64, f64, f64, f64)| {
+        format!(
+            "- {}: {} to {} °C in the samples, highest {} °C, steepest rise in a minute {} K\n",
+            x.0,
+            c(x.1),
+            c(x.2),
+            c(x.3),
+            c(x.4)
+        )
+    };
+    match seen.len() {
+        0 => String::new(),
+        _ => format!("\n## Temperature\n\n{}", seen.iter().map(line).collect::<String>()),
+    }
+}
+
 /// The page for `perf/results/` (run 5).
 pub fn page(records: &[Json], v: &Verdict, limits: &Limits, conditions: &[(String, String)]) -> String {
     let start = records.first().cloned().unwrap_or(Json::Null);
@@ -418,6 +451,7 @@ pub fn page(records: &[Json], v: &Verdict, limits: &Limits, conditions: &[(Strin
             if r.bad.is_some() { "over" } else { "ok" }
         );
     }
+    s += &heat(records);
     let problems = v.problems();
     if !problems.is_empty() {
         s += "\n## Problems\n\n";

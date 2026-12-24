@@ -101,6 +101,22 @@ fn a_missing_or_impossible_reading_restarts_the_counts_and_the_window() {
 }
 
 #[test]
+fn a_monitor_keeps_its_peak_and_its_steepest_rise_for_the_console() {
+    let mut m = (Thermal::new(), DIE);
+    assert_eq!(m.0.seen(), Seen::default());
+    feed(&mut m, &[-3_000, -4_000]);
+    assert_eq!(m.0.seen(), Seen { now_mc: -4_000, peak_mc: -3_000, rise_mc: 0 }, "a cold badge has a peak below zero");
+    feed(&mut m, &[30_000, 41_000, 39_000]);
+    assert_eq!(m.0.seen(), Seen { now_mc: 39_000, peak_mc: 41_000, rise_mc: 45_000 });
+    // no reading: nothing now, and the window starts again, so a jump over the gap is no rise
+    feed(&mut m, &[0]);
+    assert_eq!(m.0.seen(), Seen { now_mc: 0, peak_mc: 41_000, rise_mc: 45_000 });
+    let mut m = (Thermal::new(), DIE);
+    feed(&mut m, &[20_000, 0, 50_000, 52_000]);
+    assert_eq!(m.0.seen(), Seen { now_mc: 52_000, peak_mc: 52_000, rise_mc: 2_000 });
+}
+
+#[test]
 fn the_cell_sensor_has_its_own_limits() {
     use Event::{None as N, PowerOff, Warn};
     let mut b = (Thermal::new(), BOARD);

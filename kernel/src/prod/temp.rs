@@ -57,7 +57,13 @@ pub(super) fn millicelsius() -> i32 {
 /// The images without the cold blob are bench images (never a product): no watch.
 #[cfg(not(feature = "kcold"))]
 pub(super) fn watch() {}
+#[cfg(not(feature = "kcold"))]
+pub(crate) fn seen() -> [lichen_kcore::power::Seen; 2] {
+    Default::default()
+}
 
+#[cfg(feature = "kcold")]
+pub(crate) use thermal::seen;
 #[cfg(feature = "kcold")]
 pub(super) use thermal::watch;
 
@@ -69,7 +75,7 @@ mod thermal {
     use core::sync::atomic::{AtomicU32, Ordering};
     use lichen_kcore::bme690::{Bme690, Bus};
     use lichen_kcore::i2c::Txn;
-    use lichen_kcore::power::{watch_due, Event, Thermal, BOARD, DIE, THERMAL_POLL_MS};
+    use lichen_kcore::power::{watch_due, Event, Seen, Thermal, BOARD, DIE, THERMAL_POLL_MS};
 
     /// The uptime in ms (wrapping) of the thermal watch's next reading.
     static NEXT_MS: AtomicU32 = AtomicU32::new(THERMAL_POLL_MS);
@@ -112,6 +118,14 @@ mod thermal {
         };
         NEXT_MS.store(next, Ordering::Relaxed);
         let _ = watch_cold(board);
+    }
+
+    /// The die's and the board's readings since the start (the console's `clk`).
+    #[unsafe(link_section = ".kcold.text")]
+    pub(crate) fn seen() -> [Seen; 2] {
+        // SAFETY: the console's reply is core 0's serve pass too, never inside `watch_cold`; the borrow ends here.
+        let w = unsafe { WATCH.get() };
+        [w.die.seen(), w.board.seen()]
     }
 
     crate::kcold_fn!(11, __kcold_entry_11, watch_cold(board: bool) -> () {

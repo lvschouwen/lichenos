@@ -13,7 +13,9 @@
 //! ```text
 //! ver kernel=<s> stage=<s> build=<s>          up ms=<n>
 //! boot slot=<n> reset=<s> count=<n> apps=<all|none> degraded=<-|safe|pma0|pma1|psram>   (#682)
-//! clk cpu_hz=<n> psram_hz=<n>                 ipc sent=<n> recv=<n> dropped=<n> syscalls=<n>
+//! clk cpu_hz=<n> psram_hz=<n>   then 2 x  heat sensor=<die|board> mc=<n> peak_mc=<n> rise_mc=<n>   (since the start;
+//!                           the steepest rise in 60 s; 0 = no reading, #860)
+//! ipc sent=<n> recv=<n> dropped=<n> syscalls=<n>
 //!                                             then 2 x  idle core=<0|1> kcycles=<n> tick=<n> bell=<n> other=<n>
 //!                                                       held=<n> masked=<0|1>   (one line; #659 phase 2e)
 //! wdt enabled=<0|1> timeout_ms=<n> feeds=<n> since_feed_ms=<n>
@@ -26,6 +28,7 @@
 //! run app=<s> state=requested         kill pid=<n> state=requested      help cmds=<a,b,...>
 //! ```
 use crate::ipi::IdleStats;
+use crate::power::Seen;
 use core::fmt::{self, Display, Write};
 
 /// Longest accepted line, terminator excluded.
@@ -334,6 +337,8 @@ pub struct Snapshot<'a> {
     pub boot: BootInfo<'a>,
     pub uptime_ms: u64,
     pub clock: ClockInfo,
+    /// What the temperature monitors saw: the die, then the board.
+    pub heat: [Seen; 2],
     pub pools: &'a [PoolInfo<'a>],
     pub procs: &'a [ProcInfo<'a>],
     pub ipc: IpcInfo,
@@ -392,7 +397,12 @@ pub fn render<W: Write>(cmd: &Command, snap: &Snapshot, w: &mut W) -> fmt::Resul
             writeln!(w, "boot slot={} reset={} count={} apps={apps} degraded={why}", b.slot, Tok(b.reset), b.count)?
         }
         Command::Up => writeln!(w, "up ms={}", snap.uptime_ms)?,
-        Command::Clk => writeln!(w, "clk cpu_hz={} psram_hz={}", snap.clock.cpu_hz, snap.clock.psram_hz)?,
+        Command::Clk => {
+            writeln!(w, "clk cpu_hz={} psram_hz={}", snap.clock.cpu_hz, snap.clock.psram_hz)?;
+            for (name, h) in ["die", "board"].iter().zip(&snap.heat) {
+                writeln!(w, "heat sensor={name} mc={} peak_mc={} rise_mc={}", h.now_mc, h.peak_mc, h.rise_mc)?;
+            }
+        }
         Command::Mem => render_mem(snap, w)?,
         Command::Ps => render_ps(snap, w)?,
         Command::Ipc => {
@@ -678,6 +688,7 @@ mod tests {
             boot: BootInfo { slot: 1, reset: "poweron", count: 3, degraded: None },
             uptime_ms: 1234,
             clock: ClockInfo { cpu_hz: 400_000_000, psram_hz: 120_000_000 },
+            heat: [Seen { now_mc: 37_400, peak_mc: 52_100, rise_mc: 9_000 }, Seen::default()],
             pools: &pools,
             procs: &procs,
             ipc: IpcInfo { sent: 1, recv: 2, dropped: 3, syscalls: 4 },
@@ -699,7 +710,10 @@ mod tests {
         let safe = Snapshot { boot: BootInfo { degraded: Some("safe"), ..snap.boot }, ..snap };
         assert_eq!(render_to(&Command::Boot, &safe), "boot slot=1 reset=poweron count=3 apps=none degraded=safe\nok\n");
         assert_eq!(t(Command::Up), "up ms=1234\nok\n");
-        assert_eq!(t(Command::Clk), "clk cpu_hz=400000000 psram_hz=120000000\nok\n");
+        assert_eq!(
+            t(Command::Clk),
+            "clk cpu_hz=400000000 psram_hz=120000000\nheat sensor=die mc=37400 peak_mc=52100 rise_mc=9000\nheat sensor=board mc=0 peak_mc=0 rise_mc=0\nok\n"
+        );
         assert_eq!(
             t(Command::Mem),
             "mem pools=2 procs=1\necc errors=3 addr=0x00a80b4c bit=9\npool name=kernel total=100 used=40 peak=50\npool name=psram_pool total=0 used=0 peak=0\nmemproc pid=1 name=a_b used=4096\nok\n"
@@ -753,6 +767,7 @@ mod tests {
             boot: BootInfo { slot: 0, reset: "r", count: 0, degraded: None },
             uptime_ms: 0,
             clock: ClockInfo { cpu_hz: 0, psram_hz: 0 },
+            heat: Default::default(),
             pools: &[],
             procs: &[],
             ipc: IpcInfo::default(),

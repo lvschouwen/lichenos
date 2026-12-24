@@ -246,7 +246,7 @@ mod splash;
 mod status;
 #[cfg(not(any(feature = "test-apps", feature = "c6-dev", feature = "c6-link-bench", feature = "compositor-bench")))]
 mod svc;
-mod temp;
+pub(crate) mod temp;
 /// The test-apps images (health-bench, gfx-bench), c6-dev, c6-link-bench and compositor-bench start no services: they sit at the loaded-image window's
 /// edge, and the ELF reader and SHA-256 behind `svc` would not fit (#782); the table is empty in them anyway. Their
 /// stand-in is this no-op.

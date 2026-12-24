@@ -28,7 +28,7 @@ pub fn command() -> Command {
     let text = |name: &'static str, help: &'static str| Arg::new(name).long(name).help(help);
     let path = |name: &'static str, help: &'static str| text(name, help).value_parser(value_parser!(PathBuf));
     Command::new("soak")
-        .about("(#663) watch the badge for hours: every --every s one sample over the diag console (up boot mem ps faults wdt ipc, through the running serial logger) and the serial log's new lines, appended to <out>/samples.jsonl; the same command goes on with a stopped run. Verdict against perf/soak.toml: exit 0 PASS, 1 FAIL (a reset ends the run), 4 INCOMPLETE. It never resets the badge unless --recover names an image")
+        .about("(#663) watch the badge for hours: every --every s one sample over the diag console (up boot clk mem ps faults wdt ipc, through the running serial logger) and the serial log's new lines, appended to <out>/samples.jsonl; the same command goes on with a stopped run. Verdict against perf/soak.toml: exit 0 PASS, 1 FAIL (a reset ends the run), 4 INCOMPLETE. It never resets the badge unless --recover names an image")
         .arg(Arg::new("port").required(true).help("the P4's /dev/serial/by-id/ path"))
         .arg(Arg::new("hours").long("hours").required(true).value_parser(value_parser!(f64)).help("the run's length, a part of an hour too (0.17 is about 10 minutes), up to 168"))
         .arg(Arg::new("every").long("every").value_parser(value_parser!(u32).range(10..=600)).default_value("60").help("seconds from one sample to the next (10..=600)"))
@@ -157,10 +157,26 @@ fn number(r: &diag::Reply, tag: &str, key: &str) -> std::result::Result<Json, Mi
     v.parse().map(Json::Num).map_err(|_| ("badge", format!("{tag} {key}={v} is no number")))
 }
 
+/// The temperature records of `clk` (#860), one object per sensor that gave a reading. An image from before them has none.
+fn heat(clk: &diag::Reply) -> Json {
+    let one = |r: &diag::Record| {
+        let get = |k: &str| r.get(k)?.parse().ok().map(Json::Num);
+        (get("peak_mc")? != Json::Num(0.0)).then_some(())?;
+        Some(Json::obj(vec![
+            ("sensor", Json::Str(r.get("sensor")?.into())),
+            ("mc", get("mc")?),
+            ("peak_mc", get("peak_mc")?),
+            ("rise_mc", get("rise_mc")?),
+        ]))
+    };
+    Json::Arr(clk.find("heat").filter_map(one).collect())
+}
+
 fn collect(t: &mut dyn Transport, port: &str) -> std::result::Result<Vec<(&'static str, Json)>, Miss> {
     let ver = ask(t, port, Cmd::Ver)?;
     let up = ask(t, port, Cmd::Up)?;
     let boot = ask(t, port, Cmd::Boot)?;
+    let clk = ask(t, port, Cmd::Clk)?;
     let mem = ask(t, port, Cmd::Mem)?;
     let ps = ask(t, port, Cmd::Ps)?;
     let faults = ask(t, port, Cmd::Faults)?;
@@ -179,6 +195,7 @@ fn collect(t: &mut dyn Transport, port: &str) -> std::result::Result<Vec<(&'stat
         ("boot_reset", Json::Str(field(&boot, "boot", "reset")?)),
         ("boot_count", Json::Str(field(&boot, "boot", "count")?)),
         ("degraded", Json::Str(field(&boot, "boot", "degraded")?)),
+        ("heat", heat(&clk)),
         ("used", number(&pool, "pool", "used")?),
         ("peak", number(&pool, "pool", "peak")?),
         ("total", number(&pool, "pool", "total")?),
@@ -529,6 +546,10 @@ mod tests {
                 "ver" => "ver kernel=lichen-v3 stage=s build=abc123\n".to_string(),
                 "up" => format!("up ms={}\n", up * 1000),
                 "boot" => "boot slot=0 reset=poweron count=0 apps=all degraded=-\n".into(),
+                "clk" => format!(
+                    "clk cpu_hz=360000000 psram_hz=120000000\nheat sensor=die mc={} peak_mc=52100 rise_mc=9000\nheat sensor=board mc=0 peak_mc=0 rise_mc=0\n",
+                    37_000 + at % 1000
+                ),
                 "mem" => format!("mem pools=1 procs=1\npool name=psram total=100000 used={used} peak=9000\n"),
                 "ps" => {
                     let app =
@@ -653,9 +674,23 @@ mod tests {
             "bench commit: c0ffee00",
             "| since_feed_ms | 250 | 157 | 500 | 97 | ok |",
             "- cable: usb-c",
+            // the board's sensor gave no reading and has no line
+            "## Temperature\n\n- die: 37.0 to 38.0 °C in the samples, highest 52.1 °C, steepest rise in a minute 9.0 K\n\n",
         ] {
             assert!(page.contains(want), "{want} not in {page}");
         }
+    }
+
+    #[test]
+    fn an_image_without_the_temperatures_gives_a_sample_all_the_same() {
+        let clk = |text: &str| heat(&diag::parse_reply(text).unwrap());
+        assert_eq!(clk("clk cpu_hz=360000000 psram_hz=120000000\nok"), Json::Arr(vec![]));
+        assert_eq!(clk("clk cpu_hz=1 psram_hz=1\nheat sensor=die mc=x peak_mc=2 rise_mc=3\nok"), Json::Arr(vec![]));
+        let Json::Arr(one) = clk("clk cpu_hz=1 psram_hz=1\nheat sensor=board mc=-4000 peak_mc=-3000 rise_mc=0\nok")
+        else {
+            panic!("no list")
+        };
+        assert_eq!(one.len(), 1, "a cold badge is a reading");
     }
 
     #[test]
