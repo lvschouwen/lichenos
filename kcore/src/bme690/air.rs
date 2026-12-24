@@ -1,0 +1,151 @@
+//! The BME690's air pressure and relative humidity (#771): the calibration registers and the compensation.
+//!
+//! Written from Bosch Sensortec's datasheet BST-BME690-DS001-04 alone: the registers of tables 14 and 15, and the
+//! floating-point formulas of section 3.6. The fixed point is our own (the datasheet's integer listing is not used),
+//! and so is every line of code: nothing here comes from Bosch's SensorAPI or another driver.
+//!
+//! **Number ranges.** The temperature `t` is in degrees C times 2^16 and at most `T_MAX` away from 0 (`super::take`
+//! refuses a reading outside the sensor's range first); a raw value is 24 or 16 bits by its registers. Each comment
+//! `|x| < 2^n` below holds for every calibration a chip could hold, whichever of its values are signed: every step
+//! is a sum of products of a calibration value, `t` and the raw value, so it is largest at the ends of their ranges, and
+//! `no_calibration_and_no_reading_overflows` runs all of those ends.
+use super::{read, Bus};
+
+/// The largest temperature either way, in degrees C times 2^16: a little over the sensor's 85 C.
+pub(super) const T_MAX: i64 = 86 << 16;
+
+const REG_P_LOW: u8 = 0x8E; // par_p5 (2), p6 (2), p7, p8, p1 (2), p2 (2), p3, p4
+const REG_P_HIGH: u8 = 0x9C; // par_p9 (2), p10, p11
+const REG_H: u8 = 0xE1; // par_h5 [11:4], h5 [3:0] | h1 [3:0], h1 [11:4], h2, h4, h3, h6
+const REG_HUM: u8 = 0x25; // the humidity's raw value, high byte first
+
+/// The full accuracy range of the pressure (table 9), in Pa. Outside it is no reading.
+const RANGE_PA: core::ops::RangeInclusive<i64> = 30_000..=110_000;
+const FULL_PM: i64 = 1000;
+
+/// The calibration of pressure (`p[0]` is par_p1) and humidity (`h[0]` is par_h1).
+///
+/// The datasheet names the registers and does not say which values are signed. Taken here: a value that carries a whole
+/// quantity (the offset p1, its slope p2, the humidity's zero h1 and gain h5) is unsigned, a correction that may go
+/// either way is signed. The arithmetic below holds for both readings of every value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calib {
+    pub p: [i32; 11],
+    pub h: [i32; 6],
+}
+
+impl Calib {
+    /// None when a block reads as a bus stuck low or high, which is no calibration.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn parse(a: &[u8; 12], b: &[u8; 4], h: &[u8; 7]) -> Option<Calib> {
+        let stuck = |s: &[u8]| s.iter().all(|&x| x == 0) || s.iter().all(|&x| x == 0xFF);
+        if stuck(a) || stuck(b) || stuck(h) {
+            return None;
+        }
+        let u16_at = |lo: u8, hi: u8| i32::from(u16::from_le_bytes([lo, hi]));
+        let i16_at = |lo: u8, hi: u8| i32::from(i16::from_le_bytes([lo, hi]));
+        let i8_at = |x: u8| i32::from(x as i8);
+        let u12_at = |lo: u8, hi: u8| i32::from(hi) << 4 | i32::from(lo & 0x0F);
+        Some(Calib {
+            p: [
+                u16_at(a[6], a[7]),
+                u16_at(a[8], a[9]),
+                i8_at(a[10]),
+                i8_at(a[11]),
+                i16_at(a[0], a[1]),
+                i16_at(a[2], a[3]),
+                i8_at(a[4]),
+                i8_at(a[5]),
+                i16_at(b[0], b[1]),
+                i8_at(b[2]),
+                i8_at(b[3]),
+            ],
+            h: [u12_at(h[1], h[2]), i8_at(h[3]), i8_at(h[5]), i8_at(h[4]), u12_at(h[1] >> 4, h[0]), i8_at(h[6])],
+        })
+    }
+
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub(super) fn read(bus: &mut impl Bus) -> Option<Calib> {
+        let (mut a, mut b, mut h) = ([0u8; 12], [0u8; 4], [0u8; 7]);
+        read(bus, REG_P_LOW, &mut a)?;
+        read(bus, REG_P_HIGH, &mut b)?;
+        read(bus, REG_H, &mut h)?;
+        Calib::parse(&a, &b, &h)
+    }
+
+    /// The pressure in 1/256 Pa for temperature `t` (degrees C, 2^16) and the raw 24-bit value.
+    ///
+    /// With T in degrees C and N the raw value, the datasheet's formula is the sum of
+    /// - `8 p1 + p2 T/2^6 + p3 T^2/2^8 + p4 T^3/2^15`,
+    /// - `N ((p5 - 2^14) + (p6 - 2^14) T/2^9 + p7 T^2/2^12 + p8 T^3/2^17) / 2^20`,
+    /// - `(N/2^24)^2 (p9 + p10 T + p11 N/2^17)`,
+    ///
+    /// each worked from the highest power of T down, so that no product needs more than 64 bits.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub(super) fn pressure_q8(&self, t: i64, adc: u32) -> i64 {
+        let p = self.p.map(i64::from);
+        let n = i64::from(adc & 0x00FF_FFFF);
+        // offset: (p4 T/2^7 + p3), 2^23
+        let x = p[3] * t + (p[2] << 23); // < 2^32
+                                         // (x T/2^2 + p2), 2^41, then down to 2^16
+        let x = (x * t + (p[1] << 41)) >> 25; // before: < 2^58, after: < 2^33
+                                              // (x T/2^6 + 8 p1), 2^38, then down to 2^16
+        let offset = (x * t + (p[0] << 41)) >> 22; // before: < 2^58, after: < 2^36
+
+        // slope: (p8 T/2^5 + p7), 2^21
+        let x = p[7] * t + (p[6] << 21); // < 2^31
+                                         // (x T/2^3 + (p6 - 2^14)), 2^40, then down to 2^16
+        let x = (x * t + ((p[5] - 16_384) << 40)) >> 24; // before: < 2^57, after: < 2^33
+                                                         // (x T/2^9 + (p5 - 2^14)), 2^41, then down to 2^16
+        let slope = (x * t + ((p[4] - 16_384) << 41)) >> 25; // before: < 2^58, after: < 2^33
+        let linear = (slope * n) >> 20; // before: < 2^57 (2^36), after: 2^16
+
+        // bend: (p9 + p10 T + p11 N/2^17), 2^17, and (N/2^24)^2, 2^26
+        let x = (p[8] << 17) + p[9] * t * 2 + p[10] * n; // < 2^34
+        let bend = (x * ((n * n) >> 22)) >> 27; // before: < 2^60 (2^43), after: 2^16
+        (offset + linear + bend) >> 8
+    }
+
+    /// The relative humidity in percent times 2^16, before it is cut to 0..=100 %.
+    ///
+    /// With D = T - 15 the datasheet's formula is
+    /// `d = (N - 64 h1 - h2 D 5/2^4) h5/2^16 (1 + h4 D 5/2^16) (1 + h3 D 5/2^16)` and then `d (1 - h6 d/2^19)`
+    /// (its first line, `5120 T - 76800`, is 5120 D).
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub(super) fn humidity_q16(&self, t: i64, adc: u16) -> i64 {
+        let h = self.h.map(i64::from);
+        let d5 = (t - (15 << 16)) * 5; // 5 D, 2^16: < 2^25
+        let raw = ((i64::from(adc) - 64 * h[0]) << 20) - h[1] * d5; // 2^20: < 2^39
+        let gain = (raw * h[4]) >> 20; // before: < 2^51 (2^36), after: 2^16
+                                       // the two temperature factors, 2^32 each, multiplied as 2^24
+        let warm = |k: i64| ((1 << 32) + k * d5) >> 8; // < 2^26
+        let warmth = (warm(h[3]) * warm(h[2])) >> 24; // before: < 2^51, after: < 2^27
+        let d = (gain * warmth) >> 24; // before: < 2^58 (2^40), after: < 2^33
+        let d8 = d >> 8; // 2^8: < 2^25
+        d - ((h[5] * d8 * d8) >> 19) // before: < 2^58 (2^16)
+    }
+
+    /// The pressure in Pa, None outside the sensor's range.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub(super) fn pascal(&self, t: i64, adc: u32) -> Option<u32> {
+        let pa = (self.pressure_q8(t, adc) + 128) >> 8;
+        RANGE_PA.contains(&pa).then_some(pa as u32)
+    }
+
+    /// The relative humidity in tenths of a percent, cut to 0..=100 % as the datasheet does.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub(super) fn permille(&self, t: i64, adc: u16) -> u16 {
+        ((self.humidity_q16(t, adc) * 10 + (1 << 15)) >> 16).clamp(0, FULL_PM) as u16
+    }
+}
+
+/// The raw humidity of the last measurement.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn raw_humidity(bus: &mut impl Bus) -> Option<u16> {
+    let mut b = [0u8; 2];
+    read(bus, REG_HUM, &mut b)?;
+    Some(u16::from_be_bytes(b))
+}
+
+#[cfg(test)]
+mod tests;

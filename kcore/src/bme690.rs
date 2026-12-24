@@ -1,20 +1,32 @@
-//! The BME690's temperature, and nothing else (#631): the sensor beside the cells, which the cell-side thermal
-//! shutdown reads. Pure logic over a bus function. The gas heater stays off (it biases the reading) and pressure and
-//! humidity are skipped.
+//! The BME690: the temperature beside the cells, which the cell-side thermal shutdown reads (#631), and the air
+//! pressure and humidity for the apps (#771, `air`). Pure logic over a bus function. The gas heater stays off: it biases
+//! the temperature.
+//!
+//! **The temperature comes first.** `poll` is the thermal watch's: its transactions are those it needs for the
+//! temperature, and no fault of the other two values reaches it. `air` runs after it, on the measurement `poll` has just
+//! read: two more bytes, and the calibration of pressure and humidity when that is not known yet. What fails there is
+//! missing from the air values only.
 //!
 //! One `poll` is a few short transactions and never waits: it takes the result of the forced measurement the previous
 //! `poll` started and starts the next one. Any fault (no answer, another chip, an empty calibration, no new data, a
 //! value outside the sensor's range) is "no reading", and the chip is set up again on the next call: a broken sensor
 //! must never look like a hot one.
 //!
+//! One measurement is a temperature at 2x, a pressure at 4x and a humidity at 1x: seven conversions. The datasheet gives
+//! 182 pressure samples per second at the lowest oversampling (table 9), so a conversion takes at most 5.5 ms and all of
+//! it under 39 ms, of the watch's 5 s. The sensor converts the temperature first, and as often as without the others.
+//!
 //! The register layout and the temperature compensation follow Bosch Sensortec's BME69x SensorAPI (`bme69x.c`,
-//! BSD-3-Clause, see `NOTICE`), rewritten here for the temperature alone.
+//! BSD-3-Clause, see `NOTICE`), rewritten here for the temperature alone. Pressure and humidity are not from there: see
+//! `air`.
 use crate::i2c::Txn;
+
+mod air;
 
 pub const ADDR: u8 = 0x76;
 const CHIP_ID: u8 = 0x61;
 
-const REG_FIELD: u8 = 0x1D; // status (new data: bit 7), ..., temperature ADC in bytes 5..8
+const REG_FIELD: u8 = 0x1D; // status (new data: bit 7), ..., pressure ADC in bytes 2..5, temperature in 5..8
 const REG_CTRL_GAS_0: u8 = 0x70; // heat_off: bit 3
 const REG_CTRL_GAS_1: u8 = 0x71; // run_gas: off at 0
 const REG_CTRL_HUM: u8 = 0x72;
@@ -22,8 +34,10 @@ const REG_CTRL_MEAS: u8 = 0x74; // osrs_t [7:5], osrs_p [4:2], mode [1:0]
 const REG_PAR_T2: u8 = 0x8A; // par_t2 (2, little endian), par_t3 (1)
 const REG_CHIP_ID: u8 = 0xD0;
 const REG_PAR_T1: u8 = 0xE9; // par_t1 (2, little endian)
-/// Temperature oversampling 2x, pressure skipped, forced mode.
-const MEASURE: u8 = 2 << 5 | 1;
+/// Temperature oversampling 2x, pressure 4x, forced mode.
+const MEASURE: u8 = 2 << 5 | 3 << 2 | 1;
+/// Humidity oversampling 1x.
+const HUMIDITY: u8 = 1;
 const NEW_DATA: u8 = 0x80;
 /// The sensor's operating range in milli-degrees C.
 const RANGE_MC: core::ops::RangeInclusive<i32> = -40_000..=85_000;
@@ -42,14 +56,25 @@ impl Calib {
         self.t1 != 0 && self.t1 != u16::MAX && self.t2 != 0 && self.t2 != u16::MAX
     }
 
+    /// The temperature in degrees C times 2^16 for a 24-bit ADC value.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn linear(&self, adc: u32) -> i64 {
+        let d = i64::from(adc & 0x00FF_FFFF) - 256 * i64::from(self.t1);
+        (d * i64::from(self.t2) * (1 << 18) + d * d * i64::from(self.t3)) / (1 << 32)
+    }
+
     /// The temperature in milli-degrees C for a 24-bit ADC value.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn millicelsius(&self, adc: u32) -> i32 {
-        let d = i64::from(adc & 0x00FF_FFFF) - 256 * i64::from(self.t1);
-        let linear = (d * i64::from(self.t2) * (1 << 18) + d * d * i64::from(self.t3)) / (1 << 32);
         // linear * 25 / 16384 is centi-degrees
-        (linear * 25 / 16_384) as i32 * 10
+        (self.linear(adc) * 25 / 16_384) as i32 * 10
     }
+}
+
+/// The 24-bit value of a field's three bytes.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+fn adc(b: &[u8]) -> u32 {
+    b.iter().fold(0, |v, &x| v << 8 | u32::from(x))
 }
 
 /// One transaction: writes then reads, true when the chip answered both.
@@ -85,49 +110,82 @@ fn set_up(bus: &mut impl Bus) -> Option<Calib> {
     }
     write(bus, REG_CTRL_GAS_0, 0x08)?;
     write(bus, REG_CTRL_GAS_1, 0)?;
-    write(bus, REG_CTRL_HUM, 0)?;
+    write(bus, REG_CTRL_HUM, HUMIDITY)?;
     write(bus, REG_CTRL_MEAS, MEASURE)?;
     Some(c)
 }
 
-/// The last measurement's temperature, and the next one started.
+/// What `poll` read of a measurement and `air` needs: the temperature (degrees C, 2^16) and the raw pressure.
+#[derive(Clone, Copy, Debug)]
+struct Taken {
+    mc: i32,
+    linear: i64,
+    pressure: u32,
+}
+
+/// The last measurement, and the next one started.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn take(bus: &mut impl Bus, c: &Calib) -> Option<i32> {
+fn take(bus: &mut impl Bus, c: &Calib) -> Option<Taken> {
     let mut f = [0u8; 8];
     read(bus, REG_FIELD, &mut f)?;
     write(bus, REG_CTRL_MEAS, MEASURE)?;
     if f[0] & NEW_DATA == 0 {
         return None;
     }
-    let mc = c.millicelsius(u32::from(f[5]) << 16 | u32::from(f[6]) << 8 | u32::from(f[7]));
-    RANGE_MC.contains(&mc).then_some(mc)
+    let raw = adc(&f[5..]);
+    let mc = c.millicelsius(raw);
+    RANGE_MC.contains(&mc).then(|| Taken { mc, linear: c.linear(raw), pressure: adc(&f[2..5]) })
 }
 
-/// The sensor's state: its calibration while it works.
+/// The air values of one measurement; None for one that could not be read or is outside the sensor's range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Air {
+    pub pressure_pa: Option<u32>,
+    /// Relative humidity in tenths of a percent, 0..=1000: of the air at the sensor's own temperature.
+    pub humidity_pm: Option<u16>,
+}
+
+/// The sensor's state: its calibration while it works, that of pressure and humidity once it was read, and the
+/// measurement the last `poll` read.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bme690 {
     calib: Option<Calib>,
+    air: Option<air::Calib>,
+    taken: Option<Taken>,
 }
 
 impl Bme690 {
     pub const fn new() -> Self {
-        Bme690 { calib: None }
+        Bme690 { calib: None, air: None, taken: None }
     }
 
     /// The temperature in milli-degrees C, or 0 (no reading). The first call after a fault only sets the chip up.
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     pub fn poll(&mut self, bus: &mut impl Bus) -> i32 {
+        self.taken = None;
         let Some(c) = self.calib else {
             self.calib = set_up(bus);
+            self.air = None;
             return 0;
         };
-        match take(bus, &c) {
-            Some(mc) => mc,
-            None => {
-                self.calib = None;
-                0
-            }
+        self.taken = take(bus, &c);
+        if self.taken.is_none() {
+            self.calib = None;
         }
+        self.taken.map_or(0, |t| t.mc)
+    }
+
+    /// Pressure and humidity of the measurement the last `poll` returned a temperature for; None without one. Call it
+    /// right after `poll`: the humidity stays in its register until the measurement started there is complete.
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    pub fn air(&mut self, bus: &mut impl Bus) -> Option<Air> {
+        let t = self.taken.take()?;
+        let hum = air::raw_humidity(bus);
+        if self.air.is_none() && hum.is_some() {
+            self.air = air::Calib::read(bus);
+        }
+        let Some(c) = self.air else { return Some(Air::default()) };
+        Some(Air { pressure_pa: c.pascal(t.linear, t.pressure), humidity_pm: hum.map(|h| c.permille(t.linear, h)) })
     }
 }
 
