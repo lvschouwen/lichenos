@@ -631,6 +631,32 @@ mod tests {
     }
 
     #[test]
+    fn a_step_reads_on_after_a_cut_and_only_that_reset_is_asked_for() {
+        let steps = "[step.01]\nkind = \"reset\"\nsecs = 20\nsend = \"cut 150 c6mgr: > stage;until gate open\"\n\
+                     expect.01 = \"3 used\"\n";
+        let rom = "ESP-ROM:esp32p4\nrst:0x1 (POWERON),boot:0x30f\n";
+        let two = format!(
+            "{BOOT}\n--- pace cut 150 c6mgr: > stage\n\n--- pace until gate open\nc6mgr: > stage\n\
+             \n--- cut 150 ms after c6mgr: > stage\n{rom}{BOOT}3 used\ngate open\n\n--- pace until gate open ok\n"
+        );
+        let (o, _) = run_with(&sc(steps), &[&two], &Inputs::default());
+        assert!(o.pass(), "{:?}", o.failures);
+
+        // a reset nobody asked for, before the cut or after it, and a next start that does not get there
+        let early = two.replacen("c6mgr: > stage\n\n", &format!("{rom}{BOOT}c6mgr: > stage\n\n"), 1);
+        let late = two.replace("3 used\n", &format!("3 used\n{rom}{BOOT}"));
+        for log in [&early, &late] {
+            assert_ne!(log, &two);
+            let (o, _) = run_with(&sc(steps), &[log], &Inputs::default());
+            assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
+            assert!(o.failures[0].contains("the badge reset under the capture"), "{:?}", o.failures);
+        }
+        let stuck = two.replace("gate open\n\n--- pace until gate open ok", "--- pace until gate open timeout");
+        let (o, _) = run_with(&sc(steps), &[&stuck], &Inputs::default());
+        assert!(o.failures.iter().any(|f| f.contains("until gate open")), "{:?}", o.failures);
+    }
+
+    #[test]
     fn every_builtin_scenario_checks_its_own_example_log() {
         // the first-interactive-boot row passes on the lines the issue names, and fails without gfx-svc
         let s = scenario::builtin("first-interactive-boot").unwrap();

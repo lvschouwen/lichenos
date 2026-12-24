@@ -25,7 +25,7 @@ pub struct Report {
     pub end: Option<String>,
     /// Crash or panic lines seen before END, as printed.
     pub crashes: Vec<String>,
-    /// ROM reset banners seen after the v3 banner and before END.
+    /// ROM reset banners seen after the v3 banner and before END, without the one a `cut` word asked for (#734).
     pub resets: u32,
     /// A `kernel ready` line was seen (the prod profile's end of boot, #659).
     pub ready: bool,
@@ -86,6 +86,7 @@ pub fn is_crash(line: &str) -> bool {
 
 pub fn parse(text: &str) -> Report {
     let mut r = Report::default();
+    let mut cut = false;
     for line in lines(text) {
         if let Some((b, p)) = banner(&line) {
             r.build_id = b;
@@ -99,8 +100,10 @@ pub fn parse(text: &str) -> Report {
             break;
         } else if is_crash(&line) {
             r.crashes.push(line);
+        } else if line.starts_with("--- cut ") {
+            cut = true;
         } else if line.starts_with("rst:0x") && !r.build_id.is_empty() {
-            r.resets += 1;
+            r.resets += u32::from(!std::mem::take(&mut cut));
         } else if line.starts_with("kernel ready") {
             r.ready = true;
         }

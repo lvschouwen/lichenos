@@ -196,14 +196,17 @@ def take_upload(path=None):
 # answered in (its reply_secs bound: a timeout writes nothing after it, like a silent word). The text is printed log
 # text (a log line, not a console word), so it may carry '=' and the other punctuation of the device's lines.
 # `cut <ms> <text>` (#734) is a power cut at a line: it stands right before the run's last word, and <ms> milliseconds
-# after <text> was printed (counted from that word on) the badge is reset through EN. The run ends there, with a write half
-# done; the next start shows how the badge gets over it. The last word is what writes (`fs format`, `c6up upload`), or
-# an `until <text>` while the badge writes by itself. If that word ends first, nothing was cut and the run fails.
+# after <text> was printed (counted from that word on) the badge is reset through EN, in the middle of a write. When the
+# last word is what writes (`fs format`, `c6up upload`), the run ends there. When it is an `until <text>`, because the
+# badge writes by itself, the run reads on and the gate waits for its text in the badge's next start: that shows in one
+# log how the badge gets over it, and uses up no further start (a trial slot has three). If the last word ends before
+# the cut, nothing was cut and the run fails.
 PACE_WAIT_MAX_S = 60
 PACE_TEXT_MAX = 64
 PACE_TEXT = re.compile(r"[A-Za-z0-9_=.:,()\[\]>-]+( [A-Za-z0-9_=.:,()\[\]>-]+)*")
 PACE_WAIT = re.compile(r"[1-9][0-9]?")
 PACE_CUT = re.compile(r"(0|[1-9][0-9]{0,3}) (.+)")
+ROM_BANNER = b"ESP-ROM:"  # the first text of every start
 
 
 def pace_ok(w):
@@ -560,6 +563,7 @@ class Sender:
         self.ser, self.words, self.reply_secs, self.out, self.clock = ser, list(words), reply_secs, out, clock
         self.reset, self.pause = reset, pause  # a `cut` word's EN reset, and its wait before it (#734)
         self.cut, self.cut_from, self.was_cut = None, 0, False  # (ms, text) armed for the word that is out
+        self.restart_from = None  # after a cut that the run reads on from: where in the output it was
         self.seen, self.banner_at, self.cur, self.deadline, self.line = bytearray(), None, None, 0.0, b""
         self.tries, self.reply, self.drain_until, self.sent_at = 0, None, None, 0.0
         self.prior_term = None  # the SIGHUP/SIGTERM handlers to give back after a c6 write
@@ -752,6 +756,9 @@ class Sender:
     def step_pace(self, now):
         kind, arg, deadline, gate_from = self.pace
         if kind == "until":
+            if self.restart_from is not None:  # what was still in the line at the cut belongs to the old start
+                rom = self.all.find(ROM_BANNER, self.restart_from)
+                gate_from = rom if rom >= 0 else len(self.all)
             if self.all.find(arg.encode(), gate_from) < 0:
                 if now < deadline:
                     return
@@ -768,7 +775,8 @@ class Sender:
             self.send_next()
 
     def step_cut(self):
-        """The armed cut (#734): True when its text came and the badge was reset, which ends the run."""
+        """The armed cut (#734): True when its text came and the badge was reset. That ends the run, except before an
+        `until`: its gate then waits, as long as before, for its text in the badge's next start."""
         ms, text = self.cut
         at = self.all.find(text, self.cut_from)
         if at < 0:
@@ -777,9 +785,14 @@ class Sender:
         self.pause(ms / 1000)
         self.reset()
         self.note(f"cut {ms} ms after {text.decode()}")
+        self.cut = None
+        if self.pace is not None and self.pace[0] == "until":
+            self.restart_from = len(self.all)
+            self.pace = ("until", self.pace[1], self.clock() + self.reply_secs, self.restart_from)
+            return True
         if self.cur is not None:
             self.note(f"reply {self.cur} cut")
-        self.cut, self.was_cut, self.words = None, True, []
+        self.was_cut, self.words = True, []
         self.cur = self.upload = self.c6up = self.take = self.pace = None
         return True
 

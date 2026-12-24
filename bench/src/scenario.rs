@@ -14,8 +14,9 @@
 //!                                      # once `kernel ready` is seen (or after a grace), one after the other reply
 //!                                      # `cut 150 c6mgr: > stage-write` right before the last word (#734) resets the
 //!                                      # badge 150 ms after that line, in the middle of what the word does (or, before
-//!                                      # an `until`, of what the badge does by itself); the step ends there and the
-//!                                      # next one, a reset, shows how the badge gets over it
+//!                                      # an `until`, of what the badge does by itself); the step ends there, and the
+//!                                      # next one, a reset, shows how the badge gets over it. Before an `until` it
+//!                                      # reads on: the gate then waits for its text in the badge's next start
 //! linger = 20                          # keep capturing until `kernel ready` + this many s (0: a send step ends at its
 //!                                      # last reply), so the events the words cause are in the log
 //! ordered = true                       # the expects must match in this order

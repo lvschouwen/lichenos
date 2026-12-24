@@ -632,36 +632,73 @@ class SendTests(unittest.TestCase):
 
     def test_a_cut_in_what_the_badge_does_by_itself(self):
         # the C6's install at a start (#734): no word causes it, so a gate stands behind the cut
-        def run(text, gate):
-            clock, did, out = Clock(), [], bytearray()
+        def run(text, gate, after=()):
+            clock, did, out, done_at, after = Clock(), [], bytearray(), [], list(after)
             port = PortRecorder({})
             s = capture.Sender(port, [f"cut 150 {text}", f"until {gate}"], 60, out.extend, clock,
                                reset=lambda: did.append("reset"), pause=did.append)
-            for chunk in (b"lichen-v3 abc platform p\nkernel ready\n", b"c6mgr: > stream\n", b"c6mgr: > stage-write\n",
-                          b"c6mgr: good gate open\n"):
+            chunks = [b"lichen-v3 abc platform p\nkernel ready\n", b"c6mgr: > stream\n", b"c6mgr: > stage-write\n",
+                      b"c6mgr: good gate open\n"]
+            for i, chunk in enumerate(chunks + after):
                 clock.t += 1
                 if not s.done:
                     s.step(chunk)
+                    done_at.append(i)
             for _ in range(100):
                 clock.t += 1
                 s.step(b"")
             self.assertEqual(port.written, b"", "nothing goes to the badge")
             self.assertTrue(s.done)
-            return did, out.decode()
+            self.assertFalse(s.was_cut, "the run reads on")
+            return did, out.decode(), done_at[-1]
 
-        did, out = run("c6mgr: > stage-write", "c6mgr: good gate open")
-        self.assertEqual(did, [0.15, "reset"])
+        # the start after the cut: the gate opens there, not at what the old start had still written into the line
+        again = [b"ESP-ROM:esp32p4\nlichen-v3 abc platform p\n", b"c6mgr: > stage-write\n", b"c6mgr: good gate open\n"]
+        did, out, last = run("c6mgr: > stage-write", "c6mgr: good gate open", again)
+        self.assertEqual(did, [0.15, "reset"], "one cut only, also when the line comes again")
+        self.assertEqual(last, 6, "the gate of the next start")
         self.assertIn("--- cut 150 ms after c6mgr: > stage-write\n", out)
+        self.assertIn("--- pace until c6mgr: good gate open ok\n", out)
         self.assertNotIn("never", out)
         self.assertNotIn("timeout", out)
         self.assertNotIn("reply", out)
-        did, out = run("c6mgr: > c6rec-write", "c6mgr: good gate open")
+        # a badge that does not get over it, and one that says nothing at all any more
+        for after in ([b"ESP-ROM:esp32p4\nlichen-v3 abc platform p\n", b"c6mgr: gave up\n"], []):
+            did, out, _ = run("c6mgr: > stage-write", "c6mgr: good gate open", after)
+            self.assertEqual(did, [0.15, "reset"])
+            self.assertIn("--- pace until c6mgr: good gate open timeout\n", out)
+            self.assertNotIn("never", out)
+        did, out, _ = run("c6mgr: > c6rec-write", "c6mgr: good gate open")
         self.assertEqual(did, [], "the gate opened and the line never came")
         self.assertIn("--- pace cut 150 c6mgr: > c6rec-write never\n", out)
-        did, out = run("c6mgr: > c6rec-write", "no such line")
+        did, out, _ = run("c6mgr: > c6rec-write", "no such line")
         self.assertEqual(did, [])
         self.assertIn("--- pace until no such line timeout\n", out)
         self.assertIn("--- pace cut 150 c6mgr: > c6rec-write never\n", out)
+
+    def test_a_run_reads_on_after_the_cut_until_the_gate_and_its_settle(self):
+        start = b"ESP-ROM:esp32p4\nlichen-v3 x platform p\nkernel ready\nc6mgr: good gate open\n"
+        clock, did, out = Clock(), [], bytearray()
+        chunks = [b"lichen-v3 x platform p\nkernel ready\n", b"c6mgr: > stage-write\n"]
+
+        def reset():
+            did.append(clock.t)
+            chunks.append(start)
+
+        orig, capture.time.monotonic = capture.time.monotonic, clock
+        old, sys.stdout = sys.stdout, io.TextIOWrapper(io.BytesIO())
+        try:
+            ser = FakeSerial([], clock)
+            idle = ser.read
+            ser.read = lambda n: chunks.pop(0) if chunks else idle(n)
+            s = capture.Sender(ser, ["cut 0 c6mgr: > stage-write", "until c6mgr: good gate open"], 30, out.extend, clock,
+                               reset=reset, pause=lambda s: None)
+            rc = capture.read_until(ser, 60, 5, True, 4, None, capture.Times(clock), None, s)
+        finally:
+            sys.stdout, capture.time.monotonic = old, orig
+        self.assertEqual((rc, len(did)), (0, 1))
+        self.assertIn("--- pace until c6mgr: good gate open ok\n", out.decode())
+        self.assertGreater(clock.t - did[0], 3, "the settle after the gate is read too")
 
     def test_a_line_that_comes_in_pieces_cuts_too(self):
         clock, did = Clock(), []

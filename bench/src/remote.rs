@@ -359,8 +359,9 @@ pub fn is_pace_word(w: &str) -> bool {
     matches!(w.split(' ').next(), Some("wait" | "until" | "cut"))
 }
 
-/// A `cut` (#734) stands right before the run's last word, and the run ends at the cut. The last word may be an `until`,
-/// for what the badge does by itself (the install at its start), but no `c6` one: a `c6 write` is never cut (#732).
+/// A `cut` (#734) stands right before the run's last word, and the run ends at the cut. Before an `until`, for what the
+/// badge does by itself (the install at its start), the run reads on: the gate waits for its text in the next start.
+/// The last word is no `c6` one: a `c6 write` is never cut (#732).
 pub fn cut_place_ok(words: &[String]) -> bool {
     let Some(at) = words.iter().position(|w| w.starts_with("cut ")) else { return true };
     at + 2 == words.len() && !words[at + 1].starts_with("cut ") && !crate::loadram::is_c6(&words[at + 1])
@@ -512,7 +513,7 @@ pub fn capture_secs(c: &Capture) -> u32 {
 pub fn word_secs(w: &str, reply_secs: u32) -> u32 {
     match w.split_once(' ') {
         Some(("wait", s)) if is_pace_word(w) => s.parse().unwrap_or(0),
-        Some(("cut", _)) => 10,
+        Some(("cut", _)) => 10 + reply_secs, // its own milliseconds; an `until` behind it then waits a second time
         _ if is_pace_word(w) => reply_secs,
         _ => c6_wait(w, reply_secs),
     }
