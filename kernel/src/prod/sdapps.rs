@@ -3,7 +3,8 @@
 //!
 //! A SPAWN of an installed app books a load; the kernel asks fs for `/apps/<id>/app.elf`; the image that arrives is
 //! checked and flattened by the same cold code as a table image, at SD origin, and its manifest must name `<id>`; the
-//! place is the one the ELF was linked for. The process is then an app like any other: its caps and services come from
+//! place is the one the ELF was linked for, or for an app that can move (#756) the first free one when that is taken.
+//! The process is then an app like any other: its caps and services come from
 //! its manifest cut to the SD ceiling, its end goes to the launch book, and the reaper gives everything back. One
 //! attempt per serve pass, never a wait.
 //!
@@ -17,6 +18,7 @@ use core::sync::atomic::Ordering::Acquire;
 use lichen_abi::err;
 use lichen_kcore::ingress::Refusal;
 use lichen_kcore::life::LifeError;
+use lichen_kcore::moves::{self, Pick};
 use lichen_kcore::palloc::Error;
 use lichen_kcore::procman::{PROC_SLOTS, SERVICE_BASE, SERVICE_SLOTS};
 
@@ -147,12 +149,19 @@ fn request_image(id: &str) {
     }
 }
 
-/// Check the image `file` and start it.
+/// Check the image `file` and start it. The order matters (#756): the file is the one that was installed (its record's
+/// hash); all of it is checked, the table of words that move included, and flattened into the kernel's staging memory;
+/// a place is chosen; the words are moved in that same memory; only then does `reaper::start_card` check the header
+/// once more, against the place chosen, take the place, copy the image into it and plan the view that opens it to the app.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 fn start(l: &mut Link, file: &[u8]) {
     // SAFETY: as in `step`.
     let (id, n) = unsafe { *WANT.get() };
     let id = core::str::from_utf8(&id[..n]).unwrap_or("");
+    if let Err(why) = lichen_kcore::appinstall::launch_gate(super::jobs::record(), file) {
+        kprintln!("sd: {id}: refused by its record ({why:?})");
+        return super::plaunch::load_refused(err::EINVAL);
+    }
     let card = match super::svc::load_card(file, id) {
         Ok(c) => c,
         Err(None) => return super::plaunch::load_deferred(now()),
@@ -161,35 +170,41 @@ fn start(l: &mut Link, file: &[u8]) {
             return super::plaunch::load_refused(err::EINVAL);
         }
     };
-    // the group the image asks for (#749); an image that asks for none is refused by the start path
-    let places = lichen_kcore::life::group_for(card.place, card.image).map_or(1, |(_, k)| 1 << k);
-    // the other card app's places are refused here (#880): an app never starts over a running one
-    if !super::plaunch::loaded(card.place, places) {
+    let (place, places) = match reaper::pick(card.place, card.image, card.moves.is_some()) {
+        Some((Pick::At(p), n)) => (p, n),
+        // the places' last life must be reaped before anything of it is written over
+        Some((Pick::Later, _)) => return super::plaunch::load_deferred(now()),
+        // an app that runs at one place only says so: a newer one of it would find room
+        Some((Pick::Taken, _)) if card.moves.is_none() => return super::plaunch::load_refused(err::EADDRINUSE),
+        Some((Pick::Taken, _)) => return super::plaunch::load_refused(err::EBUSY),
+        None => return super::plaunch::load_refused(err::EINVAL),
+    };
+    // nobody waits for it any more, or the launch book has another card app there (#880)
+    if !super::plaunch::loaded(place, places) {
         return;
     }
-    // the place's last life must be reaped before its name is written over
-    if !reaper::place_free(card.place) {
-        return super::plaunch::deferred(card.place, now());
+    if let Some(table) = card.moves.filter(|_| place != card.place) {
+        if !moves::apply(table, card.image, card.place, place) {
+            return super::plaunch::refused(place, err::EINVAL);
+        }
+        // what a program counter in a fault line has to be taken back by, to find it in the app's ELF
+        kprintln!("sd: {id}: linked for place {}, runs at {place}", card.place);
     }
-    if let Err(why) = lichen_kcore::appinstall::launch_gate(super::jobs::record(), file) {
-        kprintln!("sd: {id}: refused by its record ({why:?})");
-        return super::plaunch::refused(card.place, err::EINVAL);
-    }
-    let name = remember(card.place, id);
+    let name = remember(place, id);
     // who it is for the secret service, from the very bytes that are about to run (#772)
     let secrets = card.grant.caps & lichen_abi::manifest::cap::APP_SECRETS != 0;
-    super::appsecrets::launched(card.place, id, secrets.then_some(file));
+    super::appsecrets::launched(place, id, secrets.then_some(file));
     // the app-window path a launched core app takes, under this image's own grant (SD origin: SD places, SD heap band)
-    match reaper::start_card(l, card.place, name, card.image, card.grant) {
+    match reaper::start_card(l, place, name, card.image, card.grant) {
         Ok(()) => {}
-        Err(e) if later(&e) => super::plaunch::deferred(card.place, now()),
+        Err(e) if later(&e) => super::plaunch::deferred(place, now()),
         Err(e) => {
             kprintln!("sd: {id}: refused by the start path");
             let errno = match e {
                 StartError::Alloc(_) | StartError::Heap | StartError::HeapBudget => err::ENOMEM,
                 _ => err::EINVAL,
             };
-            super::plaunch::refused(card.place, errno);
+            super::plaunch::refused(place, errno);
         }
     }
 }
