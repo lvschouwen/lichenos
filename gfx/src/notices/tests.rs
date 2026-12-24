@@ -20,6 +20,8 @@ struct Kernel {
     asked: usize,
     /// Pid 98 has started.
     started: bool,
+    /// The tones it was asked for.
+    sounds: Vec<Level>,
 }
 
 impl Desk for Kernel {
@@ -49,6 +51,9 @@ impl Desk for Kernel {
         }
         Ok(self.settings.contains(&(key, value)))
     }
+    fn sound(&mut self, level: Level) {
+        self.sounds.push(level);
+    }
     fn now_us(&self) -> u64 {
         self.now
     }
@@ -68,6 +73,7 @@ fn keeper() -> Notices<Kernel> {
         unread: vec![],
         asked: 0,
         started: false,
+        sounds: vec![],
     })
 }
 
@@ -76,7 +82,12 @@ fn post(n: &mut Notices<Kernel>, pid: u32, title: &str, text: &str) -> Result<()
 }
 
 fn post_as(n: &mut Notices<Kernel>, pid: u32, title: &str, text: &str, tag: u32) -> Result<(), isize> {
-    n.call(pid, BG, Request::Post { title, text, tag }).map(|r| assert_eq!(r, Reply::Posted))
+    n.call(pid, BG, Request::Post { title, text, tag, level: Level::NORMAL }).map(|r| assert_eq!(r, Reply::Posted))
+}
+
+fn post_level(n: &mut Notices<Kernel>, level: Level) {
+    n.desk.now += WINDOW_US;
+    assert_eq!(n.call(10, BG, Request::Post { title: "Ada", text: "tea?", tag: 0, level }), Ok(Reply::Posted));
 }
 
 fn take_back(n: &mut Notices<Kernel>, pid: u32, tag: u32) {
@@ -126,8 +137,9 @@ fn a_notice_carries_the_kernels_name_and_comes_back_newest_first_with_its_age() 
 fn only_a_background_app_posts_and_only_the_list_reads_and_removes() {
     let mut n = keeper();
     let sd_all = effective_caps(u32::MAX, Origin::Sd);
+    let post_x = || Request::Post { title: "x", text: "", tag: 0, level: Level::NORMAL };
     for caps in [0, LIST, effective_caps(cap::SHELL, Origin::System)] {
-        assert_eq!(n.call(10, caps, Request::Post { title: "x", text: "", tag: 0 }), Err(err::EPERM), "{caps:#x}");
+        assert_eq!(n.call(10, caps, post_x()), Err(err::EPERM), "{caps:#x}");
         assert_eq!(n.call(10, caps, Request::TakeBack { tag: 0 }), Err(err::EPERM), "{caps:#x}");
     }
     post(&mut n, 10, "mine", "").unwrap();
@@ -183,7 +195,7 @@ fn any_posts_reads_and_removals_keep_the_book_bounded() {
             8 => Request::TakeBack { tag },
             0 => Request::Remove { id: r.next(40) as u32 },
             1 | 2 => Request::Read { before: r.next(1 << 14) as u32, seen: r.next(2) == 0 },
-            _ => Request::Post { title: &title, text: &text, tag },
+            _ => Request::Post { title: &title, text: &text, tag, level: Level(r.next(3) as u8) },
         };
         let _ = n.call(10 + r.next(6) as u32, BG | LIST, req);
         n.poll();
@@ -341,6 +353,51 @@ fn the_owner_turns_the_banner_or_its_text_off_and_the_list_keeps_everything() {
     post(&mut n, 10, "Bob", "").unwrap();
     assert!(n.banner().is_none());
     assert_eq!(titles(&mut n), ["Bob", "Ada"]);
+}
+
+#[test]
+fn a_notice_sounds_when_it_is_taken_even_where_its_banner_cannot_show() {
+    let mut n = keeper();
+    // the screen is dark, locked or a game's: the tone is the only sign
+    n.desk.clear = false;
+    post_level(&mut n, Level::NORMAL);
+    assert_eq!((n.banner(), &n.desk.sounds[..]), (None, &[Level::NORMAL][..]));
+    n.desk.clear = true;
+    n.poll();
+    assert!(n.banner().is_some());
+    assert_eq!(n.desk.sounds.len(), 1, "not again with the banner");
+    post_level(&mut n, Level(9));
+    assert_eq!(n.desk.sounds.len(), 2, "a level from later is a normal one");
+    // refused posts make no sound
+    n.desk.sounds.clear();
+    assert_eq!(post(&mut n, 10, "", "x"), Err(err::EINVAL));
+    assert_eq!(post(&mut n, 99, "x", ""), Err(err::EPERM), "nobody's");
+    assert_eq!(post(&mut n, 98, "x", ""), Err(err::EAGAIN), "it only starts");
+    assert_eq!(n.desk.sounds, []);
+}
+
+#[test]
+fn a_quiet_notice_and_the_owners_switches_keep_it_silent() {
+    let mut n = keeper();
+    post_level(&mut n, Level::QUIET);
+    assert!(n.banner().is_some(), "quiet is only about the sound");
+    n.desk.settings = vec![(KEY_SOUND, "0")];
+    post_level(&mut n, Level::NORMAL);
+    assert!(n.banner().is_some());
+    n.desk.settings = vec![(KEY_ALERTS, "0")];
+    post_level(&mut n, Level::NORMAL);
+    assert!(n.banner().is_none());
+    // what the switches say is not known: silent
+    n.desk.settings = vec![];
+    n.desk.mute = true;
+    post_level(&mut n, Level::NORMAL);
+    (n.desk.mute, n.desk.down) = (false, true);
+    post_level(&mut n, Level::NORMAL);
+    assert_eq!(n.desk.sounds, []);
+    n.desk.down = false;
+    n.desk.settings = vec![(KEY_SOUND, "1"), (KEY_TEXT, "0")];
+    post_level(&mut n, Level::NORMAL);
+    assert_eq!(n.desk.sounds, [Level::NORMAL]);
 }
 
 #[test]

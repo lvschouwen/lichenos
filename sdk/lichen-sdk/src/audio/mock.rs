@@ -164,6 +164,8 @@ impl State {
                 self.voices[usize::from(stream)] = None;
                 Reply::Closed
             }
+            // the system's own: an app is refused it
+            Request::Note { .. } => return Err(err::EPERM),
         };
         Ok((rep, None))
     }

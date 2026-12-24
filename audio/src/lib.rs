@@ -9,5 +9,6 @@ extern crate std;
 pub mod mixer;
 pub mod player;
 pub mod service;
+pub mod tone;
 
 pub use service::{Caller, Mem, Service, MAPPED, PART};

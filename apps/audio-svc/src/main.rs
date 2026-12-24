@@ -17,11 +17,11 @@ use abi::calls::{prot, TIMEOUT_FOREVER};
 use abi::kobj::{recv, IpcDesc};
 use abi::msg::{self, MSG_MAX};
 use abi::svc::audio::{Block, BLOCK_BYTES};
-use abi::svc::{id, sndout};
+use abi::svc::{id, sndout, system};
 use abi::{err, rights, sys};
 use core::cell::UnsafeCell;
 use lichen_abi as abi;
-use lichen_audio::player::{Output, Played, Player, Wait, Woke};
+use lichen_audio::player::{volume, Output, Played, Player, Wait, Woke, KEY_VOLUME};
 use lichen_audio::{Caller, Mem, Service, MAPPED};
 
 /// The manifest blob, built by build.rs; it must equal the image's table entry (ADR-001 section 3).
@@ -32,8 +32,6 @@ static MANIFEST: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin")).
 
 const _: () = assert!(lichen_audio::service::CLIENTS == 4, "build.rs grants shared memory and handles for four");
 
-/// The volume in percent until the setting is read (`audio.volume`): a tenth, so nothing starts loud.
-const VOLUME: u8 = 10;
 /// The notification's bits: a message or a notice waits; the kernel's sound output has something to say.
 const CLIENTS: usize = 0;
 const OUTPUT: usize = 1;
@@ -43,6 +41,8 @@ const SERVE_MAX: usize = 4;
 const SIGNAL_AGAIN_US: u32 = 2_000;
 /// How long a call to the kernel's sound output may take (it answers at once).
 const OUTPUT_TIMEOUT_US: usize = 500_000;
+/// How long the system service may take to say the volume: less than the block that plays meanwhile.
+const VOLUME_TIMEOUT_US: usize = 8_000;
 /// IPC_REPLY attempts while core 1's mailbox to the router is full.
 const REPLY_TRIES: usize = 8;
 /// The rights a client's copy of its block has: never REVOKE, DUP or TRANSFER, so it cannot hand the block on.
@@ -78,6 +78,9 @@ struct Shm {
 }
 
 impl Mem for Shm {
+    fn now_us(&self) -> u64 {
+        abi::time_mono().unwrap_or(0)
+    }
     fn create(&mut self, bytes: u32) -> Result<u32, isize> {
         handle(abi::syscall(sys::SHM_CREATE, bytes as usize, 0, 0))
     }
@@ -126,32 +129,48 @@ struct Shared(UnsafeCell<sndout::Block>);
 unsafe impl Sync for Shared {}
 static BLOCK: Shared = Shared(UnsafeCell::new(sndout::Block::new()));
 
-/// The kernel's sound output, over the connection `ep`.
+/// Calls the service behind `ep` with the `n` bytes in `buf`; the reply, in the same buffer: the request is taken before the
+/// reply is written.
+fn call(ep: u32, buf: &mut [u8; MSG_MAX], n: usize, timeout: usize) -> Result<&[u8], isize> {
+    let p = buf.as_mut_ptr() as u32;
+    let mut d =
+        IpcDesc { send_ptr: p, send_len: n as u32, recv_ptr: p, recv_cap: MSG_MAX as u32, ..IpcDesc::default() };
+    match ipc(sys::IPC_CALL, ep as usize, &mut d, timeout) {
+        r if r < 0 => Err(r),
+        _ => buf.get(..d.out_len as usize).ok_or(err::EPROTO),
+    }
+}
+
+/// The kernel's sound output and its system service, over a connection to each.
 struct Kernel {
     ep: u32,
+    system: u32,
 }
 
 impl Kernel {
     fn call(&self, req: &sndout::Request) -> Result<sndout::Reply, isize> {
         let mut buf = [0u8; MSG_MAX];
         let n = msg::encode(req, 1, &mut buf).map_err(|e| e.errno())?;
-        let p = buf.as_mut_ptr() as u32;
-        // the request is taken before the reply is written, so one buffer serves both
-        let mut d =
-            IpcDesc { send_ptr: p, send_len: n as u32, recv_ptr: p, recv_cap: MSG_MAX as u32, ..IpcDesc::default() };
-        let r = ipc(sys::IPC_CALL, self.ep as usize, &mut d, OUTPUT_TIMEOUT_US);
-        if r < 0 {
-            return Err(r);
-        }
-        match buf.get(..d.out_len as usize).map(msg::decode::<sndout::Reply>) {
-            Some(Ok((_, Ok(rep)))) => Ok(rep),
-            Some(Ok((_, Err(code)))) => Err(code as isize),
-            _ => Err(err::EPROTO),
+        match msg::decode::<sndout::Reply>(call(self.ep, &mut buf, n, OUTPUT_TIMEOUT_US)?) {
+            Ok((_, Ok(rep))) => Ok(rep),
+            Ok((_, Err(code))) => Err(code as isize),
+            Err(_) => Err(err::EPROTO),
         }
     }
 }
 
 impl Output for Kernel {
+    // not inlined: its buffer must not lie in the frame that mixes
+    #[inline(never)]
+    fn volume(&mut self) -> Option<u8> {
+        let mut buf = [0u8; MSG_MAX];
+        let n = msg::encode(&system::Request::SettingGet { key: KEY_VOLUME }, 1, &mut buf).ok()?;
+        match system::setting_reply(call(self.system, &mut buf, n, VOLUME_TIMEOUT_US).ok()?).ok()? {
+            Ok(value) => Some(volume(value)),
+            Err(e) if e as isize == err::ENOENT => Some(volume(None)),
+            Err(_) => None,
+        }
+    }
     fn status(&mut self) -> Result<sndout::Status, isize> {
         match self.call(&sndout::Request::Status)? {
             sndout::Reply::Status(s) => Ok(s),
@@ -208,7 +227,7 @@ fn serve(svc: &mut Service<Shm>, recv_handle: usize) -> bool {
     if d.out_reply == 0 {
         return true;
     }
-    let who = Caller { conn: d.out_badge, pid: d.out_pid };
+    let who = Caller { conn: d.out_badge, pid: d.out_pid, caps: d.out_caps };
     let mut out = [0u8; MSG_MAX];
     let (n, handle) = svc.answer(who, buf.get(..d.out_len as usize).unwrap_or(&[]), &mut out);
     let mut r = IpcDesc { send_ptr: out.as_ptr() as u32, send_len: n as u32, reply: d.out_reply, ..IpcDesc::default() };
@@ -250,13 +269,14 @@ fn number(mut n: u32) {
     abi::write(core::str::from_utf8(&b[at..]).unwrap_or(""));
 }
 
-/// The notification the process sleeps on, with both sources bound, and the connection to the sound output.
+/// The notification the process sleeps on, with both sources bound, and the connections to the kernel's services.
 fn connect(recv_handle: usize) -> Result<(usize, Kernel), isize> {
     let notify = handle(abi::syscall(sys::NOTIFY_CREATE, 0, 0, 0))? as usize;
     let ep = handle(abi::syscall(sys::SVC_CONNECT, id::SNDOUT as usize, notify, OUTPUT))?;
+    let system = handle(abi::syscall(sys::SVC_CONNECT, id::SYSTEM as usize, 0, 0))?;
     match abi::syscall(sys::EP_BIND, recv_handle, notify, CLIENTS) {
         e if e < 0 => Err(e),
-        _ => Ok((notify, Kernel { ep })),
+        _ => Ok((notify, Kernel { ep, system })),
     }
 }
 
@@ -272,10 +292,9 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
         return err::ENOMEM;
     };
     let Ok((notify, mut kernel)) = connect(recv_handle) else {
-        abi::write("audio-svc: no sound output service\n");
+        abi::write("audio-svc: no sound output or system service\n");
         return -1;
     };
-    svc.set_master(VOLUME);
     run(svc, &mut kernel, recv_handle, notify)
 }
 

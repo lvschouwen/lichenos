@@ -18,10 +18,14 @@
 //! nothing is taken from their rings until it is back, and then they go on. A stream started with `last` (a short effect)
 //! is dropped instead, or all of them would sound at once on the return.
 //!
+//! **NOTE is the system's own sound**, one short tone for a notice (`svc::notice`): the service makes it itself, beside the
+//! streams and whoever is in front, at the person's volume and at most once a second. It needs `cap::NOTICES` (EPERM), which
+//! no app from the card can hold, and no stream or shared memory. Its answer does not say whether it was heard.
+//!
 //! Errors are errnos on the call: `ENODEV` (OPEN: this badge or this image has no sound output), `ENOSPC` (all streams of
 //! the connection, or of the service, are taken), `EPROTO` (a rate or volume out of range, which no
 //! payload may carry), `EBADF` (not an open stream of this connection). Sound is optional for an app: with `ENODEV`, or `ENOENT` on the connect, it goes on in silence.
-use super::{id, payload};
+use super::{id, notice::Level, payload};
 use crate::msg::Kind;
 use crate::wire::{Reader, WireError, WireResult, Writer};
 use core::sync::atomic::{AtomicI16, AtomicU32, Ordering};
@@ -63,6 +67,7 @@ pub mod op {
     pub const VOLUME: u16 = 5;
     pub const EVENTS: u16 = 6;
     pub const CLOSE: u16 = 7;
+    pub const NOTE: u16 = 8;
 }
 
 /// The shared memory of one connection, seen from either side. Every word is an atomic: the other process may write at any
@@ -178,6 +183,10 @@ pub enum Request {
     Close {
         stream: u8,
     },
+    /// The tone of a notice of `level`.
+    Note {
+        level: Level,
+    },
 }
 
 fn stream_ok(stream: u8) -> WireResult<u8> {
@@ -219,6 +228,7 @@ impl Request {
             Request::Volume { .. } => op::VOLUME,
             Request::Events => op::EVENTS,
             Request::Close { .. } => op::CLOSE,
+            Request::Note { .. } => op::NOTE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -237,6 +247,7 @@ impl Request {
                 w.u8(volume_ok(volume)?)
             }
             Request::Stop { stream } | Request::Close { stream } => w.u8(stream_ok(stream)?),
+            Request::Note { level } => w.u8(level.0),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'_>) -> WireResult<Self> {
@@ -248,6 +259,7 @@ impl Request {
             op::VOLUME => Request::Volume { stream: stream_ok(r.u8()?)?, volume: volume_ok(r.u8()?)? },
             op::EVENTS => Request::Events,
             op::CLOSE => Request::Close { stream: stream_ok(r.u8()?)? },
+            op::NOTE => Request::Note { level: Level(r.u8()?) },
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -286,6 +298,7 @@ pub enum Reply {
     VolumeSet,
     Events(Events),
     Closed,
+    Noted,
 }
 
 impl Reply {
@@ -298,6 +311,7 @@ impl Reply {
             Reply::VolumeSet => op::VOLUME,
             Reply::Events(_) => op::EVENTS,
             Reply::Closed => op::CLOSE,
+            Reply::Noted => op::NOTE,
         }
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
@@ -320,7 +334,7 @@ impl Reply {
                 w.u8(mask_ok(e.dry)?)?;
                 w.u8(mask_ok(e.ended)?)
             }
-            Reply::Started | Reply::Stopped | Reply::VolumeSet | Reply::Closed => Ok(()),
+            Reply::Started | Reply::Stopped | Reply::VolumeSet | Reply::Closed | Reply::Noted => Ok(()),
         }
     }
     fn get_body(op: u16, r: &mut Reader<'_>) -> WireResult<Self> {
@@ -343,6 +357,7 @@ impl Reply {
                 ended: mask_ok(r.u8()?)?,
             }),
             op::CLOSE => Reply::Closed,
+            op::NOTE => Reply::Noted,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -371,9 +386,10 @@ mod tests {
                 Request::Volume { stream: 1, volume: 50 },
                 Request::Events,
                 Request::Close { stream: 3 },
+                Request::Note { level: Level::NORMAL },
             ]
         );
-        assert!((op::INFO..=op::CLOSE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::NOTE).all(|o| ops[o as usize]));
     }
 
     #[test]
@@ -390,9 +406,18 @@ mod tests {
                 Reply::Events(Events::default()),
                 Reply::Events(Events { audible: true, room: MASK, dry: 1, ended: 4 }),
                 Reply::Closed,
+                Reply::Noted,
             ]
         );
-        assert!((op::INFO..=op::CLOSE).all(|o| ops[o as usize]));
+        assert!((op::INFO..=op::NOTE).all(|o| ops[o as usize]));
+    }
+
+    #[test]
+    fn only_the_system_asks_for_the_tone_of_a_notice() {
+        use crate::manifest::{cap, op_needs, permits};
+        assert_eq!(op_needs(id::AUDIO, op::NOTE), cap::NOTICES);
+        assert!(permits(cap::SD_CEILING, id::AUDIO, op::NOTE, None).is_err());
+        assert!((op::INFO..=op::CLOSE).all(|o| op_needs(id::AUDIO, o) == 0), "sound needs no capability");
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub const RADIO_SWITCHES: [&str; 3] = [RADIO_AIRPLANE, RADIO_WIFI, RADIO_LORA];
 /// The settings keys any app may read, an exact allow list (not prefixes: `radio.wifi.psk` is a different key from
 /// `radio.wifi`). Everything else is secret, so a new key fails closed until someone lists it here. Read secrecy is
 /// separate from write protection: most radio keys are read-only for everyone yet may still be secret.
-pub const PUBLIC_KEYS: [&str; 15] = [
+pub const PUBLIC_KEYS: [&str; 16] = [
     "radio.airplane",
     "radio.wifi",
     "radio.lora",
@@ -49,6 +49,7 @@ pub const PUBLIC_KEYS: [&str; 15] = [
     "display.status_led",
     "ui.alerts",
     "ui.alert_text",
+    "ui.alert_sound",
 ];
 
 pub const fn key_class(key: &str) -> KeyClass {

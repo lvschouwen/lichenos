@@ -7,12 +7,15 @@
 //!   still fading out, stay mapped; for a word about any other block it is mapped for that moment.
 //! - **A stream outlives its client for a moment:** when the app closes it or ends, the last level dies away without its
 //!   ring (`owner` None), so an app that is killed makes no click.
+//! - **The tone of a notice** (NOTE) is a voice of its own beside the streams: it needs no place among the clients, and who is in
+//!   front does not matter to it.
 use crate::mixer::{clip, gain, Voice};
-use lichen_abi::msg::{self, Header, Kind};
+use crate::tone::Tone;
+use lichen_abi::msg::{self, Header, Kind, Payload};
 use lichen_abi::svc::audio::{
     Block, Events, Reply, Request, Ring, BLOCK_BYTES, RATE_OUT, RING_FRAMES, STARVED_MS, STREAMS, VERSION, VOLUME_MAX,
 };
-use lichen_abi::{err, svc::id};
+use lichen_abi::{err, manifest, svc::id};
 
 /// Output samples of one `render`: a quarter of the block the kernel takes (240 of its 960 bytes), 2.5 ms.
 pub const PART: usize = 120;
@@ -26,6 +29,8 @@ const PER_PID: usize = 2;
 const POOL: usize = 3 * STREAMS;
 /// Dry parts before a stream ends.
 const STARVED_PARTS: u16 = (STARVED_MS * (RATE_OUT / 1000) / PART as u32) as u16;
+/// The least time from one notice's tone to the next: several at once are one sign.
+const TONE_GAP_US: u64 = 1_000_000;
 /// The app in front and one fading out, each with all its connections, never need more windows than there are.
 const _: () = assert!(2 * PER_PID <= MAPPED);
 
@@ -33,8 +38,10 @@ const _: () = assert!(2 * PER_PID <= MAPPED);
 const NO_HEADER: Header =
     Header { service: id::AUDIO, version: VERSION, kind: Kind::Request, op: 0, len: 0, txn: 0, status: 0 };
 
-/// The shared memory behind the clients' blocks (SHM calls in the process).
+/// What the service needs of the machine: the shared memory behind the clients' blocks (SHM calls in the process), and the
+/// clock.
 pub trait Mem {
+    fn now_us(&self) -> u64;
     /// A new zeroed object of `bytes`; its key.
     fn create(&mut self, bytes: u32) -> Result<u32, isize>;
     /// A handle for the client to take (READ, WRITE, MAP; no REVOKE).
@@ -49,11 +56,12 @@ pub trait Mem {
     fn destroy(&mut self, key: u32);
 }
 
-/// Who is calling, as the kernel attests it: the connection's badge and the process.
+/// Who is calling, as the kernel attests it: the connection's badge, the process and its capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
     pub conn: u32,
     pub pid: u32,
+    pub caps: u32,
 }
 
 struct Client {
@@ -157,9 +165,12 @@ pub struct Service<M: Mem> {
     pub mem: M,
     clients: [Option<Client>; CLIENTS],
     streams: [Option<Stream>; POOL],
+    tone: Tone,
+    /// No tone begins before this.
+    next_tone: u64,
     /// The process in front; 0: nobody.
     focus: u32,
-    /// The gain of the volume the person set.
+    /// The gain of the volume the person set; 0 until it is known.
     master: i32,
     present: bool,
 }
@@ -170,6 +181,8 @@ impl<M: Mem> Service<M> {
             mem,
             clients: [const { None }; CLIENTS],
             streams: [const { None }; POOL],
+            tone: Tone::SILENT,
+            next_tone: 0,
             focus: 0,
             master: 0,
             present: false,
@@ -268,12 +281,21 @@ impl<M: Mem> Service<M> {
         }
     }
 
-    /// Whether there is anything to render: something plays for the app in front, or a sound is still dying away.
+    /// Whether there is anything to render: something plays for the app in front, a sound is still dying away, or a notice's
+    /// tone plays.
     pub fn active(&self) -> bool {
-        self.streams.iter().flatten().any(|s| match s.owner.and_then(|o| self.clients[usize::from(o)].as_ref()) {
-            Some(c) if s.play != Play::Idle => c.pid == self.focus || !s.voice.faded(),
-            _ => !s.voice.silent() && !s.voice.faded(),
-        })
+        self.tone.playing()
+            || self.streams.iter().flatten().any(|s| {
+                match s.owner.and_then(|o| self.clients[usize::from(o)].as_ref()) {
+                    Some(c) if s.play != Play::Idle => c.pid == self.focus || !s.voice.faded(),
+                    _ => !s.voice.silent() && !s.voice.faded(),
+                }
+            })
+    }
+
+    /// The person set the volume to 0, and what was heard before that has faded out: whatever plays is only counted down.
+    pub fn muted(&self) -> bool {
+        self.master == 0 && !self.tone.heard() && self.streams.iter().flatten().all(|s| s.voice.faded())
     }
 
     /// The next part of the output.
@@ -303,6 +325,7 @@ impl<M: Mem> Service<M> {
                 }
             }
         }
+        self.tone.mix(&mut sum, self.master);
         clip(&sum, out);
         // what ended in this part needs its window no more, and there may be no next part
         self.sync_windows();
@@ -361,6 +384,7 @@ impl<M: Mem> Service<M> {
 
     /// Answers one request. A handle that comes with the reply is for the client: `undelivered` when it did not arrive.
     pub fn call(&mut self, who: Caller, req: Request) -> Result<(Reply, Option<u32>), isize> {
+        manifest::permits(who.caps, id::AUDIO, req.op(), None)?;
         let audible = who.pid == self.focus;
         let rep = match req {
             Request::Info => {
@@ -396,6 +420,14 @@ impl<M: Mem> Service<M> {
                 self.let_go(i);
                 self.forget(c, stream);
                 Reply::Closed
+            }
+            Request::Note { level } => {
+                let now = self.mem.now_us();
+                if level.sounds() && now >= self.next_tone {
+                    self.next_tone = now.saturating_add(TONE_GAP_US);
+                    self.tone.begin();
+                }
+                Reply::Noted
             }
         };
         Ok((rep, None))
@@ -449,7 +481,7 @@ impl<M: Mem> Service<M> {
         let c = self.clients.iter().position(Option::is_none).ok_or(err::ENOSPC)?;
         let key = self.mem.create(BLOCK_BYTES as u32)?;
         let handle = self.mem.client_handle(key).inspect_err(|_| self.mem.destroy(key))?;
-        let Caller { conn, pid } = who;
+        let Caller { conn, pid, .. } = who;
         self.clients[c] = Some(Client { conn, pid, key, mapped: false, news: Events::default(), signal: false });
         Ok((c, handle))
     }

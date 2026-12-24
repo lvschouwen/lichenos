@@ -12,10 +12,11 @@ const N: usize = 720;
 const BRIGHTNESS: usize = 0;
 const TIMEOUT: usize = 1;
 const KBD: usize = 2;
-const AIRPLANE: usize = 3;
-const WIFI: usize = 4;
-const LORA: usize = 5;
-const BLUETOOTH: usize = 6;
+const VOLUME: usize = 3;
+const AIRPLANE: usize = 4;
+const WIFI: usize = 5;
+const LORA: usize = 6;
+const BLUETOOTH: usize = 7;
 
 fn get(s: &mut impl Store, key: &str) -> Option<String> {
     let mut b = [0u8; 160];
@@ -23,8 +24,16 @@ fn get(s: &mut impl Store, key: &str) -> Option<String> {
 }
 
 #[test]
-fn no_row_offers_a_setting_nothing_consumes() {
-    assert!(DEFS.iter().all(|d| d.key != "audio.volume"), "no audio service yet (docs/sysdata.md)");
+fn the_volume_goes_in_tens_from_half_to_silence_and_is_stored_as_the_audio_service_reads_it() {
+    assert_eq!((DEFS[VOLUME].key, DEFS[VOLUME].default), ("audio.volume", 50));
+    assert!(lichen_abi_public("audio.volume"));
+    let mut s = Settings::new(MemStore::new());
+    assert_eq!(s.change(VOLUME, Dir::Up, false), Ok(60));
+    assert_eq!(get(s.store(), "audio.volume").as_deref(), Some("60"));
+    for want in [50, 40, 30, 20, 10, 0, 0] {
+        assert_eq!(s.change(VOLUME, Dir::Down, false), Ok(want));
+    }
+    assert_eq!(get(s.store(), "audio.volume").as_deref(), Some("0"));
 }
 
 #[test]
@@ -67,8 +76,9 @@ fn a_stored_value_the_kind_cannot_hold_is_the_default() {
     m.set("display.brightness", b"250").unwrap();
     m.set("display.timeout", b"45").unwrap();
     m.set("input.kbd_backlight", b"junk").unwrap();
+    m.set("audio.volume", b"101").unwrap();
     let s = Settings::new(m);
-    assert_eq!((s.value(0), s.value(1), s.value(3)), (80, 60, 0));
+    assert_eq!((s.value(BRIGHTNESS), s.value(TIMEOUT), s.value(KBD), s.value(VOLUME)), (80, 60, 0, 50));
 }
 
 #[test]
@@ -269,7 +279,7 @@ fn enter_on_the_date_and_time_row_opens_its_page_and_the_arrows_there_change_not
     let mut sc = SettingsScreen::new(Settings::new(MemStore::new()));
     let mut p = px();
     draw(&mut sc, &mut p, None);
-    for _ in 0..7 {
+    for _ in 0..DEFS.iter().position(|d| d.key == "time.zone").unwrap() {
         draw(&mut sc, &mut p, Some(Key::Down));
     }
     draw(&mut sc, &mut p, Some(Key::Right));
@@ -280,7 +290,7 @@ fn enter_on_the_date_and_time_row_opens_its_page_and_the_arrows_there_change_not
     assert_eq!(sc.take_page(), None, "once");
 }
 
-const THEME: usize = 9;
+const THEME: usize = 10;
 
 #[test]
 fn the_theme_row_is_dark_until_light_is_chosen_and_is_stored_as_text() {
@@ -334,7 +344,7 @@ fn the_status_led_row_is_a_public_toggle_that_is_on_until_switched_off() {
 
 #[test]
 fn the_alert_rows_are_public_toggles_that_are_on_until_switched_off() {
-    for key in ["ui.alerts", "ui.alert_text"] {
+    for key in ["ui.alerts", "ui.alert_text", "ui.alert_sound"] {
         let i = DEFS.iter().position(|d| d.key == key).unwrap();
         assert_eq!((DEFS[i].kind, DEFS[i].default), (lichen_settings::model::Kind::Toggle, 1));
         assert!(lichen_abi_public(key));

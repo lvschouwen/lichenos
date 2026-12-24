@@ -51,8 +51,9 @@ leaves a dark screen. The store is flash (sysdata), so every value survives a re
 | `display.status_led`  | `0` or `1`                | `1`     | the blue LED (GPIO51): a short pulse every 3 s for unread notices, a fast blink while an update is written; dark in power-off and sleep |
 | `ui.alerts`           | `0` or `1`                | `1`     | a new notice shows as a banner over the running app; it is in the Notices list either way (#953) |
 | `ui.alert_text`       | `0` or `1`                | `1`     | the banner shows the title and text, or only the app's name   |
+| `ui.alert_sound`      | `0` or `1`                | `1`     | a new notice comes with one short tone (#874), unless its app called it quiet, `ui.alerts` is off or the volume is 0; also with a dark or locked screen |
 | `input.kbd_backlight` | `0` or `1`                | `0`     | keyboard light, 40 % when on                                  |
-| `audio.volume`        | percent, `0`..`100`       | `50`    | none: there is no audio path yet, the value is only stored    |
+| `audio.volume`        | percent, `0`..`100`       | `50`    | the audio service (#874), when a sound starts and once a second while one plays. The level is the square: 50 is -12 dB, 10 is -40 dB; at 0 the output stays off |
 | `radio.airplane`      | `0` or `1`                | `0`     | the radio switches (below): on, both radios are off           |
 | `radio.wifi`          | `0` or `1`                | `1`     | the radio switches: off, Wi-Fi neither joins nor scans        |
 | `radio.lora`          | `0` or `1`                | `1`     | the radio switches: off, LoRa neither receives nor sends      |

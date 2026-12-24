@@ -263,6 +263,10 @@ started and the system has not booked it yet: drop it, or try again a little lat
 Enter on a notice in the Notices app opens the app that posted it (#956): it is raised when it runs behind Home, else started as from Home, with no word of which notice it was.
 Post only while the app is not in front (`Event::FocusLost`): what is on the screen needs no banner.
 
+A notice comes with one short tone (#874), also when the screen is dark or locked, unless the person switched it off or turned the volume to
+0. For one that can wait, `post_with(title, text, tag, Level::QUIET)` leaves the tone out (tag 0: none). A Lichen from before levels answers
+such a post with `Error::INVAL`; post it with `post_tagged` then.
+
 When the person sees the thing in the app itself, take its notice back (#957): post with `post_tagged(title, text, tag)`, one number per
 conversation, and call `take_back(tag)` when that conversation is on the screen, or `take_back_all()`. The notice, a banner that is still up
 and the LED go at once. It reaches only what this run of the app posted; an app that was restarted leaves its older ones to the person.

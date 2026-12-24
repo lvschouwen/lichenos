@@ -44,6 +44,22 @@ pub const TEXT_WIRE: usize = 128;
 /// How many are kept.
 pub const KEEP: usize = 10;
 
+/// How much a notice asks for attention (#874). A number that this Lichen does not know counts as `NORMAL`, so a level can be
+/// added later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Level(pub u8);
+
+impl Level {
+    /// A banner and one short tone, as far as the person wants them. What a post without a level is.
+    pub const NORMAL: Level = Level(0);
+    /// No tone.
+    pub const QUIET: Level = Level(1);
+
+    pub const fn sounds(self) -> bool {
+        self.0 != Level::QUIET.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
     Post {
@@ -52,6 +68,8 @@ pub enum Request<'a> {
         /// The app's own number for what this is about (one per conversation), for TAKE_BACK; 0: none. On the wire only
         /// when it is not 0, so a post from before tags (#957) reads as one without.
         tag: u32,
+        /// On the wire after the tag, and only when it is not `NORMAL`: a post from before levels (#874) is a normal one.
+        level: Level,
     },
     /// The newest notice with an id below `before`; 0 asks for the newest of all. ENOENT when there is none. `seen`: the
     /// person is looking, so the notice counts as read from now on (and its banner goes); without it nothing changes.
@@ -99,13 +117,16 @@ impl<'a> Request<'a> {
     }
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            Request::Post { title, text, tag } => {
+            Request::Post { title, text, tag, level } => {
                 w.str(title, TITLE_WIRE)?;
                 w.str(text, TEXT_WIRE)?;
-                if tag == 0 {
-                    return Ok(());
+                if tag != 0 {
+                    w.u32(tag)?;
                 }
-                w.u32(tag)
+                if level != Level::NORMAL {
+                    w.u8(level.0)?;
+                }
+                Ok(())
             }
             Request::Read { before, seen } => {
                 w.u32(before)?;
@@ -117,7 +138,12 @@ impl<'a> Request<'a> {
     }
     fn get_body(op: u16, r: &mut Reader<'a>) -> WireResult<Self> {
         Ok(match op {
-            op::POST => Request::Post { title: r.str(TITLE_WIRE)?, text: r.str(TEXT_WIRE)?, tag: get_tag(r)? },
+            op::POST => Request::Post {
+                title: r.str(TITLE_WIRE)?,
+                text: r.str(TEXT_WIRE)?,
+                tag: get_tag(r)?,
+                level: get_level(r)?,
+            },
             op::READ => Request::Read { before: r.u32()?, seen: r.bool()? },
             op::REMOVE => Request::Remove { id: r.u32()? },
             op::TAKE_BACK => Request::TakeBack { tag: r.u32()? },
@@ -127,8 +153,8 @@ impl<'a> Request<'a> {
     }
 }
 
-/// The tag that may end a POST. A written 0 is refused: no tag has one encoding. Less than a tag is left for the reader's
-/// end check.
+/// The tag that may follow a POST's text. A written 0 is refused: no tag has one encoding. Less than a tag is not one: a
+/// level is one byte (`get_level`), so the length alone tells which of the two are there.
 fn get_tag(r: &mut Reader) -> WireResult<u32> {
     if r.remaining() < 4 {
         return Ok(0);
@@ -136,6 +162,17 @@ fn get_tag(r: &mut Reader) -> WireResult<u32> {
     match r.u32()? {
         0 => Err(WireError::BadValue),
         tag => Ok(tag),
+    }
+}
+
+/// The level that may end a POST. A written `NORMAL` is a byte too many: leaving it out is its one encoding.
+fn get_level(r: &mut Reader) -> WireResult<Level> {
+    if r.remaining() == 0 {
+        return Ok(Level::NORMAL);
+    }
+    match Level(r.u8()?) {
+        Level::NORMAL => Err(WireError::Trailing),
+        level => Ok(level),
     }
 }
 payload!(Request<'a>, id::GFX, gfx::VERSION_MIN, gfx::VERSION, Kind::Request);
@@ -238,8 +275,10 @@ mod tests {
         let ops = check_payload!(
             Request,
             &[
-                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 0 },
-                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 3 },
+                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 0, level: Level::NORMAL },
+                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 3, level: Level::NORMAL },
+                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 0, level: Level::QUIET },
+                Request::Post { title: "Town square", text: "Ada: tea at the tent", tag: 3, level: Level(200) },
                 Request::Read { before: 0, seen: true },
                 Request::Remove { id: 7 },
                 Request::TakeBack { tag: 3 },
@@ -275,7 +314,7 @@ mod tests {
         let long = [b'w'; TEXT_WIRE];
         let s = |n: usize| core::str::from_utf8(&long[..n]).unwrap();
         let mut buf = [0u8; crate::msg::MSG_MAX];
-        let post = Request::Post { title: s(TITLE_WIRE), text: s(TEXT_WIRE), tag: u32::MAX };
+        let post = Request::Post { title: s(TITLE_WIRE), text: s(TEXT_WIRE), tag: u32::MAX, level: Level(255) };
         assert!(crate::msg::encode(&post, 1, &mut buf).is_ok());
         let item = Item {
             id: u32::MAX,
@@ -296,11 +335,28 @@ mod tests {
         w.str("Ada", TITLE_WIRE).unwrap();
         w.str("tea?", TEXT_WIRE).unwrap();
         let len = w.len();
-        let new = Request::Post { title: "Ada", text: "tea?", tag: 0 };
+        let new = Request::Post { title: "Ada", text: "tea?", tag: 0, level: Level::NORMAL };
         let mut sent = [0u8; crate::msg::MSG_MAX];
         let n = crate::msg::encode(&new, 1, &mut sent).unwrap();
         assert_eq!(&sent[crate::msg::HEADER_LEN..n], &buf[crate::msg::HEADER_LEN..][..len], "no tag adds nothing");
         assert_eq!(crate::msg::decode::<Request>(&sent[..n]).unwrap().1, Ok(new));
+    }
+
+    /// The same for one from before levels (#874): it ends after the tag, and is a normal one.
+    #[test]
+    fn a_post_from_before_levels_still_reads_and_sounds() {
+        let mut buf = [0u8; 64];
+        let mut w = Writer::new(&mut buf);
+        w.str("Ada", TITLE_WIRE).unwrap();
+        w.str("tea?", TEXT_WIRE).unwrap();
+        w.u32(7).unwrap();
+        let len = w.len();
+        let mut r = Reader::new(&buf[..len]);
+        let old = Request::get_body(op::POST, &mut r).unwrap();
+        assert_eq!(old, Request::Post { title: "Ada", text: "tea?", tag: 7, level: Level::NORMAL });
+        assert!(r.finish().is_ok());
+        assert!(Level::NORMAL.sounds() && !Level::QUIET.sounds());
+        assert!((2..=255).all(|l| Level(l).sounds()), "a level from later is a normal one here");
     }
 
     #[test]

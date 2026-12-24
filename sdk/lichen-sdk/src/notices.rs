@@ -8,6 +8,10 @@
 //!
 //! `post_tagged` gives a notice a number of the app's own (one per conversation, say). Once the person has seen it in the app,
 //! `take_back(tag)` or `take_back_all` removes it, with its banner and its share of the status LED. Only what this process posted.
+//!
+//! A notice comes with one short tone (#874), at the person's volume and unless they switched it off. `post_with` takes
+//! `Level::QUIET` for one that can wait: the banner and the list, no tone. A Lichen from before levels refuses such a post
+//! (`Error::INVAL`).
 use crate::abi::msg::MSG_MAX;
 use crate::abi::svc::id;
 use crate::abi::svc::notice::{Item, Reply, Request, TakeOpen, ToOpen, TEXT_MAX, TEXT_WIRE, TITLE_MAX, TITLE_WIRE};
@@ -15,7 +19,7 @@ use crate::abi::svc::proc::NAME_MAX;
 use crate::client::Client;
 use crate::os::{Error, Os, Result, Sys};
 
-pub use crate::abi::svc::notice::KEEP;
+pub use crate::abi::svc::notice::{Level, KEEP};
 
 #[derive(Debug)]
 pub struct Notices<O: Os = Sys> {
@@ -95,8 +99,13 @@ impl<O: Os> Notices<O> {
 
     /// `post` with a number for `take_back`. 0 is no tag.
     pub fn post_tagged(&mut self, title: &str, text: &str, tag: u32) -> Result<()> {
+        self.post_with(title, text, tag, Level::NORMAL)
+    }
+
+    /// `post_tagged` with a level: how much it asks for attention.
+    pub fn post_with(&mut self, title: &str, text: &str, tag: u32, level: Level) -> Result<()> {
         let mut b = [0; MSG_MAX];
-        let req = Request::Post { title: clip(title, TITLE_WIRE), text: clip(text, TEXT_WIRE), tag };
+        let req = Request::Post { title: clip(title, TITLE_WIRE), text: clip(text, TEXT_WIRE), tag, level };
         match self.c.call_plain::<_, Reply>(&req, &mut b)? {
             Reply::Posted => Ok(()),
             _ => Err(Error::PROTO),
@@ -250,6 +259,26 @@ mod tests {
         n.open(4).unwrap();
         assert_eq!(home.take_open(&mut b), Ok("meshcore"));
         assert_eq!(home.take_open(&mut b), Err(Error::NOENT));
+    }
+
+    #[test]
+    fn a_post_is_normal_unless_it_says_quiet() {
+        let os = MockOs::new();
+        let seen = Rc::new(RefCell::new(std::vec::Vec::new()));
+        let s = seen.clone();
+        os.serve(id::GFX, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Ok(Request::Post { tag, level, .. }) = req else { panic!("{req:?}") };
+            s.borrow_mut().push((tag, level));
+            reply(&h, &Reply::Posted, None)
+        });
+        let mut n = Notices::connect(&os).unwrap();
+        n.post("a", "").unwrap();
+        n.post_tagged("b", "", 4).unwrap();
+        n.post_with("c", "", 0, Level::QUIET).unwrap();
+        n.post_with("d", "", 5, Level::QUIET).unwrap();
+        let (normal, quiet) = (Level::NORMAL, Level::QUIET);
+        assert_eq!(*seen.borrow(), [(0, normal), (4, normal), (0, quiet), (5, quiet)]);
     }
 
     #[test]

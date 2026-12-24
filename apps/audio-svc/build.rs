@@ -10,14 +10,15 @@ fn main() {
     let m = Manifest {
         abi: lichen_abi::ABI_VERSION,
         caps: 0,
-        // the kernel's sound output, which no other manifest names (`SD_SERVICES`)
-        services: 1 << id::SNDOUT,
+        // the kernel's sound output, which no other manifest names (`SD_SERVICES`), and the system service for the volume
+        services: 1 << id::SNDOUT | 1 << id::SYSTEM,
         // the smallest block of its own (`manifest::service_heap_block`): the clients and streams do not fit in the data place
         // beside the stack
         heap_max: SVC_HEAP_BLOCK_MIN,
         shm_max: CLIENTS * audio::BLOCK_BYTES as u32,
-        // the endpoint, the notification, the sound output, a block for each client, and the one on its way to a client
-        handles: 10,
+        // the endpoint, the notification, the sound output, the system service, a block for each client, and the one on its
+        // way to a client
+        handles: 11,
         // it works only while something plays. Seven streams take a small part of this; what counts is that a busy app does
         // not make the next block late
         cpu_permille: 400,

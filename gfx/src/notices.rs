@@ -14,8 +14,11 @@
 //!   shell, which takes it once. An app from the card can hold neither capability, so posting brings nobody to the front.
 //! - **The banner** is the newest notice for `BANNER_US`, while the kernel says the screen is free. It is only a picture
 //!   (`banner`): no surface, no focus, no keys.
+//! - **The tone** (#874) comes when the notice is taken, not with its banner: on a dark or locked screen or behind a game it
+//!   is the only sign there is. The owner's switches and the notice's own level are weighed here, the volume in the
+//!   audio service.
 use crate::words::Words;
-use lichen_abi::svc::notice::{Item, Reply, Request, KEEP, TEXT_MAX, TITLE_MAX};
+use lichen_abi::svc::notice::{Item, Level, Reply, Request, KEEP, TEXT_MAX, TITLE_MAX};
 use lichen_abi::svc::proc::NAME_MAX;
 use lichen_abi::svc::{id, notice};
 use lichen_abi::{err, manifest};
@@ -35,6 +38,7 @@ const UNKNOWN: &str = "Unknown app";
 /// The owner's switches (Settings): off only when they hold `0`.
 pub const KEY_ALERTS: &str = "ui.alerts";
 pub const KEY_TEXT: &str = "ui.alert_text";
+pub const KEY_SOUND: &str = "ui.alert_sound";
 
 pub type Name = Words<NAME_MAX>;
 
@@ -45,6 +49,8 @@ pub trait Desk {
     fn alert_state(&mut self, pid: u32, unread: bool) -> Result<(bool, Name), isize>;
     /// Whether the setting `key` holds `value`; errno when the kernel does not answer.
     fn setting_is(&mut self, key: &str, value: &str) -> Result<bool, isize>;
+    /// Ask for the tone of a notice of `level`. Whether that comes to anything is not known here.
+    fn sound(&mut self, level: Level);
     fn now_us(&self) -> u64;
 }
 
@@ -132,7 +138,9 @@ impl<D: Desk> Notices<D> {
         };
         manifest::permits(caps, id::GFX, op, None)?;
         match req {
-            Request::Post { title, text, tag } => self.post(pid, title, text, tag).map(|()| Reply::Posted),
+            Request::Post { title, text, tag, level } => {
+                self.post(pid, title, text, tag, level).map(|()| Reply::Posted)
+            }
             Request::Read { before, seen } => self.read(before, seen).map(Reply::Item),
             Request::Remove { id } => self.remove(id).map(|()| Reply::Removed),
             Request::Open { id } => self.open(id).map(|()| Reply::Opening),
@@ -143,7 +151,7 @@ impl<D: Desk> Notices<D> {
         }
     }
 
-    fn post(&mut self, pid: u32, title: &str, text: &str, tag: u32) -> Result<(), isize> {
+    fn post(&mut self, pid: u32, title: &str, text: &str, tag: u32, level: Level) -> Result<(), isize> {
         let (title, text) = (Words::clean(title), Words::clean(text));
         if title.as_str().is_empty() {
             return Err(err::EINVAL);
@@ -170,16 +178,19 @@ impl<D: Desk> Notices<D> {
         }
         // a kernel that was silent once is not asked again now: the screen waits for this
         if answer.is_ok() {
-            self.up = self.raise(now).unwrap_or(None);
+            self.up = self.raise(now, level).unwrap_or(None);
             self.tell();
         }
         Ok(())
     }
 
-    /// The newest notice as a banner, if the owner wants one. No answer about that counts as no.
-    fn raise(&mut self, now: u64) -> Result<Option<Up>, isize> {
+    /// The newest notice as a banner, and its tone, as far as the owner wants them. No answer about that counts as no.
+    fn raise(&mut self, now: u64, level: Level) -> Result<Option<Up>, isize> {
         if self.desk.setting_is(KEY_ALERTS, "0")? {
             return Ok(None);
+        }
+        if level.sounds() && !self.desk.setting_is(KEY_SOUND, "0")? {
+            self.desk.sound(level);
         }
         let hide = self.desk.setting_is(KEY_TEXT, "0")?;
         let light = self.desk.setting_is(crate::SETTING_KEY, "light")?;

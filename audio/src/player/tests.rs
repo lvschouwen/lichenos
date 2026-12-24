@@ -14,6 +14,9 @@ struct Kernel {
     block: Block,
     heard: Vec<i16>,
     calls: Vec<&'static str>,
+    /// The setting, None while the kernel does not answer, and how often it was read.
+    volume: Option<u8>,
+    looks: usize,
     now: u64,
     /// Core 0 looks at the block right after START, before the process goes on.
     quick: bool,
@@ -28,6 +31,8 @@ impl Kernel {
             block: Block::new(),
             heard: Vec::new(),
             calls: Vec::new(),
+            volume: Some(VOLUME_MAX),
+            looks: 0,
             now: 1_000_000,
             quick: false,
         }
@@ -49,6 +54,10 @@ impl Kernel {
 }
 
 impl Output for Kernel {
+    fn volume(&mut self) -> Option<u8> {
+        self.looks += 1;
+        self.volume
+    }
     fn status(&mut self) -> Result<Status, isize> {
         if self.deaf {
             Err(err::EPERM)
@@ -247,9 +256,110 @@ fn a_long_sound_and_a_late_block_are_reported_once() {
 #[test]
 fn the_volume_is_the_persons() {
     let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
-    r.svc.set_master(VOLUME_MAX / 2);
+    k.volume = Some(volume(None));
     sound(&mut r, 2000, 20_000);
     play(&mut p, &mut r.svc, &mut k);
     let loudest = k.heard.iter().max().copied().unwrap_or(0);
     assert!((4_990..=5_000).contains(&loudest), "half the way is a quarter of the level: {loudest}");
+}
+
+#[test]
+fn the_setting_is_a_percentage_or_the_default() {
+    for (v, want) in [(&b"0"[..], 0), (b"10", 10), (b"100", 100), (b" 70\n", 70)] {
+        assert_eq!(volume(Some(v)), want);
+    }
+    for v in [&b""[..], b"101", b"-1", b"300", b"loud", b"5.5", b"\xFF"] {
+        assert_eq!(volume(Some(v)), VOLUME_DEFAULT, "{v:?}");
+    }
+    assert_eq!(volume(None), 50);
+}
+
+/// A stream of A's at `level` that never ends; `feed` keeps it full.
+fn endless(r: &mut Rig, p: &mut Player, k: &mut Kernel, blocks: u32) {
+    for _ in 0..blocks {
+        r.feed(A, 5000);
+        p.pass(&mut r.svc, k, Woke::Output);
+        k.now += BLOCK_US as u64;
+        k.take();
+    }
+}
+
+#[test]
+fn turning_the_volume_is_heard_within_a_second_and_silence_asks_nothing() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    for _ in 0..50 {
+        p.pass(&mut r.svc, &mut k, Woke::Other);
+    }
+    assert_eq!(k.looks, 0, "nothing plays");
+    let a = r.app(A, 48_000);
+    r.start(a, 0, false);
+    endless(&mut r, &mut p, &mut k, 10);
+    assert_eq!((k.looks, k.heard.last()), (1, Some(&5000)), "read before the first block");
+    k.volume = Some(50);
+    endless(&mut r, &mut p, &mut k, VOLUME_EVERY);
+    assert_eq!(k.heard.last(), Some(&1250));
+    // no answer: the last one holds, and it is asked again sooner
+    k.volume = None;
+    let looks = k.looks;
+    endless(&mut r, &mut p, &mut k, 2 * VOLUME_EVERY);
+    assert_eq!(k.heard.last(), Some(&1250));
+    assert!((8..=12).contains(&(k.looks - looks)), "{}", k.looks - looks);
+}
+
+#[test]
+fn at_volume_0_the_output_stops_and_a_sound_still_gets_to_its_end() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    k.volume = Some(0);
+    sound(&mut r, 4096, 5000);
+    note(&mut r);
+    let passes = play(&mut p, &mut r.svc, &mut k);
+    assert_eq!((passes, k.calls.len(), k.heard.len()), (0, 0, 0), "the output never ran");
+    assert_eq!(r.events(A).ended, 1);
+    // turned to 0 in the middle: a fade, then the output stops while the stream goes on; and back
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    let a = r.app(A, 48_000);
+    r.start(a, 0, false);
+    endless(&mut r, &mut p, &mut k, 10);
+    k.volume = Some(0);
+    endless(&mut r, &mut p, &mut k, VOLUME_EVERY + 5);
+    assert_eq!(k.calls, ["start", "stop"]);
+    assert_eq!(k.heard.last(), Some(&0));
+    let steps = k.heard.windows(2).map(|w| (w[1] - w[0]).abs()).max();
+    assert!(steps < Some(100), "no click: {steps:?}");
+    k.volume = Some(100);
+    endless(&mut r, &mut p, &mut k, VOLUME_EVERY + 5);
+    assert_eq!((&k.calls[..], k.heard.last()), (&["start", "stop", "start"][..], Some(&5000)));
+}
+
+#[test]
+fn nothing_is_heard_before_the_volume_is_known() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(A.pid), Player::new());
+    r.svc.set_master(0); // as a new service is
+    k.volume = None;
+    let a = r.app(A, 48_000);
+    r.start(a, 0, false);
+    endless(&mut r, &mut p, &mut k, 30);
+    assert_eq!((k.starts(), k.heard.len()), (0, 0));
+    k.volume = Some(100);
+    endless(&mut r, &mut p, &mut k, VOLUME_AGAIN + 5);
+    assert_eq!((k.starts(), k.heard.last()), (1, Some(&5000)));
+}
+
+fn note(r: &mut Rig) {
+    use lichen_abi::svc::{audio::Request, notice::Level};
+    r.svc.call(crate::service::tests::KEEPER, Request::Note { level: Level::NORMAL }).unwrap();
+}
+
+#[test]
+fn a_notice_starts_the_output_from_silence_and_stops_it() {
+    let (mut r, mut k, mut p) = (Rig::new(A), Kernel::new(0), Player::new());
+    assert_eq!(p.pass(&mut r.svc, &mut k, Woke::Output), Wait::Forever);
+    note(&mut r);
+    // the wake is a client's, not the output's
+    assert_eq!(p.pass(&mut r.svc, &mut k, Woke::Other), Wait::Micros(ASK_AGAIN_US));
+    k.take();
+    let n = play(&mut p, &mut r.svc, &mut k);
+    assert!((17..=20).contains(&n), "180 ms: {n}");
+    assert_eq!((&k.calls[..], k.looks), (&["start", "stop"][..], 1));
+    assert!(k.heard.iter().any(|s| *s > 8_000));
 }

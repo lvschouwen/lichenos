@@ -14,7 +14,7 @@ use abi::kobj::{recv, IpcDesc};
 use abi::msg::{self, Header, Payload, MSG_MAX};
 use abi::rights;
 use abi::svc::display::{self, FRAME_ADDR, FRAME_BYTES};
-use abi::svc::{gfx, id, notice, system};
+use abi::svc::{audio, gfx, id, notice, system};
 use lichen_abi as abi;
 use lichen_gfx::notices::{Desk, Name, Notices};
 use lichen_gfx::service::{Caller, Scanout, Service, Step, SurfMem, MAPPED};
@@ -153,14 +153,45 @@ fn ask<'a, Q: Payload<'a>, R: Payload<'a>>(
     }
 }
 
-/// The notices' view of the machine: the system service (None without one: notices are listed as
-/// from an unknown app and show no banner, everything else works).
-struct Sys(Option<u32>);
+/// The notices' view of the machine.
+struct Sys {
+    /// The system service. None without one: notices are listed as from an unknown app and show no banner, everything else works.
+    system: Option<u32>,
+    /// The audio service, connected with the first tone: at our start it does not run yet.
+    audio: Option<u32>,
+}
+
+impl Sys {
+    /// One NOTE to the audio service. A call with a deadline, not IPC_SEND: that has none, and a service that hangs would
+    /// hold the screen.
+    fn note(&mut self, level: notice::Level) -> Result<(), isize> {
+        let ep = match self.audio {
+            Some(ep) => ep,
+            None => match abi::syscall(abi::sys::SVC_CONNECT, id::AUDIO as usize, 0, 0) {
+                ep if ep > 0 => *self.audio.insert(ep as u32),
+                e => return Err(e),
+            },
+        };
+        let mut inb = [0u8; MSG_MAX];
+        ask::<_, audio::Reply>(ep, &audio::Request::Note { level }, &mut inb, SYSTEM_WAIT_US).map(drop)
+    }
+}
 
 impl Desk for Sys {
+    fn sound(&mut self, level: notice::Level) {
+        for _ in 0..2 {
+            // EPIPE: the service we were connected to has ended. The next one is asked once
+            if self.note(level) != Err(abi::err::EPIPE) {
+                return;
+            }
+            if let Some(ep) = self.audio.take() {
+                abi::handle_close(ep as usize);
+            }
+        }
+    }
     fn alert_state(&mut self, pid: u32, unread: bool) -> Result<(bool, Name), isize> {
         let mut inb = [0u8; MSG_MAX];
-        let ep = self.0.ok_or(abi::err::ENODEV)?;
+        let ep = self.system.ok_or(abi::err::ENODEV)?;
         match ask(ep, &system::Request::AlertState { pid, unread }, &mut inb, SYSTEM_WAIT_US)? {
             system::Reply::Alert { clear, name } => Ok((clear, Name::clean(name))),
             _ => Err(abi::err::EPROTO),
@@ -169,7 +200,7 @@ impl Desk for Sys {
     fn setting_is(&mut self, key: &str, value: &str) -> Result<bool, isize> {
         let mut inb = [0u8; MSG_MAX];
         let req = system::Request::SettingGet { key };
-        let ep = self.0.ok_or(abi::err::ENODEV)?;
+        let ep = self.system.ok_or(abi::err::ENODEV)?;
         match ask(ep, &req, &mut inb, SYSTEM_WAIT_US) {
             Ok(system::Reply::Setting { value: v }) => Ok(v == value.as_bytes()),
             // never set: the default holds
@@ -390,7 +421,7 @@ pub extern "C" fn app_main(recv_handle: usize, _a1: usize, _a2: usize, _a3: usiz
     }
     let mut svc = Service::new(Shm { maps: [None; MAPPED] }, Disp { ep: ep as u32, back: None });
     let sys = abi::syscall(abi::sys::SVC_CONNECT, id::SYSTEM as usize, 0, 0);
-    let mut kept = Notices::new(Sys((sys > 0).then_some(sys as u32)));
+    let mut kept = Notices::new(Sys { system: (sys > 0).then_some(sys as u32), audio: None });
     let mut buf = [0u8; MSG_MAX];
     let mut wait = IDLE_WAIT_US;
     let mut passes = 0u32;

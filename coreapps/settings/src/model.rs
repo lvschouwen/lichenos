@@ -41,12 +41,13 @@ const THEMES: [&str; 2] = ["dark", "light"];
 const TIMEOUTS: [u16; 6] = [15, 30, 60, 120, 300, 0];
 
 /// The settings the screen offers, in order: only keys that are public in the ABI (`PUBLIC_KEYS`), so what Settings
-/// writes any app may read. There is no Volume row: `audio.volume` is stored but nothing plays sound yet (docs/sysdata.md),
-/// so a row for it would be a control that does nothing (ui-standard 10); it returns with the audio service.
-pub const DEFS: [Def; 15] = [
+/// writes any app may read.
+pub const DEFS: [Def; 17] = [
     Def { key: "display.brightness", label: "Screen brightness", kind: Kind::Percent { step: 10 }, default: 80 },
     Def { key: "display.timeout", label: "Screen off after", kind: Kind::Seconds(&TIMEOUTS), default: 60 },
     Def { key: "input.kbd_backlight", label: "Keyboard backlight", kind: Kind::Toggle, default: 0 },
+    // the default is the audio service's (`lichen_audio::player::VOLUME_DEFAULT`)
+    Def { key: "audio.volume", label: "Volume", kind: Kind::Percent { step: 10 }, default: 50 },
     Def { key: "radio.airplane", label: "Airplane mode", kind: Kind::Switch { fail: 1 }, default: 0 },
     Def { key: "radio.wifi", label: "Wi-Fi", kind: Kind::Switch { fail: 0 }, default: 1 },
     Def { key: "radio.lora", label: "LoRa", kind: Kind::Switch { fail: 0 }, default: 1 },
@@ -59,6 +60,7 @@ pub const DEFS: [Def; 15] = [
     Def { key: "display.status_led", label: "Status LED", kind: Kind::Toggle, default: 1 },
     Def { key: "ui.alerts", label: "Alerts", kind: Kind::Toggle, default: 1 },
     Def { key: "ui.alert_text", label: "Text in alerts", kind: Kind::Toggle, default: 1 },
+    Def { key: "ui.alert_sound", label: "Notice sounds", kind: Kind::Toggle, default: 1 },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

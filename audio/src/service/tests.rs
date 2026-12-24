@@ -1,5 +1,6 @@
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
+use lichen_abi::svc::notice::Level;
 use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
@@ -12,9 +13,13 @@ pub(crate) struct Fake {
     handles: Vec<u32>,
     next: u32,
     fail_map: bool,
+    pub(crate) now: u64,
 }
 
 impl Mem for Fake {
+    fn now_us(&self) -> u64 {
+        self.now
+    }
     fn create(&mut self, bytes: u32) -> Result<u32, isize> {
         assert!(self.blocks.len() < 4, "the kernel gives a process four objects");
         self.next += 1;
@@ -63,8 +68,12 @@ pub(crate) struct App {
     key: u32,
 }
 
-pub(crate) const A: Caller = Caller { conn: 11, pid: 0x101 };
-pub(crate) const B: Caller = Caller { conn: 22, pid: 0x202 };
+/// Everything an app from the card can hold.
+const SD: u32 = manifest::effective_caps(u32::MAX, manifest::Origin::Sd);
+pub(crate) const A: Caller = Caller { conn: 11, pid: 0x101, caps: SD };
+pub(crate) const B: Caller = Caller { conn: 22, pid: 0x202, caps: 0 };
+/// The service that keeps the notices.
+pub(crate) const KEEPER: Caller = Caller { conn: 33, pid: 0x303, caps: manifest::cap::NOTICES };
 
 pub(crate) struct Rig {
     pub(crate) svc: Service<Fake>,
@@ -96,6 +105,11 @@ impl Rig {
     }
     pub(crate) fn start(&mut self, app: App, stream: u8, last: bool) {
         assert_eq!(self.svc.call(app.who, Request::Start { stream, last }), Ok((Reply::Started, None)));
+    }
+    /// Fills the ring of the first stream of `who`'s connection with `level`.
+    pub(crate) fn feed(&self, who: Caller, level: i16) {
+        let key = self.svc.clients.iter().flatten().find(|c| c.conn == who.conn).unwrap().key;
+        self.ring(App { who, key }, 0).push(&[level; RING_FRAMES]);
     }
     pub(crate) fn events(&mut self, who: Caller) -> Events {
         match self.svc.call(who, Request::Events) {
@@ -296,7 +310,7 @@ fn only_the_app_in_front_is_in_the_mix() {
 fn eight_loud_streams_are_cut_and_never_wrap() {
     let mut r = Rig::new(A);
     let a = r.app(A, 8_000);
-    let other = Caller { conn: 12, pid: A.pid };
+    let other = Caller { conn: 12, ..A };
     for (i, rate) in [11_025, 16_000, 22_050, 32_000, 44_100].into_iter().enumerate() {
         assert_eq!(usize::from(r.more(a, rate)), i + 1);
     }
@@ -402,7 +416,7 @@ fn without_an_output_nothing_opens() {
 fn one_app_cannot_take_all_streams_or_connections() {
     let mut r = Rig::new(A);
     let open = Request::Open { rate: 8_000, volume: 1 };
-    let conn = |conn, pid| Caller { conn, pid };
+    let conn = |conn, pid| Caller { conn, pid, caps: 0 };
     let a = r.app(A, 8_000);
     r.app(conn(12, A.pid), 8_000);
     assert_eq!(r.svc.call(conn(13, A.pid), open), Err(err::ENOSPC), "a third connection");
@@ -436,7 +450,7 @@ fn a_dying_sound_makes_room_for_a_new_stream() {
     r.start(a, 0, false);
     r.hear(4);
     for pid in [2, 3] {
-        let app = r.app(Caller { conn: 100 + pid, pid }, 8_000);
+        let app = r.app(Caller { conn: 100 + pid, pid, caps: 0 }, 8_000);
         for _ in 1..STREAMS {
             r.more(app, 8_000);
         }
@@ -502,6 +516,53 @@ fn whatever_a_client_writes_into_its_block_stays_its_own_noise() {
     assert!(r.svc.mem.blocks.is_empty());
 }
 
+fn note(r: &mut Rig, who: Caller, level: Level) -> Result<(), isize> {
+    r.svc.call(who, Request::Note { level }).map(|a| assert_eq!(a, (Reply::Noted, None)))
+}
+
+#[test]
+fn a_notice_is_heard_whoever_is_in_front_and_takes_no_place() {
+    let mut r = Rig::new(A);
+    // every place for an app with streams is taken, and the one in front plays
+    for pid in 1..=CLIENTS as u32 {
+        r.app(Caller { conn: 100 + pid, pid, caps: 0 }, 8_000);
+    }
+    assert!(!r.svc.active());
+    note(&mut r, KEEPER, Level::NORMAL).unwrap();
+    assert!(r.svc.active(), "with nobody's stream playing");
+    assert_eq!(r.svc.clients.iter().flatten().count(), CLIENTS);
+    let out = r.hear(80);
+    assert!(out.iter().any(|s| *s > 8_000) && !r.svc.active(), "heard, and over after 180 ms");
+    // the app in front plays on beside it
+    let mut r = Rig::new(A);
+    let a = r.app(A, 48_000);
+    r.ring(a, 0).push(&[5000; 4000]);
+    r.start(a, 0, false);
+    r.hear(3);
+    note(&mut r, KEEPER, Level(7)).unwrap();
+    let out = r.hear(20);
+    assert!(out.iter().any(|s| *s > 10_000) && out.iter().any(|s| *s < 0), "both");
+    assert!(jump(&out) < 2500, "no click");
+}
+
+#[test]
+fn only_the_keeper_of_the_notices_makes_the_tone_and_once_a_second() {
+    let mut r = Rig::new(A);
+    for who in [A, B] {
+        assert_eq!(note(&mut r, who, Level::NORMAL), Err(err::EPERM), "an app from the card, in front or not");
+    }
+    note(&mut r, KEEPER, Level::QUIET).unwrap();
+    assert!(!r.svc.active());
+    let mut tones = 0;
+    for _ in 0..30 {
+        note(&mut r, KEEPER, Level::NORMAL).unwrap();
+        tones += usize::from(r.svc.active());
+        r.drain();
+        r.svc.mem.now += 200_000; // 6 s in all
+    }
+    assert_eq!(tones, 6);
+}
+
 /// Messages as they come in: an answer in the caller's transaction, an error for one that cannot be read, and a reply that
 /// does not fit takes the block back.
 #[test]
@@ -557,9 +618,11 @@ fn any_order_of_calls_keeps_the_books() {
     let mut keys: BTreeMap<u32, u32> = BTreeMap::new();
     for _ in 0..60_000 {
         let conn = rnd(10) + 1;
-        let who = Caller { conn, pid: conn / 2 + 1 };
+        let who = Caller { conn, pid: conn / 2 + 1, caps: KEEPER.caps };
         let stream = rnd(STREAMS as u32) as u8;
-        let req = match rnd(12) {
+        r.svc.mem.now += 20_000;
+        let req = match rnd(13) {
+            12 => Request::Note { level: Level(rnd(3) as u8) },
             0 | 1 => Request::Open { rate: 8_000 + rnd(40_001), volume: rnd(101) as u8 },
             2 | 3 => Request::Start { stream, last: rnd(2) == 0 },
             4 => Request::Stop { stream },

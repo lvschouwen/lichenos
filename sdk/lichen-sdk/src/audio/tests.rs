@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::vec::Vec;
 
 type Kernel = &'static MockOs;
-const ME: Caller = Caller { conn: 7, pid: 0x101 };
+const ME: Caller = Caller { conn: 7, pid: 0x101, caps: 0 };
 
 fn kernel() -> Kernel {
     Box::leak(Box::new(MockOs::new()))
@@ -25,6 +25,9 @@ struct OsMem {
 }
 
 impl Mem for OsMem {
+    fn now_us(&self) -> u64 {
+        0 // only the tone of a notice asks, and no app can have one
+    }
     fn create(&mut self, bytes: u32) -> core::result::Result<u32, isize> {
         Ok(self.os.new_shm_with(bytes as usize, Kind::Shm.create()))
     }

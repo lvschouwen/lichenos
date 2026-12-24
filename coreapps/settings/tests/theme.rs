@@ -4,14 +4,13 @@ use lichen_home::present::render_with;
 use lichen_sdk::abi::msg;
 use lichen_sdk::abi::svc::{id, system};
 use lichen_sdk::mock::{Answer, MockOs};
-use lichen_settings::{MemStore, Settings, SettingsScreen, Store};
+use lichen_settings::{MemStore, Settings, SettingsScreen, Store, DEFS};
 use lichen_ui::{mode, Key, Mode};
 
 /// The tests of this binary take turns: they set the process-wide mode.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const N: usize = 720;
-const THEME: usize = 9;
 
 fn answer(os: &MockOs, stored: Option<&'static [u8]>) {
     os.serve(id::SYSTEM, move |_, bytes| {
@@ -59,7 +58,7 @@ fn choosing_light_in_the_screen_repaints_it_in_the_light_palette() {
     };
     let raw = |r: u8, g: u8, b: u8| (u16::from(r) << 11) | (u16::from(g) << 5) | u16::from(b);
     assert_eq!(draw(&mut screen, None), raw(2, 6, 4), "dark sheet");
-    for _ in 0..THEME {
+    for _ in 0..DEFS.iter().position(|d| d.key == lichen_ui::SETTING_KEY).unwrap() {
         draw(&mut screen, Some(Key::Down));
     }
     draw(&mut screen, Some(Key::Enter));

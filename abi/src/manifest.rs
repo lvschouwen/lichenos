@@ -173,6 +173,8 @@ pub const fn op_needs(service: u16, op: u16) -> u32 {
         (id::GFX, svc::notice::op::POST | svc::notice::op::TAKE_BACK) => cap::BACKGROUND,
         (id::GFX, svc::notice::op::READ | svc::notice::op::REMOVE | svc::notice::op::OPEN) => cap::NOTICES,
         (id::GFX, svc::notice::op::TAKE_OPEN) => cap::SHELL,
+        // the tone of a notice (#874): for the service that keeps them
+        (id::AUDIO, svc::audio::op::NOTE) => cap::NOTICES,
         // The Wi-Fi station's configuration (#863): scan, neighbours' names, join, leave. WIFI_STATUS is numbers only.
         (
             id::SYSTEM,
