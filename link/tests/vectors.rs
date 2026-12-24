@@ -3,7 +3,7 @@
 //! generator. The P4 host driver and the C6 Rust slave (#734, #736) consume the same files.
 use lichen_link::frame::crc32;
 use lichen_link::link::{Config, Event, Link, Role};
-use lichen_link::msg::{Control, Hello, Ident, QuiesceReason, RefuseReason};
+use lichen_link::msg::{bt_refusal, BtState, Control, Hello, Ident, QuiesceReason, RefuseReason};
 use lichen_link::{decode, Channel, Refusal, CHANNELS, HEADER_LEN};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -171,6 +171,8 @@ fn describe_control(p: &[u8]) -> String {
         }
         Some(Control::TimeReq { t1 }) => format!("TIME_REQ t1={t1}"),
         Some(Control::Time { t1, t2, r#gen: gen_no }) => format!("TIME t1={t1} t2={t2} gen={gen_no}"),
+        Some(Control::BtSet { on }) => format!("BT_SET on={on}"),
+        Some(Control::BtState(s)) => format!("BT_STATE {s:?}"),
         Some(Control::Ident(i)) => format!(
             "IDENT chip={} major={} minor={} build_id={:#010x} md5={} free_heap={} min_heap={}",
             i.chip,
@@ -272,6 +274,16 @@ fn control_cases() -> Vec<(&'static str, Vec<u8>)> {
         ("bad-hello-trailing", hello_extra),
         ("bad-refuse-reason", bad_reason),
         ("bad-ident-req-trailing", vec![4, 0]),
+        ("bt-set-on", enc(Control::BtSet { on: true })),
+        ("bt-set-off", enc(Control::BtSet { on: false })),
+        ("bt-state-off", enc(Control::BtState(BtState::Off))),
+        ("bt-state-on", enc(Control::BtState(BtState::On))),
+        ("bt-state-not-in-image", enc(Control::BtState(BtState::Refused(bt_refusal::NOT_IN_IMAGE)))),
+        ("bt-state-unknown-reason", enc(Control::BtState(BtState::Refused(200)))),
+        ("bad-bt-set-2", vec![11, 2]),
+        ("bad-bt-set-trailing", vec![11, 1, 0]),
+        ("bad-bt-state-3", vec![12, 3, 0]),
+        ("bad-bt-state-on-with-reason", vec![12, 1, 1]),
     ]
 }
 

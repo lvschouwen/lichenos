@@ -36,3 +36,13 @@ bad-hello-truncated | 0101007f00000000060400020002000200040004000200020044332211
 bad-hello-trailing | 0101007f00000000060400020002000200040004000200020044332211ddccbbaa00 | refuse BadControl
 bad-refuse-reason | 0309010044332211 | refuse BadControl
 bad-ident-req-trailing | 0400 | refuse BadControl
+bt-set-on | 0b01 | BT_SET on=true
+bt-set-off | 0b00 | BT_SET on=false
+bt-state-off | 0c0000 | BT_STATE Off
+bt-state-on | 0c0100 | BT_STATE On
+bt-state-not-in-image | 0c0202 | BT_STATE Refused(2)
+bt-state-unknown-reason | 0c02c8 | BT_STATE Refused(200)
+bad-bt-set-2 | 0b02 | refuse BadControl
+bad-bt-set-trailing | 0b0100 | refuse BadControl
+bad-bt-state-3 | 0c0300 | refuse BadControl
+bad-bt-state-on-with-reason | 0c0101 | refuse BadControl

@@ -35,13 +35,13 @@ pub mod timesync;
 pub mod wifi;
 
 pub use frame::{
-    decode, encode, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
+    decode, encode, Channel, EncodeError, Frame, Header, Refusal, CAP_BT, CHANNELS, HEADER_LEN, MAX_FRAME, MAX_PAYLOAD,
     MINOR_LORA, MINOR_NET, MINOR_TIME, RADIO_CAPS, VERSION_MAJOR, VERSION_MINOR,
 };
 pub use link::{
     Block, Config, Counters, Established, Event, GrantError, Link, Role, Rx, SendError, State, CONTROL_RESERVE,
     MIN_FRAME,
 };
-pub use msg::{Control, Hello, Ident, QuiesceReason, RefuseReason};
+pub use msg::{BtState, Control, Hello, Ident, QuiesceReason, RefuseReason};
 pub use sched::{Scheduler, PRIORITY};
 pub use timesync::{estimate, Reject, Sample, TimeSync};

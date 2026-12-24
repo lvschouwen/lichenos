@@ -24,8 +24,8 @@ use lichen_link::wifi::{
     ScanStatus, StaState, Status,
 };
 use lichen_link::{
-    CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Ident, Link, MAX_FRAME, Role, Scheduler, VERSION_MAJOR,
-    VERSION_MINOR, frame::frame_len,
+    BtState, CAP_BT, CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Ident, Link, MAX_FRAME, Role, Scheduler,
+    VERSION_MAJOR, VERSION_MINOR, frame::frame_len, msg::bt_refusal,
 };
 
 /// One frame buffer: a whole link frame, and the buffer size the P4's `essl::Link::new` is told (both ends share it).
@@ -100,7 +100,8 @@ pub fn link_config(build_id: u32, station: bool, lora: bool) -> Config {
     let wifi = if station { Channel::Wifi.cap() | Channel::Net.cap() } else { 0 };
     let lora = if lora { Channel::Lora.cap() } else { 0 };
     Config {
-        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi | lora,
+        // every image answers when asked for Bluetooth, also the ones without a controller (#873)
+        caps: Channel::Control.cap() | Channel::Diag.cap() | Channel::Backlight.cap() | wifi | lora | CAP_BT,
         required: Channel::Control.cap(),
         max_frame: FRAME_BUF as u16,
         window: WINDOW,
@@ -278,6 +279,8 @@ pub struct Engine<B: Backlight> {
     /// The LoRa channel (#637): offered only by a build with the radio thread (`with_lora`).
     lora_on: bool,
     pub lora: LoraPath,
+    /// What to tell the host about Bluetooth (#873); a newer state replaces one not yet sent.
+    bt_out: Option<BtState>,
 }
 
 /// One Ethernet frame waiting for the host.
@@ -324,6 +327,7 @@ impl<B: Backlight> Engine<B> {
             net_notup_sent: false,
             lora_on: false,
             lora: LoraPath::new(),
+            bt_out: None,
         }
     }
 
@@ -481,6 +485,7 @@ impl<B: Backlight> Engine<B> {
         self.net_notup = false;
         self.net_notup_sent = false;
         self.lora.session_reset();
+        self.bt_out = None;
         self.scan = match self.scan {
             Scan::Runs | Scan::Void => Scan::Void,
             Scan::None | Scan::Asked => Scan::None,
@@ -823,6 +828,10 @@ impl<B: Backlight> Engine<B> {
                 return None;
             }
             Control::TimeReq { t1 } => Pending::Time(t1),
+            Control::BtSet { on } => {
+                self.bt_set(on);
+                return Some(Channel::Control);
+            }
             // the host's ERROR and anything else that parsed: nothing to answer
             _ => return Some(Channel::Control),
         };
@@ -832,6 +841,11 @@ impl<B: Backlight> Engine<B> {
             return Some(Channel::Control);
         }
         None
+    }
+
+    /// What the host wants of Bluetooth (#873): there is none in this image.
+    fn bt_set(&mut self, on: bool) {
+        self.bt_out = Some(if on { BtState::Refused(bt_refusal::NOT_IN_IMAGE) } else { BtState::Off });
     }
 
     /// A QUIESCE: both radios are to stop, and nothing asked before it starts one again.
@@ -899,7 +913,7 @@ impl<B: Backlight> Engine<B> {
             return;
         }
         let mut ready = 0u32;
-        if !self.ctl.is_empty() {
+        if !self.ctl.is_empty() || self.bt_out.is_some() {
             ready |= Channel::Control.cap();
         }
         if !self.bl.is_empty() {
@@ -1001,7 +1015,11 @@ impl<B: Backlight> Engine<B> {
     }
 
     fn build_control(&mut self, out: &mut [u8], t: Time) -> Option<usize> {
-        let p = self.ctl.peek()?;
+        let Some(p) = self.ctl.peek() else {
+            let n = self.link.send_control(&Control::BtState(self.bt_out?), out).ok()?;
+            self.bt_out = None;
+            return Some(n);
+        };
         let msg = match p {
             Pending::Ident => Control::Ident(Ident {
                 chip: CHIP_ESP32C6,

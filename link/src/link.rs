@@ -31,7 +31,7 @@
 //! - HELLO refusal precedence on the device: Major, Nonce, Caps, Frame.
 
 use crate::frame::{
-    decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CHANNELS, HEADER_LEN, KNOWN_CAPS,
+    decode, encode, peek_raw, Channel, EncodeError, Frame, Header, Refusal, CAP_BT, CHANNELS, HEADER_LEN, KNOWN_CAPS,
     MAX_FRAME, MINOR_DELTAS, MINOR_TIME, RADIO_CAPS, VERSION_MAJOR, VERSION_MINOR,
 };
 use crate::msg::{Control, Hello, RefuseReason, MAX_CONTROL, T_HELLO, T_HELLO_ACK, T_REFUSE};
@@ -806,6 +806,7 @@ impl Link {
     fn control_allowed(&self, m: &Control, sending: bool) -> bool {
         let new = self.s.peer_minor >= MINOR_DELTAS;
         let time = self.s.peer_minor >= MINOR_TIME;
+        let bt = self.s.caps & CAP_BT != 0;
         let (host, dev) = (self.s.role == Role::Host, self.s.role == Role::Device);
         match m {
             Control::IdentReq | Control::Ident(_) => true,
@@ -815,6 +816,9 @@ impl Link {
             // minor 2 (#779): the host asks, the device answers
             Control::TimeReq { .. } => time && if sending { host } else { dev },
             Control::Time { .. } => time && if sending { dev } else { host },
+            // #873: only when both ends know them
+            Control::BtSet { .. } => bt && if sending { host } else { dev },
+            Control::BtState(_) => bt && if sending { dev } else { host },
             _ => false,
         }
     }
@@ -943,8 +947,8 @@ impl Link {
         c.rx_pending = 0;
     }
 
-    /// IDENT_REQ, IDENT, (to a minor-1 peer) QUIESCE, QUIESCE_ACK and ERROR, and (to a minor-2 peer) TIME_REQ and TIME,
-    /// on the control channel.
+    /// IDENT_REQ, IDENT, (to a minor-1 peer) QUIESCE, QUIESCE_ACK and ERROR, (to a minor-2 peer) TIME_REQ and TIME, and
+    /// (when both ends agreed on [`CAP_BT`]) BT_SET and BT_STATE, on the control channel.
     pub fn send_control(&mut self, msg: &Control, out: &mut [u8]) -> Result<usize, SendError> {
         if !self.control_allowed(msg, true) {
             return Err(SendError::NotAllowed);

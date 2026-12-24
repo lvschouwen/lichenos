@@ -13,6 +13,8 @@
 //! | 8    | ERROR     | code u16, channel u8 (0xFF = none), detail u32 (minor 1, either direction)              |
 //! | 9    | TIME_REQ  | t1 u64 (the host's microsecond clock; minor 2, host to device)                           |
 //! | 10   | TIME      | t1 u64 (echo), t2 u64 (the device's microsecond clock), gen u32 (the device's boot generation, never 0; minor 2, device to host) |
+//! | 11   | BT_SET    | on u8 (0 or 1): Bluetooth is wanted, in this session only (`CAP_BT`, host to device)    |
+//! | 12   | BT_STATE  | state u8 (0 off, 1 on, 2 refused), reason u8 (`bt_refusal`; 0 unless refused) (`CAP_BT`, device to host) |
 //!
 //! HELLO, HELLO_ACK and REFUSE travel in session 0 (seq 0, ack 0, credit 0); IDENT_REQ and IDENT inside a session.
 
@@ -28,6 +30,8 @@ pub const T_QUIESCE_ACK: u8 = 7;
 pub const T_ERROR: u8 = 8;
 pub const T_TIME_REQ: u8 = 9;
 pub const T_TIME: u8 = 10;
+pub const T_BT_SET: u8 = 11;
+pub const T_BT_STATE: u8 = 12;
 
 /// ERROR channel field meaning "no channel".
 pub const NO_CHANNEL: u8 = 0xFF;
@@ -44,6 +48,29 @@ pub mod error_code {
     pub const OVERLOAD: u16 = 4;
     /// A request arrived in a state that cannot take it (for instance traffic while quiesced).
     pub const BUSY: u16 = 5;
+}
+
+/// Why Bluetooth stays off although the host asked for it. Append-only; a receiver accepts an unknown reason (it is only
+/// reported).
+pub mod bt_refusal {
+    /// Not enough free memory for the controller next to what runs already.
+    pub const NO_MEMORY: u8 = 1;
+    /// This image has no Bluetooth controller.
+    pub const NOT_IN_IMAGE: u8 = 2;
+    /// No host to be on for: it said that it is about to install or reset (QUIESCE).
+    pub const NO_LIVE_HOST: u8 = 3;
+    /// The controller did not start.
+    pub const FAULT: u8 = 4;
+}
+
+/// What the device's Bluetooth controller is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BtState {
+    Off,
+    /// It runs, and the HCI channel carries its packets.
+    On,
+    /// It stays off; the reason is one of [`bt_refusal`], or one that only a newer device knows.
+    Refused(u8),
 }
 
 /// Largest encoded control message.
@@ -157,6 +184,13 @@ pub enum Control {
         t2: u64,
         r#gen: u32,
     },
+    /// Host to device (#873): whether Bluetooth is wanted. It counts for the session it is sent in; every session starts
+    /// with Bluetooth off.
+    BtSet {
+        on: bool,
+    },
+    /// Device to host: the answer to `BtSet`, and any later change.
+    BtState(BtState),
 }
 
 struct W<'a> {
@@ -289,6 +323,15 @@ impl Control {
                 w.put(&t2.to_le_bytes())?;
                 w.put(&gen_no.to_le_bytes())?;
             }
+            Control::BtSet { on } => w.put(&[T_BT_SET, u8::from(*on)])?,
+            Control::BtState(s) => {
+                let (state, reason) = match s {
+                    BtState::Off => (0, 0),
+                    BtState::On => (1, 0),
+                    BtState::Refused(why) => (2, *why),
+                };
+                w.put(&[T_BT_STATE, state, reason])?;
+            }
         }
         Some(w.n)
     }
@@ -331,6 +374,17 @@ impl Control {
                 }
                 Control::Time { t1, t2, r#gen: gen_no }
             }
+            T_BT_SET => match r.u8()? {
+                0 => Control::BtSet { on: false },
+                1 => Control::BtSet { on: true },
+                _ => return None,
+            },
+            T_BT_STATE => Control::BtState(match (r.u8()?, r.u8()?) {
+                (0, 0) => BtState::Off,
+                (1, 0) => BtState::On,
+                (2, why) => BtState::Refused(why),
+                _ => return None,
+            }),
             _ => return None,
         };
         r.done()?;
@@ -423,6 +477,28 @@ mod tests {
         zero_gen[n - 4..n].copy_from_slice(&0u32.to_le_bytes());
         assert!(Control::decode(&zero_gen[..n]).is_none(), "generation 0 is never live");
         assert!(Control::decode(&[T_TIME_REQ, 0, 0, 0, 0, 0, 0, 0]).is_none(), "short t1");
+    }
+
+    #[test]
+    fn bluetooth_messages_round_trip_and_refuse_bad_fields() {
+        let mut b = [0u8; MAX_CONTROL];
+        for (m, bytes) in [
+            (Control::BtSet { on: true }, &[11u8, 1][..]),
+            (Control::BtSet { on: false }, &[11, 0]),
+            (Control::BtState(BtState::Off), &[12, 0, 0]),
+            (Control::BtState(BtState::On), &[12, 1, 0]),
+            (Control::BtState(BtState::Refused(bt_refusal::NO_MEMORY)), &[12, 2, 1]),
+            // a reason that only a newer device knows
+            (Control::BtState(BtState::Refused(200)), &[12, 2, 200]),
+        ] {
+            let n = m.encode(&mut b).unwrap();
+            assert_eq!(&b[..n], bytes);
+            assert_eq!(Control::decode(bytes), Some(m));
+        }
+        for bad in [&[11u8][..], &[11, 2], &[11, 1, 0], &[12, 0], &[12, 0, 1], &[12, 1, 4], &[12, 3, 0], &[12, 2, 1, 0]]
+        {
+            assert_eq!(Control::decode(bad), None, "{bad:?}");
+        }
     }
 
     proptest! {

@@ -1462,6 +1462,47 @@ fn an_ack_to_a_compat_hello_may_not_grant_what_the_compat_hello_did_not_offer() 
     assert_eq!(h.state(), State::Down);
 }
 
+/// #873: an end that does not offer CAP_BT is never sent BT_SET or BT_STATE, and refuses them if they come.
+#[test]
+fn the_bluetooth_switch_needs_both_ends_to_know_it() {
+    use crate::msg::BtState;
+    let (set, state) = (Control::BtSet { on: true }, Control::BtState(BtState::On));
+    let mut b = [0u8; 2048];
+    for (host, dev) in [(ALL, ALL | CAP_BT), (ALL | CAP_BT, ALL), (ALL, ALL)] {
+        let (mut h, mut d) = pair_with(cfg(host), cfg(dev));
+        up(&mut h, &mut d, 1, 2);
+        assert_eq!((h.caps() & CAP_BT, d.caps() & CAP_BT), (0, 0));
+        assert_eq!(h.send_control(&set, &mut b), Err(SendError::NotAllowed));
+        assert_eq!(d.send_control(&state, &mut b), Err(SendError::NotAllowed));
+        // sent all the same, it is refused and changes nothing
+        h.caps_for_test(ALL | CAP_BT);
+        let n = h.send_control(&set, &mut b).unwrap();
+        assert_eq!(d.on_frame(&b[..n], &mut [0u8; 8]), Err(Refusal::NotAllowed));
+    }
+    // a compat HELLO does not offer it either
+    let (mut h, mut d) = pair_with(cfg(ALL | CAP_BT), cfg(ALL | CAP_BT));
+    h.set_compat(true);
+    up(&mut h, &mut d, 1, 2);
+    assert_eq!(h.caps() & CAP_BT, 0);
+}
+
+#[test]
+fn the_host_asks_for_bluetooth_and_the_device_says_what_is() {
+    use crate::msg::BtState;
+    let (set, state) = (Control::BtSet { on: true }, Control::BtState(BtState::Refused(2)));
+    // the switch is there without the HCI channel: that is how an image without a controller can say so
+    let (mut h, mut d) = pair_with(cfg(ALL | CAP_BT), cfg((ALL | CAP_BT) & !BT));
+    up(&mut h, &mut d, 1, 2);
+    let (mut b, mut r) = ([0u8; 2048], [0u8; 8]);
+    let n = h.send_control(&set, &mut b).unwrap();
+    assert_eq!(d.on_frame(&b[..n], &mut r).unwrap().event, Event::Control(set));
+    let n = d.send_control(&state, &mut b).unwrap();
+    assert_eq!(h.on_frame(&b[..n], &mut r).unwrap().event, Event::Control(state));
+    // neither end may play the other
+    assert_eq!(d.send_control(&set, &mut b), Err(SendError::NotAllowed));
+    assert_eq!(h.send_control(&state, &mut b), Err(SendError::NotAllowed));
+}
+
 #[test]
 fn compat_is_a_host_setting_only() {
     let mut d = Link::new(Role::Device, cfg(ALL));

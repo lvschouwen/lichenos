@@ -84,6 +84,8 @@ first payload byte (message type; HELLO is 1). Everything else may change with a
 | 8    | ERROR     | code u16, channel u8 (a channel number 0..6, or 0xFF for none), detail u32 (8 bytes). Minor 1, either direction. |
 | 9    | TIME_REQ  | t1 u64, the host's microsecond clock when it sent this (9 bytes). Minor 2, host to device only. |
 | 10   | TIME      | t1 u64 (the TIME_REQ's, echoed), t2 u64 (the device's microsecond clock when it answered), gen u32 (the device's boot generation, never 0: a 0 is `BadControl`) (21 bytes). Minor 2, device to host only. |
+| 11   | BT_SET    | on u8 (0 or 1) (2 bytes). `caps` bit 8, host to device only (#873). |
+| 12   | BT_STATE  | state u8 (0 off, 1 on, 2 refused), reason u8 (0 unless refused: 1 no memory, 2 not in this image, 3 no live host, 4 the controller did not start; append-only, an unknown one is only reported) (3 bytes). `caps` bit 8, device to host only. |
 
 Firmware identification: HELLO and HELLO_ACK carry the sender's link major, minor and `build_id`; IDENT repeats them.
 `build_id` is the C6 image's `fw_id` (the c6img header field), so the host can compare the running firmware with the
@@ -107,6 +109,14 @@ from 0), so the host drops every sample of an older generation (`lichen_link::ti
 after every device restart and then every 10 s. TIME_REQ and TIME take a control credit and a window slot like IDENT,
 and exist from minor 2: an end never sends them to a minor-1 or minor-0 peer, and refuses them from one. A TIME_REQ
 received by the host, or a TIME by the device, is `NotAllowed`.
+
+Bluetooth switch (#873): `caps` bit 8 says that an end knows BT_SET and BT_STATE. No minor bump: an end that does not know
+the bit does not agree to it, and then neither message is sent (one that comes anyway is `NotAllowed`). Bit 8 is not
+offered in a minor-2 (fallback) HELLO and not granted to a minor-0 host. Bluetooth is off at the start of every session.
+BT_SET says what the host wants for this session; the device answers BT_STATE when it is so, or refuses with a reason, and
+sends BT_STATE again when the state changes. Whether the device has a controller is another bit: only an image with one
+offers channel 5 (hci), and one without answers BT_SET on with `refused, not in this image`. The end of the session, a lost
+host and QUIESCE switch Bluetooth off at once; QUIESCE_ACK is sent after that.
 
 A message is consumed exactly: any trailing byte, unknown type or unknown REFUSE reason is `BadControl`.
 `caps` bit n enables channel n (bit 0, control, is always required). Every `credits[n]` must be at most 0x7FFF (a larger value is refused as `frame`, by the device on HELLO and by the host on HELLO_ACK), so the cumulative grant delta mod 2^16 stays unambiguous. `credits[n]` is the number of frames on

@@ -111,12 +111,20 @@ impl Channel {
 }
 
 /// Capability bits that can be granted; others are masked off in the intersection. Channel 6 (`Image`) is reserved
-/// for the A/B update image channel and is never granted: its bit stays 0 until a later minor defines it.
-pub const KNOWN_CAPS: u32 = (1u32 << CHANNELS as u32) - 1 - Channel::Image.cap();
+/// for the A/B update image channel and is never granted: its bit stays 0 until a later minor defines it. The bits above
+/// the channels' say that an end knows more than its minor promises ([`CAP_BT`]).
+pub const KNOWN_CAPS: u32 = ((1u32 << CHANNELS as u32) - 1 - Channel::Image.cap()) | CAP_BT;
 
-/// The channels through which a host puts a radio on air. A device grants them only to a peer that has heartbeats
-/// ([`MINOR_DELTAS`]), because only such a peer's silence can be told from its absence.
-pub const RADIO_CAPS: u32 = Channel::Lora.cap() | Channel::Wifi.cap() | Channel::Hci.cap() | Channel::Net.cap();
+/// This end knows BT_SET and BT_STATE (#873), with which a host switches the device's Bluetooth on and off. Whether the
+/// device has a Bluetooth controller is another matter: its image offers [`Channel::Hci`] only then. An end that does not
+/// know the bit never agrees to it, so it is never sent either message.
+pub const CAP_BT: u32 = 1 << 8;
+const _: () = assert!(CAP_BT >= 1 << CHANNELS);
+
+/// The channels and messages through which a host puts a radio on air. A device grants them only to a peer that has
+/// heartbeats ([`MINOR_DELTAS`]), because only such a peer's silence can be told from its absence.
+pub const RADIO_CAPS: u32 =
+    Channel::Lora.cap() | Channel::Wifi.cap() | Channel::Hci.cap() | Channel::Net.cap() | CAP_BT;
 
 /// Why a frame was refused. Fieldless so it indexes the counters. Order is append-only.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

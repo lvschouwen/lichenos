@@ -2,7 +2,9 @@
 //! the SDIO hardware does, so the whole path (handshake, channels, credits, priority, loss, pools) runs as on the badge.
 use crate::engine::*;
 use crate::pool::Owner;
-use lichen_link::{CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Link, Role, SendError, State};
+use lichen_link::{
+    BtState, CAP_BT, CHANNELS, Channel, Config, Control, Event, HEADER_LEN, Link, Role, SendError, State,
+};
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec::Vec;
@@ -44,7 +46,7 @@ fn host_cfg() -> Config {
 
 fn host_cfg_with(max_frame: u16) -> Config {
     Config {
-        caps: 0xbf,
+        caps: 0xbf | CAP_BT,
         required: Channel::Control.cap(),
         max_frame,
         window: 4,
@@ -227,9 +229,43 @@ fn handshake_brings_the_link_up_with_the_channels_served() {
             | Channel::Backlight.cap()
             | Channel::Wifi.cap()
             | Channel::Net.cap()
+            | CAP_BT
     );
     assert_eq!(s.eng.stats.up, 1);
     s.assert_books();
+}
+
+/// #873: an image without a Bluetooth controller says so, each time it is asked.
+#[test]
+fn an_image_without_bluetooth_refuses_to_switch_it_on() {
+    let mut s = Sim::up();
+    for _ in 0..10 {
+        s.send_ctl(Control::BtSet { on: true });
+        s.pump();
+        let not_here = BtState::Refused(lichen_link::msg::bt_refusal::NOT_IN_IMAGE);
+        assert_eq!(s.take(), vec![Got::Ctl(Control::BtState(not_here))]);
+    }
+    s.send_ctl(Control::BtSet { on: false });
+    // an answer that waits goes first
+    s.send_ctl(Control::TimeReq { t1: 1 });
+    s.pump();
+    assert!(matches!(s.take().as_slice(), [Got::Ctl(Control::Time { .. }), Got::Ctl(Control::BtState(BtState::Off))]));
+    // nothing of a session that ended is told to the next one
+    s.send_ctl(Control::BtSet { on: true });
+    s.hello();
+    assert_eq!(s.take(), vec![]);
+    s.assert_books();
+}
+
+#[test]
+fn a_host_that_does_not_know_the_bluetooth_switch_is_never_sent_its_messages() {
+    let mut s = Sim::new(true);
+    s.host = Link::new(Role::Host, Config { caps: 0xbf, ..host_cfg() });
+    s.hello();
+    assert_eq!(s.eng.link().caps() & CAP_BT, 0);
+    s.now += 1000;
+    s.pump();
+    assert_eq!(s.take(), vec![]);
 }
 
 #[test]
@@ -494,7 +530,7 @@ fn sustained_traffic_keeps_the_pools_bounded() {
 #[test]
 fn channels_the_device_does_not_serve_are_not_granted() {
     let s = Sim::up();
-    assert_eq!(s.eng.link().caps() & !0b1001_0111, 0, "only control, diag, backlight, wifi and net");
+    assert_eq!(s.eng.link().caps() & !CAP_BT & !0b1001_0111, 0, "only control, diag, backlight, wifi and net");
     assert_eq!(s.host.tx_credit(Channel::Lora), 0);
     assert_eq!(CHANNELS, 8);
 }

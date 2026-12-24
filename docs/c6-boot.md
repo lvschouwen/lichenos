@@ -333,6 +333,9 @@ clears status and notifies it.
   session: its result is dropped, and when no network was asked for the radio stops at once.
 - **QUIESCE** stops both radios. QUIESCE_ACK goes out when the station has left and is in no scan or join, and LoRa has no
   frame on air and is off. A scan that was asked for and had not started is answered `Busy`.
+- **Bluetooth** (#873) has a switch on the link (BT_SET and BT_STATE, `link/vectors/README.md`), off at the start of every
+  session. The shipped image has no Bluetooth controller: it does not offer the HCI channel and refuses the switch with "not
+  in this image".
 - **What goes on air** is the C6's decision too: band, bandwidth and power (`RadioParams::check`), the airtime of the hour
   (`lichen_link::airtime`), the Wi-Fi country and transmit power (`txpower`), and the pauses between attempts and scans.
 
