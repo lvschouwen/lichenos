@@ -107,6 +107,7 @@ impl<O: Os> Gfx<O> {
         }
     }
     /// A surface of `width` x `height` (each 1..=`DIM_MAX`) in `format`, with its pixels mapped on `Surface::map`.
+    /// An installed app has one at a time (ENOSPC for a second): for another size, `release` the old one first (#968).
     ///
     /// The service is not trusted with sizes: the stride and byte count are computed here from the request, the reply
     /// must say exactly that, and the handle must be shared memory that can be mapped, read and written. Anything else

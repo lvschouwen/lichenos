@@ -12,8 +12,10 @@
 //! - **The back buffer only.** `Scanout::back` is None while a flip is pending (its window is off). A flip names the
 //!   physical rows drawn; the kernel writes them back and points scan-out at the buffer. Nothing here waits.
 //! - **Validation at the boundary:** format must be the panel one, sizes within the screen, damage inside the
-//!   surface (refused, not clipped), ids are the caller's own, a process (its attested pid, whatever its connections) holds `PER_CONN` surfaces at most, and
-//!   apps from the card leave the last free slot: it is the shell's, or a core app's once the shell has its surface.
+//!   surface (refused, not clipped), ids are the caller's own.
+//! - **Room for everybody (#968):** a process (its attested pid, whatever its connections) holds at most `PER_APP`
+//!   surfaces, a system one `PER_CONN`, all apps from the card together `APP_SLOTS`, and the last free slot waits for the
+//!   shell's surface when that is not there.
 use crate::banner;
 use crate::compose::{Compositor, Layout, Rect, SURFACES};
 use crate::frame::{Frame, HEIGHT, WIDTH};
@@ -25,10 +27,17 @@ use lichen_abi::svc::gfx::{
 
 /// Surfaces the service holds: the shm objects it may create at once (`kcore::shm::PER_PROC_OBJECTS`).
 pub const SLOTS: usize = 4;
-/// Surfaces one process may hold, counted by its kernel-attested pid across all its connections, so one app cannot
-/// take the service's room (rev-632 L3, rev-790 M5). Apps from the card, their children (SPAWN) included, leave the last
-/// free slot: it is the shell's, and once the shell has its surface a core app's (#968).
+/// Surfaces one system process may hold, counted by its kernel-attested pid across all its connections, so one app
+/// cannot take the service's room (rev-632 L3, rev-790 M5).
 pub const PER_CONN: usize = 2;
+/// Surfaces an app from the card may hold (#968), counted the same way. Two such apps can be alive, one of them parked, so
+/// one each, Home's and a core app's fill the slots exactly. More slots would cost little here, but a screen's surface is a
+/// 1 MiB block that its guard pages keep 2 MiB from the next one: the PSRAM holds ten, which six surfaces, the two apps'
+/// own shared memory and their heaps would use up.
+pub const PER_APP: usize = 1;
+/// Surfaces all apps from the card hold together, their children (SPAWN) included: the others are the shell's and a core
+/// app's (#968).
+pub const APP_SLOTS: usize = SLOTS - 2;
 /// Surfaces mapped at once (the view's shm windows beside the framebuffer pair).
 pub const MAPPED: usize = 2;
 /// Events queued per service; the oldest is dropped when full.
@@ -91,6 +100,8 @@ struct Slot {
     pid: u32,
     /// The shell's surface.
     shell: bool,
+    /// Its process came from the flash image, not from the card.
+    system: bool,
     key: u32,
     /// The client's handle, from `create` until `delivered` says it reached the client: still ours until then, so
     /// whatever ends the surface (release, peer close, an undelivered reply) closes it.
@@ -241,19 +252,27 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
         }
     }
 
+    /// The slot a new surface of `who` goes to; None when it has its share or nothing is left for it.
+    fn room(&self, who: Caller) -> Option<usize> {
+        let held = || self.slots.iter().flatten();
+        let most = if who.system { PER_CONN } else { PER_APP };
+        let full = held().filter(|s| s.pid == who.pid).count() >= most;
+        let apps = !who.system && held().filter(|s| !s.system).count() >= APP_SLOTS;
+        // the last one waits for the shell
+        let last = !who.shell && held().count() + 1 == SLOTS && !held().any(|s| s.shell);
+        if full || apps || last {
+            return None;
+        }
+        self.slots.iter().position(Option::is_none)
+    }
+
     fn create(&mut self, who: Caller, w: u16, h: u16, format: PixelFormat) -> Result<(Reply, Option<u32>), isize> {
         // only the compositor's layout; the upright formats wait for a per-surface layout
         if format != PixelFormat::Rgb565Panel || w as u32 > WIDTH || h as u32 > HEIGHT || w > DIM_MAX {
             return Err(err::EINVAL);
         }
         let (stride, bytes) = surface_bytes(w, h, format).ok_or(err::EINVAL)?;
-        let mine = self.slots.iter().flatten().filter(|s| s.pid == who.pid).count();
-        let free = self.slots.iter().filter(|s| s.is_none()).count();
-        let slot = self.slots.iter().position(Option::is_none);
-        // the last free slot is the shell's, and a core app's once the shell has its surface
-        let home = self.slots.iter().flatten().any(|s| s.shell);
-        let room = free > 1 || who.shell || (who.system && home);
-        let (true, true, Some(slot)) = (mine < PER_CONN, room, slot) else { return Err(err::ENOSPC) };
+        let slot = self.room(who).ok_or(err::ENOSPC)?;
         let key = self.mem.create(bytes)?;
         let handle = match self.mem.client_handle(key) {
             Ok(h) => h,
@@ -278,6 +297,7 @@ impl<M: SurfMem, S: Scanout> Service<M, S> {
             conn: who.conn,
             pid: who.pid,
             shell: who.shell,
+            system: who.system,
             key,
             client: Some(handle),
             comp,

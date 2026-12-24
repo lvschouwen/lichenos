@@ -135,6 +135,8 @@ const A: Caller = Caller { conn: 1, pid: 10, shell: false, system: false };
 /// Home: the same process as `A`, holding the shell capability (its surface is where focus falls back to).
 const HOME: Caller = Caller { shell: true, system: true, ..A };
 const B: Caller = Caller { conn: 2, pid: 20, shell: false, system: false };
+/// A core app, which may hold `PER_CONN` surfaces: `A` from the flash image.
+const CORE: Caller = Caller { system: true, ..A };
 
 fn create(s: &mut Service<Mem, Out>, who: Caller, w: u16, h: u16) -> (u32, u32) {
     let (rep, handle) =
@@ -189,7 +191,7 @@ fn a_surface_is_composed_into_the_back_buffer_and_flipped() {
 fn three_surfaces_compose_through_two_windows() {
     let mut s = service();
     let mut ids = vec![];
-    for (who, c) in [(A, 0x1111u16), (A, 0x2222), (B, 0x3333)] {
+    for (who, c) in [(CORE, 0x1111u16), (CORE, 0x2222), (B, 0x3333)] {
         let (id, _) = create(&mut s, who, 200, 200);
         ids.push((who, id, c));
     }
@@ -257,39 +259,37 @@ fn make(s: &mut Service<Mem, Out>, who: Caller) -> Result<(Reply, Option<u32>), 
 }
 
 #[test]
-fn a_process_holds_per_conn_surfaces_however_many_connections_it_opens() {
-    let mut s = service();
-    // one pid, three connections: PER_CONN in total, not per connection
-    let (c1, c2, c3) = (
-        Caller { conn: 1, pid: 10, shell: false, system: false },
-        Caller { conn: 2, pid: 10, shell: false, system: false },
-        Caller { conn: 3, pid: 10, shell: false, system: false },
-    );
-    make(&mut s, c1).unwrap();
-    make(&mut s, c2).unwrap();
-    assert_eq!(make(&mut s, c1).unwrap_err(), err::ENOSPC);
-    assert_eq!(make(&mut s, c3).unwrap_err(), err::ENOSPC, "a new connection does not reset the count");
-    // another process is unaffected
-    make(&mut s, B).unwrap();
+fn a_process_holds_its_surfaces_however_many_connections_it_opens() {
+    // one pid, three connections: so many in total, not per connection
+    for (system, most) in [(true, PER_CONN), (false, PER_APP)] {
+        let mut s = service();
+        let on = |conn| Caller { conn, pid: 10, shell: false, system };
+        for conn in 0..most as u32 {
+            make(&mut s, on(1 + conn)).unwrap();
+        }
+        assert_eq!(make(&mut s, on(1)).unwrap_err(), err::ENOSPC);
+        assert_eq!(make(&mut s, on(3)).unwrap_err(), err::ENOSPC, "a new connection does not reset the count");
+        // another process is unaffected
+        make(&mut s, B).unwrap();
+    }
 }
 
 #[test]
 fn the_last_free_slot_is_the_shells() {
-    let mut s = service();
-    // 3 of 4 slots held by non-shell callers (two processes)
-    make(&mut s, A).unwrap();
-    make(&mut s, A).unwrap();
-    make(&mut s, B).unwrap();
-    let c = Caller { conn: 3, pid: 30, shell: false, system: false };
-    assert_eq!(make(&mut s, c).unwrap_err(), err::ENOSPC, "a non-shell caller cannot take the last slot");
     let home = Caller { conn: 9, pid: 90, shell: true, system: true };
-    assert!(make(&mut s, home).is_ok(), "the shell still gets one");
-    // and spreading over children does not starve it after a restart-like state: fill with many pids
+    let core = |pid| Caller { conn: pid, pid, shell: false, system: true };
     let mut s = service();
     for pid in 100..110 {
-        let _ = make(&mut s, Caller { conn: pid, pid, shell: false, system: false });
+        let _ = make(&mut s, core(pid));
     }
-    assert_eq!(s.slots.iter().flatten().count(), SLOTS - 1, "children stop one short");
+    assert_eq!(s.slots.iter().flatten().count(), SLOTS - 1, "without Home they stop one short");
+    assert!(make(&mut s, home).is_ok(), "the shell still gets one");
+    // apps from the card stop before that, however many processes they are
+    let mut s = service();
+    for pid in 100..110 {
+        let _ = make(&mut s, Caller { system: false, ..core(pid) });
+    }
+    assert_eq!(s.slots.iter().flatten().count(), APP_SLOTS);
     assert!(make(&mut s, home).is_ok());
 }
 
@@ -330,12 +330,12 @@ fn the_size_comes_from_the_memory_not_from_an_assumed_pool() {
 #[test]
 fn release_and_peer_close_revoke_the_memory() {
     let mut s = service();
-    let (a1, _) = create(&mut s, A, 10, 10);
-    let (_, _) = create(&mut s, A, 10, 10);
+    let (a1, _) = create(&mut s, CORE, 10, 10);
+    let (_, _) = create(&mut s, CORE, 10, 10);
     let (b1, _) = create(&mut s, B, 10, 10);
-    s.call(A, Request::SurfaceRelease { surface: a1 }).unwrap();
+    s.call(CORE, Request::SurfaceRelease { surface: a1 }).unwrap();
     assert_eq!(s.mem.revoked.len(), 1);
-    s.peer_closed(A.conn);
+    s.peer_closed(CORE.conn);
     assert_eq!(s.mem.revoked.len(), 2);
     assert!(s.slots.iter().flatten().all(|x| x.conn == B.conn));
     assert_eq!(s.call(B, Request::Present { surface: b1 }).map(|r| r.0), Ok(Reply::Presented { frame: 1 }));
@@ -374,19 +374,19 @@ fn told(s: &mut Service<Mem, Out>) -> Vec<u32> {
 #[test]
 fn a_queued_event_is_one_signal_to_its_own_client() {
     let mut s = service();
-    let (a, _) = create(&mut s, A, 10, 10);
-    let (a2, _) = create(&mut s, A, 10, 10);
+    let (a, _) = create(&mut s, CORE, 10, 10);
+    let (a2, _) = create(&mut s, CORE, 10, 10);
     let (b, _) = create(&mut s, B, 10, 10);
     assert_eq!(told(&mut s), [], "nothing queued");
-    assert!(!s.push_event(A.conn, Event::Close { surface: b }), "not A's surface");
+    assert!(!s.push_event(CORE.conn, Event::Close { surface: b }), "not its surface");
     assert_eq!(told(&mut s), [], "and nobody is told");
-    assert!(s.push_event(A.conn, Event::Close { surface: a }));
-    assert!(s.push_event(A.conn, Event::Close { surface: a2 }));
-    assert_eq!(told(&mut s), [A.conn]);
+    assert!(s.push_event(CORE.conn, Event::Close { surface: a }));
+    assert!(s.push_event(CORE.conn, Event::Close { surface: a2 }));
+    assert_eq!(told(&mut s), [CORE.conn]);
     assert_eq!(told(&mut s), [], "once");
-    assert!(s.push_event(A.conn, Event::Close { surface: a }));
+    assert!(s.push_event(CORE.conn, Event::Close { surface: a }));
     assert!(s.push_event(B.conn, Event::Close { surface: b }));
-    assert_eq!(told(&mut s), [A.conn, B.conn]);
+    assert_eq!(told(&mut s), [CORE.conn, B.conn]);
 }
 
 #[test]
@@ -463,12 +463,12 @@ fn an_undelivered_create_reply_closes_its_handle_and_frees_the_surface() {
 fn a_surface_ended_before_delivery_is_confirmed_closes_its_client_handle() {
     // the backstop: the glue never learned the reply's fate, so release or peer close reclaims the handle
     let mut s = service();
-    let (id, _) = create(&mut s, A, 10, 10);
-    let (id2, _) = create(&mut s, A, 10, 10);
+    let (id, _) = create(&mut s, CORE, 10, 10);
+    let (id2, _) = create(&mut s, CORE, 10, 10);
     assert_eq!(s.mem.open_handles.len(), 2);
-    s.call(A, Request::SurfaceRelease { surface: id }).unwrap();
+    s.call(CORE, Request::SurfaceRelease { surface: id }).unwrap();
     assert_eq!(s.mem.open_handles.len(), 1, "release closed its handle");
-    s.peer_closed(A.conn);
+    s.peer_closed(CORE.conn);
     assert!(s.mem.open_handles.is_empty(), "peer close closed the other ({id2})");
 }
 
@@ -830,7 +830,7 @@ fn a_core_app_always_finds_a_slot_beside_home() {
     let core = Caller { conn: 3, pid: 30, shell: false, system: true };
     let mut s = service();
     make(&mut s, HOME).unwrap();
-    // as many apps from the card as like to, two surfaces each
+    // as many apps from the card as like to, as many surfaces as they like
     for pid in 100..110 {
         for _ in 0..PER_CONN {
             let _ = make(&mut s, Caller { conn: pid, pid, shell: false, system: false });
@@ -844,8 +844,31 @@ fn a_core_app_always_finds_a_slot_beside_home() {
     // without Home the last one waits for Home, not for a core app
     let mut s = service();
     for pid in 100..103 {
-        make(&mut s, Caller { conn: pid, pid, shell: false, system: false }).unwrap();
+        make(&mut s, Caller { conn: pid, pid, shell: false, system: pid == 102 }).unwrap();
     }
     assert_eq!(make(&mut s, core).unwrap_err(), err::ENOSPC);
     assert!(make(&mut s, HOME).is_ok());
+}
+
+/// #968: an installed app has one picture, so with two of them alive (one parked) nobody is left without: the other app,
+/// Home and a core app each get theirs, and an app that ends gives its place back.
+#[test]
+fn a_parked_app_leaves_a_place_for_the_next_one() {
+    let core = Caller { conn: 3, pid: 30, shell: false, system: true };
+    let mut s = service();
+    make(&mut s, HOME).unwrap();
+    let parked = Caller { conn: 4, pid: 40, ..B };
+    make(&mut s, parked).unwrap();
+    let made = s.mem.objs.len();
+    assert_eq!(make(&mut s, parked).unwrap_err(), err::ENOSPC, "a second picture");
+    assert_eq!(make(&mut s, Caller { conn: 5, ..parked }).unwrap_err(), err::ENOSPC, "over another connection");
+    assert_eq!(s.mem.objs.len(), made, "a refusal costs no memory");
+    let (Reply::Surface(next), _) = make(&mut s, B).expect("the next app starts") else { panic!() };
+    make(&mut s, core).expect("a core app beside all of them");
+    // the app in front takes a picture of another size: the old one goes first
+    s.call(B, Request::SurfaceRelease { surface: next.surface }).unwrap();
+    make(&mut s, B).unwrap();
+    // the parked one ends, and the app after it finds the place
+    s.peer_closed(parked.conn);
+    make(&mut s, Caller { conn: 6, pid: 60, ..B }).unwrap();
 }
