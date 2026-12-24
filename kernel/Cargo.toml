@@ -112,7 +112,8 @@ c6-link-bench = ["esp32p4", "dep:lichen-link-host", "dep:lichen-link"]
 # c6-dev (both read UART0).
 sys-dev = ["esp32p4", "lichen-link-host?/wifi-scan"]
 # #909: the console words that need the C6 manager, one feature each, so an image carries only the words its bench rows use
-# (the dev console's KCOLD share is what sys-dev-prod ran out of). sys-dev-prod: dev-p4up. sys-dev-net: dev-c6up, dev-wifi.
+# (the dev console's KCOLD share is what sys-dev-prod ran out of). sys-dev-prod: dev-p4up. sys-dev-net: dev-c6up, dev-wifi. An
+# image with dev-wifi starts with the status screen instead of the splash, which gives it 3 KB of KCOLD (#873).
 dev-p4up = ["sys-dev", "c6-mgr"]
 dev-c6up = ["sys-dev", "c6-mgr"]
 dev-wifi = ["sys-dev", "c6-mgr"]

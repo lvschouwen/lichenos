@@ -131,7 +131,7 @@ pub(super) fn boot(k: &mut Kernel) {
 
 /// The boot splash's view (#846): supervised table entry `i` in table order, with its name and state; `None` past the
 /// last or without a table. Cold with the splash, its only caller.
-#[cfg(all(feature = "blk", not(feature = "dev-bt")))]
+#[cfg(all(feature = "blk", not(feature = "dev-wifi")))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn progress(i: usize) -> Option<(&'static str, lichen_gfx::Prog)> {
     use lichen_gfx::Prog;
