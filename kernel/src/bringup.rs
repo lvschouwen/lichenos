@@ -279,6 +279,9 @@ pub fn run(hart: usize, a1: usize, info: BootArg) -> ! {
         // #629: the I2C bus and the keyboard chip through that dispatcher.
         #[cfg(not(feature = "probe-622"))]
         crate::bringup_input::run(&mut t);
+        // #771: the BME690 on the same bus.
+        #[cfg(not(feature = "probe-622"))]
+        crate::bringup_sensors::run(&mut t);
     }
     // #622: core 1 stays up across the PSRAM stage so its APM probe rows see PSRAM mapped (review-622 A10).
     crate::bringup_core1::park(&mut t, core1);

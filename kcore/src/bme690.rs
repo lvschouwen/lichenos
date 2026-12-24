@@ -35,10 +35,14 @@ const REG_PAR_T2: u8 = 0x8A; // par_t2 (2, little endian), par_t3 (1)
 const REG_CHIP_ID: u8 = 0xD0;
 const REG_PAR_T1: u8 = 0xE9; // par_t1 (2, little endian)
 /// Temperature oversampling 2x, pressure 4x, forced mode.
-const MEASURE: u8 = 2 << 5 | 3 << 2 | 1;
+pub const MEASURE: u8 = 2 << 5 | 3 << 2 | 1;
+/// The same without pressure: with the humidity off too, a measurement of the temperature alone (the bench times it).
+pub const MEASURE_TEMP: u8 = 2 << 5 | 1;
 /// Humidity oversampling 1x.
-const HUMIDITY: u8 = 1;
+pub const HUMIDITY: u8 = 1;
 const NEW_DATA: u8 = 0x80;
+/// In the status byte while a measurement runs.
+pub const MEASURING: u8 = 0x20;
 /// The sensor's operating range in milli-degrees C.
 const RANGE_MC: core::ops::RangeInclusive<i32> = -40_000..=85_000;
 
