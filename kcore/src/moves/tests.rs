@@ -202,9 +202,17 @@ fn a_place_that_is_being_cleaned_is_waited_for_only_when_nothing_else_is_free() 
     assert_eq!(choose(&b, 12, 0, false), Pick::Taken);
     b.reaped(8, Reap::Done { zeroed: true }).unwrap();
     assert_eq!(choose(&b, 12, 2, true), Pick::At(8));
+    assert!(!cleaning(|i| b.held(i)));
     let mut b = running(&[(8, 0)]);
     b.ended(8, End::Exit(0)).unwrap();
     assert_eq!(choose(&b, 8, 0, true), Pick::At(9));
+    // the app that moves on may miss the memory the last one still holds: until that place is free, "no room" is early
+    assert!(cleaning(|i| b.held(i)));
+    b.begin_start(9).unwrap();
+    b.start_failed(9).unwrap();
+    assert!(cleaning(|i| b.held(i)));
+    b.reaped(8, Reap::Done { zeroed: true }).unwrap();
+    assert!(!cleaning(|i| b.held(i)), "a refused start leaves nothing to clean: the next refusal is final");
     // an app that is still starting holds its place
     let mut b = running(&[]);
     b.begin_start(8).unwrap();

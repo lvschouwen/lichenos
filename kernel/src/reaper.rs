@@ -316,6 +316,15 @@ pub fn pick(own: usize, img: &[u8], can_move: bool) -> Option<(lichen_kcore::mov
     Some((lichen_kcore::moves::pick(own, k, can_move, |i| book.held(i)), 1 << k))
 }
 
+/// An app from the card is still being cleaned up (`moves::cleaning`, #756).
+#[cfg_attr(not(feature = "blk"), allow(dead_code))]
+#[inline(never)]
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub fn cleaning() -> bool {
+    let book = book();
+    lichen_kcore::moves::cleaning(|i| book.held(i))
+}
+
 /// On the running core 1: start service process `i` from a verified, flat image (prepared here, installed there at its
 /// next trap, OP_START). The reply carries its endpoint and pid (`Event::Service`). One attempt, never a wait
 /// (invariant 12): `LifeError::Busy` (the place is not reaped yet) and `Alloc(Dirty)` are "not yet" for the caller.

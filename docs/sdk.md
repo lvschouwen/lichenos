@@ -5,7 +5,7 @@ Rust-first, `no_std`. Everything lives in `sdk/`, its own Cargo workspace with i
 | crate | what |
 |-------|------|
 | `lichen-sdk` | runtime (`entry!`, panic, exit), heap, typed handles, events, time, service clients (fs, gfx, input, system), console and log, the manifest macro, the linker script |
-| `lichen-pack` | host tool: `lichen-pack app` makes the badge's ELF and the signed `app.pkg` (docs/update-trust.md) from what `cargo build` left, with the table that lets the app run at any free place; it refuses what the badge's loader would refuse |
+| `lichen-pack` | host tool: `lichen-pack app` makes the badge's ELF and the signed package (docs/update-trust.md) from what `cargo build` left, with the table that lets the app run at any free place; it refuses what the badge's loader would refuse |
 | `examples/` | the template: three apps (hello, graphical, filesystem) in a workspace of their own, built exactly as an app outside the repo |
 
 ## Writing an app

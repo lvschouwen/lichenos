@@ -199,6 +199,8 @@ fn start(l: &mut Link, file: &[u8]) {
         Ok(()) if place != card.place => kprintln!("sd: {id}: linked for place {}, runs at {place}", card.place),
         Ok(()) => {}
         Err(e) if later(&e) => super::plaunch::deferred(place, now()),
+        // no room for its heap block, and the last app's is still to come back (`pick` went past that place, #756)
+        Err(StartError::HeapBudget) if reaper::cleaning() => super::plaunch::deferred(place, now()),
         Err(e) => {
             kprintln!("sd: {id}: refused by the start path");
             let errno = match e {

@@ -118,5 +118,11 @@ pub fn pick(own: usize, k: u32, can_move: bool, phase: impl Fn(usize) -> Phase) 
     }
 }
 
+/// An app from the card is being cleaned up after its end: what it had in memory comes back soon. A start that `pick`
+/// sent past its place, and that finds no room for its heap block meanwhile, is "not yet" and no refusal.
+pub fn cleaning(phase: impl Fn(usize) -> Phase) -> bool {
+    (0..PROC_SLOTS).any(|i| sd_place(i) && phase(i) == Phase::Reaping)
+}
+
 #[cfg(test)]
 mod tests;
