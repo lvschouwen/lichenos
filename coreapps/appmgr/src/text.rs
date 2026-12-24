@@ -142,8 +142,9 @@ pub fn failure(e: Error) -> &'static str {
         Error::IO => "The SD card cannot be read: blank, damaged or from another device.",
         Error::NOSYS => "Storage is not answering: restart the badge.",
         Error::NOSPC => "The SD card is full.",
-        // `apps::remove` on a record that does not decode
-        Error::INVAL => "Its record is damaged: clear it on the console.",
+        // a remove: the app runs, something else has the card
+        Error::BUSY => "It is running: stop it first.",
+        Error::AGAIN => "The badge is busy. Try again in a moment.",
         Error::PERM | Error::ACCES => "Not allowed to do this.",
         _ => "That did not work. Try again.",
     }

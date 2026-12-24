@@ -94,6 +94,13 @@ pub(super) fn restore(store: TrustStore) {
     unsafe { JOB.get() }.restore(store);
 }
 
+/// An install is under way: no removal starts beside it.
+#[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+pub(super) fn busy() -> bool {
+    // SAFETY: core 0 only; the read ends the borrow.
+    unsafe { RUN.get() }.stage != Stage::Idle
+}
+
 /// A trust question is open: nothing may be drawn over it (#953).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn asking() -> bool {
@@ -200,7 +207,7 @@ pub(super) fn begin(pid: u32, id: &str) -> Result<(), Errno> {
     if super::blk::FS_PID.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return Err(err::ENODEV);
     }
-    if !super::jobs::stage_ready() {
+    if !super::jobs::stage_ready() || !super::appremove::make_way() {
         return Err(err::EAGAIN);
     }
     // an install reads the card (#951): refused before anything is asked or saved, not when the writes start

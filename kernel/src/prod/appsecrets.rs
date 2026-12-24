@@ -37,9 +37,9 @@ pub(crate) enum Cmd<'a> {
         sha: &'a [u8; 32],
         yes: &'a mut bool,
     },
-    #[cfg(feature = "dev-pkgapp")]
     Removed {
         app: &'a str,
+        ok: &'a mut bool,
     },
 }
 
@@ -75,11 +75,12 @@ pub(super) fn vouched(app: &str, sha: &[u8; 32]) -> bool {
     run(Cmd::Vouched { app, sha, yes: &mut yes }) && yes
 }
 
-/// The card app was removed: what it kept goes with it.
-#[cfg(feature = "dev-pkgapp")]
-#[allow(dead_code)]
-pub(super) fn removed(app: &str) {
-    run(Cmd::Removed { app });
+/// The card app was removed: what it kept goes with it. False when that did not work.
+#[cfg(feature = "blk")]
+#[allow(dead_code)] // as `launched`
+pub(super) fn removed(app: &str) -> bool {
+    let mut ok = false;
+    run(Cmd::Removed { app, ok: &mut ok }) && ok
 }
 
 /// The router's face of the service.

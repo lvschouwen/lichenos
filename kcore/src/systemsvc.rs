@@ -157,6 +157,11 @@ pub trait Host {
     fn pkg_install(&mut self, _pid: u32, _id: &str) -> Result<(), Errno> {
         Err(err::ENOTSUP)
     }
+    /// Remove the installed app `id` for the process `pid` (APP_REMOVE, `rmjob::RemoveJob::ask`): EINPROGRESS until it is
+    /// done, ENOTSUP without the card.
+    fn app_remove(&mut self, _pid: u32, _id: &str) -> Result<(), Errno> {
+        Err(err::ENOTSUP)
+    }
     /// The install's state, and the question while it asks (PKG_STATUS).
     fn pkg_status<'v>(
         &mut self,
@@ -572,6 +577,10 @@ impl<H: Host> SystemSvc<H> {
             Request::PkgInstall { id } => {
                 self.host.pkg_install(pid, id)?;
                 Reply::PkgAccepted
+            }
+            Request::AppRemove { id } => {
+                self.host.app_remove(pid, id)?;
+                Reply::AppRemoved
             }
             Request::PkgStatus => Reply::PkgStatus(self.host.pkg_status(pid, val).ok_or(err::ENOTSUP)?),
             Request::Publishers { index } => {

@@ -36,9 +36,8 @@ pub(super) fn report(job: Job, status: i32, text: &str) {
     // `text` is fs's: kept to printable ASCII so that it cannot forge a line of its own
     let clean = text.bytes().all(|b| (0x20..=0x7e).contains(&b));
     let text = if clean { text } else { "report refused" };
-    // a removal's own steps are not the console's replies
-    if matches!(job, Job::Put | Job::Remove) && step_done(job, status) {
-        return;
+    if job == Job::Put && status == 0 {
+        uploaded(queue().path());
     }
     match status {
         // the bus both the card and the C6 are on (#830): 0 and 0 while it works
@@ -53,10 +52,6 @@ pub(super) fn report(job: Job, status: i32, text: &str) {
 
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn lost(job: Job) {
-    // an install or a removal whose job fs lost has failed like one fs refused
-    if step_done(job, lichen_abi::err::EIO as i32) {
-        return;
-    }
     kreplyln!("fs {} err reason=lost", verb(job));
 }
 
@@ -94,22 +89,12 @@ struct Waiting {
 static WAITING: Global<Waiting> =
     Global::new(Waiting { on: false, len: 0, path: [0; lichen_abi::svc::blk::JOB_PATH_MAX], path_len: 0 });
 
-/// A put or remove of an install or a removal finished: go on at once, in the same call, so nothing else (a launch's
-/// record read, a console word) can take the job slot and the staging memory between two steps. False for the console's
-/// own jobs, which print their own reply.
+/// An upload is on the card. A package: the production install job takes it from there (#864).
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
-fn step_done(job: Job, status: i32) -> bool {
-    // an uploaded package is on the card: the production install job takes it from there (#864)
-    if job == Job::Put
-        && status == 0
-        && let Some(id) = fscmd::app_package(queue().path())
-    {
+fn uploaded(path: &str) {
+    if let Some(id) = fscmd::app_package(path) {
         super::pkginstall::begin_dev(id);
     }
-    #[cfg(feature = "dev-pkgapp")]
-    return super::pkgapp::step_done(job, status);
-    #[cfg(not(feature = "dev-pkgapp"))]
-    false
 }
 
 /// An upload for an app: first the app's record is read (the answer is `record_arrived`), because what the upload may

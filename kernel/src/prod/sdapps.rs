@@ -42,7 +42,6 @@ pub(super) fn name(i: usize) -> Option<&'static str> {
 }
 
 /// Whether card app `id` has a process that is not reaped yet (a remove never pulls an image from under it).
-#[cfg_attr(not(feature = "dev-pkgapp"), allow(dead_code))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(super) fn running(id: &str) -> bool {
     (FIRST..FIRST + PLACES).any(|i| name(i) == Some(id) && !reaper::place_free(i))
@@ -69,6 +68,7 @@ fn now() -> u32 {
 #[inline(never)]
 fn step(l: &mut Link) {
     super::pkginstall::tick();
+    super::appremove::tick();
     let q = super::jobs::queue();
     if let Some((why, status)) = super::jobs::record_done() {
         return recorded(why, status);
@@ -123,8 +123,9 @@ fn recorded(why: Why, status: i32) {
         Why::Updater => crate::p4up::manifest_arrived(status),
         #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
         Why::Install => super::jobcmd::record_arrived(status),
+        Why::Remove => super::appremove::record_arrived(status),
         #[cfg(feature = "dev-pkgapp")]
-        Why::Info | Why::Remove | Why::Forget => super::pkgapp::record_arrived(why, status),
+        Why::Info => super::pkgapp::record_arrived(status),
     }
 }
 

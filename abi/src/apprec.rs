@@ -21,7 +21,7 @@
 //! kept) and then deletes the ELF. Deleting the record would shed the floor, and a signed older package could then be
 //! installed over a removed newer one. An install over a tombstone obeys the floor and the publisher like any update. A
 //! cut between the two writes leaves a tombstone beside an ELF (`Torn`, never launched; removing again finishes it). Only the
-//! dev console clears a tombstone (`pkg app forget`); nothing an app can call does.
+//! dev console clears a tombstone (`pkg app forget`, or removing the file); nothing an app can call does.
 use crate::manifest::{self, Limits, Manifest, Origin, VERSION_MAX};
 use crate::svc::proc::NAME_MAX;
 use crate::wire::{Reader, WireError, WireResult, Writer};

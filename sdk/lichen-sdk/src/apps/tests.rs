@@ -197,32 +197,3 @@ fn launch_only_what_is_whole() {
     assert_eq!(launch(&mut fs, &mut p, "nothing"), Err(Error::NOENT));
     assert_eq!(terminate(&mut p, 5), Ok(Status::Killed(EndReason::Killed)));
 }
-
-#[test]
-fn remove_leaves_a_tombstone_that_keeps_the_floor_and_not_a_running_app() {
-    let os = MockOs::new();
-    let files = card();
-    fs_server(&os, files.clone());
-    let mut fs = Fs::connect(&os).unwrap();
-    assert_eq!(remove(&mut fs, "tetris", true), Err(Error::BUSY));
-    assert!(files.borrow().contains_key("/sd/apps/tetris/app.elf"));
-    assert_eq!(remove(&mut fs, "tetris", false), Ok(()));
-    // M2: the ELF is gone, the record stays as a tombstone with the floor
-    assert!(!files.borrow().contains_key("/sd/apps/tetris/app.elf"));
-    let i = info(&mut fs, "tetris").unwrap();
-    assert_eq!(i.health, Health::Removed);
-    let r = i.record().unwrap();
-    assert_eq!((r.phase, r.floor, r.version), (Phase::Removed, "1.2", "1.2"));
-    assert_eq!(list(&mut fs, &mut [AppInfo::default(); 1]).map(|_| ()), Ok(()));
-    // removing again, or finishing a cut remove, changes nothing more
-    assert_eq!(remove(&mut fs, "tetris", false), Ok(()));
-    assert_eq!(remove(&mut fs, "dangling", false), Ok(()));
-    assert_eq!(info(&mut fs, "dangling").unwrap().health, Health::Removed);
-    // an app placed by hand has no floor to keep: its ELF goes and nothing is left
-    assert_eq!(remove(&mut fs, "hand", false), Ok(()));
-    assert_eq!(info(&mut fs, "hand").unwrap_err(), Error::NOENT);
-    // a record that does not decode is refused, the dev console's `forget` clears it
-    assert_eq!(remove(&mut fs, "corrupt", false), Err(Error::INVAL));
-    assert!(files.borrow().contains_key("/sd/apps/corrupt/app.elf"));
-    assert_eq!(remove(&mut fs, "a/b", false), Err(Error::INVAL));
-}

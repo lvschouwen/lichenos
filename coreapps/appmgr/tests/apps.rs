@@ -166,14 +166,24 @@ fn an_empty_card_and_a_refused_remove_say_why() {
     press(&mut empty, &mut px, None);
     assert!(empty.apps().is_empty());
     let f = fake(vec![app("tetris", Health::Ready)]);
-    f.0.borrow_mut().fail = Some(Error::INVAL);
+    f.0.borrow_mut().fail = Some(Error::NOSPC);
     let mut s = AppsScreen::new(f.clone());
     press(&mut s, &mut px, None);
     press(&mut s, &mut px, Some(Key::Enter));
     press(&mut s, &mut px, Some(Key::Enter));
     press(&mut s, &mut px, Some(Key::Enter));
-    assert!(s.notice().contains("damaged"), "{}", s.notice());
+    assert!(s.notice().contains("full"), "{}", s.notice());
     assert!(!s.asking());
+    // #892: the kernel leaves an app that runs alone; a card in use is for later
+    for (e, says) in
+        [(Error::BUSY, "It is running: stop it first."), (Error::AGAIN, "The badge is busy. Try again in a moment.")]
+    {
+        f.0.borrow_mut().fail = Some(e);
+        press(&mut s, &mut px, Some(Key::Enter));
+        press(&mut s, &mut px, Some(Key::Enter));
+        assert_eq!(s.notice(), says);
+        assert!(s.open().is_some(), "its details stay");
+    }
     let g = Fake::default();
     g.0.borrow_mut().list_fail = Some(Error::NODEV);
     assert!(AppsScreen::new(g).notice().contains("SD card"));
@@ -250,7 +260,7 @@ fn the_sdk_platform_reads_an_empty_card_as_no_apps() {
     let none = MockOs::new();
     let mut p = SdkPlatform::connect(&none);
     assert_eq!(listed_by(&mut p).map(|a| a.len()), Err(Error::NOSYS));
-    assert_eq!(p.remove("x"), Err(Error::NODEV));
+    assert_eq!(p.remove("x"), Err(Error::NOSYS), "the same words as the list's");
 }
 
 /// A fs service that answers CARD as given and every other request ENOENT (an empty volume).
@@ -330,14 +340,15 @@ mod card {
         let mut handles: Vec<(String, usize)> = Vec::new();
         os.serve(id::FS, move |_, bytes| {
             let (h, req) = msg::decode::<Request>(bytes).unwrap();
-            let mut fs = files.borrow_mut();
+            let fs = files.borrow();
             match req.unwrap() {
                 Request::Open { path, flags } => {
-                    if flags & open::DIR == 0 && !fs.contains_key(path) && flags & open::CREATE == 0 {
-                        return error(&h, lichen_sdk::abi::err::ENOENT);
+                    // the page changes nothing under /apps itself (#892): the fs service lets it read
+                    if flags & !(open::READ | open::DIR) != 0 {
+                        return error(&h, lichen_sdk::abi::err::EACCES);
                     }
-                    if flags & open::TRUNC != 0 {
-                        fs.insert(path.into(), Vec::new());
+                    if flags & open::DIR == 0 && !fs.contains_key(path) {
+                        return error(&h, lichen_sdk::abi::err::ENOENT);
                     }
                     handles.push((path.into(), 0));
                     reply(&h, &Reply::Opened { file: handles.len() as u32 })
@@ -351,11 +362,6 @@ mod card {
                     *at = end;
                     reply(&h, &Reply::Data { data: chunk })
                 }
-                Request::Write { file, data } => {
-                    let p = handles[file as usize - 1].0.clone();
-                    fs.get_mut(&p).unwrap().extend_from_slice(data);
-                    reply(&h, &Reply::Written { len: data.len() as u16 })
-                }
                 Request::ReadDir { dir } => {
                     let mut ids: Vec<&str> =
                         fs.keys().filter_map(|k| k.strip_prefix("/sd/apps/")?.split('/').next()).collect();
@@ -365,10 +371,6 @@ mod card {
                     *at += 1;
                     reply(&h, &Reply::Entry(e))
                 }
-                Request::Remove { path } => match fs.remove(path) {
-                    Some(_) => reply(&h, &Reply::Removed),
-                    None => error(&h, lichen_sdk::abi::err::ENOENT),
-                },
                 Request::Close { .. } => {
                     CLOSED.set(CLOSED.get() + 1);
                     reply(&h, &Reply::Closed)
@@ -387,6 +389,29 @@ mod card {
                 },
                 _ => error(&h, lichen_sdk::abi::err::ENOSYS),
             }
+        });
+    }
+
+    /// The kernel's side of a removal: `busy` answers before the end of each, as for one that takes a while.
+    fn kernel(os: &MockOs, files: Files, mut busy: u32) {
+        use lichen_sdk::abi::svc::system::{Reply, Request};
+        os.serve(id::SYSTEM, move |_, bytes| {
+            let (h, req) = msg::decode::<Request>(bytes).unwrap();
+            let Request::AppRemove { id } = req.unwrap() else { panic!("the page asked for something else") };
+            if id == "g-runs" {
+                return error(&h, lichen_sdk::abi::err::EBUSY);
+            }
+            let rec = format!("/sd/apps/{id}/app.rec");
+            let old = files.borrow().get(&rec).cloned();
+            let tomb = old.filter(|r| AppRecord::decode(r).is_ok()).map(|_| record(Phase::Removed));
+            if busy > 0 {
+                busy -= 1;
+                return error(&h, lichen_sdk::abi::err::EINPROGRESS);
+            }
+            files.borrow_mut().remove(&format!("/sd/apps/{id}/app.elf"));
+            files.borrow_mut().remove(&rec);
+            files.borrow_mut().extend(tomb.map(|t| (rec, t)));
+            reply(&h, &Reply::AppRemoved)
         });
     }
 
@@ -412,7 +437,7 @@ mod card {
     }
 
     #[test]
-    fn the_real_platform_lists_by_record_and_removes_keeping_the_floor() {
+    fn the_real_platform_lists_by_record_and_has_the_kernel_remove() {
         let files: Files = Rc::default();
         {
             let mut f = files.borrow_mut();
@@ -433,6 +458,7 @@ mod card {
         }
         let os = MockOs::new();
         serve(&os, files.clone());
+        kernel(&os, files.clone(), 3);
         let mut p = SdkPlatform::connect(&os);
         let got: Vec<(String, Health)> =
             listed_by(&mut p).unwrap().iter().map(|a| (a.id.as_str().to_string(), a.health)).collect();
@@ -447,14 +473,12 @@ mod card {
         assert_eq!(listed_by(&mut p).unwrap()[0].title.as_str(), "Tetris");
 
         p.remove("a-ok").unwrap();
-        assert!(!files.borrow().contains_key("/sd/apps/a-ok/app.elf"));
-        let tomb = files.borrow()["/sd/apps/a-ok/app.rec"].clone();
-        let t = AppRecord::decode(&tomb).unwrap();
-        assert_eq!((t.phase, t.floor), (Phase::Removed, "1.0"), "the floor stays");
-        assert_eq!(p.remove("d-bad"), Err(Error::INVAL), "a damaged record is for the console");
+        assert!(!files.borrow().contains_key("/sd/apps/a-ok/app.elf"), "waited for the end");
+        assert_eq!(p.remove("g-runs"), Err(Error::BUSY));
+        p.remove("d-bad").expect("a damaged record is no reason to keep the app");
         p.remove("e-hand").unwrap();
         assert!(!files.borrow().keys().any(|k| k.starts_with("/sd/apps/e-hand/")));
-        assert_eq!(listed_by(&mut p).unwrap().len(), 3);
+        assert_eq!(listed_by(&mut p).unwrap().len(), 2);
     }
 
     /// A card that stops answering in the middle must not leave the folder open: the handles are few.

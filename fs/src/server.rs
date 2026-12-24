@@ -36,7 +36,6 @@ pub use crate::{MountToken, Rights};
 use app::App;
 pub use inspect::Checking;
 pub use job::refuse_job;
-use lichen_abi::apprec;
 use lichen_abi::err;
 use lichen_abi::manifest::cap;
 use lichen_abi::msg::{decode, encode_at, encode_error, Header, Kind, MSG_MAX};
@@ -184,10 +183,8 @@ impl Policy for SystemOnly {
 
 /// What a system process may do over the wire (#838): the role its manifest was granted (the kernel attests both the
 /// origin and the caps), never more than it needs.
-/// - An `UPDATE` holder that has the fs service (the Apps core app, the installed-apps page): reads `/apps`, and changes only what removing an app takes
-///   (`removal_allows`): the record (tombstone) and its temporary file, and the image or package. It cannot create an
-///   image or package, nor remove a record or a directory.
-/// - The launcher (`SHELL` or `SPAWN`: Home): reads `/apps`.
+/// - An `UPDATE` holder that has the fs service (the Apps core app, the installed-apps page) and the launcher (`SHELL` or
+///   `SPAWN`: Home): read `/apps`.
 /// - A `FILES` holder (the Files core app): reads the whole card and changes only what is outside the system's own
 ///   trees (`user_allows`): never `/sys`, `/apps` or `/data`. It may also run the structural check (#960): that one
 ///   changes no file, and the owner asks for it there.
@@ -195,22 +192,19 @@ impl Policy for SystemOnly {
 ///   (STATFS) and prepares it (PROVISION, which erases it). It opens, lists and changes no path.
 /// - Every other system process: no path at all (Status only asks about the card).
 ///
-/// Nobody else writes `/apps`, reads another app's data or destroys the card over IPC: installs are the kernel's job.
-/// So a core app cannot put an image beside a record that lowers its version floor. The service does not parse records:
-/// the updater could still write a wrong one.
+/// Nobody writes `/apps`, reads another app's data or destroys the card over IPC: installs and removals are the kernel's
+/// jobs (#892). So no core app can put an image beside a record, or write a record that lowers a version floor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoreRoles;
 impl Policy for CoreRoles {
     fn scope(&self, p: &Peer) -> Option<(&'static str, Rights)> {
-        let rights = match p.caps {
-            _ if !p.system => return None,
-            c if c & cap::FILES != 0 => return Some(("/", Rights::READ_WRITE)),
-            c if c & cap::UPDATE != 0 => Rights::READ_WRITE,
-            c if c & (cap::SPAWN | cap::SHELL) != 0 => Rights::READ,
-            c if c & cap::CARD_FORMAT != 0 => return Some(("/", Rights::READ)),
-            _ => return None,
-        };
-        Some(("/apps", rights))
+        match p.caps {
+            _ if !p.system => None,
+            c if c & cap::FILES != 0 => Some(("/", Rights::READ_WRITE)),
+            c if c & (cap::UPDATE | cap::SPAWN | cap::SHELL) != 0 => Some(("/apps", Rights::READ)),
+            c if c & cap::CARD_FORMAT != 0 => Some(("/", Rights::READ)),
+            _ => None,
+        }
     }
 
     /// Only the role made for it: not even the Files app's whole-card view, whose changes are narrowed by name.
@@ -226,11 +220,9 @@ impl Policy for CoreRoles {
         p.system && p.caps & cap::FILES != 0
     }
 
+    /// No, but for the role named here: a role that is added later changes nothing until this says what it may.
     fn allows(&self, p: &Peer, change: Change<'_>) -> bool {
-        if p.caps & cap::FILES != 0 {
-            return user_allows(change);
-        }
-        p.caps & cap::UPDATE == 0 || removal_allows(change)
+        p.system && p.caps & cap::FILES != 0 && user_allows(change)
     }
 }
 
@@ -263,28 +255,6 @@ pub enum Change<'a> {
     Remove(&'a str),
     Rename(&'a str, &'a str),
     MkDir,
-}
-
-/// The id and file of `/apps/<id>/<file>`; None for anything deeper, shallower or elsewhere.
-fn app_file(path: &str) -> Option<(&str, &str)> {
-    let (id, file) = path.strip_prefix("/apps/")?.split_once('/')?;
-    (!matches!(id, "" | "." | "..") && !file.contains('/')).then_some((id, file))
-}
-
-/// The changes `apps::remove` (tombstone by `save_atomic` or written in place, then the image and package) makes.
-fn removal_allows(change: Change<'_>) -> bool {
-    use apprec::{ELF_FILE, REC_FILE};
-    const REC_TMP: &str = "app.rec.tmp";
-    const PKG_FILE: &str = "app.pkg";
-    match change {
-        Change::Write(p) => matches!(app_file(p), Some((_, f)) if f == REC_FILE || f == REC_TMP),
-        Change::Remove(p) => matches!(app_file(p), Some((_, f)) if f == ELF_FILE || f == PKG_FILE || f == REC_TMP),
-        Change::Rename(from, to) => matches!(
-            (app_file(from), app_file(to)),
-            (Some((a, f)), Some((b, t))) if a == b && f == REC_TMP && t == REC_FILE
-        ),
-        Change::MkDir => false,
-    }
 }
 
 /// Requests in a row that must fail with a device fault before the volume is dropped and mounted again.

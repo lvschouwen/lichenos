@@ -242,6 +242,11 @@ impl Host for Badge {
     }
     #[cfg(feature = "blk")]
     #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
+    fn app_remove(&mut self, pid: u32, id: &str) -> Result<(), Errno> {
+        super::appremove::ask(pid, id)
+    }
+    #[cfg(feature = "blk")]
+    #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
     fn pkg_status<'v>(
         &mut self,
         pid: u32,
@@ -332,7 +337,7 @@ pub(super) fn save_publishers(
 }
 
 /// A kernel-owned value from the settings log (`kernel.` keys), for the kernel's own use: None when unset or unreadable.
-#[cfg(feature = "c6-mgr")]
+#[cfg(any(feature = "c6-mgr", feature = "blk"))]
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn stored_kernel(key: &str, out: &mut [u8; lichen_abi::svc::system::VALUE_MAX]) -> Option<usize> {
     with(|s| s.stored(key, out))

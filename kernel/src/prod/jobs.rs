@@ -70,12 +70,8 @@ pub(crate) enum Why {
     /// `pkg app info`.
     #[cfg(feature = "dev-pkgapp")]
     Info,
-    /// `pkg app remove`: the tombstone is written from this record.
-    #[cfg(feature = "dev-pkgapp")]
+    /// A removal (#892): the tombstone is written from this record.
     Remove,
-    /// `pkg app forget`.
-    #[cfg(feature = "dev-pkgapp")]
-    Forget,
     /// An install's old record (#864): read before the package.
     PkgRecord,
     /// An install's package (#864): read whole into the staging memory, which the install holds until it is judged.
@@ -86,7 +82,7 @@ pub(crate) enum Why {
     Updater,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
     Idle,
     Waiting(Why),
@@ -117,9 +113,13 @@ pub(crate) fn read_record(id: &str, why: Why) -> Result<(), lichen_kcore::ingres
 /// Ask fs for the small file at `path` (read whole into the staging memory); the answer comes through `record_done`.
 #[cfg_attr(feature = "kcold", unsafe(link_section = ".kcold.text"))]
 pub(crate) fn read_file(path: &str, why: Why) -> Result<(), lichen_kcore::ingress::Refusal> {
-    queue().request_record(path)?;
     // SAFETY: core 0 only, as `queue`; the reference ends with this call.
     let st = unsafe { STASH.get() };
+    // a read that failed frees the slot before its answer is picked up: the next one waits, or it would never come
+    if st.read != Read::Idle {
+        return Err(lichen_kcore::ingress::Refusal::Busy);
+    }
+    queue().request_record(path)?;
     (st.read, st.exists, st.len) = (Read::Waiting(why), false, 0);
     Ok(())
 }
@@ -186,6 +186,7 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
         Job::Window => {}
         // an install's own put (#864)
         _ if super::pkginstall::step_done(job, status) => {}
+        _ if super::appremove::step_done(job, status) => {}
         // every other job is the dev console's; an image without it files none
         _ => {
             #[cfg(all(feature = "sys-dev", not(feature = "dev-bt")))]
@@ -199,7 +200,9 @@ pub(super) fn report(job: Job, status: i32, _text: &str) {
 pub(super) fn lost(job: Job) {
     if job == Job::Load && queue().is_record() {
         record_report(lichen_abi::err::EIO as i32);
-    } else if job == Job::Put && super::pkginstall::step_done(job, lichen_abi::err::EIO as i32) {
+    } else if super::pkginstall::step_done(job, lichen_abi::err::EIO as i32)
+        || super::appremove::step_done(job, lichen_abi::err::EIO as i32)
+    {
     } else if job == Job::Load {
         super::plaunch::load_refused(lichen_abi::err::EIO);
     } else if cfg!(feature = "c6-mgr") && job == Job::Window {

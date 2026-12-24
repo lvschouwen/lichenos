@@ -78,6 +78,7 @@ pub mod pubtrust;
 pub mod radios;
 pub mod restart;
 pub mod ring;
+pub mod rmjob;
 pub mod saverraise;
 pub mod sched;
 pub mod sdfault;

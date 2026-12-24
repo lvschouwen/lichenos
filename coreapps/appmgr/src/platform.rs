@@ -8,7 +8,6 @@ use lichen_sdk::abi::svc::fs::{open, FileKind};
 use lichen_sdk::abi::svc::proc::NAME_MAX;
 use lichen_sdk::fs::{FileId, Fs};
 use lichen_sdk::pkginstall::{PkgStatus, PUBLISHERS_MAX};
-use lichen_sdk::secret::Secret;
 use lichen_sdk::system::{clip, System};
 use lichen_sdk::{Error, Os};
 
@@ -145,16 +144,15 @@ pub trait Platform {
     fn remove(&mut self, id: &str) -> Result<(), Error>;
 }
 
-/// The real platform over the SDK's fs client; a system app's fs policy covers `/apps`.
+/// The real platform over the SDK: the fs service's policy lets a system app read `/apps`, the system service changes it.
 pub struct SdkPlatform<O: Os> {
     fs: Option<Fs<O>>,
-    /// None where there is no secret service: no app can have kept anything there.
-    secrets: Option<Secret<O>>,
+    sys: Option<System<O>>,
 }
 
 impl<O: Os> SdkPlatform<O> {
     pub fn connect(os: O) -> Self {
-        SdkPlatform { fs: Fs::connect(os).ok(), secrets: Secret::connect(os).ok() }
+        SdkPlatform { fs: Fs::connect(os).ok(), sys: System::connect(os).ok() }
     }
 }
 
@@ -224,32 +222,11 @@ impl<O: Os> Platform for SdkPlatform<O> {
         let _ = fs.close(f);
     }
 
-    /// What the app kept in the secret service goes first (#772: a remove that then fails can be run again, one that
-    /// left secrets behind could not be noticed). Then the tombstone (the version floor stays, `apprec` module doc), then the ELF. A record that does not decode is
-    /// refused (only the dev console's `pkg app forget` clears it); an app placed by hand only loses its ELF. The page
-    /// cannot know whether another launcher runs the app: removing its file does not touch the process, which holds its
-    /// image in memory. Data under `/data/<id>` is kept.
+    /// The kernel's job (#892): the version floor stays, what the app kept in the secret service goes with it, and so does
+    /// its image. Data under `/data/<id>` is kept. The card is looked at first, for the words of a card that is not there.
     fn remove(&mut self, id: &str) -> Result<(), Error> {
-        let (mut buf, mut p) = ([0u8; MAX_LEN], [0u8; PATH_CAP]);
-        if let Some(s) = &mut self.secrets {
-            s.purge_app(id)?;
-        }
-        if let Some(n) = self.record(id, &mut buf)? {
-            let old = AppRecord::decode(&buf[..n]).map_err(|_| Error::INVAL)?;
-            if old.phase != Phase::Removed {
-                let mut out = [0u8; MAX_LEN];
-                let len = apprec::removed(&old).encode(&mut out).map_err(|_| Error::INVAL)?;
-                let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-                // written in place: a cut here leaves a record nothing decodes, which refuses the app and every install
-                // over it until the dev console clears it, so the floor is never lost quietly
-                fs.write_file(app_path(id, REC_FILE, &mut p)?, &out[..len])?;
-            }
-        }
-        let fs = self.fs.as_mut().ok_or(Error::NODEV)?;
-        match fs.remove(app_path(id, ELF_FILE, &mut p)?) {
-            Ok(()) | Err(Error::NOENT) => Ok(()),
-            Err(e) => Err(e),
-        }
+        card_ready(self.fs.as_mut())?;
+        self.sys.as_mut().ok_or(Error::NOSYS)?.app_remove(id)
     }
 }
 

@@ -1,11 +1,11 @@
 //! Installed apps (#640, #864): what is on the card under `/apps/<id>/`, in what state, with which grants, and the
-//! launch, terminate and remove a launcher (Home) or Settings page offers on top. A thin layer over `Fs` and `Proc`:
+//! launch and terminate a launcher (Home) offers on top. A thin layer over `Fs` and `Proc`:
 //! the record format and every decision are `lichen_abi::apprec`, shared with the kernel's install.
 //!
 //! Installing is not here: a package passes the kernel's signature check on its way to the card (the console's `fs put`
-//! of `app.pkg`), and an app never writes a record itself. The record is display data (`apprec` module doc); the
+//! of `app.pkg`), and an app never writes a record itself. Removing is `System::app_remove`, the kernel's job too (#892). The record is display data (`apprec` module doc); the
 //! launch cuts the real caps from the ELF's own manifest.
-use crate::abi::apprec::{self, AppRecord, Health, RecFile, RemoveRefusal, ELF_FILE, MAX_LEN, REC_FILE};
+use crate::abi::apprec::{self, AppRecord, Health, RecFile, ELF_FILE, MAX_LEN, REC_FILE};
 use crate::abi::svc::fs::{open, FileKind};
 use crate::abi::svc::proc::NAME_MAX;
 use crate::fs::Fs;
@@ -137,34 +137,6 @@ pub fn launch<O: Os>(fs: &mut Fs<O>, proc: &mut Proc<O>, id: &str) -> Result<u32
 /// Ends the process `pid` and reaps it.
 pub fn terminate<O: Os>(proc: &mut Proc<O>, pid: u32) -> Result<Status> {
     proc.stop(pid)
-}
-
-/// Removes app `id`: first the record written again as a tombstone (the version floor stays, `apprec` module doc), then
-/// the ELF. `running` is the caller's own knowledge of whether it still has the app's process (a running app is BUSY:
-/// end it first). A record that does not decode is refused (INVAL: only the dev console's `pkg app forget` clears it);
-/// an app with no record (placed by hand) only loses its ELF. Data under `/data/<id>` is not touched.
-pub fn remove<O: Os>(fs: &mut Fs<O>, id: &str, running: bool) -> Result<()> {
-    apprec::may_remove(running).map_err(|RemoveRefusal::Running| Error::BUSY)?;
-    let mut buf = [0u8; PATH_CAP];
-    let me = match info(fs, id) {
-        Ok(i) => Some(i),
-        Err(Error::NOENT) => None,
-        Err(e) => return Err(e),
-    };
-    if let Some(me) = me {
-        if me.health == Health::BadRecord {
-            return Err(Error::INVAL);
-        }
-        if let Some(old) = me.record().filter(|r| r.phase != apprec::Phase::Removed) {
-            let mut out = [0u8; MAX_LEN];
-            let n = apprec::removed(&old).encode(&mut out).map_err(|_| Error::INVAL)?;
-            fs.save_atomic(path(id, REC_FILE, &mut buf)?, &out[..n])?;
-        }
-    }
-    match fs.remove(path(id, ELF_FILE, &mut buf)?) {
-        Ok(()) | Err(Error::NOENT) => Ok(()),
-        Err(e) => Err(e),
-    }
 }
 
 #[cfg(test)]

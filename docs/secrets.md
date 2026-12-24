@@ -14,10 +14,10 @@ pure and host-tested: `kcore::secretsvc` (the request), `secrets` (session), `se
   pinned when it installed the signed package: name, publisher id and ELF SHA-256, in internal flash. The record on the card
   is never asked. Anything else (put on the card by hand, or changed there) has its own session-only namespace under a
   publisher made of its hash, and `Persist::Persistent` is `ENOTSUP`.
-- **Lifecycle.** An update by the same publisher moves the pin and keeps the secrets. `pkg app remove` and `forget`, and a
-  system app's `Purge`, wipe what the app kept and its pin; an instance still running gets `EPERM` from then on. An install
-  of an app of that name from another publisher does the same to what the old one kept and to a copy of it that still
-  runs. The access always ends first, then the stores change, and it stays ended when the flash fails (#896).
+- **Lifecycle.** An update by the same publisher moves the pin and keeps the secrets. Removing the app
+  (the Apps page; also one whose record is damaged) and a system app's `Purge` wipe what the app kept and its pin; an
+  instance still running gets `EPERM` from then on. An install of an app of that name from another publisher does the
+  same to what the old one kept and to a copy of it that still runs. The access always ends first, then the stores change, and it stays ended when the flash fails (#896).
 - **A pin that cannot be written** is tried a second time. If that fails too the app is installed but not vouched for: the
   Apps page says so (`PKG_STATUS`: `Done` with the reason `secret_pin`), and the same version may be installed again, as
   for any installed app with `APP_SECRETS` whose ELF no pin names (a card from another badge).
@@ -72,7 +72,10 @@ They **can**:
 
 - Signed install exists only in `sys-dev` images (the console's `pkg` words), so new pins come from there; every slot image
   honours them.
-- A card app removed by a system app through the fs service is purged only if that app also calls `Secret::purge_app`.
+- A removed app's secrets go with it (the Apps page and the console use the same kernel job, #892). When the flash refuses
+  that, they stay until the next start tries again; only the same publisher's app, installed again before that, finds them.
+- `fs rm` on the dev console removes files and nothing else: the pin (one of 12 places) and the secrets of an app whose
+  image or record went that way stay until the app is removed or installed again.
 - For crates that need random numbers (an SSH stack), `lichen_sdk::getrandom_custom_backend!` (docs/sdk.md).
 
 ## Saved Wi-Fi networks (#863)

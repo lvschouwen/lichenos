@@ -1,7 +1,8 @@
-//! Installing an app package from the card and the trusted publishers (#863, #864): the calls on the system service.
+//! Installing an app package from the card, removing an app (#892) and the trusted publishers (#863, #864): the calls on
+//! the system service.
 //! The kernel reads, judges and writes; an unknown publisher is asked about at the badge itself, and nothing here can
-//! answer that question: there is no call that confirms or adds a publisher. `pkg_install` needs `UPDATE`,
-//! `publisher_revoke` needs `SETTINGS_WRITE`; the status and the list are open.
+//! answer that question: there is no call that confirms or adds a publisher. `pkg_install` and
+//! `app_remove` need `UPDATE`, `publisher_revoke` needs `SETTINGS_WRITE`; the status and the list are open.
 use crate::abi::svc::pkginstall::ID_LEN;
 use crate::abi::svc::pkginstall::{PkgReply, PkgRequest};
 use crate::os::{Error, Os, Result};
@@ -35,6 +36,17 @@ impl<O: Os> System<O> {
         let mut b = [0; crate::abi::msg::MSG_MAX];
         match self.call_pkg(&PkgRequest::Install { id }, &mut b)? {
             PkgReply::Accepted => Ok(()),
+            _ => Err(Error::PROTO),
+        }
+    }
+
+    /// Remove the installed app `id`, with what it kept in the secret service; `Ok` when it is gone. Its data stays, and
+    /// so does the version floor. BUSY: it is running; AGAIN: the card is in use, or another install or removal is under
+    /// way. An app whose record is damaged goes completely, floor and record included. Waits for the end (the kernel answers INPROGRESS until then).
+    pub fn app_remove(&mut self, id: &str) -> Result<()> {
+        let mut b = [0; crate::abi::msg::MSG_MAX];
+        match self.call_pkg(&PkgRequest::Remove { id }, &mut b)? {
+            PkgReply::Removed => Ok(()),
             _ => Err(Error::PROTO),
         }
     }
@@ -91,11 +103,18 @@ mod tests {
     #[test]
     fn the_package_calls_reach_the_service_and_its_refusals_the_caller() {
         let os = MockOs::new();
-        os.serve(id::SYSTEM, |_, bytes| {
+        let mut asked = 0;
+        os.serve(id::SYSTEM, move |_, bytes| {
             let (h, req) = msg::decode::<Request>(bytes).unwrap();
             match req.unwrap() {
                 Request::PkgInstall { id: "busy" } => error(&h, crate::abi::err::EBUSY),
                 Request::PkgInstall { .. } => reply(&h, &Reply::PkgAccepted, None),
+                Request::AppRemove { id: "runs" } => error(&h, crate::abi::err::EBUSY),
+                Request::AppRemove { .. } if asked < 2 => {
+                    asked += 1;
+                    error(&h, crate::abi::err::EINPROGRESS)
+                }
+                Request::AppRemove { .. } => reply(&h, &Reply::AppRemoved, None),
                 Request::PkgStatus => reply(
                     &h,
                     &Reply::PkgStatus(Wire {
@@ -124,6 +143,8 @@ mod tests {
         let mut s = System::connect(&os).unwrap();
         assert_eq!(s.pkg_install("tetris"), Ok(()));
         assert_eq!(s.pkg_install("busy"), Err(Error::BUSY));
+        assert_eq!(s.app_remove("tetris"), Ok(()), "asked until the kernel is done");
+        assert_eq!(s.app_remove("runs"), Err(Error::BUSY));
         let st = s.pkg_status().unwrap();
         assert_eq!((st.phase, st.title.as_str(), st.version.as_str(), st.caps), (Phase::Asking, "Tetris", "1.0.0", 4));
         assert_eq!(s.publisher(0), Ok((1, Some([3; 8]))));

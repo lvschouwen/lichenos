@@ -123,7 +123,7 @@ impl Publisher {
     }
 }
 
-/// The four requests an app that installs and revokes makes, as their own payload type. Wire-identical to the same
+/// The five requests an app that installs, removes and revokes makes, as their own payload type. Wire-identical to the same
 /// variants of `system::Request` (a test pins it), but an app that sends only these links only their encoding: the whole
 /// system service's request and reply codecs are 3.6 KB of a 64 KiB core app (#864). A server never decodes this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +132,7 @@ pub enum PkgRequest<'a> {
     Status,
     Publishers { index: u8 },
     Revoke { id: [u8; ID_LEN] },
+    Remove { id: &'a str },
 }
 
 impl PkgRequest<'_> {
@@ -143,12 +144,13 @@ impl PkgRequest<'_> {
             PkgRequest::Status => op::PKG_STATUS,
             PkgRequest::Publishers { .. } => op::PUBLISHERS,
             PkgRequest::Revoke { .. } => op::PUBLISHER_REVOKE,
+            PkgRequest::Remove { .. } => op::APP_REMOVE,
         }
     }
     #[inline(always)]
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
-            PkgRequest::Install { id } => w.str(id, super::proc::NAME_MAX),
+            PkgRequest::Install { id } | PkgRequest::Remove { id } => w.str(id, super::proc::NAME_MAX),
             PkgRequest::Status => Ok(()),
             PkgRequest::Publishers { index } => w.u8(index),
             PkgRequest::Revoke { id } => w.raw(&id),
@@ -166,13 +168,14 @@ super::payload!(
     crate::msg::Kind::Request
 );
 
-/// The replies to `PkgRequest`, wire-identical to `system::Reply`'s four variants for those ops. A client never encodes it.
+/// The replies to `PkgRequest`, wire-identical to `system::Reply`'s five variants for those ops. A client never encodes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PkgReply<'a> {
     Accepted,
     Status(PkgStatus<'a>),
     Publisher(Publisher),
     Revoked,
+    Removed,
 }
 
 impl<'a> PkgReply<'a> {
@@ -183,6 +186,7 @@ impl<'a> PkgReply<'a> {
             PkgReply::Status(_) => op::PKG_STATUS,
             PkgReply::Publisher(_) => op::PUBLISHERS,
             PkgReply::Revoked => op::PUBLISHER_REVOKE,
+            PkgReply::Removed => op::APP_REMOVE,
         }
     }
     fn put_body(&self, _: &mut Writer) -> WireResult<()> {
@@ -196,6 +200,7 @@ impl<'a> PkgReply<'a> {
             o::PKG_STATUS => PkgReply::Status(PkgStatus::get(r)?),
             o::PUBLISHERS => PkgReply::Publisher(Publisher::get(r)?),
             o::PUBLISHER_REVOKE => PkgReply::Revoked,
+            o::APP_REMOVE => PkgReply::Removed,
             _ => return Err(WireError::UnknownOp),
         })
     }
@@ -258,11 +263,12 @@ mod tests {
         use crate::svc::system::{Reply, Request};
         let mut a = [0u8; 256];
         let mut b = [0u8; 256];
-        let pairs: [(PkgRequest, Request); 4] = [
+        let pairs: [(PkgRequest, Request); 5] = [
             (PkgRequest::Install { id: "tetris" }, Request::PkgInstall { id: "tetris" }),
             (PkgRequest::Status, Request::PkgStatus),
             (PkgRequest::Publishers { index: 3 }, Request::Publishers { index: 3 }),
             (PkgRequest::Revoke { id: [7; 8] }, Request::PublisherRevoke { id: [7; 8] }),
+            (PkgRequest::Remove { id: "tetris" }, Request::AppRemove { id: "tetris" }),
         ];
         for (n, w) in pairs {
             let (la, lb) = (encode(&n, 5, &mut a).unwrap(), encode(&w, 5, &mut b).unwrap());
@@ -280,7 +286,7 @@ mod tests {
             shm: 2,
             services: 4,
         };
-        let replies: [(Reply, PkgReply); 4] = [
+        let replies: [(Reply, PkgReply); 5] = [
             (Reply::PkgAccepted, PkgReply::Accepted),
             (Reply::PkgStatus(st), PkgReply::Status(st)),
             (
@@ -288,6 +294,7 @@ mod tests {
                 PkgReply::Publisher(Publisher { count: 1, id: Some([2; 8]) }),
             ),
             (Reply::PublisherRevoked, PkgReply::Revoked),
+            (Reply::AppRemoved, PkgReply::Removed),
         ];
         for (w, n) in replies {
             let lb = encode(&w, 9, &mut b).unwrap();

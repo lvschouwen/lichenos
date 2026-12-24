@@ -42,13 +42,10 @@ pub(super) fn run(cmd: &mut Cmd<'_>) {
             **ok = done.is_ok();
         }
         Cmd::Vouched { app, sha, yes } => **yes = attest(app, sha).vouch == Vouch::Yes,
-        #[cfg(feature = "dev-pkgapp")]
-        Cmd::Removed { app } => {
+        Cmd::Removed { app, ok } => {
             // SAFETY: as above.
             let who = unsafe { WHO.get() };
-            if with_vault(|v| secretvault::removed(who, runs(app), kept(), v, app)).is_err() {
-                kprintln!("secrets: could not purge {app}");
-            }
+            **ok = with_vault(|v| secretvault::removed(who, runs(app), kept(), v, app)).is_ok();
         }
     }
 }

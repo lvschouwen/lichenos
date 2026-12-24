@@ -74,6 +74,7 @@ struct TestHost<'a> {
     up: Option<lichen_abi::svc::updater::Phase>,
     up_paths: Vec<String>,
     job: crate::instjob::InstallJob,
+    removal: crate::rmjob::RemoveJob,
     /// What `notices_changed` was last told.
     unread: bool,
     /// What `alert_clear` answers, and the processes `name_of` knows.
@@ -175,6 +176,12 @@ impl<'a> Host for TestHost<'a> {
     }
     fn pkg_install(&mut self, _pid: u32, id: &str) -> Result<(), isize> {
         self.job.begin(id).map_err(|e| if e == "busy" { err::EBUSY } else { err::EINVAL })
+    }
+    fn app_remove(&mut self, pid: u32, id: &str) -> Result<(), isize> {
+        match self.removal.ask(pid, id, Default::default())? {
+            crate::rmjob::Ask::Start => Err(err::EINPROGRESS),
+            crate::rmjob::Ask::Removed => Ok(()),
+        }
     }
     fn pkg_status<'v>(
         &mut self,
@@ -293,6 +300,7 @@ fn svc(ram: &mut [u8]) -> SystemSvc<TestHost<'_>> {
         up: None,
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
+        removal: crate::rmjob::RemoveJob::new(),
         unread: false,
         clear: false,
         names: Vec::new(),
@@ -431,6 +439,7 @@ fn store_errors_map_to_errnos() {
         up: None,
         up_paths: Vec::new(),
         job: crate::instjob::InstallJob::new(),
+        removal: crate::rmjob::RemoveJob::new(),
         unread: false,
         clear: false,
         names: Vec::new(),
@@ -860,6 +869,29 @@ fn no_system_op_confirms_or_adds_a_publisher() {
     // the settings log's own key space has no publisher store reachable by name
     assert_eq!(get(&mut s, CORE, "kernel.pub.0"), Err(err::ENOENT));
     assert_eq!(set(&mut s, effective_caps(cap::ALL, Origin::System), "kernel.pub.0", &[7; 32]), Err(err::EROFS));
+}
+
+/// #892: only the right to change apps starts a removal, and who has it changes nothing else with it.
+#[test]
+fn an_app_is_removed_for_a_caller_with_the_right_and_for_nobody_else() {
+    use lichen_abi::manifest::{effective_caps, Origin};
+    let mut ram = vec![0xFFu8; 2 * crate::nor::SECTOR];
+    let mut s = svc(&mut ram);
+    let ask = Request::AppRemove { id: "tetris" };
+    let without = effective_caps(cap::ALL & !cap::UPDATE, Origin::System);
+    for caps in [0, SD, effective_caps(cap::ALL, Origin::Sd), without] {
+        assert_eq!(call(&mut s, caps, ask, |_| {}), Err(err::EPERM), "{caps:#x}");
+        assert!(!s.host().removal.busy(), "{caps:#x}");
+    }
+    let updater = effective_caps(cap::UPDATE, Origin::System);
+    for _ in 0..2 {
+        assert_eq!(call(&mut s, updater, ask, |_| {}), Err(err::EINPROGRESS));
+    }
+    let gone = s.host().removal.record(err::ENOENT as i32, None, &mut [0; lichen_abi::apprec::MAX_LEN]);
+    assert_eq!(gone, Some(crate::rmjob::Do::Remove(lichen_abi::apprec::Part::Elf)));
+    let path = "/apps/tetris/app.elf";
+    s.host().removal.stepped(lichen_abi::svc::blk::Job::Remove, path, 0);
+    call(&mut s, updater, ask, |r| assert_eq!(r, Reply::AppRemoved)).unwrap();
 }
 
 #[test]

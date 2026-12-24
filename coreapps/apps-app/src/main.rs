@@ -23,10 +23,10 @@ use lichen_ui::Key;
 const SPEC: Spec = Spec {
     name: "Apps",
     version: "0.1.0",
-    // UPDATE: the system service refuses PKG_INSTALL without it; SETTINGS_WRITE: revoking a publisher; APP_SECRETS:
-    // removing an app forgets what it kept (#772). No cap confirms a publisher: that is the kernel's key scan.
-    caps: cap::UPDATE | cap::SETTINGS_WRITE | cap::APP_SECRETS,
-    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS, id::SECRET]),
+    // UPDATE: the system service refuses PKG_INSTALL and APP_REMOVE without it; SETTINGS_WRITE: revoking a publisher.
+    // No cap confirms a publisher: that is the kernel's key scan.
+    caps: cap::UPDATE | cap::SETTINGS_WRITE,
+    services: services(&[id::GFX, id::INPUT, id::SYSTEM, id::FS]),
     // Draws straight into the mapped surface (#805), as Home and Status do.
     heap_max: 24 * 1024, // the list of apps is one block of at most 16 KiB (`MAX_APPS`)
     shm_max: 1152 * 1024,

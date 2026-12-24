@@ -7,7 +7,8 @@
 //! - `pkg clear`: trust nobody.
 //! - `pkg app info <id>`: the installed app's record (versions, publisher, grants) and its ELF's length and CRC;
 //! - `pkg app remove <id>`: write the tombstone record (the version floor stays), then remove the ELF (refused while the
-//!   app runs); `pkg app forget <id>` clears a tombstone, and with it the floor.
+//!   app runs); one whose record does not decode goes completely. `pkg app forget <id>` clears a tombstone, and with it the
+//!   floor.
 //!
 //! Installing is `fs put <len> /apps/<id>/app.pkg` (then data, commit): the signature, version floor and publisher rule
 //! decide, and the grants are printed before the install's first write.

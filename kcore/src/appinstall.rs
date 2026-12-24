@@ -217,7 +217,7 @@ pub enum Tombstone {
     Write(usize),
     /// No record, or already a tombstone: only the ELF goes.
     ElfOnly,
-    /// The record does not decode: refused (the dev console's `pkg app forget` clears what is broken).
+    /// The record does not decode: there is no floor to keep (`rmjob` removes the app completely).
     BadRecord,
 }
 

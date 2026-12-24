@@ -136,6 +136,8 @@ pub mod op {
     pub const SCREEN_STATE: u16 = 34;
     /// What the keeper of the notices (the gfx service, #953) needs of the kernel, `Reply::Alert`: needs `cap::NOTICES`.
     pub const ALERT_STATE: u16 = 35;
+    /// Remove an installed app (#892): needs `cap::UPDATE`. EINPROGRESS while it is under way: ask again until it answers.
+    pub const APP_REMOVE: u16 = 36;
 }
 
 /// How many processes may hold a notice at once.
@@ -536,6 +538,9 @@ pub enum Request<'a> {
         pid: u32,
         unread: bool,
     },
+    AppRemove {
+        id: &'a str,
+    },
 }
 
 impl<'a> Request<'a> {
@@ -555,6 +560,7 @@ impl<'a> Request<'a> {
             Request::LockState => op::LOCK_STATE,
             Request::ScreenState => op::SCREEN_STATE,
             Request::AlertState { .. } => op::ALERT_STATE,
+            Request::AppRemove { .. } => op::APP_REMOVE,
             Request::Log { .. } => op::LOG,
             Request::SysInfo => op::SYSINFO,
             Request::Health => op::HEALTH,
@@ -588,7 +594,7 @@ impl<'a> Request<'a> {
                 w.u32(pid)?;
                 w.bool(unread)
             }
-            Request::PkgInstall { id } => w.str(id, crate::svc::proc::NAME_MAX),
+            Request::PkgInstall { id } | Request::AppRemove { id } => w.str(id, crate::svc::proc::NAME_MAX),
             Request::Publishers { index } => w.u8(index),
             Request::PublisherRevoke { id } => w.raw(&id),
             Request::NotifySet { count } => w.u16(count),
@@ -635,6 +641,7 @@ impl<'a> Request<'a> {
             op::LOCK_STATE => Request::LockState,
             op::SCREEN_STATE => Request::ScreenState,
             op::ALERT_STATE => Request::AlertState { pid: r.u32()?, unread: r.bool()? },
+            op::APP_REMOVE => Request::AppRemove { id: r.str(crate::svc::proc::NAME_MAX)? },
             op::PUBLISHER_REVOKE => {
                 let mut id = [0u8; pkginstall::ID_LEN];
                 id.copy_from_slice(r.raw(pkginstall::ID_LEN)?);
@@ -740,6 +747,8 @@ pub enum Reply<'a> {
         clear: bool,
         name: &'a str,
     },
+    /// APP_REMOVE: the app is gone.
+    AppRemoved,
 }
 
 impl<'a> Reply<'a> {
@@ -758,6 +767,7 @@ impl<'a> Reply<'a> {
             Reply::Lock { .. } => op::LOCK_STATE,
             Reply::Screen { .. } => op::SCREEN_STATE,
             Reply::Alert { .. } => op::ALERT_STATE,
+            Reply::AppRemoved => op::APP_REMOVE,
             Reply::Logged => op::LOG,
             Reply::SysInfo(_) => op::SYSINFO,
             Reply::Health(_) => op::HEALTH,
@@ -785,7 +795,7 @@ impl<'a> Reply<'a> {
     fn put_body(&self, w: &mut Writer) -> WireResult<()> {
         match *self {
             Reply::UpdaterAccepted | Reply::UpdaterAborted => Ok(()),
-            Reply::PkgAccepted | Reply::PublisherRevoked | Reply::NotifySet => Ok(()),
+            Reply::PkgAccepted | Reply::PublisherRevoked | Reply::NotifySet | Reply::AppRemoved => Ok(()),
             Reply::Notice(n) => {
                 w.u32(n.pid)?;
                 w.u16(n.count)
@@ -902,6 +912,7 @@ impl<'a> Reply<'a> {
             op::NOTIFY_GET => Reply::Notice(Notice { pid: r.u32()?, count: r.u16()? }),
             op::LOCK_STATE => Reply::Lock { locked: r.bool()?, progress: r.u8()? },
             op::SCREEN_STATE => Reply::Screen { locked: r.bool()?, progress: r.u8()?, saver: r.bool()? },
+            op::APP_REMOVE => Reply::AppRemoved,
             op::ALERT_STATE => Reply::Alert { clear: r.bool()?, name: r.str(crate::svc::proc::NAME_MAX)? },
             op::LOG_READ => Reply::LogChunk { at: r.u32()?, total: r.u32()?, data: r.bytes(LOG_CHUNK)? },
             op::LOG => Reply::Logged,
@@ -1181,6 +1192,17 @@ mod tests {
         assert_eq!((op_needs(id::SYSTEM, op::PKG_STATUS), op_needs(id::SYSTEM, op::PUBLISHERS)), (0, 0));
         // the last op is the revoke: no op after it adds or confirms a publisher
         assert_eq!(op::PUBLISHER_REVOKE, op::PKG_INSTALL + 3);
+    }
+
+    #[test]
+    fn the_app_remove_op_round_trips_and_needs_the_right_to_change_apps() {
+        let ops = check_payload!(Request, &[Request::AppRemove { id: "tetris" }]);
+        assert!(ops[op::APP_REMOVE as usize]);
+        let ops = check_payload!(Reply, &[Reply::AppRemoved]);
+        assert!(ops[op::APP_REMOVE as usize]);
+        use crate::manifest::{cap, op_needs};
+        assert_eq!(op_needs(id::SYSTEM, op::APP_REMOVE), cap::UPDATE);
+        assert_eq!(op::APP_REMOVE, op::ALERT_STATE + 1);
     }
 
     #[test]

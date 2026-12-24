@@ -215,6 +215,8 @@ fn cold_globs(plat: &str) -> Vec<&'static str> {
             // #864: the install job and the trust gate around it, reached from the cold install glue only
             ".text.*12lichen_kcore7instjob*",
             ".text.*12lichen_kcore8pubtrust*",
+            // #892: the removal job, reached from its cold glue only
+            ".text.*12lichen_kcore5rmjob*",
             ".text.*10lichen_abi6apprec*",
             ".text.*15ed25519_compact[1-9]*",
             ".rodata.*15ed25519_compact[1-9]*",
