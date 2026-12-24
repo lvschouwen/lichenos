@@ -132,7 +132,7 @@ controller nor its interrupt entry. When the controller runs: `docs/c6-boot.md`,
 
 | | shipped | `ble` |
 |---|---|---|
-| packed image | 533,952 B | 796,672 B |
+| packed image | 533,952 B | 796,864 B |
 | heap | 114,688 B | 198,656 B |
 | stack pool | 3 slots | 4 slots (+8,448 B) |
 | static SRAM (`_stack_top` - 0x40800000) | 312,576 B | 434,432 B |
@@ -141,8 +141,10 @@ controller nor its interrupt entry. When the controller runs: `docs/c6-boot.md`,
 - **The heap** takes what the SRAM has left but 16 KB (`c6/kernel/ble.ld` stops the build otherwise), so that a run shows what
   Wi-Fi and Bluetooth need together. esp-alloc's hooks count each radio's use and peak (`lichen_c6_diag::users`, 3,104 B of
   marks): `c6 ble mem:` every 10 s while the controller is on, and after each start and stop. The pools the controller surely
-  takes are 8,684 B; the rest of its need only a run shows.
-- **A start is refused** ("no memory") below 33,260 B free, or when its largest pool does not fit in one piece: esp-radio halts the
+  takes are 8,684 B; its library's message buffers come on top, up to 10,752 B (12 of 256 B, 24 of 320 B), one block at a time
+  while it runs. The rest of its need only a run shows.
+- **A start is refused** ("no memory") below 33,260 B free (the pools and 24 KB for the message buffers, the rest and Wi-Fi; set
+  for good when a run with both radios on has shown the peaks), or when its largest pool does not fit in one piece: esp-radio halts the
   chip when the controller finds no memory. That can still happen after the start, when Wi-Fi takes the rest of the heap and the
   controller then has an event to hand over; the final heap has to hold both peaks and a margin.
 - **The interrupt.** The controller's two sources (`BT_MAC`, `LP_TIMER`) share CPU line 16 with Wi-Fi. esp-radio asks the PLIC

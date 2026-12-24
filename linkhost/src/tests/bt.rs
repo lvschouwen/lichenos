@@ -5,7 +5,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use lichen_bt::{Error, Info, Pipe, PipeError};
-use lichen_c6_sdio::ble::Do;
+use lichen_c6_sdio::ble::{Do, START_PAUSE_MS};
 use lichen_link::hci::{event, opcode};
 use lichen_link::msg::bt_refusal;
 use lichen_link::BtState;
@@ -57,8 +57,9 @@ fn complete(op: u16, ret: &[u8]) -> Vec<u8> {
 
 /// The C6's radio thread for one pass: it starts and stops the controller, which answers the start-up's three commands.
 fn controller(r: &mut Rig) {
+    let now = r.s.now;
     let ble = &mut r.s.eng.ble;
-    match ble.take(true) {
+    match ble.take(true, now) {
         Some(Do::Start) => ble.started(),
         Some(Do::Stop) => ble.stopped(),
         None => {}
@@ -103,7 +104,7 @@ fn the_start_up_crosses_the_link_ten_times_over() {
     let (mut r, b) = up();
     for round in 1..=10 {
         r.h.bt_switch(true).unwrap();
-        pass(&mut r, 100);
+        pass(&mut r, START_PAUSE_MS);
         let info = start(&mut r, b, 500).unwrap();
         assert_eq!((info.version.hci_version, info.acl_len, info.acl_count), (12, 251, 12));
         r.h.bt_switch(false).unwrap();
@@ -120,7 +121,7 @@ fn a_refusal_comes_with_its_reason_and_the_channel_stays_silent() {
     let (mut r, b) = up();
     r.h.bt_switch(true).unwrap();
     for _ in 0..100 {
-        if r.s.eng.ble.take(true) == Some(Do::Start) {
+        if r.s.eng.ble.take(true, r.s.now) == Some(Do::Start) {
             r.s.eng.ble.failed(bt_refusal::NO_MEMORY);
         }
         r.step();

@@ -1,7 +1,7 @@
 //! A hostile host and Bluetooth (#873): the controller runs only while a live host asks, and it is never given anything that
 //! transmits, more than one command at a time, or a command of an earlier session.
 use super::*;
-use crate::ble::{BAD_PARAMS, DISALLOWED, Do, EVENT_MAX, EVENTS};
+use crate::ble::{BAD_PARAMS, DISALLOWED, Do, EVENT_MAX, EVENTS, START_PAUSE_MS};
 use lichen_link::hci::{self, event, opcode};
 use lichen_link::msg::bt_refusal;
 
@@ -36,7 +36,7 @@ impl Thread {
     }
 
     pub fn step(&mut self, s: &mut Sim) {
-        while let Some(what) = s.eng.ble.take(true) {
+        while let Some(what) = s.eng.ble.take(true, s.now) {
             match what {
                 Do::Start if self.no_memory => s.eng.ble.failed(bt_refusal::NO_MEMORY),
                 Do::Start => {
@@ -141,7 +141,7 @@ fn it_is_off_until_the_host_asks_and_off_again_when_it_says_so() {
     assert_eq!((b.r.bt.starts, b.s.eng.ble.count.off, b.said()), (0, 1, vec![]));
     for i in 1..=10 {
         b.bt(true);
-        b.run(100, true);
+        b.run(START_PAUSE_MS, true);
         assert_eq!(b.said(), [state(BtState::On)]);
         assert!(b.hci(RESET), "round {i}: the credit came back");
         b.run(100, true);
@@ -234,7 +234,7 @@ fn a_controller_that_does_not_answer_can_be_switched_off_and_on() {
     assert_eq!(b.said(), [state(BtState::Off)]);
     b.r.bt.mute = false;
     b.bt(true);
-    b.run(50, true);
+    b.run(START_PAUSE_MS, true);
     assert!(b.hci(RESET));
     b.run(50, true);
     assert_eq!(b.said(), [state(BtState::On), sent(complete(opcode::RESET, &[0]))]);
@@ -245,8 +245,24 @@ fn off_and_on_again_before_the_thread_looks_makes_a_new_controller() {
     let mut b = Bench::bt_on();
     b.bt(false);
     b.bt(true);
-    b.run(50, true);
+    b.run(START_PAUSE_MS + 50, true);
     assert_eq!((b.said(), b.r.bt.starts), (vec![state(BtState::On)], 2));
+}
+
+#[test]
+fn a_host_that_keeps_switching_gets_one_start_a_pause_and_every_stop_at_once() {
+    let mut b = Bench::bt_on();
+    let from = b.s.now;
+    for i in 0..400 {
+        b.bt(i % 2 == 1);
+        b.run(50, true);
+        assert!(i % 2 == 1 || !b.r.bt.on(), "off is off");
+    }
+    let most = 1 + b.s.now.wrapping_sub(from) / START_PAUSE_MS;
+    assert!((2..=1 + most).contains(&b.r.bt.starts), "{} starts, at most {most}", b.r.bt.starts);
+    // and the wish that is left is served
+    b.run(START_PAUSE_MS + 50, true);
+    assert!(b.r.bt.on());
 }
 
 #[test]
@@ -290,7 +306,7 @@ fn nothing_of_a_session_reaches_the_controller_of_the_next() {
     b.s.eng.ble.from_controller(&event(0xFF, &[1]));
     b.s.hello();
     b.bt(true);
-    b.run(50, true);
+    b.run(START_PAUSE_MS + 50, true);
     assert_eq!((b.said(), b.r.bt.starts, b.r.bt.cmds), (vec![state(BtState::On)], 2, 0));
     assert!(b.hci(RESET), "and the new session has its credit");
 }
@@ -299,13 +315,13 @@ fn nothing_of_a_session_reaches_the_controller_of_the_next() {
 fn a_start_that_ends_after_its_host_is_gone_is_undone() {
     let mut b = Bench::up();
     b.bt(true);
-    assert_eq!(b.s.eng.ble.take(false), None, "Wi-Fi is busy");
-    assert_eq!(b.s.eng.ble.take(true), Some(Do::Start));
+    assert_eq!(b.s.eng.ble.take(false, 0), None, "Wi-Fi is busy");
+    assert_eq!(b.s.eng.ble.take(true, 0), Some(Do::Start));
     b.resync();
     b.s.eng.ble.started();
-    assert_eq!(b.s.eng.ble.take(true), Some(Do::Stop));
+    assert_eq!(b.s.eng.ble.take(true, 1), Some(Do::Stop), "a stop does not wait");
     b.s.eng.ble.stopped();
-    assert_eq!(b.s.eng.ble.take(true), None);
+    assert_eq!(b.s.eng.ble.take(true, START_PAUSE_MS + 1), None);
 }
 
 #[test]
@@ -325,7 +341,7 @@ fn a_quiesce_is_acked_when_the_controller_is_gone_and_refuses_a_new_start() {
     assert!(!b.r.bt.on());
     b.s.hello();
     b.bt(true);
-    b.run(50, true);
+    b.run(START_PAUSE_MS, true);
     assert!(b.r.bt.on());
 }
 

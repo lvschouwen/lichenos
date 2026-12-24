@@ -58,6 +58,10 @@ pub enum Do {
     Stop,
 }
 
+/// Between the end of a controller and the next start, so that a host that keeps switching does not hold up the radio thread,
+/// which serves Wi-Fi too. A stop never waits.
+pub const START_PAUSE_MS: u32 = 1_000;
+
 /// The controller, as the radio thread last said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ctrl {
@@ -109,6 +113,8 @@ pub struct Counts {
 
 pub struct BlePath {
     ctrl: Ctrl,
+    /// When the radio thread was last given something to do.
+    did_ms: Option<u32>,
     /// The host of this session wants it on.
     wanted: bool,
     /// The controller that runs or starts was asked for by a wish that is over.
@@ -132,6 +138,7 @@ impl BlePath {
     pub const fn new() -> BlePath {
         BlePath {
             ctrl: Ctrl::Off,
+            did_ms: None,
             wanted: false,
             void: false,
             closed: false,
@@ -299,16 +306,20 @@ impl BlePath {
 
     // ---- the radio thread's side ----
 
-    /// What to do now. A start is given once, and only when the thread `may_start`; a stop again until [`BlePath::stopped`].
-    pub fn take(&mut self, may_start: bool) -> Option<Do> {
-        match self.ctrl {
-            Ctrl::Off if self.wanted && may_start => {
+    /// What to do now. A start is given once, only when the thread `may_start` and [`START_PAUSE_MS`] after the last start or
+    /// stop; a stop at once, and again until [`BlePath::stopped`].
+    pub fn take(&mut self, may_start: bool, now_ms: u32) -> Option<Do> {
+        let paused = self.did_ms.is_none_or(|at| now_ms.wrapping_sub(at) >= START_PAUSE_MS);
+        let what = match self.ctrl {
+            Ctrl::Off if self.wanted && may_start && paused => {
                 self.ctrl = Ctrl::Starting;
-                Some(Do::Start)
+                Do::Start
             }
-            Ctrl::On if self.void => Some(Do::Stop),
-            _ => None,
-        }
+            Ctrl::On if self.void => Do::Stop,
+            _ => return None,
+        };
+        self.did_ms = Some(now_ms);
+        Some(what)
     }
 
     /// The controller runs. When nobody wants it any more, the next [`BlePath::take`] stops it.

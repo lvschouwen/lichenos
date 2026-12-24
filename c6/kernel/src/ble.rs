@@ -11,8 +11,9 @@ use crate::{sdio, threads, tick};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use esp_alloc::export::enumset::EnumSet;
 use esp_alloc::{EspHeap, MemoryCapability};
-use esp_hal::interrupt::InterruptStatus;
+use esp_hal::interrupt::{self, InterruptStatus};
 use esp_hal::peripherals::{BT, Interrupt};
+use esp_hal::system::Cpu;
 use esp_radio::ble::{Config, controller::BleConnector};
 use lichen_c6_diag::users::{self, Users};
 use lichen_c6_sched::Tid;
@@ -151,8 +152,13 @@ const EVENT_LOW: u16 = 8;
 /// What the controller surely takes: its packet pools, the largest of them in one piece.
 const ACL_POOL: usize = ACL_BYTES as usize * ACL_COUNT as usize;
 const POOLS: usize = ACL_POOL + EVENT_BYTES as usize * (EVENT_HIGH + EVENT_LOW) as usize;
-/// Its other tables, whose size only a run shows, and what Wi-Fi may still ask for while Bluetooth is on.
+/// The controller library's own message buffers (12 of 256 B and 24 of 320 B, `r_esp_ble_msys_init` in esp-radio), taken one block
+/// at a time while it runs: up to this much, out of the margin.
+const MSYS: usize = 12 * 256 + 24 * 320;
+/// For the message buffers, its other tables, whose size only a run shows, and what Wi-Fi may still ask for while Bluetooth is
+/// on. Set for good when a run with both radios on has shown the peaks.
 const MARGIN: usize = 24 * 1024;
+const _: () = assert!(MARGIN >= 2 * MSYS);
 const LOG_EVERY_MS: u32 = 10_000;
 
 struct Radio {
@@ -176,7 +182,7 @@ pub fn step(may_start: bool) {
     let r = &raw mut RADIO;
     // SAFETY: only the radio thread comes here, and nothing below calls back into `step`: the one reference.
     let r = unsafe { &mut *r };
-    while let Some(what) = sdio::ble_with(|b| b.take(may_start)) {
+    while let Some(what) = sdio::ble_with(|b| b.take(may_start, ms())) {
         match what {
             Do::Start => start(r),
             Do::Stop => stop(r),
@@ -237,6 +243,10 @@ fn start(r: &mut Radio) {
 
 fn stop(r: &mut Radio) {
     as_bt(|| drop(r.ctl.take()));
+    // esp-radio leaves both sources on while Wi-Fi is up, with handlers whose state it has just freed; a start maps them again
+    for source in [Interrupt::BT_MAC, Interrupt::LP_TIMER] {
+        interrupt::disable(Cpu::ProCpu, source);
+    }
     ON.store(false, Relaxed);
     say(format_args!("c6 ble: controller stopped"));
     sdio::ble_with(|b| b.stopped());
