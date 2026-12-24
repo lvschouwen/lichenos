@@ -31,18 +31,19 @@ fn next(j: &mut Jobs, dir: u32) -> Option<String> {
     ask(j, FsRequest::ReadDir { dir }).unwrap()
 }
 
-/// The sectors read for listing `path` with its `n` entries, by `at_once` listings that take turns.
+/// The card's read commands for listing `path` with its `n` entries, by `at_once` listings that take turns. A command is what
+/// takes the time: one brings the rest of its block along (#830).
 fn cost(j: &mut Jobs, path: &str, n: usize, at_once: usize) -> u32 {
     let dirs: Vec<u32> = (0..at_once).map(|_| open_dir(j, path)).collect();
-    let before = j.card.borrow().reads.get();
+    let before = j.card.borrow().commands.get().0;
     for i in 0..=n {
         let want = (i < n).then(|| std::format!("file-{i:04}.txt"));
         dirs.iter().for_each(|d| assert_eq!(next(j, *d), want));
     }
-    j.card.borrow().reads.get() - before
+    j.card.borrow().commands.get().0 - before
 }
 
-/// A folder with `n` entries takes at most `most` reads, for one listing and for two at once.
+/// A folder with `n` entries takes at most `most` commands, for one listing and for two at once.
 fn reads_as_much_as_it_is_long(path: &str, n: usize, most: u32) {
     let mut j = folder(path, n);
     for at_once in [1, 2] {
@@ -54,11 +55,11 @@ fn reads_as_much_as_it_is_long(path: &str, n: usize, most: u32) {
 #[test]
 fn a_listing_of_200_reads_as_much_as_the_folder_is_long() {
     reads_as_much_as_it_is_long("/data/many", 64, 4);
-    reads_as_much_as_it_is_long("/data/many", 200, 30);
-    reads_as_much_as_it_is_long("/ext/many", 200, 30);
+    reads_as_much_as_it_is_long("/data/many", 200, 15);
+    reads_as_much_as_it_is_long("/ext/many", 200, 15);
 }
 
 #[test]
 fn a_listing_of_1000_reads_as_much_as_the_folder_is_long() {
-    reads_as_much_as_it_is_long("/data/many", 1000, 130);
+    reads_as_much_as_it_is_long("/data/many", 1000, 80);
 }
