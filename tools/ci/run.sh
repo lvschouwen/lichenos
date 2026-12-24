@@ -7,7 +7,7 @@
 #
 #   tools/ci/run.sh [--issue N] [--post] [--tiers LIST] [--fuzz SECS] [--dir PATH] [--log-dir PATH]
 #
-# Tiers (default: all): kcore abi boot-core fs gfx ui link bt rng meshcore net linkhost littlefs platform (cargo test per crate,
+# Tiers (default: all): kcore abi boot-core fs gfx audio ui link bt rng meshcore net linkhost littlefs platform (cargo test per crate,
 # never --workspace), sdk bench (their own workspaces), py (tools unit tests), gate (the gate selector and shell tests),
 # guards (agent and bench guard shell tests). `--tiers kcore,py` picks some. Exit 0 when every tier passed, 1 when one
 # failed, 2 for a usage error, 3 when only the post failed. `--fuzz SECS` adds the nightly fuzz entry, but only when the
@@ -53,6 +53,7 @@ t_abi() { cargo test --locked -q -p lichen-abi --target "$HOST"; }
 t_boot_core() { (cd boot && cargo test --locked -q -p boot-core --features writer,c6img --target "$HOST"); }
 t_fs() { cargo test --locked -q -p lichen-fs --target "$HOST"; }
 t_gfx() { cargo test --locked -q -p lichen-gfx --target "$HOST"; }
+t_audio() { cargo test --locked -q -p lichen-audio --target "$HOST"; }
 t_ui() { cargo test --locked -q -p lichen-ui --target "$HOST"; }
 t_link() { cargo test --locked -q -p lichen-link --target "$HOST"; }
 t_bt() { cargo test --locked -q -p lichen-bt --target "$HOST"; }
@@ -78,7 +79,7 @@ t_guards() {
     bash "tools/tests/$t.sh" || return 1
   done
 }
-ALL=(kcore abi boot-core fs gfx ui link bt rng meshcore net linkhost littlefs platform sdk bench py gate guards)
+ALL=(kcore abi boot-core fs gfx audio ui link bt rng meshcore net linkhost littlefs platform sdk bench py gate guards)
 if [ -n "$tiers" ]; then IFS=, read -r -a want <<<"$tiers"; else want=("${ALL[@]}"); fi
 for w in "${want[@]}"; do
   case " ${ALL[*]} " in *" $w "*) ;; *) echo "ci: unknown tier '$w' (${ALL[*]})" >&2; exit 2 ;; esac

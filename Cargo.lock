@@ -558,6 +558,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lichen-audio"
+version = "0.1.0"
+dependencies = [
+ "lichen-abi",
+]
+
+[[package]]
 name = "lichen-bt"
 version = "0.1.0"
 dependencies = [

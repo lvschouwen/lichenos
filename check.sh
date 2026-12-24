@@ -90,7 +90,7 @@ gate_steps() {
   done
   printf 'links\t-\t./build.sh esp32p4 links\n'
   printf 'boot\t-\t./boot/check.sh\n'
-  printf 'host-tests\t-\t%s\n' "cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-ui -p lichen-link -p lichen-bt -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-net -p lichen-link-host -p lichen-platform-esp32p4 --target $HOST; \
+  printf 'host-tests\t-\t%s\n' "cargo test --locked -q -p lichen-kcore -p lichen-abi -p lichen-gfx -p lichen-audio -p lichen-ui -p lichen-link -p lichen-bt -p lichen-fs -p lichen-rng -p meshcore-proto -p lichen-net -p lichen-link-host -p lichen-platform-esp32p4 --target $HOST; \
 cargo test --locked -q -p lichen-platform-esp32p4 --features bench-experiments,probe-622 --target $HOST"
   # vendored, a workspace of its own (#969): three seconds
   printf 'littlefs\t-\tcargo test --locked -q --manifest-path third_party/littlefs/Cargo.toml --target %s --target-dir target/littlefs\n' "$HOST"

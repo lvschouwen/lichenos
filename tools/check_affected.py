@@ -19,7 +19,7 @@ WORKSPACES = [".", "boot", "c6", "sdk", "coreapps", "bench"]
 HOST = "x86_64-unknown-linux-gnu"
 TARGET = "riscv32imac-unknown-none-elf"
 # The crates the full gate tests on the host (check.sh, "host tests") and lints with --all-targets on the host.
-HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-ui", "lichen-link", "lichen-bt", "lichen-fs", "lichen-rng", "meshcore-proto", "lichen-net", "lichen-link-host", "lichen-platform-esp32p4"]
+HOST_TESTED = ["lichen-kcore", "lichen-abi", "lichen-gfx", "lichen-audio", "lichen-ui", "lichen-link", "lichen-bt", "lichen-fs", "lichen-rng", "meshcore-proto", "lichen-net", "lichen-link-host", "lichen-platform-esp32p4"]
 # The vendored littlefs, a workspace of its own (#969).
 LITTLEFS = ["cargo", "test", "--locked", "-q", "--manifest-path", "third_party/littlefs/Cargo.toml", "--target", HOST, "--target-dir", "target/littlefs"]
 # What the stack check of the services and core apps reads besides their code (#970). boot/stack_check.py uses the parser too.
