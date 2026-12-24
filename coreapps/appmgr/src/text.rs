@@ -99,7 +99,7 @@ pub fn may_use(caps: u32, services: u32) -> [Line; 2] {
 /// A memory grant in words: whole megabytes as such, anything else in kilobytes, rounded up.
 pub fn size(bytes: u32) -> Line {
     let mut l = Line::new();
-    let _ = if bytes != 0 && bytes % (1 << 20) == 0 {
+    let _ = if bytes != 0 && bytes.is_multiple_of(1 << 20) {
         write!(l, "{} MB", bytes >> 20)
     } else {
         write!(l, "{} KB", bytes.div_ceil(1024))
