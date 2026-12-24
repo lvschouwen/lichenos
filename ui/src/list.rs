@@ -94,7 +94,7 @@ impl Ui<'_, '_> {
         self.widget(NONE, r, sig, |s, r, _| {
             s.fill_rect(r, dim());
             // Thumb of at least 8 px, at most the track; a track shorter than that (or negative) just shows the track.
-            // i32 throughout: a screen is under 2^15 px and a list under 2^8 rows, so the products stay in range, and 64-bit
+            // i32 throughout: a track is under 2^12 px and a list under 2^16 rows, so the products stay in range, and 64-bit
             // division would link compiler-builtins' u64 divider (about 1 KB of a core app's 64 KiB text)
             let h = r.h.max(0);
             let (n, count, top) = (n as i32, count as i32, top as i32);

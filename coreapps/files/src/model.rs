@@ -1,14 +1,17 @@
-//! The Files state machine: the folder shown, the viewer, the delete question and the card check. No drawing, no fs
-//! service.
+//! The Files state machine: the folder shown and how it is read, the viewer, the delete question and the card check. No
+//! drawing, no fs service.
+//!
+//! **A folder is read in parts** (#980): `work` takes some entries at a time, so a folder with thousands leaves room for
+//! keys, and only the entries around the focus are kept (`listing`). A walk past them reads the folder again around the
+//! new place. By itself the app only looks whether the folder is still what the list was built from; that ends at a key.
 use crate::check::{Check, Step};
+use crate::listing::{fit, Item, Listing, Place, MOST, ROWS};
 use core::fmt::Write;
 use lichen_home::home::Line;
 use lichen_sdk::fs::{Inspect, Inspection};
 
-/// Entries one folder shows; the rest are counted and said (R11 of docs/ui-standard.md: a limit says so).
-pub const MAX_ITEMS: usize = 64;
-/// The longest name kept (the service cuts at 100 bytes; the screen needs far less).
-pub const NAME: usize = 48;
+/// Entries one `work` takes: a few milliseconds.
+pub const PART: usize = 32;
 /// The bytes of a file the viewer reads.
 pub const VIEW_MAX: usize = 4096;
 /// The longest path (`lichen_sdk::fs::PATH_MAX`).
@@ -19,6 +22,8 @@ pub const ROOT: &str = "/sd";
 pub const COLS: usize = 60;
 /// Viewer lines per screen.
 pub const LINES: usize = 16;
+/// Characters of a name that fit in the delete question, which is one line of `COLS`.
+const ASKED: usize = COLS - "Delete ? Enter: yes. Other key: no.".len();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilesError {
@@ -36,76 +41,14 @@ pub enum FilesError {
     Failed,
 }
 
-#[derive(Clone, Copy)]
-pub struct Item {
-    name: [u8; NAME],
-    len: u8,
-    pub dir: bool,
-    pub size: u64,
-}
-
-impl Item {
-    pub fn new(name: &str, dir: bool, size: u64) -> Self {
-        let name = lichen_sdk::system::clip(name, NAME);
-        let mut buf = [0; NAME];
-        buf[..name.len()].copy_from_slice(name.as_bytes());
-        Item { name: buf, len: name.len() as u8, dir, size }
-    }
-    pub fn name(&self) -> &str {
-        core::str::from_utf8(self.buf()).unwrap_or("")
-    }
-    fn buf(&self) -> &[u8] {
-        &self.name[..self.len as usize]
-    }
-}
-
-/// A folder's entries, folders first.
-pub struct Listing {
-    items: [Item; MAX_ITEMS],
-    n: usize,
-    /// Entries that did not fit.
-    pub more: usize,
-}
-
-impl Listing {
-    pub const fn new() -> Self {
-        Listing { items: [Item { name: [0; NAME], len: 0, dir: false, size: 0 }; MAX_ITEMS], n: 0, more: 0 }
-    }
-    pub fn clear(&mut self) {
-        self.n = 0;
-        self.more = 0;
-    }
-    pub fn push(&mut self, item: Item) {
-        if self.n == MAX_ITEMS {
-            self.more += 1;
-            return;
-        }
-        // folders before files, otherwise in the order the card gives
-        let at = if item.dir { self.items[..self.n].iter().take_while(|i| i.dir).count() } else { self.n };
-        self.items.copy_within(at..self.n, at + 1);
-        self.items[at] = item;
-        self.n += 1;
-    }
-    pub fn len(&self) -> usize {
-        self.n
-    }
-    pub fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-    pub fn get(&self, i: usize) -> Option<&Item> {
-        self.items[..self.n].get(i)
-    }
-}
-
-impl Default for Listing {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// What the app needs of the card.
 pub trait FilePort {
-    fn list(&mut self, path: &str, out: &mut Listing) -> Result<(), FilesError>;
+    /// Begins to read the folder at `path`; one that was being read is given up.
+    fn open_dir(&mut self, path: &str) -> Result<(), FilesError>;
+    /// The next entry of that folder; None when there are no more. After None and after an error nothing is open.
+    fn next(&mut self) -> Result<Option<Item>, FilesError>;
+    /// Gives up the folder that is being read, if any.
+    fn close_dir(&mut self);
     /// Up to `buf.len()` bytes from the start of the file.
     fn read(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, FilesError>;
     fn remove(&mut self, path: &str) -> Result<(), FilesError>;
@@ -135,8 +78,8 @@ pub enum Mode {
     Browse,
     /// A text file is open.
     View,
-    /// Delete is asked for the item at this index.
-    Confirm(usize),
+    /// Delete is asked for one entry (`Files::asked`).
+    Confirm,
     /// The card check's page.
     Check,
 }
@@ -147,7 +90,28 @@ pub fn protected(path: &str) -> bool {
     ["/sys", "/apps", "/data"].iter().any(|t| rest.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
 }
 
-/// The two large blocks of the app, about 8 KiB. The caller makes them once and `Files` borrows them: as fields they were
+/// Why the folder is being read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The person waits for the list.
+    Open,
+    /// It changed by itself: the old list stays on the screen until the new one is there.
+    Refresh,
+    /// Only to see whether it is still what the list was built from.
+    Look,
+}
+
+/// A folder that is being read.
+struct Reading {
+    why: Why,
+    /// Rows from the place it is read around to the one that gets the focus.
+    step: isize,
+    open: bool,
+    seen: usize,
+    sum: u32,
+}
+
+/// The two large blocks of the app, about 10 KiB. The caller makes them once and `Files` borrows them: as fields they were
 /// copied with every move of the value on its way to its place, and each copy was one more 8 KiB of stack (#980).
 pub struct Room {
     list: Listing,
@@ -172,13 +136,19 @@ pub struct Files<'a, P: FilePort> {
     plen: usize,
     mode: Mode,
     notice: Line,
-    /// How much of `room.view` the open file fills, the first line shown, and its name and size.
+    /// The entry with the focus, by its number in the folder.
+    at: usize,
+    reading: Option<Reading>,
+    /// What the list was built from (`Item::mix`).
+    sum: u32,
+    /// How much of `room.view` the open file fills, and the first line shown.
     vlen: usize,
     vtop: usize,
-    vname: Item,
+    /// The open file, or the entry that a delete is asked for.
+    item: Item,
     /// A read of the folder failed: the screen says why instead of an empty list.
     err: Option<FilesError>,
-    /// The focus moves to the top: a folder was entered or left.
+    /// Another page: a folder was entered or left, or the check's page opened or closed.
     reset: bool,
     check: Check,
     /// The card is marked "not closed"; looked at with the top folder.
@@ -194,16 +164,19 @@ impl<'a, P: FilePort> Files<'a, P> {
             plen: 0,
             mode: Mode::Browse,
             notice: Line::new(),
+            at: 0,
+            reading: None,
+            sum: 0,
             vlen: 0,
             vtop: 0,
-            vname: Item::new("", false, 0),
+            item: Item::new("", false, 0),
             err: None,
             reset: true,
             check: Check::new(),
             unclosed: false,
         };
         f.set_path(ROOT);
-        f.reload();
+        f.begin(Why::Open, Place::First, 0);
         f
     }
 
@@ -214,8 +187,21 @@ impl<'a, P: FilePort> Files<'a, P> {
     pub fn path(&self) -> &str {
         core::str::from_utf8(&self.path[..self.plen]).unwrap_or(ROOT)
     }
+    /// The card under the app, for a test that changes it.
+    #[doc(hidden)]
+    pub fn port_mut<T>(&mut self, f: impl FnOnce(&mut P) -> T) -> T {
+        f(&mut self.port)
+    }
     pub fn list(&self) -> &Listing {
         &self.room.list
+    }
+    /// The entry with the focus, by its number in the folder.
+    pub fn focus(&self) -> usize {
+        self.at
+    }
+    /// The entry that a delete is asked for.
+    pub fn asked(&self) -> &Item {
+        &self.item
     }
     pub fn mode(&self) -> Mode {
         self.mode
@@ -226,12 +212,12 @@ impl<'a, P: FilePort> Files<'a, P> {
     pub fn error(&self) -> Option<FilesError> {
         self.err
     }
-    /// Whether the focus was sent back to the first row (a folder changed); reading it clears it.
+    /// Whether another page is shown now (a folder was entered or left); reading it clears it.
     pub fn take_reset(&mut self) -> bool {
         core::mem::take(&mut self.reset)
     }
     pub fn viewing(&self) -> (&Item, &[u8], usize) {
-        (&self.vname, &self.room.view[..self.vlen], self.vtop)
+        (&self.item, &self.room.view[..self.vlen], self.vtop)
     }
 
     pub fn at_top(&self) -> bool {
@@ -245,13 +231,142 @@ impl<'a, P: FilePort> Files<'a, P> {
         self.unclosed && self.mode != Mode::Check && self.at_top()
     }
 
-    /// Some time went by: a running check is asked how far it is, a folder is read again.
-    pub fn tick(&mut self) {
+    /// Some time went by: a running check is asked how far it is, the folder is looked at again. True when there is
+    /// something new to show.
+    pub fn tick(&mut self) -> bool {
         match self.mode {
             Mode::Check if self.check.running() => self.inspect(Inspect::Status),
-            Mode::Browse => self.reload(),
-            _ => {}
+            Mode::Browse if self.reading.is_none() => {
+                self.begin(Why::Look, Place::First, 0);
+                return false;
+            }
+            _ => return false,
         }
+        true
+    }
+
+    /// Something is being read: `work` goes on with it.
+    pub fn busy(&self) -> bool {
+        self.reading.is_some()
+    }
+    /// The list is being built. Until it is there, only `press` with Back means anything.
+    pub fn building(&self) -> bool {
+        self.reading.as_ref().is_some_and(|r| r.why != Why::Look)
+    }
+    /// Somebody waits for the list that is being built.
+    pub fn hurry(&mut self) {
+        if let Some(r) = self.reading.as_mut().filter(|r| r.why == Why::Refresh) {
+            r.why = Why::Open;
+        }
+    }
+    /// The entries read so far of a folder that the person waits for.
+    pub fn waited_for(&self) -> Option<usize> {
+        self.reading.as_ref().filter(|r| r.why == Why::Open).map(|r| r.seen)
+    }
+
+    fn begin(&mut self, why: Why, around: Place, step: isize) {
+        self.port.close_dir();
+        if why != Why::Look {
+            self.room.list.begin(around);
+        }
+        self.reading = Some(Reading { why, step, open: false, seen: 0, sum: 0 });
+    }
+
+    /// Goes on with what is being read, `PART` entries at most. True when there is something new to show.
+    pub fn work(&mut self) -> bool {
+        let Some(mut r) = self.reading.take() else { return false };
+        match self.read_on(&mut r) {
+            Ok(false) => {
+                self.reading = Some(r);
+                false
+            }
+            Ok(true) => self.read(r),
+            Err(e) => self.not_read(r.why, e),
+        }
+    }
+
+    /// True at the folder's end.
+    fn read_on(&mut self, r: &mut Reading) -> Result<bool, FilesError> {
+        if !r.open {
+            let path = self.path;
+            self.port.open_dir(core::str::from_utf8(&path[..self.plen]).unwrap_or(ROOT))?;
+            r.open = true;
+        }
+        for _ in 0..PART {
+            let Some(item) = self.port.next()? else { return Ok(true) };
+            r.sum = item.mix(r.sum);
+            r.seen += 1;
+            if r.why != Why::Look && r.seen <= MOST {
+                self.room.list.push(item);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read(&mut self, r: Reading) -> bool {
+        let unclosed = self.at_top() && self.port.inspect(Inspect::Status).is_ok_and(|i| i.unclosed);
+        let news = core::mem::replace(&mut self.unclosed, unclosed) != unclosed;
+        if r.why == Why::Look {
+            if self.err.is_some() || r.sum != self.sum || r.seen.min(MOST) != self.room.list.len() {
+                let here = self.here();
+                self.begin(Why::Refresh, here, 0);
+            }
+            return news;
+        }
+        self.err = None;
+        self.sum = r.sum;
+        let last = self.room.list.len().saturating_sub(1);
+        self.at = self.room.list.lead().saturating_add_signed(r.step).min(last);
+        true
+    }
+
+    fn not_read(&mut self, why: Why, e: FilesError) -> bool {
+        if why == Why::Look && self.err == Some(e) {
+            return false;
+        }
+        // empty, but it still knows its place for when the card is back
+        let here = self.here();
+        self.room.list.begin(here);
+        self.err = Some(e);
+        self.at = 0;
+        self.unclosed = false;
+        true
+    }
+
+    /// Where the focus is; what the list was last read around when it holds nothing.
+    fn here(&self) -> Place {
+        self.room.list.get(self.at).map_or(self.room.list.around(), |i| Place::At(*i))
+    }
+
+    /// Moves the focus `by` rows, a page at most; one row past either end comes in at the other, more rows end there.
+    pub fn walk(&mut self, by: isize) {
+        let (at, n) = (self.at, self.room.list.len());
+        if self.mode != Mode::Browse || self.building() || n == 0 {
+            return;
+        }
+        let by = by.clamp(-(ROWS as isize), ROWS as isize);
+        let to = match by {
+            -1 if at == 0 => n - 1,
+            1 if at == n - 1 => 0,
+            _ => at.saturating_add_signed(by).min(n - 1),
+        };
+        self.notice = Line::new();
+        // whatever a screen can show around it
+        let (first, last) = (to.saturating_sub(ROWS - 1), (to + ROWS - 1).min(n - 1));
+        let kept = self.room.list.kept();
+        if kept.contains(&first) && kept.contains(&last) {
+            self.at = to;
+            return;
+        }
+        // read again around it, or the kept entry next to it, or that end of the folder
+        let near = to.clamp(kept.start, kept.end - 1);
+        let (around, step) = match self.room.list.place(near) {
+            _ if to == 0 => (Place::First, 0),
+            _ if to == n - 1 => (Place::Last, -1),
+            Some((place, extra)) => (place, to as isize - near as isize + extra as isize),
+            None => (Place::First, 0),
+        };
+        self.begin(Why::Open, around, step);
     }
 
     fn inspect(&mut self, act: Inspect) {
@@ -268,24 +383,10 @@ impl<'a, P: FilePort> Files<'a, P> {
             (Step::Offer, Key::Back) | (Step::Over(_), Key::Enter | Key::Back) => {
                 self.mode = Mode::Browse;
                 self.reset = true;
-                self.reload();
+                let here = self.here();
+                self.begin(Why::Open, here, 0);
             }
             _ => {}
-        }
-    }
-
-    /// Reads the folder again (the card came or went, a file was deleted). Not on the check's page: a running check has
-    /// the card.
-    pub fn reload(&mut self) {
-        if self.mode == Mode::Check {
-            return;
-        }
-        self.room.list.clear();
-        let path = self.path;
-        let path = core::str::from_utf8(&path[..self.plen]).unwrap_or(ROOT);
-        self.err = self.port.list(path, &mut self.room.list).err();
-        if self.at_top() {
-            self.unclosed = self.err.is_none() && self.port.inspect(Inspect::Status).is_ok_and(|i| i.unclosed);
         }
     }
 
@@ -307,18 +408,23 @@ impl<'a, P: FilePort> Files<'a, P> {
         let _ = self.notice.write_str(text);
     }
 
-    /// One key at the focused row `at`. True when the app should end (Back at the card's top folder).
-    pub fn press(&mut self, press: Press, at: usize) -> bool {
+    /// One key, for the entry with the focus. True when the app should end (Back at the card's top folder).
+    pub fn press(&mut self, press: Press) -> bool {
         use lichen_ui::Key;
-        let confirm = matches!(self.mode, Mode::Confirm(_));
-        if !confirm || press != Press::Key(Key::Enter) {
-            // a notice ends with the next key (R5)
-            self.notice = Line::new();
+        if self.building() && press != Press::Key(Key::Back) {
+            return false;
         }
+        // a look gives way: it is made again after a while
+        self.port.close_dir();
+        self.reading = None;
+        // a notice ends with the next key (R5)
+        self.notice = Line::new();
         match (self.mode, press) {
             (Mode::Browse, Press::Key(Key::Back)) => return self.up(),
-            (Mode::Browse, Press::Key(Key::Enter)) => self.open(at),
-            (Mode::Browse, Press::Delete) => self.ask(at),
+            (Mode::Browse, Press::Key(Key::Enter)) => self.open(),
+            (Mode::Browse, Press::Key(Key::Up)) => self.walk(-1),
+            (Mode::Browse, Press::Key(Key::Down)) => self.walk(1),
+            (Mode::Browse, Press::Delete) => self.ask(),
             (Mode::Browse, Press::Check) if self.at_top() => {
                 self.check = Check::new();
                 self.mode = Mode::Check;
@@ -328,8 +434,10 @@ impl<'a, P: FilePort> Files<'a, P> {
             (Mode::View, Press::Key(Key::Back)) => self.mode = Mode::Browse,
             (Mode::View, Press::Key(Key::Down)) => self.scroll(1),
             (Mode::View, Press::Key(Key::Up)) => self.scroll(-1),
-            (Mode::Confirm(i), Press::Key(Key::Enter)) => self.delete(i),
-            (Mode::Confirm(_), _) => {
+            (Mode::View, Press::Key(Key::Right)) => self.scroll(LINES as isize),
+            (Mode::View, Press::Key(Key::Left)) => self.scroll(-(LINES as isize)),
+            (Mode::Confirm, Press::Key(Key::Enter)) => self.delete(),
+            (Mode::Confirm, _) => {
                 self.mode = Mode::Browse;
                 self.say("Not deleted.");
             }
@@ -338,64 +446,84 @@ impl<'a, P: FilePort> Files<'a, P> {
         false
     }
 
+    /// To the folder above, with the focus on the one that is left.
     fn up(&mut self) -> bool {
         let p = self.path();
         let Some(cut) = p.rfind('/').filter(|_| p.len() > ROOT.len()) else { return true };
+        let left = Place::At(Item::new(&p[cut + 1..], true, 0));
         self.plen = cut;
-        self.reload();
         self.reset = true;
+        self.begin(Why::Open, left, 0);
         false
     }
 
-    fn open(&mut self, at: usize) {
-        let Some(item) = self.room.list.get(at).copied() else { return };
+    /// The path of `item`, for the service; None when it cannot be named: too long, or its name was cut.
+    fn path_of(&self, item: &Item, out: &mut [u8; PATH]) -> Option<usize> {
+        if item.cut {
+            None
+        } else {
+            self.join(item.name(), out)
+        }
+    }
+
+    fn open(&mut self) {
+        let Some(item) = self.room.list.get(self.at).copied() else { return };
         let mut buf = [0; PATH];
-        let Some(n) = self.join(item.name(), &mut buf) else { return self.say("That name is too long to open.") };
+        let Some(n) = self.path_of(&item, &mut buf) else { return self.say("That name is too long to open.") };
         let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
         if item.dir {
             self.set_path(path);
-            self.reload();
             self.reset = true;
-            return;
+            return self.begin(Why::Open, Place::First, 0);
         }
         match self.port.read(path, &mut self.room.view) {
             Ok(len) => {
                 self.vlen = len;
                 self.vtop = 0;
-                self.vname = item;
+                self.item = item;
                 self.mode = Mode::View;
             }
-            Err(e) => self.say(failure(e, "open")),
+            Err(e) => self.trouble(e, "open"),
         }
     }
 
-    fn ask(&mut self, at: usize) {
-        let Some(item) = self.room.list.get(at) else { return };
+    /// Says why a step failed; when its entry is gone, the folder is read again.
+    fn trouble(&mut self, e: FilesError, what: &str) {
+        self.say(failure(e, what));
+        if e == FilesError::NotFound {
+            let here = self.here();
+            self.begin(Why::Refresh, here, 0);
+        }
+    }
+
+    fn ask(&mut self) {
+        let Some(item) = self.room.list.get(self.at).copied() else { return };
         if protected(self.path()) {
             self.say("This folder belongs to the system: it can be looked at, not changed.");
             return;
         }
         let mut l = Line::new();
-        let _ = write!(l, "Delete {}? Enter: yes. Other key: no.", item.name());
+        let _ = write!(l, "Delete {}? Enter: yes. Other key: no.", fit(item.name(), ASKED).as_str());
         self.notice = l;
-        self.mode = Mode::Confirm(at);
+        self.item = item;
+        self.mode = Mode::Confirm;
     }
 
-    fn delete(&mut self, at: usize) {
+    fn delete(&mut self) {
         self.mode = Mode::Browse;
-        let Some(item) = self.room.list.get(at).copied() else { return };
+        let item = self.item;
         let mut buf = [0; PATH];
-        let Some(n) = self.join(item.name(), &mut buf) else { return self.say("That name is too long to delete.") };
+        let Some(n) = self.path_of(&item, &mut buf) else { return self.say("That name is too long to delete.") };
         let path = core::str::from_utf8(&buf[..n]).unwrap_or("");
         match self.port.remove(path) {
             Ok(()) => {
-                self.reload();
-                self.reset = true;
+                // the focus goes to what follows it, or to the new last one
+                self.begin(Why::Open, Place::At(item), 0);
                 let mut l = Line::new();
-                let _ = write!(l, "Deleted {}.", item.name());
+                let _ = write!(l, "Deleted {}.", fit(item.name(), COLS - 9).as_str());
                 self.notice = l;
             }
-            Err(e) => self.say(failure(e, "delete")),
+            Err(e) => self.trouble(e, "delete"),
         }
     }
 

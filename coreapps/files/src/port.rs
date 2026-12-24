@@ -1,17 +1,20 @@
 //! The real port: the fs service, connected once; without it every call says the card is unavailable.
-use crate::model::{FilePort, FilesError, Item, Listing, ROOT};
+use crate::listing::Item;
+use crate::model::{FilePort, FilesError, ROOT};
 use lichen_sdk::abi::err;
 use lichen_sdk::abi::svc::fs::{open, FileKind};
-use lichen_sdk::fs::{Fs, Inspect, Inspection};
+use lichen_sdk::fs::{FileId, Fs, Inspect, Inspection};
 use lichen_sdk::{Error, Os};
 
 pub struct SdkFiles<O: Os> {
     fs: Option<Fs<O>>,
+    /// The folder that is being read.
+    dir: Option<FileId>,
 }
 
 impl<O: Os> SdkFiles<O> {
     pub fn connect(os: O) -> Self {
-        SdkFiles { fs: Fs::connect(os).ok() }
+        SdkFiles { fs: Fs::connect(os).ok(), dir: None }
     }
     fn fs(&mut self) -> Result<&mut Fs<O>, FilesError> {
         self.fs.as_mut().ok_or(FilesError::Unavailable)
@@ -31,19 +34,28 @@ fn map(e: Error) -> FilesError {
 }
 
 impl<O: Os> FilePort for SdkFiles<O> {
-    fn list(&mut self, path: &str, out: &mut Listing) -> Result<(), FilesError> {
+    fn open_dir(&mut self, path: &str) -> Result<(), FilesError> {
         debug_assert!(path.starts_with(ROOT));
-        let fs = self.fs()?;
-        let dir = fs.open(path, open::READ | open::DIR).map_err(map)?;
-        let r = loop {
-            match fs.read_dir(dir) {
-                Ok(Some(e)) => out.push(Item::new(e.name(), e.kind == FileKind::Dir, e.size)),
-                Ok(None) => break Ok(()),
-                Err(e) => break Err(map(e)),
-            }
-        };
-        let _ = fs.close(dir);
-        r
+        self.close_dir();
+        self.dir = Some(self.fs()?.open(path, open::READ | open::DIR).map_err(map)?);
+        Ok(())
+    }
+    fn next(&mut self) -> Result<Option<Item>, FilesError> {
+        let Some(dir) = self.dir else { return Ok(None) };
+        let r = self.fs()?.read_dir(dir).map_err(map);
+        if !matches!(r, Ok(Some(_))) {
+            self.close_dir();
+        }
+        Ok(r?.map(|e| {
+            let mut item = Item::new(e.name(), e.kind == FileKind::Dir, e.size);
+            item.cut |= e.truncated;
+            item
+        }))
+    }
+    fn close_dir(&mut self) {
+        if let (Some(dir), Some(fs)) = (self.dir.take(), &mut self.fs) {
+            let _ = fs.close(dir);
+        }
     }
     fn read(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, FilesError> {
         let fs = self.fs()?;
