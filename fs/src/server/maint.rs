@@ -223,7 +223,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
         self.with_root(|v, cap| {
             make_parents(v, cap, path)?;
             stream_mode(v, cap, path, OpenMode::Append, len, source)?;
-            v.sync().map_err(errno)?;
+            v.flush().map_err(errno)?;
             sum_file(v, cap, path)
         })
     }
@@ -243,7 +243,7 @@ impl<'m, M: Medium<'m>, P: Policy, const FILES: usize, B: Backend<'m, FILES, Dev
     pub fn remove_path(&mut self, path: &str) -> Result<(), isize> {
         self.with_root(|v, cap| {
             v.remove(cap, path).map_err(errno)?;
-            v.sync().map_err(errno)
+            v.flush().map_err(errno)
         })
     }
 
@@ -342,7 +342,8 @@ fn put_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
     tmp[path.len()..n].copy_from_slice(PART.as_bytes());
     let tmp = core::str::from_utf8(&tmp[..n]).map_err(|_| err::EINVAL)?;
     make_parents(v, cap, path)?;
-    let crc = match stream_into(v, cap, tmp, len, source).and_then(|c| v.sync().map_err(errno).map(|()| c)) {
+    // `flush`: the job's own file is closed, and what an app is writing is not to be copied or published here
+    let crc = match stream_into(v, cap, tmp, len, source).and_then(|c| v.flush().map_err(errno).map(|()| c)) {
         Ok(c) => c,
         Err(e) => {
             let _ = v.remove(cap, tmp);
@@ -350,7 +351,7 @@ fn put_file<'m, B: Backend<'m, FILES>, const FILES: usize>(
         }
     };
     replace(v, cap, tmp, path)?;
-    v.sync().map_err(errno)?;
+    v.flush().map_err(errno)?;
     let got = sum_file(v, cap, path)?;
     if got != (FileSum { len, crc }) {
         return Err(err::EIO);

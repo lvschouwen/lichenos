@@ -232,3 +232,17 @@ fn one_token_serves_successive_mounts_of_different_images() {
     assert!(v.stat("/a-only").is_ok());
     assert_eq!(v.stat("/b-only").err(), Some(FsError::NotFound));
 }
+
+/// A write did not fit, then there was room again: the file is as its last sync left it, and the close says so.
+#[test]
+fn closing_a_file_that_lost_a_write_is_an_error() {
+    let mut token = LfsToken::new();
+    let mut b = B::mount(volume(), &mut token).unwrap();
+    put(&mut b, "/room", &[1; 100_000]);
+    put(&mut b, "/f", b"old");
+    let h = b.open("/f", OpenMode::Update).unwrap();
+    while b.write(&h, &[2; 4096]).is_ok() {}
+    b.remove("/room").unwrap();
+    assert_eq!(b.close(h), Err(FsError::NoSpace), "what went wrong, once more");
+    assert_eq!(b.stat("/f").unwrap().size, 3);
+}

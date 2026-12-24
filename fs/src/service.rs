@@ -224,9 +224,32 @@ impl<'m, B: Backend<'m, FILES>, const FILES: usize> FsService<'m, B, FILES> {
         self.vol.idle_step()
     }
 
-    /// Flushes file sizes and volume state; call before the card can be removed or power cut.
+    /// Flushes file sizes and volume state; call before the card can be removed or power cut. Files with a long copy
+    /// ahead (`COPY_MAX`) come last, when all others are durable: a power-off does not wait for ever. An error
+    /// of one file does not hold back the others; the first one is the answer.
     pub fn sync(&mut self) -> Result<(), FsError> {
-        self.vol.sync()
+        let (mut long, mut first) = ([false; FILES], Ok(()));
+        for (s, long) in self.slots.iter().zip(&mut long) {
+            let Some(file) = s.file.as_ref().filter(|_| s.writable) else { continue };
+            *long = self.vol.rest(file).is_ok_and(|n| n > COPY_MAX);
+            if !*long {
+                first = first.and(self.vol.sync_file(file));
+            }
+        }
+        first = first.and(self.vol.flush());
+        if !long.contains(&true) {
+            return first;
+        }
+        for (s, _) in self.slots.iter().zip(long).filter(|(_, long)| *long) {
+            let Some(file) = &s.file else { continue };
+            first = first.and(self.vol.sync_file(file));
+        }
+        first.and(self.vol.flush())
+    }
+
+    /// Makes what is closed durable: names, and the data behind them. A file that is open stays as its last sync left it.
+    pub fn flush(&mut self) -> Result<(), FsError> {
+        self.vol.flush()
     }
 
     /// Closes `file` without a long copy.

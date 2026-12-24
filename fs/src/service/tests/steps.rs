@@ -224,6 +224,50 @@ fn an_app_that_ends_leaves_a_long_file_as_its_last_sync() {
     });
 }
 
+/// A power-off waits a few seconds and no longer: a long copy does not take the short files with it.
+#[test]
+fn a_sync_of_everything_finishes_the_short_files_first() {
+    let disk = volume(16 * 1024);
+    with(&disk, |v, cap| {
+        put(v, cap, "/long", &pattern(1 << 20, 1));
+        put(v, cap, "/short", b"old");
+        // the long one was opened first
+        for p in ["/long", "/short"] {
+            let h = v.open(cap, p, OpenMode::Update).unwrap();
+            v.write(cap, h, b"new").unwrap();
+        }
+        // the power goes in the middle of the copy
+        disk.cut_after(disk.writes() + 1000);
+        assert!(v.sync().is_err());
+        let after = disk.fork();
+        with(&after, |v, cap| {
+            assert_eq!(get(v, cap, "/short"), b"new");
+            assert!(get(v, cap, "/long") == pattern(1 << 20, 1), "the long one as it was");
+        });
+    });
+}
+
+/// One file that cannot be written does not keep the next one from the card.
+#[test]
+fn a_sync_of_everything_goes_on_after_an_error() {
+    let disk = volume(4096);
+    with(&disk, |v, cap| {
+        for p in ["/a", "/b"] {
+            put(v, cap, p, &pattern(9000, 1));
+        }
+        for p in ["/a", "/b"] {
+            let h = v.open(cap, p, OpenMode::Update).unwrap();
+            v.write(cap, h, b"new").unwrap();
+        }
+        disk.fail_read(disk.reads() + 1);
+        assert_eq!(v.sync(), Err(FsError::Io), "the answer is the first error");
+        with(&disk.fork(), |v, cap| {
+            assert_eq!(get(v, cap, "/a"), pattern(9000, 1));
+            assert_eq!(get(v, cap, "/b")[..3], *b"new");
+        });
+    });
+}
+
 /// The power goes at any write of a copy in parts, or after any of its requests: the file is the old one or the new one.
 #[test]
 fn a_power_cut_between_or_inside_the_parts_leaves_the_old_file_or_the_new_one() {

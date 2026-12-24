@@ -357,12 +357,15 @@ fn idle_step(srv: &mut Srv) -> bool {
 /// One wake of the serve loop: a request to answer, or a notice of the kernel.
 #[inline(never)]
 fn serve(srv: &mut Srv, d: &IpcDesc, buf: &mut [u8; MSG_MAX]) {
-    if d.out_flags & recv::PEER_CLOSED != 0 {
-        srv.closed(d.out_badge);
+    if d.out_flags & recv::PEER_CLOSED != 0 && !srv.closed(d.out_badge) {
+        say(format_args!("fs-svc: an app ended with a file unfinished, its last writes are lost\n"));
     }
     if d.out_flags & recv::PEER_LOST != 0 {
         // the lost notices name no connection: fail closed, every client starts afresh
-        srv.lost();
+        let unfinished = srv.lost();
+        if unfinished > 0 {
+            say(format_args!("fs-svc: {unfinished} connections ended with a file unfinished, last writes are lost\n"));
+        }
     }
     if d.out_handle != 0 {
         // a request carries no handle: close what came, so a client cannot fill this table

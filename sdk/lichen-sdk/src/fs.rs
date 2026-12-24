@@ -176,7 +176,8 @@ impl<O: Os> Fs<O> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::StatFs { path }, &mut b)?, Reply::StatFs(s) => s)
     }
-    /// Makes every write so far durable on the card (a write-capable connection; a power-off asks for this first).
+    /// Makes what this connection has written durable on the card: its open files, and everything it has closed, renamed or
+    /// removed. What others have open is not touched. Needs a write-capable connection.
     pub fn sync(&mut self) -> Result<()> {
         let mut b = [0; MSG_MAX];
         expect!(self.call(&Request::Sync, &mut b)?, Reply::Synced => ())

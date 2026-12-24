@@ -199,6 +199,33 @@ fn a_power_cut_during_a_put_leaves_the_old_or_the_new_file_on_littlefs() {
     }
 }
 
+/// An app is far from done with a long file: an install or a removal neither copies the rest of it nor publishes the half.
+#[test]
+fn a_job_leaves_the_unfinished_file_of_an_app_alone() {
+    let d = Disk::blank(SECTORS);
+    let mut s = server(d.clone());
+    s.provision(VolumeState::Blank, &LAY).unwrap();
+    let (long, small) = (data(1 << 20, 1), data(5000, 2));
+    s.put("/data/app/long", 1 << 20, &mut source(&long)).unwrap();
+    s.put("/data/app/gone", 5000, &mut source(&small)).unwrap();
+    let v = s.vol.as_mut().unwrap();
+    let cap = v.grant("/data/app", Rights::READ_WRITE).unwrap();
+    let h = v.open(&cap, "/data/app/long", OpenMode::Update).unwrap();
+    v.write(&cap, h, b"half of a change").unwrap();
+    let writes = d.writes();
+    s.put("/apps/hello/app.elf", 5000, &mut source(&small)).unwrap();
+    s.append("/apps/hello/more", 5000, &mut source(&small)).unwrap();
+    s.remove_path("/data/app/gone").unwrap();
+    assert!(d.writes() - writes < 200, "{} sectors for three small files", d.writes() - writes);
+    // and what the jobs did is on the card
+    let mut after = server(d.fork());
+    let whole = |b: &[u8]| Ok(FileSum { len: b.len() as u64, crc: crc32(0, b) });
+    assert_eq!(after.sum("/data/app/long"), whole(&long));
+    assert_eq!(after.sum("/apps/hello/app.elf"), whole(&small));
+    assert_eq!(after.sum("/apps/hello/more"), whole(&small));
+    assert_eq!(after.sum("/data/app/gone"), Err(err::ENOENT));
+}
+
 fn ask(s: &mut Srv, system: bool, req: Request<'_>) -> (isize, Option<Volume>) {
     let peer = Peer { badge: 1, pid: 1, caps: u32::MAX, system };
     let mut buf = [0u8; MSG_MAX];

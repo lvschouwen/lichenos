@@ -8,7 +8,7 @@
 
 use super::free_slot;
 use crate::fs::Slot;
-use crate::file::{FileBarrier, FileEnd, FileState};
+use crate::file::{FileBarrier, FileEnd, FileState, F_ERRED};
 use crate::fs::Fs;
 use crate::{Error, FsInfo, Info, OpenFlags, Result, SeekFrom, Storage};
 
@@ -21,6 +21,14 @@ pub struct FileId(u8);
 struct Open<'s, S: Storage + 's, const N: usize> {
     st: FileState<S::Cache>,
     barrier: FileBarrier<'s, S, N>,
+    /// The last failure, which a close of a file that lost data answers again.
+    failure: Error,
+}
+
+impl<'s, S: Storage + 's, const N: usize> Open<'s, S, N> {
+    fn note<T>(&mut self, r: Result<T>) -> Result<T> {
+        r.inspect_err(|e| self.failure = *e)
+    }
 }
 
 /// Compile-time guard for `Volume::init`: every field named, so a new one breaks the build until it is initialised.
@@ -174,7 +182,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         if core::mem::size_of::<S::Cache>() >= 512 && !core::mem::needs_drop::<S::Cache>() {
             let mut entry = crate::file::OpenEntry::EMPTY;
             self.fs.open_entry(path, bits, &mut entry)?;
-            self.files[idx] = Some(Open { st: FileState::new(slot), barrier });
+            self.files[idx] = Some(Open { st: FileState::new(slot), barrier, failure: Error::Io });
             let open = self.files[idx].as_mut().ok_or(Error::Other)?;
             if let Err(e) = self.fs.open_contents(&mut open.st, &entry, &mut []) {
                 self.files[idx] = None;
@@ -182,7 +190,7 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
             }
             return Ok(FileId(idx as u8));
         }
-        self.files[idx] = Some(Open { st: FileState::new(slot), barrier });
+        self.files[idx] = Some(Open { st: FileState::new(slot), barrier, failure: Error::Io });
         let open = self.files[idx].as_mut().ok_or(Error::Other)?;
         if let Err(e) = self.fs.file_open(&mut open.st, path, bits, &mut []) {
             self.files[idx] = None;
@@ -198,24 +206,27 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
 
     pub fn write(&mut self, id: FileId, data: &[u8]) -> Result<usize> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_write(&mut o.st, data)?;
-        Ok(data.len())
+        let r = self.fs.file_write(&mut o.st, data);
+        o.note(r).map(|()| data.len())
     }
 
     pub fn seek(&mut self, id: FileId, to: SeekFrom) -> Result<u32> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_seek(&mut o.st, to, o.barrier)
+        let r = self.fs.file_seek(&mut o.st, to, o.barrier);
+        o.note(r)
     }
 
     pub fn set_len(&mut self, id: FileId, len: u32) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_truncate(&mut o.st, len)
+        let r = self.fs.file_truncate(&mut o.st, len);
+        o.note(r)
     }
 
     /// Makes one file's written data durable.
     pub fn sync_file(&mut self, id: FileId) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Sync)
+        let r = self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Sync);
+        o.note(r)
     }
 
     /// Bytes behind the last write that a sync, seek, read or close of `id` would copy first (see `file_settle`).
@@ -227,7 +238,8 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
     /// Copies at most `max` of those bytes now, when there are more.
     pub fn settle(&mut self, id: FileId, max: u32) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
-        self.fs.file_settle(&mut o.st, max)
+        let r = self.fs.file_settle(&mut o.st, max);
+        o.note(r)
     }
 
     /// Closes without writing anything more: the file stays as its last sync left it.
@@ -243,12 +255,14 @@ impl<'s, S: Storage + 's, const N: usize> Volume<'s, S, N> {
         self.fs.dev.inner.sync()
     }
 
-    /// Syncs and closes; the slot is free afterwards whether or not the sync worked (upstream `File::close`).
+    /// Syncs and closes; the slot is free afterwards whether or not the sync worked (upstream `File::close`). A file whose
+    /// last write or sync failed is not written any more: that error is the answer, where upstream says all is well.
     pub fn close(&mut self, id: FileId) -> Result<()> {
         let o = self.files.get_mut(usize::from(id.0)).and_then(Option::as_mut).ok_or(Error::BadFile)?;
+        let lost = (self.fs.sl(o.st.slot).flags & F_ERRED != 0).then_some(o.failure);
         let r = self.fs.file_finish(&mut o.st, &[], o.barrier, FileEnd::Close);
         self.files[usize::from(id.0)] = None;
-        r
+        lost.map_or(r, Err)
     }
 
     /// Makes everything written so far durable: every open file and the device.
