@@ -60,18 +60,29 @@ def find_version(data):
     return found[0]
 
 
-def c6_manifest(p4):
-    """The one C6 manifest in a kernel image (boot-core `c6man`): (link major, stage, kernel), each image as
-    (length, CRC-32, MD5). The badge refuses an image with none or several after it has written it."""
+def c6_record(p4):
+    """The 64 bytes of the one C6 manifest in a kernel image (boot-core `c6man`). The badge refuses an image with none or
+    several after it has written it."""
     found, at = [], p4.find(b"LC6M")
     while at >= 0:
         m = p4[at:at + 64]
         if len(m) == 64 and zlib.crc32(m[:60]) == int.from_bytes(m[60:], "little") and m[4] == 1 and not any(m[6:8]):
-            found.append((m[5], struct.unpack_from("<II16s", m, 12), struct.unpack_from("<II16s", m, 36)))
+            found.append(m)
         at = p4.find(b"LC6M", at + 1)
     if len(found) != 1:
         raise Refused(f"the --p4 image holds {len(found)} C6 manifests, expected one: was LICHEN_C6_MANIFEST set for its build?")
     return found[0]
+
+
+def c6_manifest(p4):
+    """(link major, stage, kernel) of the C6 pair a kernel image names, each image as (length, CRC-32, MD5)."""
+    m = c6_record(p4)
+    return m[5], struct.unpack_from("<II16s", m, 12), struct.unpack_from("<II16s", m, 36)
+
+
+def c6_fw_id(p4):
+    """The id of the C6 image a kernel image names."""
+    return struct.unpack_from("<I", c6_record(p4), 8)[0]
 
 
 def check_pair(p4, c6, stage, link_major):

@@ -94,26 +94,13 @@ for keys in the stage. Without a key, a badge refuses every update.
 
 ## 5. Sign a release
 **On the build machine**, in the repository. Raise `IMAGE_VERSION` in `kcore/src/updsig.rs` and commit; `git status` must
-show nothing left. Build the C6 images first, because the kernel image names them:
+show nothing left. Then make the release. `--key-id 0` is the first key, `--key-id 1` the second:
 
-    ./boot/check.sh && ./c6/check.sh
-    cargo build --locked --release --manifest-path bench/Cargo.toml
-    ID=$(git rev-parse --short=8 HEAD)
-    bench/target/release/lichen-bench c6img manifest boot/target/c6stage/stage-c6.bin c6/target/kernel-c6.bin \
-      --label $ID --link-major 1 -o target/c6.manifest
-    bench/target/release/lichen-bench c6img pack-lichen boot/target/c6stage/stage-c6.bin c6/target/kernel-c6.bin \
-      --label $ID -o target/c6.bundle
-    LICHEN_C6_MANIFEST=$PWD/target/c6.manifest ./build.sh esp32p4 prod
+    python3 -I tools/release.py build target/release --key-id 0
 
-Then write the request. `--key-id 0` is the first key, `--key-id 1` the second. The number after `--link-major`, here and
-above, is `VERSION_MAJOR` in `link/src/frame.rs`.
-
-    python3 -I tools/sign_update.py --prepare --key-id 0 --link-major 1 \
-      --p4 target/lichen/esp32p4/kernel.slot.bin --c6 c6/target/kernel-c6.bin \
-      --stage boot/target/c6stage/stage-c6.bin --out target/release.req
-
-It stops when no badge could install this. Leave the summary on the screen. Empty the carry stick, then
-copy `target/release.req` and `target/release.req.txt` to it.
+It builds everything from this commit, checks it, and writes the folder `target/release`. It stops when no badge
+could install the update. Leave the summary on the screen. Empty the carry stick, then copy `release.req` and
+`release.req.txt` from that folder to it.
 
 **On the offline machine.** It was off, so first bring back the key and the tool, both from the **key stick**:
 
@@ -130,14 +117,12 @@ The comparison shows that nothing changed on the way. It does not show that the 
 that, build the same commit on a second machine, in the same folder under the same user name (the images contain paths),
 and compare the hashes.
 
-**On the build machine again**, with the same image files, copy `release.sig` to `target/`. Then:
+**On the build machine again**, with the same commit, copy `release.sig` to `target/`. Then:
 
-    python3 -I tools/sign_update.py --attach --request target/release.req --signature target/release.sig \
-      --p4 target/lichen/esp32p4/kernel.slot.bin --c6 c6/target/kernel-c6.bin \
-      --stage boot/target/c6stage/stage-c6.bin --out target/manifest.sig
+    python3 -I tools/release.py attach target/release target/release.sig
 
-It refuses a signature of another key or another request, and an image that changed. Three files go into `/update/` on the
-card: `target/manifest.sig`, `target/c6.bundle`, and `kernel.slot.bin` under the name `p4.bin`.
+It refuses a signature of another key or another request, and a folder that changed. The files in `target/release/update/`
+go into `/update/` on the card.
 
 ## 6. One key is lost
 Use its other copy, make a new one (step 2) and test it (step 3). With only the paper left, bring the tool over again as in
@@ -151,7 +136,7 @@ that person can sign an update for it. So do this at once, and with the **other*
 1. In `kernel/src/p4up/cold.rs`, add the leaked public key to `REFUSED_KEYS`: `FirmwareKey::hex("PUBLICKEY")`. The public
    keys are in `release-keys.txt`. Then run `cargo fmt`.
 2. Run `./boot/check.sh`. Look for the line `the kernel refuses`, with a fingerprint: is it the leaked key?
-3. Build and sign as in step 5, with the `--key-id` of the other key. `--prepare` stops if you refused the key that must sign.
+3. Build and sign as in step 5, with the `--key-id` of the other key. The tool stops if you refused the key that must sign.
 4. Say publicly that the key is no longer good, with its fingerprint, and that everyone should update.
 
 A badge with this update refuses the leaked key. It needs no cable. The entry stays in the list in every later release.
